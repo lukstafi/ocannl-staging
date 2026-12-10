@@ -998,7 +998,10 @@ let fit_queued_batch_depth_between_with_cap ~keep_depth2_base ~max_depth ~base_d
         let wanted = queued_batch_ms /. marginal_ms in
         let depth =
           if (not (Float.is_finite wanted)) || Float.(wanted >= of_int max_depth) then max_depth
-          else Int.max 1 (Float.iround_up_exn wanted)
+          else
+            (* Positive [queued_batch_ms] and finite positive [marginal_ms] keep [wanted] strictly
+               positive (above [Float.min_positive_normal_value]), so [iround_up_exn] is >= 1. *)
+            Float.iround_up_exn wanted
         in
         (depth, fixed_ms +. (marginal_ms *. Float.of_int depth), fit Fit_fixed_dominated)
       else if
