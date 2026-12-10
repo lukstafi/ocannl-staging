@@ -7537,6 +7537,9 @@ let simplify_llc static_indices llc =
        semantics in a heterogeneous slot, and in a homogeneous one the slot's precision or the
        scope's -- the latter, when the two differ, describes neither the value nor the slot, which
        {!describe_operand_precisions} repairs downstream. *)
+    (* The [dims] forces in the three [Local_scope] collapse arms below mirror [check_fp16]'s
+       settled-precision guard (forcing [dims] before [storage_prec] settles), though the [when]
+       guards here already force [storage_prec] first. *)
     | Local_scope { id; body = Set_local (id2, v); _ }
       when equal_scope_id id id2 && unreferenced_externally id && collapsible id v
            && rng_collapsible id v ->
@@ -7747,7 +7750,9 @@ let simplify_llc static_indices llc =
     match fp16_tn with
     | None -> ()
     | Some tn ->
-        (* Prevent triggering over-eager guard against forcing precision. *)
+        (* Force [dims] so [Shape.finish_inference] finishes before [storage_prec] is read and
+           [Tnode.Prec_cell.update_prec]'s settled-precision check does not refuse a later precision
+           update. *)
         ignore (Lazy.force tn.Tn.dims);
         if
           Ops.exceeds_fp16_cutoff c && Ops.is_up_to_fp16 eval
@@ -7796,6 +7801,7 @@ let simplify_llc static_indices llc =
   let rec round_proc ~within llc =
     let loop = round_proc ~within in
     let at_storage tn llsc =
+      (* Same settled-precision guard as [check_fp16] above: force [dims] before [storage_prec]. *)
       ignore (Lazy.force tn.Tn.dims);
       round_float ~tn:(Some tn) ~scope:None ~eval:(Lazy.force tn.Tn.storage_prec) llsc
     in
@@ -7822,6 +7828,8 @@ let simplify_llc static_indices llc =
     | Set_local (id, llsc) -> (
         match within with
         | Some dest ->
+            (* Same settled-precision guard as [check_fp16] above (though [loop_proc] already forces
+               [storage_prec] on [Set_local]). *)
             ignore (Lazy.force id.tn.Tn.dims);
             Set_local
               ( id,
