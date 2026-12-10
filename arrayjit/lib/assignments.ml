@@ -1538,9 +1538,9 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
         let full_length =
           match op with
           | Ops.Uint4x32_to_prec_uniform ->
-              (* Force [dims] so [Shape.finish_inference] finishes before [storage_prec] is read and
-                 [Tnode.Prec_cell.update_prec]'s settled-precision check does not refuse a later
-                 precision update. *)
+              (* Force [dims] before reading [storage_prec] so pending [Shape.finish_inference]
+                 precision updates run before precision settles and are not later refused by
+                 [Tnode.Prec_cell.update_prec]'s settled-precision check. *)
               ignore (Lazy.force lhs.dims);
               Ops.vec_unop_lanes (Lazy.force lhs.storage_prec)
         in
