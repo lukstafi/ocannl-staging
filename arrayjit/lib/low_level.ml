@@ -8098,9 +8098,9 @@ let simplify_llc static_indices llc =
     match fp16_tn with
     | None -> ()
     | Some tn ->
-        (* Force [dims] so [Shape.finish_inference] finishes before [storage_prec] is read and
-           [Tnode.Prec_cell.update_prec]'s settled-precision check does not refuse a later precision
-           update. *)
+        (* Force [dims] before reading [storage_prec] so pending [Shape.finish_inference] precision
+           updates run before precision settles and are not later refused by
+           [Tnode.Prec_cell.update_prec]'s settled-precision check. *)
         ignore (Lazy.force tn.Tn.dims);
         if
           Ops.exceeds_fp16_cutoff c && Ops.is_up_to_fp16 eval
