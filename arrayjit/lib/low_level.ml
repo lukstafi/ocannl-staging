@@ -10,30 +10,13 @@ let _get_local_debug_runtime = Utils.get_local_debug_runtime
 (* export OCANNL_LOG_LEVEL_LOW_LEVEL=9 to enable debugging into the log_files/ directory. *)
 [%%global_debug_log_level_from_env_var "OCANNL_LOG_LEVEL_LOW_LEVEL"]
 
-(** {2 The placement provenances this module reads back}
-
-    Every tag some code interrogates is a {!Ir.Tnode.provenance} CONSTRUCTOR, so the interrogation
-    is an exhaustive match: adding a cap breaks the two functions below until its policy is stated.
-    The one-site tags this module also mints stay [Site] literals at their raise sites, where the
-    surrounding comment is the explanation. *)
-
-(** Whether the tag is one of {!decide_placements}' three heuristic caps: a policy prior, which the
-    decision-vector search may flip back to inlining ([`Inline]) -- unlike a legality rejection or
-    an observability pessimization, which it must not. *)
 let is_cap_provenance : Tn.provenance -> bool = function
   | Visit_cap | Inline_reduction_cap | Inline_fanin_cap -> true
   | Observed_reader_reads_local | Read_before_write | Scope_local | Surviving_read | Site _
   | Refined _ ->
       false
 
-(** The configuration key whose cap forced this decision, when a cap did. Raising it is the
-    alternative remedy to materializing the node: it can leave the node virtual and pay recompute
-    instead of memory, which a diagnostic advising materialization cannot otherwise mention
-    (gh-ocannl-609).
-
-    Total rather than defaulting through a wildcard: a cap with no settable key would be a
-    contradiction -- a policy prior nobody can change is not a prior -- so a new cap has to say its
-    key here. *)
+(* Total rather than defaulting through a wildcard, so a new cap has to say its key here. *)
 let cap_provenance_setting : Tn.provenance -> string option = function
   | Visit_cap -> Some "virtualize_max_visits"
   | Inline_reduction_cap -> Some "virtualize_max_inline_reduction"
@@ -76,8 +59,6 @@ let in_scope_local_namespace name =
 type axis_type = Serial | Grid | Workgroup | Workgroup_reduce | Unrolled | Vectorized
 [@@deriving sexp, compare, equal, enumerate]
 
-(** Loop keyword used by the human-readable printers: plain [for] for [Serial] (unchanged legacy
-    output), [for@<axis>] otherwise. *)
 let axis_type_label = function
   | Serial -> "for"
   | Grid -> "for@grid"
@@ -480,10 +461,6 @@ type statement_class =
   | Sync_effect
   | Opaque_effect
 
-(** Closed semantic classification of a statement's immediate effect (gh-ocannl-2536). Exhaustive on
-    purpose: together with {!Access_fold.fold}'s descent it is the sole {!t} match site for the
-    shared analysis walks, so every client matches exhaustively on {!statement_class} with no
-    fail-open wildcard. *)
 let classify_statement : t -> statement_class = function
   | Zero_out tn -> Zero_write tn
   | Set { tn; idcs; _ } | Set_from_vec { tn; idcs; _ } -> Indexed_write (tn, idcs)
@@ -498,10 +475,6 @@ let classify_statement : t -> statement_class = function
   | Workgroup_barrier -> Sync_effect
   | Staged_compilation _ -> Opaque_effect
 
-(** The tensor node a statement writes ITSELF -- not through a sub-statement -- or [None]
-    (gh-ocannl-1451, gh-ocannl-2536). Projected directly from {!classify_statement} so write
-    classification has one owner. A [Tile_mma] writes its accumulator [d] (its [fallback] is the
-    same write, spelled scalar). *)
 let direct_write (stmt : t) : Tn.t option =
   match classify_statement stmt with
   | Zero_write tn | Indexed_write (tn, _) | Dynamic_write tn | Cooperative_write { d = tn; _ } ->
@@ -509,15 +482,9 @@ let direct_write (stmt : t) : Tn.t option =
   | Benign | Structural | Local_write | Local_decl | Guard | Scan | Sync_effect | Opaque_effect ->
       None
 
-(** One-layer structural child map over {!t} and {!scalar_t} (gh-ocannl-2536). Exhaustive on {!t}
-    and {!scalar_t}: adding a constructor breaks compilation here rather than requiring every
-    rewriting pass to duplicate AST reconstruction. Callers intercept the constructors they
-    customize (binder shadowing, hardware-loop elimination, replica remapping, [Tile_mma.lane]
-    renaming, [Embed_index] folding) and delegate all other constructors here.
-
-    Each child is bound by its own [let] before the result is built, so children map left to right
-    as the interface states (row D1 of gh-ocannl-2666): OCaml leaves the evaluation order of
-    constructor and record arguments unspecified. *)
+(* Each child is bound by its own [let] before the result is built, so children map left to right as
+   the interface states (row D1 of gh-ocannl-2666): OCaml leaves the evaluation order of constructor
+   and record arguments unspecified. *)
 let map_stmt_children ~(stmt : t -> t) ~(scalar : scalar_t -> scalar_t) ?idx (c : t) : t =
   let map_idcs i = match idx with None -> i | Some f -> Array.map i ~f in
   match c with
@@ -558,9 +525,6 @@ let map_stmt_children ~(stmt : t -> t) ~(scalar : scalar_t -> scalar_t) ?idx (c 
       let fallback = stmt fallback in
       Tile_mma { tm with d = (dt, di); a = (at, ai); b = (bt, bi); fallback }
 
-(** The statement-position half of {!map_stmt_children}: maps only the sub-statements, left to
-    right, and keeps every scalar operand and index where it is, so a statement with no
-    sub-statement is returned as it is. *)
 let map_stmt_bodies ~(stmt : t -> t) (c : t) : t =
   match c with
   | Noop | Comment _ | Staged_compilation _ | Zero_out _ | Declare_local _ | Workgroup_barrier
@@ -982,7 +946,6 @@ end
 
 let tn_prec (tn : Tn.t) = Lazy.force tn.Tn.storage_prec
 
-(** Extract the precision from a scalar value by examining its origin tensor node *)
 let scalar_precision = function
   | Get (tn, _) -> tn_prec tn
   | Get_dynamic { tn; _ } -> tn_prec tn
@@ -1334,12 +1297,7 @@ module Read_site = struct
   include Comparator.Make (T)
 end
 
-(** The tensor node a scalar expression reads ITSELF -- not through a sub-expression -- with its
-    static indices and {!Read_site.direct}, or [None] (gh-ocannl-1628). Exhaustive on purpose: the
-    scalar twin of {!direct_write}, shared by {!eval_reads_traversal} and {!iter_buffer_accesses} so
-    buffer-read classification (such as a gather counting its table) cannot drift.
-    [Get_merge_buffer] reads the merge buffer, not the node's context buffer, so it returns [None].
-*)
+(* Shared by [eval_reads_traversal] and [iter_buffer_accesses]. *)
 let direct_read : scalar_t -> (Tn.t * Indexing.axis_index array * Read_site.direct) option =
   function
   | Get (tn, idcs) -> Some (tn, idcs, Read_site.Static idcs)
@@ -1396,10 +1354,6 @@ let empty_optimize_ctx () =
     footprint_preferences = Hash_set.create (module Tnode);
   }
 
-(** A shallow-copy fork of the lineage state: the copy sees everything decided so far, and neither
-    the original nor sibling copies observe its later mutations. Backend [compile] forks the
-    incoming context's [optimize_ctx] through this, which is what makes sibling candidate compiles
-    from one frontier hermetic. *)
 let copy_optimize_ctx
     { computations; placements; alias_candidates; inline_preferences; footprint_preferences } =
   {
@@ -1410,18 +1364,6 @@ let copy_optimize_ctx
     footprint_preferences = Hash_set.copy footprint_preferences;
   }
 
-(** Records an [On_device] decision in the lineage state for each node of [tns] this lineage has not
-    already resolved otherwise — the "materialize this node" move of the placement lattice, and the
-    [Materialize] half of the inlining decision vector.
-
-    Nodes already resolved to [Virtual] / [Local] / [Effectively_constant] keep their resolution:
-    decisions are final within a lineage, since already-compiled routines depend on them.
-
-    {!Context.decide_materialized} is the context-level form (it forks the lineage first), and is
-    what ordinary [Assignments] callers want. This raw form serves the two paths that hold an
-    [optimize_ctx] directly: the analyze-only entry points, and hand-built {!optimize} calls in
-    tests — for which no context-level form can work, since the as-written seam replaces the
-    context's lineage state with the optimized record's own [optimize_ctx]. *)
 let decide_materialized ?(provenance = Tn.Site "31:decide-materialized") (optim_ctx : optimize_ctx)
     tns =
   List.iter tns ~f:(fun tn ->
@@ -1430,16 +1372,11 @@ let decide_materialized ?(provenance = Tn.Site "31:decide-materialized") (optim_
           Tnode.Placements.update optim_ctx.placements tn Tnode.On_device provenance
       | Some ((Tnode.Virtual | Tnode.Local | Tnode.Effectively_constant), _) -> ())
 
-(** Records the [Inline] preference (gh-555) for [tns], withdrawing any [Footprint] preference they
-    carried: the two are the same node's mutually exclusive readings, so the later request wins — a
-    search trying a node's sibling flips one after the other must not accumulate them
-    (gh-ocannl-616). *)
 let prefer_inline (optim_ctx : optimize_ctx) tns =
   List.iter tns ~f:(fun tn ->
       Hash_set.remove optim_ctx.footprint_preferences tn;
       Hash_set.add optim_ctx.inline_preferences tn)
 
-(** The [Footprint] counterpart of {!prefer_inline}. *)
 let prefer_footprint (optim_ctx : optimize_ctx) tns =
   List.iter tns ~f:(fun tn ->
       Hash_set.remove optim_ctx.inline_preferences tn;
@@ -1912,14 +1849,12 @@ let eval_reads_traversal ~self ~iterated =
 
 let eval_reads_result r = merge_charges r.e_stmt r.e_cur
 
-(** See the comment above {!eval_reads}: the contributors of one evaluation of [llsc], the
-    right-hand side of a setter of [self], its selects unresolved. *)
+(* See the comment above [eval_reads]. *)
 let read_charge ?(iterated = Set.empty (module Indexing.Symbol)) ~(self : Tn.t) (llsc : scalar_t) :
     read_charge =
   let policy, hooks, init = eval_reads_traversal ~self ~iterated in
   eval_reads_result (Access_fold.fold_scalar ~policy ~hooks ~init llsc)
 
-(** {!read_charge} of a statement: one replay of [code], a stored computation of [self]. *)
 let read_charge_of_proc ~(self : Tn.t) (code : t) : read_charge =
   let policy, hooks, init =
     eval_reads_traversal ~self ~iterated:(Set.empty (module Indexing.Symbol))
@@ -7942,9 +7877,6 @@ let cse_equal_scalar s1 s2 =
   let _, equal_scalar, _ = alpha_comparators () in
   equal_scalar s1 s2
 
-(** Eliminates common subexpressions within each statement's scalar expression tree. Replaces
-    duplicate [Local_scope] nodes (structurally identical modulo [scope_id]) with [Get_local]
-    references to the first occurrence. *)
 let eliminate_common_subexpressions llc =
   (* CSE operates within a single scalar expression tree per statement. *)
   let cse_scalar llsc =
@@ -9412,26 +9344,6 @@ let validate_guarded_reads ?(site = "Low_level.validate_guarded_reads") ?inline_
   Option.iter (unguarded_read_violation ?inline_single_assignments ?static_indices llc)
     ~f:(fun msg -> invalid_arg (site ^ ": " ^ msg))
 
-(** {2 Hardware axis analyses}
-
-    Phase B of docs/design/axis-types-for-loops.md: pure analyses of hardware-annotated loops.
-    Hardware slot assignment is positional, not stored in the IR: among a kernel's loops of one
-    kind, the innermost binds [.x] (slot 0), the next [.y], then [.z] — the slot of a loop is the
-    maximum nesting depth of same-kind annotated loops strictly inside it, so sibling nests align
-    positionally. [Grid] occupies the grid dimensions; [Workgroup] and [Workgroup_reduce] share the
-    block/threadgroup dimensions.
-
-    [Grid] slots beyond the three hardware dimensions are legal (gh-ocannl-643: a rank-4 batched
-    matmul's chain is two batch loops + row + column, four grid-annotated loops): slots [>= 2] share
-    the hardware [.z] dimension by {e folding} — the launch's [.z] extent is the product of the
-    per-slot maxima ({!launch_dims}), and a slot-[s] loop binds [(z / stride) % cap] where [stride]
-    is the product of the slot maxima below it and [cap] its own slot maximum ({!grid_fold};
-    rendered by [C_syntax.hardware_binding]). The decode is a bijection between [.z] values and slot
-    coordinate tuples, so thread identity and the coverage rule are unchanged; a nest whose extent
-    at a slot is below the slot maximum keeps the ordinary [If] guard ({!guard_annotated_extents}).
-    [Workgroup] slots stay capped at 3: threadgroup shape interacts with barriers and thread-id
-    semantics, and no annotator emits deeper workgroup nests. *)
-
 type launch_dims = { grid : int array; block : int array } [@@deriving sexp_of, equal]
 
 let hardware_kind_of_axis = function
@@ -9466,7 +9378,6 @@ type hardware_axis_info = {
   ha_extent : int;
 }
 
-(** All hardware-annotated loops of [llc] in pre-order, with their positional slots. *)
 let hardware_axes (llc : t) : hardware_axis_info list =
   List.rev
     (fold_statement_positions ~init:[] llc ~statement:(fun _ acc stmt ->
@@ -9493,10 +9404,6 @@ let slot_max_extent axes kind slot =
   List.fold axes ~init:1 ~f:(fun m a ->
       if Poly.equal a.ha_kind kind && a.ha_slot = slot then max m a.ha_extent else m)
 
-(** Launch dimensions: per-slot maximum extents over the kernel's annotated loops ([.x], [.y], [.z];
-    all-1s for all-[Serial] code). [Grid] slots [>= 2] fold onto the hardware [.z] dimension (see
-    the section comment), so [grid.(2)] is the {e product} of their per-slot maxima. Smaller-extent
-    sibling bindings are wrapped in [If] guards by {!guard_annotated_extents}. *)
 let launch_dims (llc : t) : launch_dims =
   let axes = hardware_axes llc in
   let grid = [| 1; 1; 1 |] and block = [| 1; 1; 1 |] in
@@ -9515,12 +9422,6 @@ let launch_dims (llc : t) : launch_dims =
 
 let launch_block_threads (launch : launch_dims) : int = Array.fold launch.block ~init:1 ~f:( * )
 
-(** The binding arithmetic of a [Grid] loop at [slot >= 2] under the [.z] fold (see the section
-    comment): [(stride, cap)] such that the loop's index is [(z / stride) % cap] — [stride] the
-    product of the per-slot maxima of grid slots in [\[2, slot)], [cap = Some m] with [m] the loop's
-    own slot maximum when a higher grid slot exists in the kernel, [None] (no modulo needed) when
-    this is the topmost folded slot, since then [z / stride < m] already. For the common
-    single-slot-2 case this is [(1, None)]: the binding is the bare [.z] register. *)
 let grid_fold (axes : hardware_axis_info list) ~(slot : int) : int * int option =
   assert (slot >= 2);
   let stride = ref 1 in
@@ -9600,8 +9501,7 @@ let strip_launch_guard ~index ~extent (body : t) : t list =
       nonempty_stmts guarded
   | stmts -> stmts
 
-(** Hoists shared [Local_scope] computations from sibling statements to the enclosing scope.
-    Operates on a flat list of sibling statements. *)
+(* [hoist_cross_statement_cse] over one flat list of sibling statements. *)
 let rec hoist_shared_locals (stmts : t list) : t list =
   (* No code motion across a barrier: hoist within each barrier-delimited segment separately. The
      hazard check below refuses a barrier among the statements a body is lifted over, but not one
@@ -9727,10 +9627,6 @@ and hoist_shared_locals_segment (stmts : t list) : t list =
     in
     result
 
-(** Hoists shared [Local_scope] computations from sibling statements to the enclosing scope. When
-    two or more sibling statements share an alpha-equivalent [Local_scope] node, the computation is
-    extracted as a [Declare_local] + body preceding the first user, and all occurrences are replaced
-    with [Get_local]. *)
 let hoist_cross_statement_cse llc =
   let rec loop_proc (llc : t) : t =
     match llc with
@@ -9773,8 +9669,6 @@ let input_and_output_nodes optimized =
         (inputs, outputs)),
     optimized.merge_node )
 
-(** Every loop binding within [llc], one hulled range per symbol — the box environment for {!Affine}
-    queries over the routine's accesses. Sibling loops may rebind one symbol (gh-ocannl-1305). *)
 let loop_ranges (llc : t) : Affine.Loop_ranges.t =
   let open Access_fold in
   let hooks =
@@ -11229,19 +11123,6 @@ let warp_reduce_cell_sites ~(reassociable : Tn.t -> bool) (llc : t) : warp_reduc
           Some { wrc_index = site.wr_index; wrc_extent = site.wr_extent; wrc_cell }
       | Wr_scope_local _ -> None)
 
-(** Backend-independent well-formedness of hardware annotations (axis-types proposal §2). A no-op
-    for all-[Serial] code. Raises [Invalid_argument] on: annotated loops with [from_ <> 0]; more
-    than 3 [Workgroup] slots ([Grid] slots [>= 2] fold onto [.z], see the hardware-axis section
-    comment); annotated loops inside [Local_scope] bodies; a kernel containing barriers whose
-    same-slot workgroup extents differ (a barrier under divergent control flow is UB) or with a
-    barrier lexically under an [If] guard; a lane collective the renderer inserts
-    ({!inserted_collectives}, for a backend whose warp shuffles span [warp_size] lanes; none by
-    default) under control flow that is not uniform across the lanes it spans; and writes to
-    materialized tensor nodes lexically outside all annotated loops (every hardware thread would
-    execute them, racing with the annotated writes — there is no grid-wide synchronization). With
-    [~fork_join] (the C backends' pool dispatches, which launch nothing) the coverage rule counts no
-    slot and only a whole-node [Zero_out] under a [Grid] loop stays refused (see [check_writes]).
-    Cannot prove iteration independence; that is the annotating pass's obligation. *)
 let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_join = false) plc
     (llc : t) : unit =
   let axes = hardware_axes llc in

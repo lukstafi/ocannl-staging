@@ -235,13 +235,11 @@ val minted_roles_of_op : canonical -> saved_optop -> mint_role list
 
 val numerics_tag : unit -> string
 (** A filename-safe short digest of the current {!Ir.Numerics} policy ({!Ir.Numerics.get}, so it
-    tracks {!Ir.Numerics.set_policy}), including the development algebra selector for post-schedule
-    simplification. Its default [all] preserves existing tags. The policy is not a property of the
-    code — it is consulted at codegen and by the autotune tile-shape choice — so it cannot enter
-    {!digest}, yet a schedule tuned under one policy must never replay under another (gh-ocannl-568:
-    a default-flags run replaying a tf32-tuned tensorized winner measured 5.9x slower than not
-    tuning at all, its mma rendering degraded to the scalar fallback). Hence it enters {!cache_key}
-    and {!entry}. *)
+    tracks {!Ir.Numerics.set_policy}). The policy is not a property of the code — it is consulted at
+    codegen and by the autotune tile-shape choice — so it cannot enter {!digest}, yet a schedule
+    tuned under one policy must never replay under another (gh-ocannl-568: a default-flags run
+    replaying a tf32-tuned tensorized winner measured 5.9x slower than not tuning at all, its mma
+    rendering degraded to the scalar fallback). Hence it enters {!cache_key} and {!entry}. *)
 
 val codegen_tag :
   facts:Backend_intf.backend_facts ->
@@ -255,22 +253,40 @@ val codegen_tag :
     changing the kernel or what a timing measures, and a winner crowned under one such regime must
     not replay under another. Four layers: the process-wide gates (the index and pool-slot width
     [large_models], [buffer_aliasing]'s [restrict] suppression, and the {e effective}
-    routine-logging predicate — which includes the [log_level > 1] threshold, so a verbosity bump
-    alone never churns keys — together with the settings that only matter once logging reaches the
-    kernel ([prefer_backend_uniformity]'s logging spelling, the stream-log routing); the whole
-    [limits] record, which describes the device candidates are generated, rendered and timed
-    against; and, inside it, the backend's own {!Ir.Backend_intf.hardware_limits.codegen_tag}; and
-    the [capabilities] record, whose precision-resolution functions are tabulated over every
-    precision and whose mma arm table over every storage triple and emission scope
-    ({!Ir.Backend_intf.codegen_capabilities_fingerprint}), so what a numerics mode RESOLVES to on
-    this backend — including which tensor-unit arm it selects — is identity by derivation rather
-    than by a hand-named component (gh-ocannl-1117, gh-ocannl-1153). Pass the compiling context's
-    [Context.codegen_capabilities]: a required argument, so no key-minting site can default to a
-    resolution codegen does not use. On a backend whose [facts] bind a hardware grid
-    ({!Ir.Backend_intf.binds_hardware_grid}), with [gpu_elide_covered_zeros] on, the tag also hashes
-    the elision, which rewrites a GPU routine's timed kernel list after its transform
-    (gh-ocannl-1257): entries crowned before it, or with it off, keep the identity they had, and a
-    CPU backend's kernels never depend on it. *)
+    routine-logging predicate ([debug_log_from_routines] with [log_level > 1], not the raw flag nor
+    [log_level] itself: with routine logging on, a verbosity change moves keys exactly when it
+    crosses that threshold; on CUDA and HIP the backend's own tag below hashes
+    {!Ir.Utils.with_runtime_debug}, the same threshold under
+    [output_debug_files_in_build_directory]) — together with the settings that only matter once
+    logging reaches the kernel ([prefer_backend_uniformity]'s logging spelling, the stream-log
+    routing); the [limits] record's key projection ({!Ir.Backend_intf.limits_key}, gh-ocannl-1253),
+    which describes the device candidates are generated, rendered and timed against, leaving out the
+    fields only the untimed choosers read; and, inside it, the backend's own
+    {!Ir.Backend_intf.hardware_limits.codegen_tag}; and the [capabilities] record, whose
+    precision-resolution functions are tabulated over every precision and whose mma arm table over
+    every storage triple and emission scope ({!Ir.Backend_intf.codegen_capabilities_fingerprint}),
+    so what a numerics mode RESOLVES to on this backend — including which tensor-unit arm it selects
+    — is identity by derivation rather than by a hand-named component (gh-ocannl-1117,
+    gh-ocannl-1153). Pass the compiling context's [Context.codegen_capabilities]: a required
+    argument, so no key-minting site can default to a resolution codegen does not use.
+
+    Beyond the four layers, four regime markers enter the tag only away from the regime the keys
+    predating them were minted under, so those keys are unchanged:
+    - [zero-elision], on a backend whose [facts] bind a hardware grid
+      ({!Ir.Backend_intf.binds_hardware_grid}) with [gpu_elide_covered_zeros] on: the elision
+      rewrites a GPU routine's timed kernel list after its transform (gh-ocannl-1257); a CPU
+      backend's kernels never depend on it.
+    - [seed-narrow-storage], on a backend that seeds its untuned default
+      ([Ir.Backend_intf.backend_facts.seeds_untuned_default]) with [gpu_default_seed_narrow_storage]
+      on (gh-ocannl-1405).
+    - [no-model-default-tensorize], on such a backend with [model_default_tensorize] off
+      (gh-ocannl-1663).
+    - [forced-tile-mma-decline], on any backend while the test-only forced decline
+      ({!Ir.Utils.tile_mma_decline_forced}) holds: every tensorized candidate then renders as its
+      scalar fallback (gh-ocannl-1308).
+
+    Whether an entry stored before a marker existed still replays is {!entry_version}'s question,
+    not the tag's. *)
 
 type trajectory = {
   search_shape : string;
@@ -381,10 +397,11 @@ type entry = {
           written before the field. *)
   default_fingerprint : string option; [@sexp.option]
       (** {!Schedule.default_schedule_fingerprint} at store time, present iff [default_ms] is: the
-          cache key covers only the source digest and the backend, so a config change can redefine
-          what "the default pipeline" means without missing the cache. A replaying process compares
-          fingerprints and drops a stale [default_ms] (the schedule itself stays valid — only this
-          diagnostic is config-relative). *)
+          untuned default pipeline's own settings ([gpu_schedule_block_size],
+          [gpu_schedule_min_parallel], …) are [Search_shaping], outside the key, so a config change
+          can redefine what "the default pipeline" means without missing the cache. A replaying
+          process compares fingerprints and drops a stale [default_ms] (the schedule itself stays
+          valid — only this diagnostic is config-relative). *)
   best_steps : trajectory option; [@sexp.option]
       (** The storing search's best-so-far as a step function of its admitted timings
           ([Autotune.report.best_steps], gh-ocannl-1110): a measurement of the program like
@@ -411,8 +428,10 @@ type entry = {
 [@@deriving sexp]
 
 val entry_version : int
-(** Bumped when the canonical rendering or the saved-schedule format changes; stale entries are
-    ignored by {!lookup}. *)
+(** Bumped on a decode-incompatible change to the stored payload, and on a search-menu change: a
+    stored crown is the best of the menu that searched it, so once the menu offers a candidate the
+    search never timed, the entry no longer answers its key. Non-current entries read as misses in
+    {!lookup}; the next successful store for that key replaces them. *)
 
 val objective_tag : unit -> string
 (** The autotuner's configured timing objective ([autotune_timing]), normalized to the spelling a
@@ -650,9 +669,10 @@ type placement_entry = {
 
 val placement_entry_version : int
 (** Bumped when {!placement_entry} or {!canonicalize_source}'s rendering changes, or when the
-    searches a recorded decision compared lacked a candidate that can change which arm wins (2,
-    gh-ocannl-1388: the seeded untuned plan, the floor of every GPU search); stale entries are
-    ignored by {!lookup_placements}. *)
+    searches a recorded decision compared lacked a candidate that can change which arm wins: 2
+    (gh-ocannl-1388) the seeded untuned plan, the floor of every GPU search; 3 (gh-ocannl-2507)
+    Metal's reduction-sink floor; 4 (gh-ocannl-2506) Metal's untuned split reductions. Stale entries
+    are ignored by {!lookup_placements}. *)
 
 val placement_key :
   ?objective:string ->
