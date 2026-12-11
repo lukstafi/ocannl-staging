@@ -832,7 +832,7 @@ module Calibration : sig
     | Cap_measured
     | Cap_unresolved
     | Budget_exhausted
-  [@@deriving sexp_of, equal]
+  [@@deriving sexp_of, equal, enumerate]
 
   val settle_name : settle -> string
   (** The spelling the TSV, the benchmarks' timing trace and result line use: [isolated],

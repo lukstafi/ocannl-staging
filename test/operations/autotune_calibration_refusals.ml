@@ -24,30 +24,9 @@ let all_admissions =
     [ Autotune.Admitted; Refused_unbatched; Refused_contended; Refused_unreadable ]
     ~f:check_exhaust
 
-let all_settles =
-  let check_exhaust (s : Autotune.batch_settle) =
-    match s with
-    | Isolated_objective | Single_estimate | Singles_reach_target | Singles_far_over_target
-    | Prior_depth | Measured_batch | Affine_projection | Wall_scaled | Cap_measured | Cap_unresolved
-    | Budget_exhausted ->
-        s
-  in
-  List.map
-    [
-      Autotune.Isolated_objective;
-      Single_estimate;
-      Singles_reach_target;
-      Singles_far_over_target;
-      Prior_depth;
-      Measured_batch;
-      Affine_projection;
-      Wall_scaled;
-      Cap_measured;
-      Cap_unresolved;
-      Budget_exhausted;
-    ]
-    ~f:check_exhaust
-
+(* Every exit Calibration declares, so a new one is round-tripped and counted without an edit
+   here. *)
+let all_settles : Autotune.batch_settle list = Cal.all_of_settle
 let rows_dim = 8
 let cols_dim = 16
 
