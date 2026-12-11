@@ -120,8 +120,6 @@ ok: process-lifetime -- an eager read at initialization is another class
 ok: process-lifetime -- a value of another module is not followed
 digest_completeness refuses the malformed tree, exiting 1: true
 test_config_consistency refuses the malformed tree, exiting 1: true
-the drifted run finds the reference row of every value it drifts: true
-the drifted run's refusal names every drifted key beside its wrong value: true
 
 Synthetic controls: scanner refusal diagnostics exercised by this control golden:
   [scanner-refusal:7cab0a5763f4811f331a4aab327c6784] which the codegen-stage

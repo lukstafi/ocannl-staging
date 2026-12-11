@@ -679,24 +679,6 @@ let scanner_refusal_controls ~digest_exe ~consistency_exe =
            ~claim:"test_config_consistency refuses the malformed tree, exiting 1"
            ~exe:consistency_exe (in_tree "reference" :: sources)))
 
-(* Check 10 of test_config_consistency, against a wrong value: its rule runs it a second time with
-   [--drifted], over the same declared inputs, and requires exit 1. That run announces each value it
-   substitutes ([drift "key" "value" found]); its output must name every announced key beside its
-   wrong value, so the refusal is check 10's and not some other check's. *)
-let drifted_default_control output_file =
-  let output = Stdio.In_channel.read_all output_file in
-  let announced =
-    List.filter_map (String.split_lines output) ~f:(fun line ->
-        Option.try_with (fun () ->
-            Stdlib.Scanf.sscanf line "drift %S %S %s%!" (fun key wrong row -> (key, wrong, row))))
-  in
-  Verdict.p_all ~min:4 "the drifted run finds the reference row of every value it drifts" announced
-    ~f:(fun (_, _, row) -> String.equal row "found");
-  Verdict.p_all ~min:4 "the drifted run's refusal names every drifted key beside its wrong value"
-    announced ~f:(fun (key, wrong, _) ->
-      String.is_substring output
-        ~substring:(Printf.sprintf "shows %s=%s, but the code reads %s under" key wrong key))
-
 let () =
   List.iter cases ~f:(fun (name, source, expected) ->
       let found =
@@ -805,12 +787,9 @@ let () =
           (String.concat ~sep:"; " expected)
           (String.concat ~sep:"; " found));
   (match Stdlib.Sys.argv with
-  | [| _; digest_exe; consistency_exe; drifted_output |] ->
-      scanner_refusal_controls ~digest_exe ~consistency_exe;
-      drifted_default_control drifted_output
+  | [| _; digest_exe; consistency_exe |] -> scanner_refusal_controls ~digest_exe ~consistency_exe
   | _ ->
       Verdict.fail
-        "usage: config_scan_lexing <digest_completeness.exe> <test_config_consistency.exe> \
-         <test_config_consistency_drifted.output>");
+        "usage: config_scan_lexing <digest_completeness.exe> <test_config_consistency.exe>");
   List.iter [ "digest_completeness.ml"; "test_config_consistency.ml" ] ~f:(fun source ->
       Test_scan.Refusal_control_manifest.print source)

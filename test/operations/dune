@@ -232,6 +232,7 @@
   (alias runtest-tensorized_census_ratchet)
   (alias runtest-tensorized_census_scan_cases)
   (alias runtest-test_config_consistency)
+  (alias runtest-test_config_consistency_drifted)
   (alias runtest-unused_compiler_deps)
   (alias runtest-vendor_stub_arms_scan)
   (alias runtest-vendor_stub_arms_scan_control)
@@ -586,6 +587,7 @@
   (alias runtest-sweep_owner_scan_refusal_control)
   (alias runtest-tensorized_census_ratchet)
   (alias runtest-test_config_consistency)
+  (alias runtest-test_config_consistency_drifted)
   (alias runtest-test_log_stmt_format)
   (alias runtest-test_param_shape_error-origins_cap_0)
   (alias runtest-test_uniform_virtual_lane-lane_checked)
@@ -6038,8 +6040,7 @@
 
 (test
  ; ocannl-backend: none -- links no backend: it reads embedded OCaml snippets through Config_key_scan as
- ; text, runs the two scanners, which link none either, over a synthetic tree, and reads the output
- ; of test_config_consistency's drifted run.
+ ; text, and runs the two scanners, which link none either, over a synthetic tree.
  (name config_scan_lexing)
  (package neural_nets_lib)
  (deps ocannl_config digest_completeness.ml test_config_consistency.ml)
@@ -6048,8 +6049,7 @@
   (run
    %{test}
    %{dep:digest_completeness.exe}
-   %{dep:test_config_consistency.exe}
-   %{dep:test_config_consistency_drifted.output}))
+   %{dep:test_config_consistency.exe}))
  (libraries base stdio test_scan arrayjit.verdict))
 
 ; gh-ocannl-2354: a key a test states in process (Utils.state_config) is the value it reads,
@@ -18574,14 +18574,14 @@
 ; dependency set to the exe, which keeps the .ml files among them (Config_key_scan.sources_among).
 ; The agent note is there for its list of process-lifetime settings (gh-ocannl-1535), which the exe
 ; finds among the arguments by its path. The `--drifted` run is check 10's wrong-value control over
-; the same declared inputs: it must exit 1, and config_scan_lexing reads its output.
+; the same declared inputs: it must exit 1, and its own golden pins each refusal.
 
 (rule
  ; ocannl-backend: none -- links no backend: it reads ocannl_config.reference, the globbed sources and an agent note as text.
  (targets
   test_config_consistency.actual
   test_config_consistency.filelist
-  test_config_consistency_drifted.output)
+  test_config_consistency_drifted.actual)
  (package neural_nets_lib)
  (deps
   (alias runtest-env_spelling_gate)
@@ -18595,6 +18595,11 @@
   (glob_files_rec ../../benchmarks/runners/ocannl/*.ml))
  (action
   (progn
+   ; The exe reads its own source for its refusal-manifest section. It is declared here, not in
+   ; (deps), whose whole set %{deps} hands it as the sources to scan.
+   (with-stdout-to
+    %{null}
+    (echo "%{dep:test_config_consistency.ml}"))
    (with-stdout-to
     test_config_consistency.filelist
     (echo "%{deps}"))
@@ -18604,21 +18609,30 @@
      %{dep:test_config_consistency.exe}
      %{dep:../../ocannl_config.reference}
      @test_config_consistency.filelist))
-   (with-outputs-to
-    test_config_consistency_drifted.output
-    (with-accepted-exit-codes
-     1
-     (run
-      %{dep:test_config_consistency.exe}
-      --drifted
-      %{dep:../../ocannl_config.reference}
-      @test_config_consistency.filelist))))))
+   (with-stdout-to
+    test_config_consistency_drifted.actual
+    (ignore-stderr
+     (with-accepted-exit-codes
+      1
+      (run
+       %{dep:test_config_consistency.exe}
+       --drifted
+       %{dep:../../ocannl_config.reference}
+       @test_config_consistency.filelist)))))))
 
 (rule
  (alias runtest-test_config_consistency)
  (package neural_nets_lib)
  (action
   (diff test_config_consistency.expected test_config_consistency.actual)))
+
+(rule
+ (alias runtest-test_config_consistency_drifted)
+ (package neural_nets_lib)
+ (action
+  (diff
+   test_config_consistency_drifted.expected
+   test_config_consistency_drifted.actual)))
 
 (test
  ; ocannl-backend: none -- parses fabricated topology strings and decides pool uniformity on them.

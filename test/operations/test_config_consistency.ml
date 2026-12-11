@@ -67,8 +67,9 @@ let extract_keys filename =
 (* The wrong-value control of check 10 (its rule runs it beside the plain run and requires exit 1):
    every check runs over the same inputs, but check 10 sees these values in place of the
    reference's: another literal default, an exactly matched default with a trailing blank, the same
-   with a leading blank and a case change, and the unset default given a blank. Each is announced on
-   stdout for [config_scan_lexing], which requires the refusal to name every announced key. *)
+   with a leading blank and a case change, and the unset default given a blank. Each is announced,
+   and check 10's diagnostics go to stdout too, so [test_config_consistency_drifted.expected] pins
+   that every drifted key is refused by name. *)
 let drifts =
   [
     ("default_prec", "double");
@@ -463,15 +464,18 @@ let () =
   in
   (* Each row is judged, and a disagreement named, before the claim counts them: below its floor the
      claim reports the shortfall without asking about the rows. *)
+  (* The drifted run's refusals are its golden; a plain run's go to stderr beside its claims. *)
+  let reference_name = Stdlib.Filename.basename reference_file in
+  let report fmt = (if drifted then printf else eprintf) fmt in
   let judged =
     List.map rows ~f:(fun (key, shown) ->
         match (shown, code_default key) with
         | None, _ ->
-            eprintf "check 10 lists an owning constant for %s, which %s shows no row of\n" key
-              reference_file;
+            report "check 10 lists an owning constant for %s, which %s shows no row of\n" key
+              reference_name;
             false
         | Some shown, Error why ->
-            eprintf "%s shows %s=%s, but %s %s\n" reference_file key shown key why;
+            report "%s shows %s=%s, but %s %s\n" reference_name key shown key why;
             false
         | Some shown, Ok (default, canonical) ->
             let agree =
@@ -480,7 +484,7 @@ let () =
               | _ -> false
             in
             if not agree then
-              eprintf "%s shows %s=%s, but the code reads %s under the default %S\n" reference_file
+              report "%s shows %s=%s, but the code reads %s under the default %S\n" reference_name
                 key shown key default;
             agree)
   in
@@ -600,4 +604,5 @@ let () =
       Printf.sprintf "scanned %s."
         (String.concat ~sep:", " (Config_key_scan.scan_roots source_files));
     ];
-  Test_scan.Refusal_control_manifest.print "test_config_consistency.ml"
+  (* The drifted run refuses check 10 on purpose; its manifest section would only say so again. *)
+  if not drifted then Test_scan.Refusal_control_manifest.print "test_config_consistency.ml"
