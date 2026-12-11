@@ -1230,9 +1230,12 @@ let row_group_map ~f = function
    (gh-ocannl-2677). *)
 type size_fallback =
   | Fallback_default
-  | Fallback_broadcast_top of { site : site_tag; group : dim_var }
+  | Fallback_broadcast_top of { site : site_tag; group : dim_var; eager_basis : string }
       (** [group] names the deduction: the factors one quotient sized share it, as the first
-          factor's variable, kept as an identity and never substituted. *)
+          factor's variable, kept as an identity and never substituted. [eager_basis] is what the
+          deduction bound before gh-ocannl-2677: the top for a product's factors, [default] for a
+          single remaining factor. A claim no candidate places takes it, so a shape the eager
+          deduction solved still solves. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =
@@ -1338,9 +1341,14 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
    axis as a strict [1_default] (an atom, [flank_equations]); committed as [1_(bcast_if_1)], the
    quotient refused that in one order and accepted it in the other (gh-ocannl-2677). As a held claim
    it resolves after ordinary equations, and alone keeps the broadcast top. *)
-let unit_quotient ~site ~group ~origin v =
+let unit_quotient ?(eager_basis = bcast_if_1) ~site ~group ~origin v =
   Dim_size
-    { dim = Var v; size = 1; fallback = Fallback_broadcast_top { site = Site site; group }; origin }
+    {
+      dim = Var v;
+      size = 1;
+      fallback = Fallback_broadcast_top { site = Site site; group; eager_basis };
+      origin;
+    }
 
 (* The unit claims of one deduction, siblings of one group. *)
 let unit_quotients ~site ~origin = function
@@ -1350,7 +1358,7 @@ let unit_quotients ~site ~origin = function
 (* A total's quotient [n] for its one remaining factor: a size fact at 1 ([unit_quotient]), also
    when substitution left the factor alone; the [default] atom above 1. *)
 let single_factor_quotient ~site ~origin v n =
-  if n = 1 then unit_quotient ~site ~group:v ~origin v
+  if n = 1 then unit_quotient ~eager_basis:default_basis ~site ~group:v ~origin v
   else Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
@@ -7755,8 +7763,12 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
          From Stage2, a pending window, concatenation or stored bound can need a quotient's factors
          apart: one at the top and the other plain or named, as the equation then names it. So the
          candidates are each claim alone, in order, then each deduction's claims together (the
-         quotient's own answer), each vetted against the ordinary worklist alone. The first that
-         fits commits; the rest wait for the next pass. With none fitting, all commit together. *)
+         quotient's own answer), each vetted against the ordinary worklist and the held [default]
+         claims. The first that fits commits; the rest wait for the next pass. With none fitting, each
+         takes its [eager_basis], the deduction's answer before gh-ocannl-2677, and the ordinary
+         solver decides, as it did then. Boundary: no proper
+         subset of one deduction is tried, so a shape needing two of a deduction's factors at the top
+         and a third named is refused, as it was before (pinned in [solved_capture_basis]). *)
       let fold_claims env claims =
         let out, env = List.fold claims ~init:([], env) ~f in
         (List.rev out, env)
@@ -7768,28 +7780,40 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           else Either.Second (out, env')
         else if List.is_empty top_sizes then Either.First (top_sizes, env)
         else
+          (* A candidate is refused by its own commitment or by what follows from it, the held
+             [default] claims included; only the other top claims stay out of the probe. *)
           let vetted claims =
             let saved = capture_globals () in
-            let out, env' = fold_claims env claims in
-            let fits =
-              bindings_unchanged env env'
-              ||
-              let probe = capture_globals () in
-              Exn.protect
-                ~finally:(fun () -> restore_globals probe)
-                ~f:(fun () ->
-                  match solve ~extra_total_vars ~unblocked_dims (ineqs' @ out) env' with
-                  | _ -> true
-                  | exception Shape_error _ -> false)
+            let committed =
+              match fold_claims env claims with
+              | exception Shape_error _ -> None
+              | out, env' ->
+                  let fits =
+                    bindings_unchanged env env'
+                    ||
+                    let probe = capture_globals () in
+                    Exn.protect
+                      ~finally:(fun () -> restore_globals probe)
+                      ~f:(fun () ->
+                        match
+                          solve ~extra_total_vars ~unblocked_dims
+                            (ineqs' @ out @ default_sizes)
+                            env'
+                        with
+                        | _ -> true
+                        | exception Shape_error _ -> false)
+                  in
+                  if fits then Some (out, env') else None
             in
-            if fits then
-              let others =
-                List.filter top_sizes ~f:(fun c -> not (List.mem claims c ~equal:phys_equal))
-              in
-              Some (out @ others, env')
-            else (
-              restore_globals saved;
-              None)
+            match committed with
+            | Some (out, env') ->
+                let others =
+                  List.filter top_sizes ~f:(fun c -> not (List.mem claims c ~equal:phys_equal))
+                in
+                Some (out @ others, env')
+            | None ->
+                restore_globals saved;
+                None
           in
           let group_of = function
             | Dim_size { fallback = Fallback_broadcast_top { group; _ }; _ } -> Some group
@@ -7809,7 +7833,19 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           match List.find_map (List.map top_sizes ~f:(fun c -> [ c ]) @ groups) ~f:vetted with
           | Some (out, env') -> Either.Second (out, env')
           | None ->
-              let out, env' = fold_claims env top_sizes in
+              let eager =
+                List.map top_sizes ~f:(function
+                  | Dim_size
+                      {
+                        dim;
+                        size;
+                        fallback = Fallback_broadcast_top { site = Site site; eager_basis; _ };
+                        origin;
+                      } ->
+                      Dim_eq { d1 = dim; d2 = get_dim ~d:size ~basis:eager_basis ~site (); origin }
+                  | claim -> claim)
+              in
+              let out, env' = fold_claims env eager in
               Either.Second (out, env')
       in
       match spend_top env with

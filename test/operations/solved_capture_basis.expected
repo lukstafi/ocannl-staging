@@ -87,4 +87,13 @@ r^o = 2_default under 1_rgb bounds, o the window's output, r second: solves: tru
 r^o = 2_default under 1_rgb bounds, o the window's output, r second: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
 r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, r second: solves: true
 r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, r second: r = 1_default, x = 1_bcast_if_1, o = 1_bcast_if_1
+2*o<+k over a plain kernel into i, i's total first: solves: true
+2*o<+k over a plain kernel into i, i's total first: i = 1_default, o = 1_bcast_if_1
+r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, r first: solves: true
+r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, r first: r = 1_rgb, o = 1_bcast_if_1, w = 2_default
+2*o<+k over a plain kernel into i, o's total first: solves: true
+2*o<+k over a plain kernel into i, o's total first: i = 1_default, o = 1_bcast_if_1
+r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: solves: true
+r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: r = 1_rgb, o = 1_bcast_if_1, w = 2_default
+one total over [r; o; k] under the concatenation and the window is refused: true
 set_equal refuses a closed broadcast top against a plain 1: true

@@ -474,6 +474,86 @@ let () =
             ~f:(fun env ->
               Stdio.printf "%s: r = 1_%s, x = 1_%s, o = 1_%s\n" label (basis_of env r)
                 (basis_of env x) (basis_of env o))));
+  case "a refused or later-refused candidate leaves the next its turn" (fun () ->
+      List.iter [ true; false ] ~f:(fun i_first ->
+          let order = if i_first then "i's total first" else "o's total first" in
+          (* [i] is the input of [2*o<+k] over a plain kernel 1, [i] and [o] each sized by its own
+             total of 1: [i] at the top refuses at once, as no output derives a top input from a
+             plain kernel; [o] at the top derives a plain [i]. *)
+          (let i = Row.get_var () and o = Row.get_var () in
+           let window : Row.constraint_ =
+             Dim_eq
+               {
+                 d1 =
+                   Affine
+                     {
+                       stride = 2;
+                       over = Var o;
+                       conv = Some { dilation = 1; kernel = plain 1; use_padding = false };
+                       stride_offset = 0;
+                     };
+                 d2 = Var i;
+                 origin = [];
+               }
+           in
+           let totals =
+             if i_first then [ total_1 [ Var i ]; total_1 [ Var o ] ]
+             else [ total_1 [ Var o ]; total_1 [ Var i ] ]
+           in
+           let label = "2*o<+k over a plain kernel into i, " ^ order in
+           solves_with label
+             [ totals @ [ window ] ]
+             ~f:(fun env ->
+               Stdio.printf "%s: i = 1_%s, o = 1_%s\n" label (basis_of env i) (basis_of env o)));
+          (* [r^o = 2_rgb], [1_rgb ⊑ r], and [w ⊑ o] with a setter's 2 on [w]: [r] at the top makes
+             [o] [rgb], which forces [w] to [1_rgb] against the held setter. *)
+          let r = Row.get_var () and o = Row.get_var () and w = Row.get_var () in
+          let product = if i_first then total_1 [ Var r; Var o ] else total_1 [ Var o; Var r ] in
+          let label =
+            "r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, " ^ if i_first then "r first" else "o first"
+          in
+          solves_with label
+            [
+              [
+                product;
+                Dim_eq
+                  {
+                    d1 = Concat [ Var r; Var o ];
+                    d2 = Row.get_dim ~d:2 ~basis:"rgb" ();
+                    origin = [];
+                  };
+                bound rgb_1 r;
+                Dim_ineq { res = Var w; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+                Dim_size { dim = Var w; size = 2; fallback = Fallback_default; origin = [] };
+              ];
+            ]
+            ~f:(fun env ->
+              Stdio.printf "%s: r = 1_%s, o = 1_%s, w = %s\n" label (basis_of env r)
+                (basis_of env o)
+                (match Row.get_dim_from_env env w with
+                | Some (Dim { d; basis; _ }) -> Printf.sprintf "%d_%s" d basis
+                | _ -> "?"))));
+  case "boundary: a proper subset of one deduction at the top is not tried" (fun () ->
+      (* Known refusal, deferred to the follow-up "complete search (or backtracking) for
+         unit-quotient fallback". One total of 1 over [r; o; k], [r^o = 2_default] under [1_rgb]
+         bounds, and the window [2*o<+k] over a plain 1: it needs [r], [o] at the top and [k] plain.
+         Neither one claim nor the whole deduction fits, and the eager tops refuse it, as before. *)
+      let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      p "one total over [r; o; k] under the concatenation and the window is refused"
+        (match
+           staged
+             [
+               [
+                 total_1 [ Var r; Var o; Var k ];
+                 Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+                 bound rgb_1 r;
+                 bound rgb_1 o;
+                 stride2_window o k;
+               ];
+             ]
+         with
+        | _ -> false
+        | exception Row.Shape_error _ -> true));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));
