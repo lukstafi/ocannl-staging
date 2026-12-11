@@ -3986,8 +3986,8 @@ files.
   `Autotune.Make (D : Driver)`; everything above it is driver-independent and stays at top level.
   The file's last section, `Context_driver` plus `include Make (Context_driver)`, is the only code
   in `autotune.ml`/`.mli` naming `Context` or `Ir.Assignments` -- the section gh-ocannl-852's move
-  carries with `Context`. A new context member the autotuner needs goes into `Driver` (both files)
-  and `Context_driver`, never as a direct `Context.` call inside `Make`.
+  carries with `Context`. A new context member the autotuner needs goes into `Driver` (declared once, in
+  `autotune_types.ml`) and `Context_driver`, never as a direct `Context.` call inside `Make`.
 - **What goes inside `Make` and what stays out is a contract, not layout.** Types `Make` declares
   are generative per instantiation, and its top-level effects run once per application; driver-free
   types, exceptions and process-wide state (reports, outcomes, `Concurrent_search` and
