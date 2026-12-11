@@ -310,27 +310,5 @@ let unfold r ~stop ~before (s : LL.scalar_t) : unfolded option =
 
 (* {2 Index arithmetic} *)
 
-let terms_of = function
-  | Idx.Fixed_idx k -> Some ([], k)
-  | Idx.Iterator s -> Some ([ (1, s) ], 0)
-  | Idx.Affine { symbols; offset } -> Some (symbols, offset)
-  | Idx.Sub_axis | Idx.Concat _ -> None
-
-(* [i] with each symbol [sub] maps replaced by the index it maps to, affinely. *)
-let subst_idx sub (i : Idx.axis_index) : Idx.axis_index option =
-  let* terms, offset = terms_of i in
-  let* parts =
-    List.map terms ~f:(fun (c, s) ->
-        match sub s with
-        | None -> Some ([ (c, s) ], 0)
-        | Some i' ->
-            let* ts, o = terms_of i' in
-            Some (List.map ts ~f:(fun (c', s') -> (c * c', s')), c * o))
-    |> Option.all
-  in
-  Some
-    (Idx.affine ~symbols:(List.concat_map parts ~f:fst)
-       ~offset:(offset + List.sum (module Int) parts ~f:snd))
-
 let subst_scalar ?local ?(get = fun _ _ -> None) sub s =
-  Option.map (map_scalar ?local ~idx:(subst_idx sub) ~get s) ~f:fst
+  Option.map (map_scalar ?local ~idx:(Idx.subst_affine sub) ~get s) ~f:fst

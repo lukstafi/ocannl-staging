@@ -143,6 +143,69 @@ val affine : symbols:(int * symbol) list -> offset:int -> axis_index
 val axis_index_mentions_symbol : symbol -> axis_index -> bool
 val axis_index_mentions_any : symbol list -> axis_index -> bool
 
+(** {2 Index algebra}
+
+    The one home of the arithmetic on [axis_index] values the optimizer and the rewrite tier share:
+    which symbols an index mentions, its affine decomposition, substitution into it and the integer
+    range it spans. *)
+
+val symbols_of_index : axis_index -> symbol list
+(** The symbols [idx]'s value depends on, in payload order: the iterator, the affine terms' symbols,
+    or a [Concat]'s segment iterators; none for [Fixed_idx] and [Sub_axis]. *)
+
+val mentions_nonstatic : statics:Set.M(Symbol).t -> axis_index -> bool
+(** Whether some symbol of {!symbols_of_index} is outside [statics]: [idx] varies with a loop. *)
+
+(** The per-axis affine decomposition of one access component. Only [Fixed_idx], [Iterator] and
+    [Affine] have one ([Terms]). A [Sub_axis] is NAMED rather than decomposed (gh-ocannl-1293): read
+    as the empty sum at offset 0 it is [Fixed_idx 0] -- the same rendered address, but an ordinary
+    in-bounds coordinate where the axis actually keeps its stride and makes the component after it a
+    flattened index over the run (see [Sub_axis]). So every caller says, in its own match arm, what
+    a flattened run means for it. [Concatenated] is the [Concat] lowering resolves. *)
+type index_terms =
+  | Terms of (int * symbol) list * int  (** The terms and the offset. *)
+  | Flattened  (** A [Sub_axis]. *)
+  | Concatenated  (** A [Concat]. *)
+
+val terms_of_index : axis_index -> index_terms
+(** The decomposition of [idx]; an [Affine]'s terms are already coalesced and sorted ({!affine}). *)
+
+val affine_terms : axis_index -> ((int * symbol) list * int) option
+(** {!terms_of_index}'s [Terms] payload; [None] for a [Sub_axis] or a [Concat]. *)
+
+val rename_symbols : f:(symbol -> symbol) -> axis_index -> axis_index
+(** [idx] with every symbol renamed by [f], [Concat] segments included. A rename has nothing to
+    rewrite in a [Sub_axis] or a [Fixed_idx], so it keeps them by construction: a transform that
+    re-derives an existing access over fresh loops renames its components rather than rebuilding
+    them from their decompositions, which would turn a [Sub_axis] into [Fixed_idx 0]
+    (gh-ocannl-1165). *)
+
+val subst_affine : (symbol -> axis_index option) -> axis_index -> axis_index option
+(** [idx] with each symbol [sub] maps replaced by its image, affinely: a term [c * s] whose image
+    decomposes as [Σ c' * s' + o] becomes [Σ (c * c') * s' + c * o], and the result is normalized by
+    {!affine}. [None] when [idx], or an image actually substituted, has no affine decomposition (a
+    [Sub_axis] or a [Concat]). An index none of whose symbols [sub] maps is returned as it is. *)
+
+val subst_symbol : symbol -> by:axis_index -> axis_index -> axis_index
+(** {!subst_affine} of the one symbol [sym] by [by]. A [Sub_axis] or a [Concat] [idx] comes back
+    unchanged, so a caller to whom a [Concat] mentioning [sym] is an error matches it first. Raises
+    [Invalid_argument] when [idx] mentions [sym] and [by] has no affine decomposition. *)
+
+val affine_range :
+  ?add:(int -> int -> int) ->
+  ?mul:(int -> int -> int) ->
+  range:('s -> (int * int) option) ->
+  (int * 's) list * int ->
+  (int * int) option
+(** The inclusive integer range of [Σ c * s + offset] when each [s] ranges over the inclusive
+    [range s]; [None] when some symbol's range is unknown. [add] and [mul] (default the unchecked
+    [( + )] and [( * )]) let a caller check the arithmetic for overflow by raising. Polymorphic in
+    the symbol type so a caller may range over its own variables or over pre-resolved ranges
+    ([~range:Option.some]). *)
+
+val statics_set : static_symbol list -> Set.M(Symbol).t
+(** The symbols of [statics]. *)
+
 type str_osym_map = (string, symbol option, String.comparator_witness) Map.t
 
 type projections_debug = { spec : string; derived_for : Sexp.t; trace : (string * int) list }

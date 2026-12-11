@@ -100,15 +100,6 @@ val unfold : routine -> stop:Tnode.t list -> before:int -> Low_level.scalar_t ->
 
 (** {1 Index arithmetic} *)
 
-val terms_of : Indexing.axis_index -> ((int * Indexing.symbol) list * int) option
-(** An index as affine terms and an offset; [None] for a sub-axis or a concatenation. *)
-
-val subst_idx :
-  (Indexing.symbol -> Indexing.axis_index option) ->
-  Indexing.axis_index ->
-  Indexing.axis_index option
-(** The index with each symbol the map answers replaced by its image, affinely. *)
-
 val subst_scalar :
   ?local:(Low_level.scope_id -> Low_level.scalar_t option) ->
   ?get:(Tnode.t -> Indexing.axis_index array -> Low_level.scalar_t option) ->

@@ -276,13 +276,7 @@ let find_site (stmt : LL.t) : site option =
         | Some (i, _) -> Idx.Symbol (-1 - i)
         | None -> sym
       in
-      let canon_idx (idcs : Idx.axis_index array) =
-        Array.map idcs ~f:(function
-          | Idx.Iterator sym -> Idx.Iterator (canon sym)
-          | Idx.Affine { symbols; offset } ->
-              Idx.affine ~offset ~symbols:(List.map symbols ~f:(fun (c, sym) -> (c, canon sym)))
-          | idx -> idx)
-      in
+      let canon_idx = Array.map ~f:(Idx.rename_symbols ~f:canon) in
       Sexp.to_string
         ([%sexp_of:
            int
@@ -306,10 +300,8 @@ let find_site (stmt : LL.t) : site option =
 (* {1 Emission} *)
 
 let subst_idx (m : (Idx.symbol * Idx.axis_index) list) (idcs : Idx.axis_index array) =
-  Array.map idcs ~f:(function
-    | Idx.Iterator s as idx -> (
-        match List.Assoc.find m s ~equal:Idx.equal_symbol with Some i -> i | None -> idx)
-    | idx -> idx)
+  Array.map idcs ~f:(fun idx ->
+      Option.value ~default:idx (Idx.subst_affine (List.Assoc.find m ~equal:Idx.equal_symbol) idx))
 
 (* A linear combination of reads with constant coefficients, zero terms dropped, as a left-nested
    chain of additions and subtractions at the site's precision. *)
@@ -486,16 +478,7 @@ let rewrite_site (s : site) : LL.t =
   let strip ~h_range ~w_range =
     let fm = fresh (List.map s.loops ~f:(fun l -> l.index)) in
     let sub = List.map fm ~f:(fun (o, n) -> (o, Idx.Iterator n)) in
-    let f idcs =
-      Array.map idcs ~f:(function
-        | Idx.Iterator _ as idx -> (subst_idx sub [| idx |]).(0)
-        | Idx.Affine { symbols; offset } ->
-            Idx.affine ~offset
-              ~symbols:
-                (List.map symbols ~f:(fun (c, sym) ->
-                     (c, Option.value ~default:sym (List.Assoc.find fm sym ~equal:Idx.equal_symbol))))
-        | idx -> idx)
-    in
+    let f = subst_idx sub in
     let body = set s.d (f s.di) (s.rebuild f) in
     List.fold_right s.loops ~init:body ~f:(fun l body ->
         let index = List.Assoc.find_exn fm l.index ~equal:Idx.equal_symbol in

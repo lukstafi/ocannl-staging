@@ -289,8 +289,47 @@ let ac_debug_guard () =
   p "AC4 debug-logging: parity holds under debug value-logging"
     (Array.equal Float.equal out expected)
 
+(* The clamp guards of a scatter whose index range the host integer cannot represent: [c * s + o]
+   over [s] in [0, 3) with [c * 2] past [Int.max_value]. A wrapped range fold can come back inverted
+   and look in bounds, dropping both guards around a write that lands outside the one-cell target on
+   its first iteration; an unrepresentable bound keeps both. *)
+let overflowing_scatter_guards () =
+  let guard_comparisons ~c ~o =
+    let s = Idx.get_symbol () in
+    let dst = mk ~dims:[| 1 |] "dst_wrap" and src = mk ~dims:[| 3 |] "src_wrap" in
+    let proj : Idx.projections =
+      {
+        components = [| [ (3, s) ] |];
+        lhs_dims = [| 1 |];
+        rhs_dims = [| [| 3 |] |];
+        project_lhs = [| Idx.affine ~symbols:[ (c, s) ] ~offset:o |];
+        project_rhs = [| [| Idx.Iterator s |] |];
+        extent_syms = [];
+        debug_info = dbg;
+      }
+    in
+    let ops = ref [] in
+    Ll_test.walk
+      (Asgns.to_low_level (scatter_asgn ~dst ~src proj))
+      ~on_stmt:(function
+        | LL.If { cond = c, _; body } ->
+            let writes_dst = ref false in
+            Ll_test.walk body ~on_set:(fun tn -> if tn.Tn.id = dst.Tn.id then writes_dst := true);
+            if !writes_dst then Ll_test.walk_scalar c ~on_binop:(fun op -> ops := op :: !ops)
+        | _ -> ());
+    (List.mem !ops Ops.Cmple ~equal:Ops.equal_binop, List.mem !ops Ops.Cmplt ~equal:Ops.equal_binop)
+  in
+  let c = 1 lsl 61 in
+  let lower, upper = guard_comparisons ~c ~o:(-1) in
+  p "overflowing scatter 2^61*s - 1: lower guard kept" lower;
+  p "overflowing scatter 2^61*s - 1: upper guard kept" upper;
+  let lower, upper = guard_comparisons ~c:(-(c + 1)) ~o:2 in
+  p "overflowing scatter -(2^61+1)*s + 2: lower guard kept" lower;
+  p "overflowing scatter -(2^61+1)*s + 2: upper guard kept" upper
+
 let () =
   ac4 ();
+  overflowing_scatter_guards ();
   ac6 ();
   ac_debug_guard ();
   Stdio.printf "%!"

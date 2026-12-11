@@ -351,3 +351,115 @@ let () =
        (check_covered ~static_indices:[ s_inexact_hi ]
           ~write_upto:((1 lsl 54) - 1)
           ~read_idx:(iter s_inexact_hi.static_symbol)))
+
+(* --- [Low_level.eval_axis_index], the concrete twin of [axis_index_total] --- *)
+(* Within the parity [Low_level.eval_axis_index]'s interface states, the two must agree:
+   [eval_axis_index] is [Some] exactly when [axis_index_total] holds, and then it is the index's
+   value. Each case below sits on one boundary of the shared evaluation order: the symbol value,
+   the coefficient, the product, a hidden partial sum, and the offset with its negation; the last
+   two sit past the stated cutoff. *)
+let () =
+  let a = sym () and b = sym () and unbound = sym () in
+  let max_i32 = 2147483647 and min_i32 = -2147483648 in
+  let check label ~prec ~env idx ~expected =
+    let env64 = List.map env ~f:(fun (s, v) -> (s, Int64.of_int v)) in
+    let sym_interval s =
+      match List.Assoc.find env ~equal:Idx.equal_symbol s with
+      | Some v -> Iv.of_int v
+      | None -> Iv.top
+    in
+    let got = LL.eval_axis_index ~prec ~env:env64 idx in
+    p
+      ("eval_axis_index " ^ label ^ ": value")
+      (Option.equal Int64.equal got (Option.map expected ~f:Int64.of_int));
+    p
+      ("eval_axis_index " ^ label ^ ": agrees with axis_index_total")
+      (Bool.equal (Option.is_some got) (LL.axis_index_total ~prec ~sym_interval idx))
+  in
+  let i32 = Ops.int32 and i64 = Ops.int64 in
+  check "in-range Iterator at int32" ~prec:i32 ~env:[ (a, 7) ] (iter a) ~expected:(Some 7);
+  check "Iterator at 2^31 overflows int32" ~prec:i32
+    ~env:[ (a, max_i32 + 1) ]
+    (iter a) ~expected:None;
+  check "Iterator at 2^31 fits int64" ~prec:i64
+    ~env:[ (a, max_i32 + 1) ]
+    (iter a)
+    ~expected:(Some (max_i32 + 1));
+  check "unbound symbol declines" ~prec:i32 ~env:[] (iter unbound) ~expected:None;
+  check "Fixed_idx at int32 min fits" ~prec:i32 ~env:[] (fixed min_i32) ~expected:(Some min_i32);
+  check "Fixed_idx at 2^31 overflows int32" ~prec:i32 ~env:[] (fixed (max_i32 + 1)) ~expected:None;
+  check "product at 2^31 overflows int32" ~prec:i32
+    ~env:[ (a, 1073741824) ]
+    (aff [ (2, a) ] 0)
+    ~expected:None;
+  check "product just below 2^31 fits int32" ~prec:i32
+    ~env:[ (a, 1073741823) ]
+    (aff [ (2, a) ] 1)
+    ~expected:(Some max_i32);
+  check "out-of-range coefficient declines even at a zero product" ~prec:i32
+    ~env:[ (a, 0) ]
+    (aff [ (max_i32 + 1, a) ] 0)
+    ~expected:None;
+  check "overflowing partial sum hidden by an in-range total declines" ~prec:i32
+    ~env:[ (a, 1); (b, 1) ]
+    (aff [ (1073741824, a); (1073741824, b) ] (-1))
+    ~expected:None;
+  check "negated offset at int32 min declines although the sum fits" ~prec:i32
+    ~env:[ (a, max_i32) ]
+    (aff [ (1, a) ] min_i32)
+    ~expected:None;
+  check "negated offset one above int32 min fits" ~prec:i32
+    ~env:[ (a, max_i32) ]
+    (aff [ (1, a) ] (min_i32 + 1))
+    ~expected:(Some 0);
+  check "final offset addition overflows int32" ~prec:i32
+    ~env:[ (a, max_i32) ]
+    (aff [ (1, a) ] 1)
+    ~expected:None;
+  check "negative coefficient product at int64" ~prec:i64
+    ~env:[ (a, max_i32 + 1); (b, 3) ]
+    (aff [ (-2, a); (1, b) ] 5)
+    ~expected:(Some ((-2 * (max_i32 + 1)) + 3 + 5));
+  check "Sub_axis declines" ~prec:i32 ~env:[] Idx.Sub_axis ~expected:None;
+  (* Past the interval analysis's exact-integer cutoff the totality check declines while the checked
+     integer arithmetic still evaluates: a product, and an offset a negative symbol value
+     cancels. *)
+  (let big = 1 lsl 52 in
+   let env = [ (a, Int64.of_int big) ] and sym_interval _ = Iv.of_int big in
+   p "eval_axis_index evaluates 3 * 2^52 at int64 where axis_index_total declines"
+     (Option.equal Int64.equal
+        (LL.eval_axis_index ~prec:i64 ~env (aff [ (3, a) ] 0))
+        (Some (Int64.of_int (3 * big)))
+     && not (LL.axis_index_total ~prec:i64 ~sym_interval (aff [ (3, a) ] 0))));
+  (let cutoff = 1 lsl 53 in
+   let env = [ (a, -1L) ] and sym_interval _ = Iv.of_int (-1) in
+   p "eval_axis_index evaluates s + 2^53 at s = -1, int64, where axis_index_total declines"
+     (Option.equal Int64.equal
+        (LL.eval_axis_index ~prec:i64 ~env (aff [ (1, a) ] cutoff))
+        (Some (Int64.of_int (cutoff - 1)))
+     && not (LL.axis_index_total ~prec:i64 ~sym_interval (aff [ (1, a) ] cutoff))));
+  (* [axis_index_total] also judges float index precisions; the concrete twin evaluates only signed
+     integer ones. *)
+  p "eval_axis_index declines a non-integer precision"
+    (Option.is_none (LL.eval_axis_index ~prec:Ops.single ~env:[ (a, 1L) ] (iter a)))
+
+(* --- [Low_level.eval_index_condition] --- *)
+let () =
+  let a = sym () and b = sym () in
+  let ip = Ops.index_prec () in
+  let env = [ (a, 3L); (b, 2147483647L) ] in
+  let lt idx n =
+    LL.Binop (Ops.Cmplt, (LL.Embed_index idx, ip), (LL.Constant (Float.of_int n), ip))
+  in
+  let and_ x y = LL.Binop (Ops.And, (x, ip), (y, ip)) in
+  let eval cond = LL.eval_index_condition ~prec:Ops.int32 ~env cond in
+  p "eval_index_condition: a < 4 holds at a = 3"
+    (Option.equal Bool.equal (eval (lt (iter a) 4)) (Some true));
+  p "eval_index_condition: a < 3 fails at a = 3"
+    (Option.equal Bool.equal (eval (lt (iter a) 3)) (Some false));
+  p "eval_index_condition: an overflowing index leaves the comparison undecided"
+    (Option.is_none (eval (lt (aff [ (1, b) ] 1) 4)));
+  p "eval_index_condition: a false conjunct decides an And with an undecided one"
+    (Option.equal Bool.equal (eval (and_ (lt (iter a) 3) (lt (aff [ (1, b) ] 1) 4))) (Some false));
+  p "eval_index_condition: a non-integer condition precision declines"
+    (Option.is_none (LL.eval_index_condition ~prec:Ops.single ~env (lt (iter a) 4)))

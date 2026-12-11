@@ -119,16 +119,6 @@ let merge (cs : coord list) : coord =
   | Some (terms, offset) -> Known { span; size; terms = Idx.coalesce_affine_terms terms; offset }
   | None -> Unknown { span; size }
 
-(* The interval a known coordinate's index ranges over, when every symbol's range is known. *)
-let interval ~range (terms, offset) =
-  List.fold terms
-    ~init:(Some (offset, offset))
-    ~f:(fun acc (c, s) ->
-      match (acc, range s) with
-      | Some (lo, hi), Some (slo, shi) ->
-          Some (lo + min (c * slo) (c * shi), hi + max (c * slo) (c * shi))
-      | _ -> None)
-
 (* The minor coordinate a vector run moves along: the group holding the innermost axis of extent [>
    1] merged with every (unit-extent) group after it — stride 1, so a run of [len] consecutive flat
    cells from base [v] is [v .. v + len - 1] of it while it does not spill. *)
@@ -150,7 +140,7 @@ let run_stays_in_minor ~range ~len outer minor =
   ||
   match minor with
   | Known k -> (
-      match interval ~range (k.terms, k.offset) with
+      match Idx.affine_range ~range (k.terms, k.offset) with
       | Some (lo, hi) -> lo >= 0 && hi + len <= k.size
       | None -> false)
   | Unknown _ -> false
@@ -221,13 +211,9 @@ let view ?(range = fun _ -> None) ?dyn_axis ?vec ~(dims : int array) (idcs : Idx
             let span = a - lo + 1 and size = product lo a in
             let dyn = List.exists (List.range lo (a + 1)) ~f:is_dyn in
             let g =
-              match idx with
-              | _ when dyn -> Unknown { span; size }
-              | Idx.Fixed_idx c -> Known { span; size; terms = []; offset = c }
-              | Idx.Iterator s -> Known { span; size; terms = [ (1, s) ]; offset = 0 }
-              | Idx.Affine { symbols; offset } ->
-                  Known { span; size; terms = Idx.coalesce_affine_terms symbols; offset }
-              | Idx.Concat _ | Idx.Sub_axis -> Unknown { span; size }
+              match Idx.affine_terms idx with
+              | Some (terms, offset) when not dyn -> Known { span; size; terms; offset }
+              | _ -> Unknown { span; size }
             in
             groups := g :: !groups;
             run_start := a + 1);
@@ -395,16 +381,9 @@ let infeasible (rg : ranges) (terms, rhs) =
       let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
       rhs % g <> 0
       ||
-      let bounds =
-        List.fold terms
-          ~init:(Some (0, 0))
-          ~f:(fun acc (c, v) ->
-            match (acc, var_range rg v) with
-            | Some (lo, hi), Some (vlo, vhi) ->
-                Some (lo + min (c * vlo) (c * vhi), hi + max (c * vlo) (c * vhi))
-            | _ -> None)
-      in
-      match bounds with Some (lo, hi) -> rhs < lo || rhs > hi | None -> false)
+      match Idx.affine_range ~range:(var_range rg) (terms, 0) with
+      | Some (lo, hi) -> rhs < lo || rhs > hi
+      | None -> false)
 
 (* A unit difference [x - y = 0] forces [x = y] without bounds, including for shared launch symbols.
    For a mixed-radix equation [Σ_k c_k·(x_k − y_k) = 0] with [x_k] all-[Left_v], [y_k]
@@ -615,7 +594,7 @@ let within_box ~range (coords : coord array) : bool =
   Array.for_all coords ~f:(function
     | Unknown _ -> false
     | Known { size; terms; offset; _ } -> (
-        match interval ~range (terms, offset) with
+        match Idx.affine_range ~range (terms, offset) with
         | Some (lo, hi) -> lo >= 0 && hi < size
         | None -> false))
 
@@ -734,17 +713,10 @@ let covers_box ~range (coords : coord array) : bool =
     image cell (cells outside the image have zero), otherwise it is a lower bound. *)
 let fiber_cardinality ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index array) :
     [ `Exact of int | `At_least of int ] =
-  let mentions s =
-    Array.exists idcs ~f:(function
-      | Idx.Iterator s' -> Idx.equal_symbol s s'
-      | Idx.Affine { symbols; _ } ->
-          (* Coalesced, so that zero or cancelling terms do not count as mentions —
-             [Indexing.affine_injective] coalesces too, and a symbol it never sees must contribute
-             its width to the fiber (Codex P2 on PR #181). *)
-          List.exists (Idx.coalesce_affine_terms symbols) ~f:(fun (_, s') -> Idx.equal_symbol s s')
-      | Idx.Concat syms -> List.exists syms ~f:(Idx.equal_symbol s)
-      | Idx.Fixed_idx _ | Idx.Sub_axis -> false)
-  in
+  (* An [Affine]'s terms are coalesced ({!Indexing.affine}), so zero or cancelling terms do not
+     count as mentions -- [Indexing.affine_injective] never sees them either, and a symbol it never
+     sees must contribute its width to the fiber (Codex P2 on PR #181). *)
+  let mentions s = Array.exists idcs ~f:(Idx.axis_index_mentions_symbol s) in
   let base = List.fold domain ~init:1 ~f:(fun acc (s, w) -> if mentions s then acc else acc * w) in
   let symbol_range s =
     List.Assoc.find domain s ~equal:Idx.equal_symbol |> Option.value ~default:1
@@ -762,17 +734,11 @@ let fiber_cardinality ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index
     nothing. *)
 let fiber_cardinality_ub ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index array) :
     [ `Exact of int | `At_most of int ] =
-  let mentioned_in (idx : Idx.axis_index) : Idx.symbol list =
-    match idx with
-    | Idx.Iterator s -> [ s ]
-    | Idx.Affine { symbols; _ } -> List.map (Idx.coalesce_affine_terms symbols) ~f:snd
-    | Idx.Concat syms -> syms
-    | Idx.Fixed_idx _ | Idx.Sub_axis -> []
-  in
   let in_domain s = List.Assoc.mem domain s ~equal:Idx.equal_symbol in
   let width s = List.Assoc.find domain s ~equal:Idx.equal_symbol |> Option.value ~default:1 in
   let mentioned =
-    Array.to_list idcs |> List.concat_map ~f:mentioned_in
+    Array.to_list idcs
+    |> List.concat_map ~f:Idx.symbols_of_index
     |> List.dedup_and_sort ~compare:Idx.compare_symbol
     |> List.filter ~f:in_domain
   in
@@ -787,7 +753,7 @@ let fiber_cardinality_ub ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_in
       match idx with
       | Idx.Fixed_idx _ | Idx.Sub_axis | Idx.Concat _ -> None
       | Idx.Iterator _ | Idx.Affine _ -> (
-          let syms = List.filter (mentioned_in idx) ~f:in_domain in
+          let syms = List.filter (Idx.symbols_of_index idx) ~f:in_domain in
           match syms with
           | [] -> None
           | _ ->
@@ -983,10 +949,7 @@ let ap_of_form ~exact terms offset : ap option =
   match terms with
   | [] -> Some { ap_lo = offset; ap_hi = offset; ap_step = 0 }
   | _ ->
-      let lo, hi =
-        List.fold terms ~init:(offset, offset) ~f:(fun (lo, hi) (c, (vlo, vhi)) ->
-            (lo + min (c * vlo) (c * vhi), hi + max (c * vlo) (c * vhi)))
-      in
+      let lo, hi = Option.value_exn (Idx.affine_range ~range:Option.some (terms, offset)) in
       let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
       let dense =
         (* Sorted by ascending magnitude, each coefficient must not out-jump the span already
@@ -1104,10 +1067,10 @@ let is_surjective (proj : Idx.projections) =
       if not (Array.exists proj.project_lhs ~f:(function Idx.Sub_axis -> true | _ -> false)) then
         Array.iteri proj.project_lhs ~f:(fun ax idx ->
             let bound symbols offset =
-              List.fold symbols ~init:(offset, offset) ~f:(fun (lo, hi) (c, sym) ->
-                  let w = Map.find_exn !widths (coordinate [ sym ]) in
-                  let delta = mul c (w - 1) in
-                  (add lo (min 0 delta), add hi (max 0 delta)))
+              Option.value_exn
+                (Idx.affine_range ~add ~mul
+                   ~range:(fun sym -> Some (0, Map.find_exn !widths (coordinate [ sym ]) - 1))
+                   (symbols, offset))
             in
             let lo, hi =
               match idx with
@@ -1534,10 +1497,7 @@ let vec_runs_disjoint ~dims (a : 'tn access) : bool =
       match ranged with
       | None -> false
       | Some cts ->
-          let lo, hi =
-            List.fold cts ~init:(offset, offset) ~f:(fun (lo, hi) (c, (vlo, vhi)) ->
-                (lo + min (c * vlo) (c * vhi), hi + max (c * vlo) (c * vhi)))
-          in
+          let lo, hi = Option.value_exn (Idx.affine_range ~range:Option.some (cts, offset)) in
           let g = List.fold cts ~init:0 ~f:(fun g (c, _) -> gcd g c) in
           lo >= 0 && hi + a.a_vec_len <= size && (g = 0 || g >= a.a_vec_len))
 

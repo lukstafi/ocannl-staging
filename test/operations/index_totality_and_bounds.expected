@@ -38,3 +38,41 @@ static_bounds r=3 (extent): [0, 2] does not cover read at s (extent is inclusive
 static_bounds r=3 (extent): [0, 3] covers read at s: true
 static_bounds r=2^52 (exact in float): matching write covers read at s: true
 static_bounds r=2^54 (inexact in float): matching write declines because static_bounds is None: true
+eval_axis_index in-range Iterator at int32: value: true
+eval_axis_index in-range Iterator at int32: agrees with axis_index_total: true
+eval_axis_index Iterator at 2^31 overflows int32: value: true
+eval_axis_index Iterator at 2^31 overflows int32: agrees with axis_index_total: true
+eval_axis_index Iterator at 2^31 fits int64: value: true
+eval_axis_index Iterator at 2^31 fits int64: agrees with axis_index_total: true
+eval_axis_index unbound symbol declines: value: true
+eval_axis_index unbound symbol declines: agrees with axis_index_total: true
+eval_axis_index Fixed_idx at int32 min fits: value: true
+eval_axis_index Fixed_idx at int32 min fits: agrees with axis_index_total: true
+eval_axis_index Fixed_idx at 2^31 overflows int32: value: true
+eval_axis_index Fixed_idx at 2^31 overflows int32: agrees with axis_index_total: true
+eval_axis_index product at 2^31 overflows int32: value: true
+eval_axis_index product at 2^31 overflows int32: agrees with axis_index_total: true
+eval_axis_index product just below 2^31 fits int32: value: true
+eval_axis_index product just below 2^31 fits int32: agrees with axis_index_total: true
+eval_axis_index out-of-range coefficient declines even at a zero product: value: true
+eval_axis_index out-of-range coefficient declines even at a zero product: agrees with axis_index_total: true
+eval_axis_index overflowing partial sum hidden by an in-range total declines: value: true
+eval_axis_index overflowing partial sum hidden by an in-range total declines: agrees with axis_index_total: true
+eval_axis_index negated offset at int32 min declines although the sum fits: value: true
+eval_axis_index negated offset at int32 min declines although the sum fits: agrees with axis_index_total: true
+eval_axis_index negated offset one above int32 min fits: value: true
+eval_axis_index negated offset one above int32 min fits: agrees with axis_index_total: true
+eval_axis_index final offset addition overflows int32: value: true
+eval_axis_index final offset addition overflows int32: agrees with axis_index_total: true
+eval_axis_index negative coefficient product at int64: value: true
+eval_axis_index negative coefficient product at int64: agrees with axis_index_total: true
+eval_axis_index Sub_axis declines: value: true
+eval_axis_index Sub_axis declines: agrees with axis_index_total: true
+eval_axis_index evaluates 3 * 2^52 at int64 where axis_index_total declines: true
+eval_axis_index evaluates s + 2^53 at s = -1, int64, where axis_index_total declines: true
+eval_axis_index declines a non-integer precision: true
+eval_index_condition: a < 4 holds at a = 3: true
+eval_index_condition: a < 3 fails at a = 3: true
+eval_index_condition: an overflowing index leaves the comparison undecided: true
+eval_index_condition: a false conjunct decides an And with an undecided one: true
+eval_index_condition: a non-integer condition precision declines: true

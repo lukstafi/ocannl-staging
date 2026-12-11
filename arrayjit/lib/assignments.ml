@@ -653,22 +653,35 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
      operand's valid region; the clamp is rendered here as a range guard on the accumulation
      statement — an out-of-range position contributes the accumulation identity, which is the same
      as not visiting it. [index_interval] bounds a semantic index over the loop ranges of its
-     symbols; [None] when a symbol's range is unknown (e.g. a static routine binding), leaving the
-     access unguarded (conservative: such accesses are in-range by construction). *)
-  let index_interval ~sizes (idx : Indexing.axis_index) : (int * int) option =
-    match idx with
-    | Indexing.Fixed_idx i -> Some (i, i)
-    | Indexing.Iterator s -> Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))
-    | Indexing.Affine { symbols; offset } ->
-        List.fold
-          (Indexing.coalesce_affine_terms symbols)
-          ~init:(Some (offset, offset))
-          ~f:(fun acc (c, s) ->
-            match (acc, Map.find sizes s) with
-            | Some (lo, hi), Some d ->
-                if c >= 0 then Some (lo, hi + (c * (d - 1))) else Some (lo + (c * (d - 1)), hi)
-            | _ -> None)
-    | Indexing.Sub_axis | Indexing.Concat _ -> None
+     symbols; [`Unbounded] when a symbol's range is unknown (e.g. a static routine binding), leaving
+     the access unguarded (conservative: such accesses are in-range by construction). A bound the
+     host integer cannot represent is [`Overflow], never a wrapped range: a wrapped bound can look
+     in range and drop a guard the access needs, so the caller keeps both guards. *)
+  let index_interval ~sizes (idx : Indexing.axis_index) =
+    let exception Range_overflow in
+    let add a b =
+      let c = a + b in
+      if Bool.equal (a >= 0) (b >= 0) && not (Bool.equal (c >= 0) (a >= 0)) then
+        raise Range_overflow
+      else c
+    in
+    let mul a b =
+      if a = 0 || b = 0 then 0
+      else
+        let c = a * b in
+        if c / a <> b || (a = -1 && b = Int.min_value) || (b = -1 && a = Int.min_value) then
+          raise Range_overflow
+        else c
+    in
+    match
+      Option.bind (Indexing.affine_terms idx)
+        ~f:
+          (Indexing.affine_range ~add ~mul ~range:(fun s ->
+               Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
+    with
+    | Some range -> `Bounded range
+    | None -> `Unbounded
+    | exception Range_overflow -> `Overflow
   in
   (* Range-guard conditions for the axes of an access at (semantic, pre-padding-shift) [idcs] that
      can escape the operand's valid region [0, N) — unless the escape is covered by committed
@@ -704,19 +717,22 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
         if i >= Array.length sem_dims then None
         else
           match index_interval ~sizes idx with
-          | None -> None
-          | Some (lo, hi) -> (
+          | `Unbounded -> None
+          | (`Bounded _ | `Overflow) as range -> (
               let n = sem_dims.(i) in
-              if lo >= 0 && hi < n then None
+              let below, above =
+                match range with `Bounded (lo, hi) -> (lo < 0, hi >= n) | `Overflow -> (true, true)
+              in
+              if not (below || above) then None
               else
                 let covered =
-                  match padding with
-                  | Some (pads, v) ->
+                  match (padding, range) with
+                  | Some (pads, v), `Bounded (lo, hi) ->
                       i < Array.length pads
                       && Float.(v = Ops.neutral_elem accum)
                       && lo >= -pads.(i).Ops.left
                       && hi < n + pads.(i).Ops.right
-                  | None -> false
+                  | _ -> false
                 in
                 if covered then (
                   Option.iter covered_write ~f:(fun r -> r := true);
@@ -725,12 +741,12 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
                   (* One canonical shape per role: a lower bound is a direct [0 <= idx], an upper
                      bound the strict [idx < n]. *)
                   let lower =
-                    if lo < 0 then
+                    if below then
                       Some (Low_level.Binop (Ops.Cmple, embed (Indexing.Fixed_idx 0), embed idx))
                     else None
                   in
                   let upper =
-                    if hi >= n then
+                    if above then
                       Some (Low_level.Binop (Ops.Cmplt, embed idx, embed (Indexing.Fixed_idx n)))
                     else None
                   in
@@ -912,8 +928,7 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
       ~(block_iters : Indexing.symbol array) ~(rev_iters : Indexing.symbol list) =
     let subst_map =
       let loop_iters = Array.of_list_rev rev_iters in
-      Array.map2_exn block_iters loop_iters ~f:(fun block_iter loop_iter ->
-          (block_iter, Indexing.Iterator loop_iter))
+      Array.map2_exn block_iters loop_iters ~f:(fun block_iter loop_iter -> (block_iter, loop_iter))
       |> Array.to_list
       |> Map.of_alist_exn (module Indexing.Symbol)
     in
@@ -941,24 +956,10 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
     let subst_index = function
       | (Indexing.Fixed_idx _ | Indexing.Sub_axis) as idx -> idx
       | Indexing.Iterator s when inactive s -> raise Empty_block
-      | Indexing.Iterator s as idx -> Option.value ~default:idx (Map.find subst_map s)
       | Indexing.Affine { symbols; _ } when List.exists symbols ~f:(fun (_, s) -> inactive s) ->
           raise Empty_block
-      | Indexing.Affine { symbols; offset } ->
-          (* [subst_map] only ever maps to [Iterator], so the two failing branches are unreachable;
-             they are spelled out rather than wildcarded so that widening the map is a build error
-             right here. *)
-          let symbols =
-            List.map symbols ~f:(fun (coeff, s) ->
-                match Map.find subst_map s with
-                | Some (Indexing.Iterator s') -> (coeff, s')
-                | Some (Indexing.Affine _) ->
-                    failwith "Affine substitution in Affine index not supported"
-                | Some (Indexing.Concat _) ->
-                    failwith "Concat substitution in Affine index not supported"
-                | Some (Indexing.Fixed_idx _) | Some Indexing.Sub_axis | None -> (coeff, s))
-          in
-          Indexing.affine ~symbols ~offset
+      | (Indexing.Iterator _ | Indexing.Affine _) as idx ->
+          Indexing.rename_symbols idx ~f:(fun s -> Option.value ~default:s (Map.find subst_map s))
       | Indexing.Concat syms -> (
           match on_concat with
           | `Reject who -> raise @@ Utils.User_error ("Concat indexing not supported in " ^ who)
@@ -982,9 +983,8 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
               let active =
                 List.find_map syms ~f:(fun s ->
                     if Array.mem ~equal:Indexing.equal_symbol block_iters s then
-                      match Map.find subst_map s with
-                      | Some (Indexing.Iterator s') -> Some (s', concat_offset_for syms s)
-                      | _ -> None
+                      Option.map (Map.find subst_map s) ~f:(fun s' ->
+                          (s', concat_offset_for syms s))
                     else None)
               in
               match active with
@@ -1011,9 +1011,7 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
       Map.fold subst_map
         ~init:(Map.empty (module Indexing.Symbol))
         ~f:(fun ~key ~data acc ->
-          match (data, Map.find iter_sizes key) with
-          | Indexing.Iterator s', Some d -> Map.set acc ~key:s' ~data:d
-          | _ -> acc)
+          match Map.find iter_sizes key with Some d -> Map.set acc ~key:data ~data:d | None -> acc)
     in
     (subst_index, fresh_sizes)
   in

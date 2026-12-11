@@ -10,6 +10,7 @@ arrayjit/test/test_one_hot_gather_rewrite.ml -- records=1 traversals=3
 test/operations/access_fold.ml -- records=1 traversals=0
 test/operations/accum_width.ml -- records=10 traversals=1
 test/operations/affine_extraction.ml -- records=15 traversals=0
+test/operations/affine_lowering.ml -- records=0 traversals=3
 test/operations/aligned_chains_shared_symbol.ml -- records=2 traversals=2
 test/operations/autotune_scope_provenance.ml -- records=1 traversals=0
 test/operations/autotune_smoke.ml -- records=0 traversals=1
@@ -64,7 +65,6 @@ test/operations/virtual_chain_fanin.ml -- records=10 traversals=0
 test/operations/virtual_shared_loop.ml -- records=1 traversals=0
 test/operations/winograd_conv.ml -- records=0 traversals=2
 test/support/ll_test.ml -- records=9 traversals=6
-test/operations/affine_lowering.ml -- records<=0 traversals<=3: existing migration debt; adopt ll_test when touched
 test/operations/hardware_axes_parity.ml -- records<=4 traversals<=4: existing migration debt; adopt ll_test when touched
 test/operations/hip_scratch_budget.ml -- records<=5 traversals<=0: existing migration debt; adopt ll_test when touched
 test/operations/model_default_fallback.ml -- records<=2 traversals<=2: existing migration debt; adopt ll_test when touched

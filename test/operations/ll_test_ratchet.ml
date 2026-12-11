@@ -11,9 +11,6 @@ module Inventory = Test_scan.Source_inventory
    for an operand helper ([Ll_test.cycle]) adopts nothing and retires no row (gh-ocannl-1052). *)
 let exemptions =
   [
-    ( "test/operations/affine_lowering.ml",
-      Scan.Migration { records = 0; traversals = 3 },
-      "existing migration debt; adopt ll_test when touched" );
     ( "test/operations/hardware_axes_parity.ml",
       Scan.Migration { records = 4; traversals = 4 },
       "existing migration debt; adopt ll_test when touched" );

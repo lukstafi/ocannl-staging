@@ -395,8 +395,8 @@ files.
   Per-axis bounds come from `Affine.axis_extents`, the view's group sizes. An access a transform
   derives from an original one (`Stage`'s load, `Privatize`'s transfers, `Split_reduce`'s combine
   cell, which a tuner composition reaches) is the original with loops renamed,
-  `Schedule.rename_index`, which keeps a `Sub_axis` by construction — never a rebuild from the
-  components' `terms_of_index` decompositions. Those used to read a `Sub_axis` as the empty sum at
+  `Indexing.rename_symbols`, which keeps a `Sub_axis` by construction — never a rebuild from the
+  components' `Indexing.terms_of_index` decompositions. Those used to read a `Sub_axis` as the empty sum at
   offset 0, i.e. as `Fixed_idx 0`; it is now the `Flattened` case of the decomposition's own variant
   (gh-ocannl-1293), so each caller's match states what a flattened run means to it: no symbol of
   its own, the access renamed (`Stage`, `Privatize`, `Split_reduce`), or a refusal naming the
@@ -738,6 +738,17 @@ files.
   interpreter does not hoist definitions. `--only <descriptor> [--brief]` dumps a program,
   `--plant-swap` shows the order check failing, `--widen` is `slow-where_scope_generator-widen`.
 
+- `Indexing` owns the index algebra the optimizer and the rewrite tier share (row D4 of
+  ahrefs/ocannl#2666): the symbols an index mentions (`symbols_of_index`, `mentions_nonstatic`,
+  `statics_set`), its affine decomposition (`terms_of_index`, `affine_terms`), renaming and
+  substitution (`rename_symbols`, `subst_affine`, `subst_symbol`) and the integer range of an affine
+  form (`affine_range`, polymorphic in the symbol type, with optional checked arithmetic). A pass
+  that needs one of these calls it and states only its own policy for a `Sub_axis` or a `Concat`
+  in a match arm before the call (the inliner's `subst_step` drops a term bound to a `Sub_axis`).
+  The concrete-value twin of `Low_level.axis_index_total` is `Low_level.eval_axis_index` beside it,
+  with `eval_index_condition` over guards; `index_totality_and_bounds` pins their parity on
+  overflow and negated-offset bounds, within the cutoff stated once in `eval_axis_index`'s
+  interface.
 - `Indexing.affine` is the construction boundary for affine indices (gh-ocannl-774): its private
   payload preserves pattern matching while forcing coalescing and `Fixed_idx`/`Iterator`
   normalization; sexp decoding normalizes too. `Affine.is_surjective` proves dense row-major
