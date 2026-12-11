@@ -609,15 +609,17 @@ let () =
       show_counts "cvt" r;
       (* cc: serial, its fused twin, and the fused Grid flavor (the unfused Grid one refuted on its
          uncovered tail), each carrying its eligible register-tile twins. metal: the whole-routine
-         zeroed site's two GPU staged flavors, fused only (gh-ocannl-503) -- their unfused flavor is
-         refuted on companion coverage (gh-ocannl-697), the [cvzt] leg below; a GPU leg that cannot
-         seed an f32 site proposes none. *)
+         zeroed site's two GPU staged flavors (whole rows and bm=8), fused only (gh-ocannl-503) --
+         their unfused flavor is refuted on companion coverage (gh-ocannl-697), the [cvzt] leg below
+         -- each with its depth-2 twin, which the row-padded 9-row site admits because its
+         contraction spans the kernel-window loop (gh-ocannl-1786; [conv_family_tree]'s "9x9 conv +
+         bias/relu tail, GPU" tree); a GPU leg that cannot seed an f32 site proposes none. *)
       p "conv sketches seeded (serial+grid, with fused-epilogue twins)"
         (if on_cpu then
            r.Autotune.sketch_candidates = 3 * cvt_copies ()
            && r.Autotune.epilogue_sketch_candidates = 2 * cvt_copies ()
          else if has_uniform_f32_mma then
-           r.Autotune.sketch_candidates = 2 && r.Autotune.epilogue_sketch_candidates = 2
+           r.Autotune.sketch_candidates = 4 && r.Autotune.epilogue_sketch_candidates = 4
          else if Lazy.force gpu_capable then r.Autotune.sketch_candidates > 0
          else r.Autotune.sketch_candidates = 0)
   | _ -> p "conv sketches seeded (serial+grid, with fused-epilogue twins)" false);
