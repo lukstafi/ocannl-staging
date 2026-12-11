@@ -1,31 +1,7 @@
 open Base
 module Idx = Indexing
 
-(** Affine legality queries over access index vectors (gh-ocannl-494, manifesto §6 waypoints 1-2).
-
-    Loop nests are generated from einsum projections, so every access in optimized [Low_level.t]
-    code carries its affine index map ([Indexing.axis_index array]) natively. This module is the
-    query engine over those maps: the procedural schedule-legality analyses (the default annotator's
-    per-nest hazard agreement rule, the cross-nest alignment rule, [C_syntax.parallel_grid_safe]'s
-    shared rule, the covering checks) are conservative special cases of the decision procedures
-    here, and are being re-derived as queries — one implementation of "is this access pattern
-    race-free" instead of three.
-
-    Scope: linear-integer reasoning over box domains — per-axis linear Diophantine equations with
-    gcd/interval infeasibility and forced-equality derivation via the mixed-radix injectivity
-    criterion (the same criterion as {!Indexing.affine_injective}). No full Presburger machinery:
-    every query form needed so far is decided (or conservatively declined) at this level. The
-    address queries read accesses through the coordinate view ({!type-coord}, gh-ocannl-1162): a
-    coordinate the caller does not know ([Unknown]: a dynamic axis, a vector run) contributes no
-    information, which errs on the side of declining — soundness is preserved by construction. *)
-
-(** {2 The pair-conflict query}
-
-    Can two accesses touch a common cell from different "threads"? Thread identity is a tuple of
-    parallel loop indices; the query works over two copies of the iteration space (the [`Left] and
-    [`Right] access's enclosing loops), sharing the symbols that are equal across concurrently
-    executing threads (static indices, loops enclosing the parallel region — a join separates their
-    iterations). *)
+(** {2 The pair-conflict query} *)
 
 type var = Shared of Idx.symbol | Left_v of Idx.symbol | Right_v of Idx.symbol
 [@@deriving compare, sexp_of]
@@ -39,44 +15,17 @@ module Var = struct
   include Comparator.Make (T)
 end
 
-type verdict =
-  | Disjoint  (** The two accesses never touch a common cell at all. *)
-  | Same_thread
-      (** Common cells occur only when every paired parallel symbol is equal — conflicts are
-          confined to a single thread, where program order applies. *)
-  | Cross_thread of string
-      (** A cross-thread conflict is possible, or the engine cannot rule one out; the payload is the
-          witness/explanation (the axis or symbol pair that failed). *)
-[@@deriving sexp_of]
+type verdict = Disjoint | Same_thread | Cross_thread of string [@@deriving sexp_of]
 
 let rec gcd a b = if b = 0 then abs a else gcd b (Int.rem a b)
 
-(** {2 The coordinate view}
+(** {2 The coordinate view} *)
 
-    gh-ocannl-1162. [Indexing.Sub_axis] has one meaning in the IR: the axis contributes zero to the
-    row-major flat offset while keeping its stride ([Indexing.reflect_projection], the renderers'
-    Horner sum). A [Sub_axis] run followed by a component therefore makes that component a FLATTENED
-    index ranging over the run's whole extent — lowering's flat stores ([Row]'s strided projection:
-    every axis but the innermost non-unit one is [Sub_axis]). The queries, though, also need to be
-    told that a component is UNKNOWN — a dynamic access's data-dependent axis, a vector store's run
-    — and those two readings need opposite treatment: "no information" is unsound for a flattened
-    index (its neighbour escapes its own axis's dim), and folding a run into its following component
-    is unsound for a placeholder (it turns ignorance into a known address). So the placeholder never
-    enters the map: callers state what they do not know out of band ([?dyn_axis], [?vec]) and
-    {!view} builds the query input, in which [Sub_axis] no longer occurs.
-
-    A coordinate folds [span] consecutive physical axes of extent product [size]. A [Sub_axis] run
-    and the component after it are one [Known] coordinate whose index is that component (its stride
-    is the group's innermost stride, so the coordinate IS the flattened index); a trailing
-    [Sub_axis] with no component after it is a [Known] zero of its own axis; every other axis is its
-    own coordinate. A group containing the dynamic axis, or a [Concat] component, is [Unknown]. Pair
-    queries re-coarsen both sides to the coarsest grouping either needs (the un-flattened [[h; e]]
-    over [[H; E]] becomes the single coordinate [E·h + e]); a group containing an [Unknown] part
-    coarsens to [Unknown].
-
-    Coordinates are assumed in bounds — each index within [0 <= index < size] — the same assumption
-    the per-axis reading has always made of ordinary components: with every coordinate in bounds,
-    two addresses coincide exactly when every coordinate does (mixed radix). *)
+(* Where [Sub_axis] runs come from: [Row]'s strided projection makes every axis but the innermost
+   non-unit one a [Sub_axis] (lowering's flat stores), and [Indexing.reflect_projection] and the
+   renderers' Horner sum give it a zero offset contribution while keeping its stride. The index of a
+   [Known] group is the component after the run, whose stride is the group's innermost stride, so
+   the coordinate IS the flattened index. *)
 
 type coord =
   | Known of { span : int; size : int; terms : (int * Idx.symbol) list; offset : int }
@@ -490,19 +439,6 @@ module Loop_chain = struct
     match map_symbols c ~f with Ok c -> c | Error dup -> raise (Duplicate_binder dup)
 end
 
-(** [pair_conflict ~left_range ~right_range ~dup_left ~dup_right ~pairs ~left ~right]: verdict on
-    whether the accesses viewed as [left] and [right] (over the same tensor node, re-coarsened here
-    to a common frame) can touch a common cell from different threads. [left_range s] /
-    [right_range s] give the inclusive iteration bounds of loop symbol [s] on that side ([None] for
-    static/unknown symbols): each side's occurrences of a symbol it iterates range over its OWN
-    bounds, a shared symbol over the hull of the sides it is shared on. [dup_left]/[dup_right]
-    select the symbols iterated independently by each side (its enclosing loops within the analyzed
-    parallel region); other symbols are shared — equal across concurrently executing threads.
-    [pairs] is the thread identity: the parallel symbols of the left copy paired with those of the
-    right copy (for same-nest analyses, pairs of the form [(p, p)]).
-
-    Sound and conservative: [Disjoint] and [Same_thread] are proven; everything else is
-    [Cross_thread]. *)
 let pair_conflict ~left_range ~right_range ~dup_left ~dup_right
     ~(pairs : (Idx.symbol * Idx.symbol) list) ~(left : coord array) ~(right : coord array) : verdict
     =
@@ -554,18 +490,8 @@ let pair_conflict ~left_range ~right_range ~dup_left ~dup_right
         | None -> Same_thread)
   | _ -> Cross_thread (describe "the two views do not span the same axes")
 
-(** {2 The separation query}
+(** {2 The separation query} *)
 
-    Does an index vector tell apart the iterations of a set of loop symbols? Where {!pair_conflict}
-    asks whether two accesses of DIFFERENT program positions can collide, this asks the same engine
-    about ONE access taken twice — the instance-vs-instance form of the question: two instances of
-    the same statement, iterating [concurrent] symbols independently, can address a common cell of
-    [idcs] only if they agree on every symbol of [syms].
-
-    [concurrent] must cover every symbol whose value may differ between the two instances, not only
-    those of [syms]: with [idcs = acc[w1 + w2]] and [syms = [w1]], holding [w2] equal would "prove"
-    that a common cell forces [w1] equal, while instances [(0, 1)] and [(1, 0)] share [acc[1]].
-    [syms] is then the subset the caller needs told apart. *)
 let separation_failure ~range ~(concurrent : Idx.symbol -> bool) ~(syms : Idx.symbol list)
     ~(coords : coord array) : string option =
   if List.is_empty syms then None
@@ -581,15 +507,6 @@ let separation_failure ~range ~(concurrent : Idx.symbol -> bool) ~(syms : Idx.sy
 let separates ~range ~concurrent ~syms ~coords =
   Option.is_none (separation_failure ~range ~concurrent ~syms ~coords)
 
-(** [within_box ~range coords]: does the viewed access address a cell INSIDE its node for every
-    valuation of its symbols within their ranges — every coordinate within [0 <= index < size]? The
-    interval companion of {!covers_box}, which asks about a bijection onto the box; this asks only
-    that nothing leaves it. A flattened coordinate is bounded by its run's whole extent.
-
-    Access validity, as distinct from the distinctness {!separates} proves. A symbol with no range
-    (a static index parameter) and an [Unknown] coordinate both answer [false]: an unknown value can
-    be anywhere, and this query is only ever used to license moving an access to where a guard no
-    longer covers it. *)
 let within_box ~range (coords : coord array) : bool =
   Array.for_all coords ~f:(function
     | Unknown _ -> false
@@ -606,8 +523,7 @@ let within_box ~range (coords : coord array) : bool =
     exactly when the guard's truth is not fixed for the whole nest instance; where it is fixed and
     false, the localized form turns "this instance performs no access" into a load and a store.
 
-    Two hazards follow, and this is the one place they are decided (gh-ocannl-722; before it the
-    rule was re-derived as an ad hoc predicate over five review rounds of gh-ocannl-693):
+    Two hazards follow, and this is the one place they are decided (gh-ocannl-722):
 
     - A guard mentioning NO peeled symbol is fixed for the entire nest, so the hoist invents both
       accesses where the original made none — the dead-level hazard arriving through a guard.
@@ -646,10 +562,9 @@ let within_box ~range (coords : coord array) : bool =
     Requiring more would decline the ordinary shape of an outer serial level the cell is free of. *)
 
 type peel_guard =
-  | Confined_to_peel  (** Every symbol the guard mentions is peeled or bound outside every loop. *)
+  | Confined_to_peel
   | Lane_private_if_separated of Idx.symbol list
-      (** Legal exactly if the accumulated cell {!separates} these enclosing loop symbols. *)
-  | Not_peelable of string  (** With the reason, for a decline log. *)
+  | Not_peelable of string
 
 let peel_guard ~(loop_bound : Idx.symbol -> bool) ~(peeled : Idx.symbol -> bool)
     ~(guard_syms : Idx.symbol list) : peel_guard =
@@ -671,14 +586,6 @@ let peel_guard ~(loop_bound : Idx.symbol -> bool) ~(peeled : Idx.symbol -> bool)
 
 (** {2 The covering query} *)
 
-(** [covers_box ~range coords]: whether the viewed access, as its symbols range over their (loop)
-    bounds, enumerates every cell of its node exactly once — a bijection onto the box. This is the
-    write-dominance building block: a covering unguarded write rewrites the whole array.
-    Requirements: each symbol used at most once across the view; per coordinate, a zero-based
-    full-extent iterator, a mixed-radix affine combination of zero-based symbols whose radix chain
-    exactly composes to the coordinate's size (a flattened coordinate: its run's whole extent), or
-    [0] on a unit-size coordinate. Generalizes (and is checked against) the procedural per-axis rule
-    of [C_syntax.first_access_standalone_covering]. *)
 let covers_box ~range (coords : coord array) : bool =
   let used = ref [] in
   let fresh s =
@@ -702,20 +609,13 @@ let covers_box ~range (coords : coord array) : bool =
         in
         radix 1 sorted)
 
-(** {2 Counting}
+(** {2 Counting} *)
 
-    [fiber_cardinality ~domain idcs]: how many points of the loop box [domain] (symbol, width pairs)
-    map to one given cell in the image of the access map [idcs] — the per-cell visit count of a read
-    access, and the recompute cost per read site of inlining a setter (the retired [Low_level]
-    concrete tracer's reduction extent, [virtualize_max_inline_reduction]'s subject). Domain symbols
-    absent from the map contribute the product of their widths; when the map is injective on its
-    mentioned symbols ({!Indexing.affine_injective}) that product is the exact fiber size of every
-    image cell (cells outside the image have zero), otherwise it is a lower bound. *)
 let fiber_cardinality ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index array) :
     [ `Exact of int | `At_least of int ] =
   (* An [Affine]'s terms are coalesced ({!Indexing.affine}), so zero or cancelling terms do not
      count as mentions -- [Indexing.affine_injective] never sees them either, and a symbol it never
-     sees must contribute its width to the fiber (Codex P2 on PR #181). *)
+     sees must contribute its width to the fiber. *)
   let mentions s = Array.exists idcs ~f:(Idx.axis_index_mentions_symbol s) in
   let base = List.fold domain ~init:1 ~f:(fun acc (s, w) -> if mentions s then acc else acc * w) in
   let symbol_range s =
@@ -723,15 +623,10 @@ let fiber_cardinality ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index
   in
   if Idx.affine_injective ~symbol_range idcs then `Exact base else `At_least base
 
-(** Upper-bound companion of {!fiber_cardinality}: at most how many points of the loop box [domain]
-    map to any single cell of the image of [idcs]. Domain symbols absent from the map contribute the
-    product of their widths exactly; when the map is injective on its mentioned symbols that is the
-    whole fiber and the bound is exact. Otherwise the mentioned symbols' contribution is bounded per
-    component: the solutions of [Σ c_k·s_k = const] over a box are pinned once all symbols but one
-    are fixed, so one component admits at most the product of its symbols' widths divided by the
-    largest of them, times the widths of the mentioned symbols it does not constrain; the smallest
-    component-wise bound is taken. Uninterpretable components ([Sub_axis], [Concat]) constrain
-    nothing. *)
+(* The per-component bound: the solutions of [Σ c_k·s_k = const] over a box are pinned once all
+   symbols but one are fixed, so one component admits at most the product of its symbols' widths
+   divided by the largest of them, times the widths of the mentioned symbols it does not constrain.
+   Uninterpretable components ([Sub_axis], [Concat]) constrain nothing. *)
 let fiber_cardinality_ub ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index array) :
     [ `Exact of int | `At_most of int ] =
   let in_domain s = List.Assoc.mem domain s ~equal:Idx.equal_symbol in
@@ -927,12 +822,7 @@ let image_cardinality_ub ?(range = fun _ -> None) ?run ~(domain : (Idx.symbol * 
         sat_mul acc ub
     | `Unknown size -> sat_mul acc (max 1 size))
 
-(** {2 Projection-level predicates}
-
-    Moved from [Indexing] (they are queries about the affine LHS map of a projection, this module's
-    home turf): [is_surjective] decides whether every LHS position is written — used to elide
-    zero-initialization before assignments; [is_injective] whether no LHS position is written twice
-    — used with [is_surjective] to elide initialization entirely. *)
+(** {2 Projection-level predicates} *)
 
 (* Value set of one axis component, abstracted as an arithmetic progression {ap_lo, ap_lo + ap_step,
    ..., ap_hi} (ap_step = 0 iff singleton). For the write (superset) side the form must be dense —
@@ -1179,200 +1069,88 @@ let is_injective (proj : Idx.projections) =
     if List.is_empty good then false
     else List.for_all bad ~f:(fun s -> not @@ Set.is_subset ~of_:s lhs_symbol_set)
 
-(** {2 Access records}
+(** {2 Access records} *)
 
-    The extraction target for [Low_level.affine_accesses] (gh-494 waypoint 1): each tensor-node
-    access as an explicit affine relation — the enclosing loop box, the index map into the node's
-    cells, and the program placement. ['tn] abstracts the tensor-node type to keep this module below
-    [Tnode] in the dependency order. *)
-
-(** gh-561: one component of an access's program position ({!field-a_path}). [Stmt] components are
-    per-[Seq] statement indices as before; the other constructors encode {e intra-statement} order,
-    which bare statement positions cannot express — an [If] body that is not a [Seq] used to share
-    its condition's path, so a consumer ordering reads against writes by path aliased a guarded
-    body's write with its own condition's read (the gh-554 round-3 bug). Constructor order is
-    execution order, so the derived compare makes lexicographic path comparison program order: a
-    statement's [Cond] ([If] condition) evaluates before its [Body], and a [Set]-family statement's
-    [Rhs] (right-hand side and dynamic-index reads, including [Local_scope] bodies inlined there)
-    executes before its [Write]. Every access path ends in [Cond], [Rhs] or [Write], and nothing
-    extends a path past [Write] (writes have no interior), so a write's path is never a proper
-    prefix of a read's. *)
+(* [Cond] and [Body] exist because an [If] body that is not a [Seq] would otherwise share its
+   condition's path, and a consumer ordering reads against writes by path would alias a guarded
+   body's write with its own condition's read. *)
 type path_comp =
-  | Stmt of int  (** Statement index at one [Seq] nesting level. *)
+  | Stmt of int
   | Arg of int
-      (** A [Local_scope] occurrence's per-statement evaluation position: two scope bodies inlined
-          into one statement's scalar tree extend {e distinct} bases, so their interior components
-          never interleave (bare-bodied and [Seq]-bodied siblings used to collide — a later
-          operand's [Stmt] sorted before an earlier operand's [Rhs]). Sibling positions are
-          deliberately {e incomparable} in the visibility rule ([path_before]): evaluation order
-          among one statement's operands is not modeled, so no cross-operand ordering is claimed.
-          Codegen does order them (hoisted, a body after the siblings it reads, otherwise by
-          [scope_id]), but that order is unobservable under the scope-purity contract — a body
-          writes only scope locals ([Low_level.Local_scope], gh-ocannl-584) — so the two views agree
-          rather than merely erring apart. *)
-  | Cond  (** Inside an [If] statement's condition. *)
-  | Body  (** Inside an [If] statement's guarded body. *)
-  | Rhs  (** Inside a [Set]-family statement's right-hand side (or a [Set_local]'s). *)
-  | Write  (** The [Set]-family or [Zero_out] statement's own write. *)
+    (* Bare-bodied and [Seq]-bodied sibling scope bodies would otherwise collide (a later operand's
+       [Stmt] sorting before an earlier operand's [Rhs]). Codegen does order the siblings (hoisted,
+       a body after the siblings it reads, otherwise by [scope_id]), but that order is unobservable
+       under the scope-purity contract — a body writes only scope locals ([Low_level.Local_scope],
+       gh-ocannl-584) — so leaving siblings incomparable in [path_before] agrees with codegen rather
+       than merely erring apart. *)
+  | Cond
+  | Body
+  | Rhs
+  | Write
 [@@deriving sexp_of, compare, equal]
 
-(** Whether two accesses sit in the same [Set]-family statement — their paths agree above their
-    final component (the write's [Write] against the statement's own direct [Rhs]/[Cond] reads;
-    reads nested deeper, e.g. in a [Local_scope] body's statements, have longer paths and do not
-    match). This is the path-level counterpart of the [a_stmt_write] subordination. *)
 let same_statement p q =
   match (List.drop_last p, List.drop_last q) with
   | Some p', Some q' -> List.equal equal_path_comp p' q'
   | _ -> false
 
-(** The path's leading [Stmt] component -- the index of its top-level statement -- or [None] when
-    the whole routine is a single statement (its accesses' paths start with an intra-statement
-    component; gh-ocannl-1451). A path component, not necessarily an index into [flat_lines]: a loop
-    enclosing a sequence adds no component of its own. *)
 let stmt_head = function Stmt h :: _ -> Some h | _ -> None
 
 type 'tn access = {
   a_tn : 'tn;
   a_map : Idx.axis_index array;
-      (** The affine map from the loop box into the node's cells. Empty and standing for every cell
-          when [a_whole]. *)
   a_write : bool;
   a_dyn_axis : int option;
-      (** The data-dependent axis of a dynamic gather/scatter ([Get_dynamic]/[Set_dynamic]'s
-          [dyn_axis]); [None] for a static access. The map holds a placeholder there, so it is read
-          through {!view} with [~dyn_axis] — that axis an [Unknown] coordinate, every other axis
-          still known — never by interpreting the placeholder (gh-ocannl-1174). *)
-  a_whole : bool;  (** A whole-node access ([Zero_out]). *)
+  a_whole : bool;
   a_vec_last : bool;
-      (** A vectorized write ([Set_from_vec]): the map is the base of a run of [a_vec_len]
-          consecutive flat cells along the minor coordinate, not a single cell — viewed through
-          {!vec_view}, never by writing a placeholder into the map. *)
   a_vec_len : int;
-      (** The run length of a vectorized write along the minor axis; [0] unless [a_vec_last]. *)
-  a_guarded : bool;  (** Under an [If] guard: executes conditionally, never a definite write. *)
+  a_guarded : bool;
   a_gated : bool;
-      (** Under a SCALAR gate (gh-ocannl-1016): a read inside a [Where] arm or a gated operand
-          ({!Ops.binop_conditionality} [Gated_second], {!Ops.ternop_conditionality}
-          [Cond_and_one_arm]) — evaluated only when the gate selects it, a conditionality inside one
-          statement that [a_guarded] (the [If] statement) does not carry. A [Local_scope] body under
-          a gate clears it: its definition is hoisted out of the expression and executes
-          unconditionally; one under a [Where] arm keeps it, since C_syntax renders the arm's
-          definitions under the select's condition (gh-ocannl-2145). Always [false] for a write
-          (statements are never gated). *)
   a_rmw : bool;
-      (** The statement also reads [a_tn] on its right-hand side (an accumulation): the write
-          carries a reduction dependence — an order-sensitive legality dimension (the determinism
-          contract): a loop carrying only reduction edges may be reassociated (vectorized) under an
-          explicit license, but never parallelized. *)
   a_val_syms : Idx.symbol list;
-      (** Writes only: loop symbols the written value depends on syntactically (index symbols of rhs
-          reads, embedded indices, dynamic-index sub-expressions). Direct dependence only — a chain
-          through another node's cells is not tracked. *)
   a_stmt_write : Idx.axis_index array option;
-      (** Reads only: the index map of the enclosing [Set]/[Set_from_vec]/[Set_dynamic] statement's
-          write when the read occurs in that statement's right-hand side; [None] elsewhere ([If]
-          conditions and [Local_scope] inner statements carry their own statements' writes), and
-          [None] when the read's dynamic coordinate ([a_dyn_axis]) disagrees with the write's — one
-          side static and the other dynamic, or two dynamic coordinates of different axes or runtime
-          values — since a dynamic slot holds a placeholder, never a position (gh-ocannl-1244). The
-          subject of the read-modify-write exemption ([Low_level.rmw_exempt]): matching by statement
-          subordination rather than by program path, so a guarded body's write cannot alias its [If]
-          condition's read (they share a path). *)
   a_loops : Loop_chain.t;
-      (** Enclosing loops, outermost first, with inclusive iteration bounds and unique binders. *)
   a_path : path_comp list;
-      (** Lexicographic program-order position: statement indices per [Seq] nesting level,
-          interleaved with intra-statement components ({!path_comp}) at each statement the traversal
-          descends into. *)
 }
 [@@deriving sexp_of]
 
-(** {2 Statement effects}
-
-    gh-ocannl-1016: the sibling view of {!type-access}, from the same walk
-    ([Low_level.affine_relations]) — what a statement does that no tensor-node access carries. A
-    "between two points, what else runs?" question is a query over the two lists: a tensor write is
-    an access, everything else that can make code motion observable is a row here. Before the view,
-    every such question re-walked the raw code with a hand-rolled variant of the same read, and each
-    variant was where the next missed effect hid. *)
+(** {2 Statement effects} *)
 
 type 'tn local = { local_tn : 'tn; local_id : int } [@@deriving sexp_of]
-(** A scope local's identity, as [Low_level.scope_id] spells it: the node naming the local and its
-    scope id. Two locals are the same local only when both agree. *)
 
 type 'tn effect_kind =
   | Local_write of 'tn local
-      (** A [Set_local], or a [Scan_loop]'s carried-state initialization or per-iteration rotation:
-          the scope local changes value. *)
   | Local_read of 'tn local
-      (** A [Get_local], or a [Scan_loop]'s per-iteration rotation reading the carried [next]
-          (gh-ocannl-1050): the half of a scope body's inputs no tensor-node access carries. *)
-  | Local_declare  (** A [Declare_local]: a statement-level local comes into scope. *)
+  | Local_declare
   | Scope_body
-      (** A [Local_scope] occurrence: its body's statements run at this position, hoisted ahead of
-          the statement whose expression holds it, unconditionally under a gate and under the
-          condition of a [Where] arm holding it (gh-ocannl-2145). The body's own accesses and
-          effects are rows too, under the path this row names ({!in_scope_body}). *)
-  | Barrier  (** A [Workgroup_barrier]. *)
-  | Staged  (** [Staged_compilation]: opaque code, whose accesses are not enumerated at all. *)
+  | Barrier
+  | Staged
   | Mma
-      (** A [Tile_mma]: its [fallback]'s accesses stand for its footprint, but the construct itself
-          is emitted as one tensor-core operation — a code-motion barrier, not the loop nest the
-          fallback spells. *)
   | Merge_read of 'tn
-      (** A read of the merge buffer sourced from the node ([Get_merge_buffer]): a separate,
-          transient input — not an access of the node's own buffer, which is why it is no
-          {!type-access}. *)
 [@@deriving sexp_of]
 
 type 'tn statement_effect = {
   e_kind : 'tn effect_kind;
-  e_loops : Loop_chain.t;  (** Enclosing loops, outermost first, as {!field-a_loops}. *)
-  e_guarded : bool;  (** Under an [If] guard, as {!field-a_guarded}. *)
+  e_loops : Loop_chain.t;
+  e_guarded : bool;
   e_gated : bool;
-      (** Under a scalar gate, as {!field-a_gated}: only a [Merge_read] or a [Local_read] can be; a
-          [Scope_body] is not, its body being hoisted out of the gate. *)
   e_path : path_comp list;
-      (** The program position, in the components of {!field-a_path}: a statement-shaped effect
-          (every kind but [Scope_body], [Merge_read] and [Local_read]) sits at its statement's
-          [Write] — a [Set_local]'s right-hand-side reads at the same statement's [Rhs] order before
-          it; a [Merge_read] or [Local_read] at its reading expression's position, like a read
-          access (a scan rotation's read of [next] at the rotation's [Rhs]); a [Scope_body] at the
-          base its body's rows extend (the [Arg] component). *)
 }
 [@@deriving sexp_of]
 
-(** Whether every enclosing loop of an access or effect executes: a row under a dead loop
-    ([to_ < from_]) never happens. *)
 let loops_live (loops : Loop_chain.t) : bool =
   List.for_all (Loop_chain.to_alist loops) ~f:(fun (_, (lo, hi)) -> hi >= lo)
 
-(** Whether a path lies inside a [Local_scope] body (it crosses an [Arg] component). *)
 let in_scope_body (path : path_comp list) : bool =
   List.exists path ~f:(function Arg _ -> true | _ -> false)
 
-(** [within_statement ~write path]: whether [path] lies inside the [Set]-family statement whose own
-    write sits at [write] — its right-hand side, the [Local_scope] bodies inlined there, or the
-    write itself. [false] when [write] is not a write position. *)
 let within_statement ~(write : path_comp list) (path : path_comp list) : bool =
   match (List.drop_last write, List.last write) with
   | Some base, Some Write -> List.is_prefix path ~prefix:base ~equal:equal_path_comp
   | _ -> false
 
-(** Whether two accesses (of the same node) can touch a common cell, each access taken over its
-    whole loop box — the two sides' iterations paired independently, including iterations of loops
-    the sides share (the accesses need not be simultaneous, so a shared loop's symbol varies
-    independently between one side's visit and the other's). Symbols bound by neither side's loops
-    (static indices) are shared parameters, equal on both sides, bounded by [static_range] when
-    known. Each side's loop symbols range over that side's own bounds, so a symbol both sides bind
-    with different bounds keeps both ({!pair_conflict}'s per-side ranges). [dims] is the node's
-    (physical) dims, which the coordinate view reads flattened indices against. Conservative:
-    [false] only when {!pair_conflict} proves disjointness. A dynamic access's data-dependent axis
-    is an [Unknown] coordinate of its view (gh-ocannl-1174), so disjointness is decided from the
-    coordinates both sides know — a gather's rows never meet another column, whatever row the data
-    names. A vectorized access is the base of a [Run] of flat cells, as [Schedule.query_view] states
-    it: its minor coordinate is [Unknown] when its own loop bounds prove the run stays inside it,
-    the whole map otherwise. Whole-node accesses count as overlapping. *)
+(* Each side's loop symbols range over that side's own bounds ([pair_conflict]'s per-side ranges),
+   so a symbol both sides bind with different bounds keeps both. *)
 let may_touch_same_cell ?(static_range = fun _ -> None) ~dims (a : 'tn access) (b : 'tn access) :
     bool =
   if a.a_whole || b.a_whole then true
@@ -1850,13 +1628,7 @@ let union_covers_box ?(max_boxes = 4096) ?(budget = 1_000_000)
         in
         boxes_cover ~budget:(ref budget) target boxes
 
-(** {2 Crosscheck}
-
-    Config [legality_crosscheck]: when enabled, the call sites swapped onto the queries also run the
-    legacy procedural analysis and compare. A query stricter than the procedural answer raises —
-    either a query precision regression or a latent unsoundness of the procedural rule, both needing
-    eyes. A query more permissive than the procedural answer is the expected precision gain, logged
-    to stderr for review. *)
+(** {2 Crosscheck} *)
 
 let crosscheck_enabled = lazy (Utils.get_global_flag ~default:false ~arg_name:"legality_crosscheck")
 
