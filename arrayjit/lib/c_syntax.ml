@@ -3740,6 +3740,11 @@ module C_syntax (B : C_syntax_config) = struct
 
   let shared_poison_idents = extract_idents (shared_poison_line ~ident:"?" ~total_bytes:0)
 
+  (* gh-ocannl-678: a backend without workgroup-shared declarations or without barriers lowers
+     workgroup-shared staging and explicit barriers to serial, loop-fissioned C. *)
+  let serial_workgroup_lowering =
+    Option.is_none B.shared_decl_prefix || Option.is_none B.barrier_syntax
+
   (* Identifiers a tensor node's code name must not take: what the backend declares reserved (the
      language's keywords, its builtins, its intrinsic globals) plus what its own operator rendering
      actually emits -- see {!op_syntax_idents} for why the second half has to be derived from [B]
@@ -3750,9 +3755,7 @@ module C_syntax (B : C_syntax_config) = struct
         ~unop_syntax:B.unop_syntax ~vec_unop_syntax:B.vec_unop_syntax
         ~convert_precision:B.convert_precision
     @ (if B.heap_local_arrays then heap_local_idents ~typ:(B.typ_of_prec Ops.single) else [])
-    @ (if Option.is_none B.shared_decl_prefix || Option.is_none B.barrier_syntax then
-         shared_poison_idents
-       else [])
+    @ (if serial_workgroup_lowering then shared_poison_idents else [])
     (* A node declared under a predefined macro is expanded, not declared (gh-ocannl-1338). *)
     @ system_macro_idents
 
@@ -9649,8 +9652,7 @@ module C_syntax (B : C_syntax_config) = struct
             if not (Int.is_pow2 num_warps) then
               fail "a power-of-two number of warps (for the identity-free second phase)";
             if num_warps > warp then fail "at most warp-size warps (one second-phase slot per warp)";
-            if Option.is_none B.barrier_syntax || Option.is_none B.shared_decl_prefix then
-              fail "barrier and workgroup-shared support";
+            if serial_workgroup_lowering then fail "barrier and workgroup-shared support";
             if
               List.exists axes ~f:(fun a ->
                   match a.Low_level.ha_kind with
@@ -10557,7 +10559,7 @@ module C_syntax (B : C_syntax_config) = struct
        [simdgroup_fragments] with no shared storage and no explicit barrier) stay on the CPU
        fork-join path. *)
     let serial_workgroup_staging =
-      (Option.is_none B.shared_decl_prefix || Option.is_none B.barrier_syntax)
+      serial_workgroup_lowering
       && ((not (Set.is_empty workgroup_shared)) || Low_level.contains_explicit_barrier llc)
     in
     (* gh-ocannl-686: the routine name reaches the emitted [void <name>(] verbatim, so it must
