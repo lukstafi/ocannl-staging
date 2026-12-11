@@ -1607,6 +1607,13 @@ module type C_syntax_config = sig
         captured_log_prefix) to the format string and arguments. *)
 end
 
+(* Whether a backend stages through hardware workgroups: it declares workgroup-shared memory and has
+   a barrier. Without either, workgroup-shared staging and explicit barriers lower to serial,
+   loop-fissioned C (gh-ocannl-678), and no collective stages partials in shared memory -- the
+   renderer and the workgroup-memory estimates of {!codegen_capabilities} ask this one question. *)
+let has_workgroup_staging (module Config : C_syntax_config) =
+  Option.is_some Config.shared_decl_prefix && Option.is_some Config.barrier_syntax
+
 let codegen_capabilities (module Config : C_syntax_config) =
   {
     Backend_intf.supports_f64 = Config.supports_f64;
@@ -1677,8 +1684,7 @@ let codegen_capabilities (module Config : C_syntax_config) =
         | (Ops.Single_prec _ | Ops.Double_prec _)
           when warp > 1 && extent > warp
                && extent % warp = 0
-               && Option.is_some Config.barrier_syntax
-               && Option.is_some Config.shared_decl_prefix
+               && has_workgroup_staging (module Config)
                && not (Utils.debug_log_from_routines ()) ->
             extent / warp * Ops.prec_in_bytes prec
         | _ -> 0);
@@ -1697,8 +1703,7 @@ let codegen_capabilities (module Config : C_syntax_config) =
                && extent % warp = 0
                && Int.is_pow2 (extent / warp)
                && extent / warp <= warp
-               && Option.is_some Config.barrier_syntax
-               && Option.is_some Config.shared_decl_prefix ->
+               && has_workgroup_staging (module Config) ->
             extent / warp * Ops.prec_in_bytes prec
         | _ -> 0);
     select_blend =
@@ -3739,11 +3744,7 @@ module C_syntax (B : C_syntax_config) = struct
     Printf.sprintf "memset(%s, 0xff, %d);" ident total_bytes
 
   let shared_poison_idents = extract_idents (shared_poison_line ~ident:"?" ~total_bytes:0)
-
-  (* gh-ocannl-678: a backend without workgroup-shared declarations or without barriers lowers
-     workgroup-shared staging and explicit barriers to serial, loop-fissioned C. *)
-  let serial_workgroup_lowering =
-    Option.is_none B.shared_decl_prefix || Option.is_none B.barrier_syntax
+  let serial_workgroup_lowering = not (has_workgroup_staging (module B))
 
   (* Identifiers a tensor node's code name must not take: what the backend declares reserved (the
      language's keywords, its builtins, its intrinsic globals) plus what its own operator rendering
