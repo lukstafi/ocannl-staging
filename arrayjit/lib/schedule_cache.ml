@@ -734,15 +734,18 @@ type entry = {
 }
 [@@deriving sexp]
 
-(* Search-menu bumps date from gh-ocannl-728: an entry a grown menu outdates is still a sound
-   schedule, so without the bump a warm cache would replay it forever. An added optional field
-   needs no bump -- older entries read it as absent -- unless every replay must carry it to keep a
-   contract the searched report keeps: the finals record (gh-ocannl-1725), without which a replayed
-   [best_ms] above another stored reading would be unexplained. A bump appends its own line to the
-   history below, which [test/operations/cache_version_history] holds to the constant: two parallel
-   bumps then conflict in git rather than merging onto one number. A gap is a value claimed by a
-   change that landed under a later one; a retired value keeps its line, since entries stored under
-   it may still be on disk. *)
+(* Bumped on a decode-incompatible payload change — and on a SEARCH-MENU change (gh-ocannl-728). A
+   stored crown is the best of the menu that searched it; once the menu offers a candidate the search
+   never timed, the entry is still a sound schedule but no longer the answer the key asks for, and a
+   warm cache would replay it forever. Non-current entries read as misses; the next successful store
+   for the key replaces them. An added optional field needs no bump -- older entries read it as
+   absent -- unless every replay must carry it to keep a contract the searched report keeps: the
+   finals record (gh-ocannl-1725), without which a replayed [best_ms] above another stored reading
+   would be unexplained. A bump appends its own line to the history below, which
+   [test/operations/cache_version_history] holds to the constant: two parallel bumps then conflict
+   in git rather than merging onto one number. A gap is a value claimed by a change that landed
+   under a later one; a retired value keeps its line, since entries stored under it may still be on
+   disk. *)
 (*= entry_version history -- one line per value, oldest first; a bump appends one:
    1: staging#103 -- the first payload: canonical schedule identities and the disk cache
    2: staging#104 -- a fissioned winner's per-segment schedules

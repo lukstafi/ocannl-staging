@@ -8234,14 +8234,12 @@ let cpu_preset ?min_work (opt : Low_level.optimized) : schedule =
 
 (** {2 Kernel fission at cross-workgroup edges}
 
-    Contract at [fission_scheduled] and [maybe_default_schedules] in schedule.mli. A cross-nest edge
-    the default annotator's interference check ({!analyze_parallel_chains}) rejects cuts unless
-    {!aligned_merge} admits the merge without costing a nest its standalone parallelism. On GPU
-    backends {!keeps_mapping} judges every proposed merge, dependent or conflict-free, and keeps the
-    boundary where the merge would cost a statement its own mapping (gh-ocannl-1126), so two
-    independent nests can stay split. The zero fold of {!group_units} (gh-ocannl-1175) is judged by
-    the same merge rules. Why the stream's FIFO alone does not order the segments on Metal: see
-    [Raise_backend.link].
+    Contract, modes and exceptions at [fission_scheduled] and [maybe_default_schedules] in
+    schedule.mli. Segments start from the cross-nest edges the default annotator's interference
+    check ({!analyze_parallel_chains}) rejects, {!aligned_merge} re-admitting a merge that keeps
+    each nest's standalone parallelism. With the GPU mapping probe enabled ({!keeps_mapping},
+    gh-ocannl-1126), two conflict-free nests can stay split. Why the stream's FIFO alone does not
+    order the segments on Metal: see [Raise_backend.link].
 
     Segmentation is conservative and total (no [Bail]): a statement opaque to the analysis
     ([Staged_compilation], barriers, pre-annotated loops) or one the annotator can never cover (bare
