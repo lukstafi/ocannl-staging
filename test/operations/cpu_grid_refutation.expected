@@ -1,0 +1,2 @@
+cc_parallel_grid=false refutes every Grid shape, with the serial-rendering witness: true
+an explicit pool mode with 4 chunks leaves Grid shapes in the tree, unwitnessed: true
