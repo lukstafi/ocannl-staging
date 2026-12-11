@@ -665,17 +665,16 @@ type captured_log_processor = { log_processor_prefix : string; process_logs : st
 (** A handler of the captured log lines carrying its prefix. *)
 
 val add_log_processor : prefix:string -> (string list -> unit) -> unit
-(** Registers a handler of the captured lines carrying [prefix] (prefix removed) with the outermost
-    open {!capture_stdout_logs} window; with none open, with the next window to open, or dropped
-    under [never_capture_stdout]. *)
+(** Registers a handler of the captured lines carrying [prefix] (prefix removed) with the innermost
+    open {!capture_stdout_logs} window; with none open, the registration is dropped. *)
 
 external flush_c_streams : unit -> unit = "ocannl_flush_c_streams"
 (** Flushes the C runtime's stdio streams. *)
 
 val capture_stdout_logs : (unit -> 'a) -> 'a
-(** Runs [f], handing stdout's log lines to the processors registered with this window, then
-    releasing them. Inside another window it only runs [f]: that window collects the lines and
-    serves the processors registered here. *)
+(** Runs [f], handing the log lines printed while it runs to the processors registered with this
+    window, then restoring the enclosing window. A nested window hands its lines on to the enclosing
+    window too, in their place in stdout order. *)
 
 val routine_log_window : drain:(unit -> unit) -> (unit -> unit) -> unit
 (** Runs a logged GPU [launch] (then [drain]) in a capture window when stream-file logs need one. *)

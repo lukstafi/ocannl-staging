@@ -13,20 +13,20 @@
    A processor can also raise while processing logs from a failed window body. Its registration must
    be cleared before the next window opens.
 
-   Only the outermost capture window captures. In a nested pair, sharing one prefix, the outer
-   processor receives the lines printed before, inside and after the inner window in one call, in
-   that order, also when the inner body raises: closing the inner window must not drop it. A
-   processor registered inside the inner window, with a prefix of its own, is served once, by the
-   enclosing window's close. A program line begun before the inner window and finished after it
-   reaches stdout whole, with a log line written to the descriptor in between (as a kernel's
-   [printf] is) still collected, and a line merely containing the log prefix passes through
-   unchanged. A processor registered with no window open waits for the next window, which hands it
-   its own lines once and releases it: a CUDA or HIP launch registers whenever routine logging is
-   on, and its lines can reach stdout inside a later window. A window opened by a processor, after
-   its own window has closed, nests in nothing, so its log lines stay off the process's stdout.
-   Turning capture off inside an open window leaves stdout captured, so a processor registered then
-   is still served. A processor that raises does not keep the ones after it, a nested window's
-   included, from their lines: the window raises the failure after all of them ran.
+   Each capture window owns its processors and restores the enclosing window's on exit, on every
+   path. In a nested pair sharing one prefix, the inner processor has received only the line printed
+   inside its window when that window returns, and the outer one receives the lines printed before,
+   inside and after it in one call, in that order, also when the inner body raises. An inner
+   processor's failure reaches the inner window's caller, and a failing processor does not keep the
+   ones after it from their lines. A program line begun and flushed before a nested window and
+   finished after it reaches stdout byte for byte, with a log line written to the descriptor in
+   between (as a kernel's [printf] is) collected; so do a line merely containing the log prefix and
+   an unended last line. A processor registered with no window open is dropped: the next window
+   never calls it, though it prints its prefix. Turning capture off inside an open window leaves
+   stdout captured, so a processor registered then is still served. A window a processor opens,
+   after its own window has closed, captures for itself, and so does a logged launch made there:
+   [Utils.routine_log_window] opens and drains a window of its own, and no log line reaches the
+   process's stdout.
 
    2. The artifacts directories. [Utils.log_files_dir] creates [log_files/<prefix>/], and the base
    alone when only the prefix's directory is missing, by explicit checks: they were [assert]s used
@@ -62,12 +62,12 @@ let with_stdout_at_temp_file flags f =
    fails. *)
 let with_unwritable_stdout f = with_stdout_at_temp_file [ Unix.O_RDONLY ] (fun _ -> f ())
 
-(* The lines [f ()] writes to file descriptor 1. *)
-let stdout_lines_of f =
+(* What [f ()] writes to file descriptor 1, byte for byte. *)
+let stdout_of f =
   with_stdout_at_temp_file [ Unix.O_WRONLY ] (fun file ->
       f ();
       Stdio.Out_channel.flush Stdio.stdout;
-      Stdio.In_channel.read_lines file)
+      Stdio.In_channel.read_all file)
 
 let with_stdout_capture f =
   let saved_log = Utils.settings.debug_log_from_routines
@@ -152,80 +152,107 @@ let () =
 let () =
   with_stdout_capture @@ fun () ->
   let print_log text = Stdio.print_endline (!Utils.captured_log_prefix ^ "scope:" ^ text) in
+  (* Straight to descriptor 1, below the program's stdout buffer, as a kernel's device-side [printf]
+     reaches it. *)
+  let device_log text =
+    let line = !Utils.captured_log_prefix ^ text ^ "\n" in
+    ignore (Unix.write_substring Unix.stdout line 0 (String.length line) : int)
+  in
   (* A processor recording the lines of each of its calls, in call order. *)
   let received () =
     let calls = ref [] in
     (calls, fun logs -> calls := !calls @ [ logs ])
   in
   let calls_are calls want = List.equal (List.equal String.equal) !calls want in
-  let print_own () = Stdio.print_endline (!Utils.captured_log_prefix ^ "inner:own") in
   let outer, outer_processor = received () and inner, inner_processor = received () in
   let inner_on_return = ref [] in
   Utils.capture_stdout_logs (fun () ->
       Utils.add_log_processor ~prefix:"scope:" outer_processor;
       print_log "before";
       Utils.capture_stdout_logs (fun () ->
-          Utils.add_log_processor ~prefix:"inner:" inner_processor;
-          print_log "inside";
-          print_own ());
+          Utils.add_log_processor ~prefix:"scope:" inner_processor;
+          print_log "inside");
       inner_on_return := !inner;
       print_log "after");
   p "the outer processor receives the lines before, inside and after the inner window, in one call"
     (calls_are outer [ [ "before"; "inside"; "after" ] ]);
-  p_empty "the inner window's processor has not run when the inner window returns"
-    ~over:(List.concat !inner) !inner_on_return;
-  p "the enclosing window serves it once, with its own line" (calls_are inner [ [ "own" ] ]);
+  p "the inner processor has received only the line inside its window when that window returns"
+    (List.equal (List.equal String.equal) !inner_on_return [ [ "inside" ] ]);
+  p "the inner processor runs only at its own window's close" (calls_are inner [ [ "inside" ] ]);
   let exception Inner_failed in
   let outer, outer_processor = received () and inner, inner_processor = received () in
+  let inner_on_return = ref [] in
   Utils.capture_stdout_logs (fun () ->
       Utils.add_log_processor ~prefix:"scope:" outer_processor;
       (try
          Utils.capture_stdout_logs (fun () ->
-             Utils.add_log_processor ~prefix:"inner:" inner_processor;
+             Utils.add_log_processor ~prefix:"scope:" inner_processor;
              print_log "inside";
-             print_own ();
              raise Inner_failed)
        with Inner_failed -> ());
+      inner_on_return := !inner;
       print_log "after");
   p "after a failed inner window, the outer processor receives the lines inside and after it"
     (calls_are outer [ [ "inside"; "after" ] ]);
-  p "a failed inner window's processor is served its own line" (calls_are inner [ [ "own" ] ]);
+  p "a failed inner window serves its processor its line before it unwinds"
+    (List.equal (List.equal String.equal) !inner_on_return [ [ "inside" ] ]);
+  let exception Inner_processor_failed in
   let outer, outer_processor = received () in
-  let incidental = "status: " ^ !Utils.captured_log_prefix ^ " ready" in
-  let process_stdout =
-    stdout_lines_of (fun () ->
-        Utils.capture_stdout_logs (fun () ->
-            Utils.add_log_processor ~prefix:"scope:" outer_processor;
-            Stdio.print_string "a line begun ";
-            Utils.capture_stdout_logs (fun () ->
-                (* Straight to descriptor 1, below the program's stdout buffer, as a kernel's
-                   device-side [printf] reaches it. *)
-                let line = !Utils.captured_log_prefix ^ "scope:inside\n" in
-                ignore (Unix.write_substring Unix.stdout line 0 (String.length line) : int));
-            Stdio.print_endline "and finished around a nested window";
-            Stdio.print_endline incidental))
-  in
-  p "a log line written inside the program's unfinished line reaches the outer processor"
-    (calls_are outer [ [ "inside" ] ]);
-  p "the program's lines reach stdout byte for byte"
-    (List.equal String.equal process_stdout
-       [ "a line begun and finished around a nested window"; incidental ]);
-  let exception Outer_failed in
-  let inner, inner_processor = received () in
+  let caught_at_inner = ref false in
+  Utils.capture_stdout_logs (fun () ->
+      Utils.add_log_processor ~prefix:"scope:" outer_processor;
+      (try
+         Utils.capture_stdout_logs (fun () ->
+             Utils.add_log_processor ~prefix:"scope:" (fun _ -> raise Inner_processor_failed);
+             print_log "inside")
+       with Inner_processor_failed -> caught_at_inner := true);
+      print_log "after");
+  p "an inner processor's failure reaches the caller of the inner window" !caught_at_inner;
+  p "the outer processor is still served the lines inside and after that window"
+    (calls_are outer [ [ "inside"; "after" ] ]);
+  let exception Processor_failed in
+  let second, second_processor = received () in
   let raised =
     match
       Utils.capture_stdout_logs (fun () ->
-          Utils.add_log_processor ~prefix:"scope:" (fun _ -> raise Outer_failed);
-          Utils.capture_stdout_logs (fun () ->
-              Utils.add_log_processor ~prefix:"inner:" inner_processor;
-              print_own ()))
+          Utils.add_log_processor ~prefix:"scope:" (fun _ -> raise Processor_failed);
+          Utils.add_log_processor ~prefix:"scope:" second_processor;
+          print_log "served")
     with
     | () -> false
-    | exception Outer_failed -> true
+    | exception Processor_failed -> true
   in
   p "a window whose processor fails raises that failure" raised;
   p "a processor registered after the failing one is still served its line"
-    (calls_are inner [ [ "own" ] ]);
+    (calls_are second [ [ "served" ] ]);
+  let outer, outer_processor = received () in
+  let incidental = "status: " ^ !Utils.captured_log_prefix ^ " ready" in
+  let process_stdout =
+    stdout_of (fun () ->
+        Utils.capture_stdout_logs (fun () ->
+            Utils.add_log_processor ~prefix:"scope:" outer_processor;
+            (* Flushed, as a progress message can be, so the window opens inside the line. *)
+            Stdio.print_string "a line begun ";
+            Stdio.Out_channel.flush Stdio.stdout;
+            Utils.capture_stdout_logs (fun () -> device_log "scope:inside");
+            Stdio.print_endline "and finished around a nested window";
+            Stdio.print_endline incidental;
+            Stdio.print_string "an unended last line"))
+  in
+  p "a log line written while the program's line is unfinished reaches the outer processor"
+    (calls_are outer [ [ "inside" ] ]);
+  p "the program's output reaches stdout byte for byte"
+    (String.equal process_stdout
+       ("a line begun and finished around a nested window\n" ^ incidental ^ "\nan unended last line"));
+  let stray, stray_processor = received () and next, next_processor = received () in
+  Utils.add_log_processor ~prefix:"launch:" stray_processor;
+  Utils.capture_stdout_logs (fun () ->
+      Utils.add_log_processor ~prefix:"launch:" next_processor;
+      Stdio.print_endline (!Utils.captured_log_prefix ^ "launch:late"));
+  p_empty
+    "a processor registered with no window open is never called, though the next window prints its \
+     prefix"
+    ~over:!next !stray;
   let late, late_processor = received () in
   Utils.capture_stdout_logs (fun () ->
       Utils.with_stated_config
@@ -234,37 +261,42 @@ let () =
       print_log "captured all along");
   p "a processor registered in an open window while capture is turned off is still served"
     (calls_are late [ [ "captured all along" ] ]);
-  (* A launch's processor registered with no window open: its prefix is its own, as a launch's run
-     id is, and its lines reach stdout only inside the next window. *)
-  let waiting, waiting_processor = received () and next, next_processor = received () in
-  Utils.add_log_processor ~prefix:"launch:" waiting_processor;
-  Utils.capture_stdout_logs (fun () ->
-      Utils.add_log_processor ~prefix:"scope:" next_processor;
-      Stdio.print_endline (!Utils.captured_log_prefix ^ "launch:late");
-      print_log "next window");
-  Utils.capture_stdout_logs (fun () ->
-      Stdio.print_endline (!Utils.captured_log_prefix ^ "launch:again"));
-  p "a processor registered with no window open receives its lines from the next window, once"
-    (calls_are waiting [ [ "late" ] ]);
-  p "the next window's own processor receives only its own lines"
-    (calls_are next [ [ "next window" ] ]);
   let reopened, reopened_processor = received () in
+  let launched, launched_processor = received () in
+  let drained_inside = ref [] in
   let opened = ref false in
   let open_window _ =
     if not !opened then (
       opened := true;
       Utils.capture_stdout_logs (fun () ->
           Utils.add_log_processor ~prefix:"scope:" reopened_processor;
-          print_log "from a processor"))
+          print_log "from a processor");
+      Utils.with_stated_config
+        [ ("debug_log_to_stream_files", "true") ]
+        (fun () ->
+          Utils.routine_log_window
+            ~drain:(fun () ->
+              (* Still inside the window: the launch's line is collected, not yet served. *)
+              drained_inside := [ List.is_empty !launched ])
+            (fun () ->
+              Utils.add_log_processor ~prefix:"launch:" launched_processor;
+              device_log "launch:from a launch")))
   in
   let process_stdout =
-    stdout_lines_of (fun () ->
+    stdout_of (fun () ->
         Utils.capture_stdout_logs (fun () -> Utils.add_log_processor ~prefix:"scope:" open_window))
   in
   p "a window a processor opens receives its own line"
     (calls_are reopened [ [ "from a processor" ] ]);
-  p_empty "none of its log lines reaches the process's stdout" ~over:(List.concat !reopened)
-    (List.filter process_stdout ~f:(String.is_prefix ~prefix:!Utils.captured_log_prefix))
+  p "a logged launch from a processor is drained inside a window of its own"
+    (List.equal Bool.equal !drained_inside [ true ]);
+  p "that window serves the launch's processor its line"
+    (calls_are launched [ [ "from a launch" ] ]);
+  p_empty "none of their log lines reaches the process's stdout"
+    ~over:(List.concat !reopened @ List.concat !launched)
+    (List.filter
+       (String.split_lines process_stdout)
+       ~f:(String.is_substring ~substring:!Utils.captured_log_prefix))
 
 let rec remove_tree path =
   if Stdlib.Sys.is_directory path then (

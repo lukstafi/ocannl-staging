@@ -15,19 +15,22 @@ arg failed: a processor registered before reader failure never runs: true
 the processor raises while the window unwinds: true
 the next window runs without the failed processor: true
 the outer processor receives the lines before, inside and after the inner window, in one call: true
-the inner window's processor has not run when the inner window returns: true
-the enclosing window serves it once, with its own line: true
+the inner processor has received only the line inside its window when that window returns: true
+the inner processor runs only at its own window's close: true
 after a failed inner window, the outer processor receives the lines inside and after it: true
-a failed inner window's processor is served its own line: true
-a log line written inside the program's unfinished line reaches the outer processor: true
-the program's lines reach stdout byte for byte: true
+a failed inner window serves its processor its line before it unwinds: true
+an inner processor's failure reaches the caller of the inner window: true
+the outer processor is still served the lines inside and after that window: true
 a window whose processor fails raises that failure: true
 a processor registered after the failing one is still served its line: true
+a log line written while the program's line is unfinished reaches the outer processor: true
+the program's output reaches stdout byte for byte: true
+a processor registered with no window open is never called, though the next window prints its prefix: true
 a processor registered in an open window while capture is turned off is still served: true
-a processor registered with no window open receives its lines from the next window, once: true
-the next window's own processor receives only its own lines: true
 a window a processor opens receives its own line: true
-none of its log lines reaches the process's stdout: true
+a logged launch from a processor is drained inside a window of its own: true
+that window serves the launch's processor its line: true
+none of their log lines reaches the process's stdout: true
 the log directory is log_files/<prefix>: true
 a missing log directory is created, with its parent: true
 a writer's log directory, once created, is required without error: true
