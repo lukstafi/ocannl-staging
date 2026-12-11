@@ -1247,6 +1247,21 @@ let fresh_tile_id =
     Int.incr c;
     !c
 
+(* A fresh schedule-minted node of precision [prec] with unpadded [dims], labelled [label] ahead of
+   [owner]'s label. *)
+let new_tile prec ~label ~owner dims =
+  Tn.create ~namespace:tile_namespace prec ~id:(fresh_tile_id ()) ~label:(label :: owner.Tn.label)
+    ~unpadded_dims:(lazy dims)
+    ~padding:(lazy None)
+    ()
+
+(* Place a minted [tile] [Local] in [opt]'s placement table at [site], and give it its traced-store
+   entry. The caller spells [site]: a provenance tag's minter is the binding the tag is written
+   in. *)
+let place_local_tile (opt : Low_level.optimized) tile site =
+  Tn.Placements.update opt.optimize_ctx.placements tile Tn.Local site;
+  ignore (Low_level.get_node opt.traced_store tile : Low_level.traced_array)
+
 (* The factor a [Stage] tile axis is compacted by (gh-ocannl-502, generalized by gh-ocannl-1148):
    the gcd of its tile part's coefficients, so [1] when the part is empty or any term is
    unit-coefficient. The tile coordinate is the tile part divided by this factor. Dividing every
@@ -1755,13 +1770,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
              normalize_affine ~terms:tp ~offset:0))
     in
     let prec = stage_prec in
-    let tile =
-      Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-        ~label:("packed" :: source.Tn.label)
-        ~unpadded_dims:(lazy packed_dims)
-        ~padding:(lazy None)
-        ()
-    in
+    let tile = new_tile (Tn.Specified prec) ~label:"packed" ~owner:source packed_dims in
     (* A host-initialized constant: [Effectively_constant] intent, materialized in this lineage —
        [allocate_delta] routes it (read-only, host-init-backed) into the per-device constant pool,
        and [Host_inits.mem] keeps it out of the routine's required inputs. *)
@@ -1965,16 +1974,8 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
                      "Schedule.Stage: Swizzle_b128 requires a power-of-two count > 1 of 16-byte \
                       units per row, got %d"
                      units));
-    let tile =
-      Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-        ~label:("tile" :: source.Tn.label)
-        ~unpadded_dims:(lazy tile_dims)
-        ~padding:(lazy None)
-        ()
-    in
-    Tn.Placements.update opt.Low_level.optimize_ctx.placements tile Tn.Local
-      (Site "175:stage-shared-tile");
-    ignore (get_node opt.traced_store tile : traced_array);
+    let tile = new_tile (Tn.Specified prec) ~label:"tile" ~owner:source tile_dims in
+    place_local_tile opt tile (Site "175:stage-shared-tile");
     (* The load nest. *)
     let stage_axes = if shared then hardware_axes opt.llc else [] in
     (* Pick a copy loop for a workgroup axis of [width] at hardware [slot]. Always prefer an
@@ -3202,31 +3203,20 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
                 List.exists !write_sites ~f:write_site_guaranteed)
       in
       let tile =
-        Tn.create ~namespace:tile_namespace
+        new_tile
           (if wide then Tn.Default tile_prec else Tn.Specified tile_prec)
-          ~id:(fresh_tile_id ()) ~label:("acc" :: target.Tn.label)
-          ~unpadded_dims:(lazy tile_dims)
-          ~padding:(lazy None)
-          ()
+          ~label:"acc" ~owner:target tile_dims
       in
-      Tn.Placements.update opt.Low_level.optimize_ctx.placements tile Tn.Local
-        (Site "176:tensorize-acc-tile");
-      ignore (get_node opt.traced_store tile : traced_array);
+      place_local_tile opt tile (Site "176:tensorize-acc-tile");
       if wide then app.wide_tiles := (target, tile) :: !(app.wide_tiles);
       app.privatized := (target, tile) :: !(app.privatized);
       let touched =
         if not needs_touched_flag then None
         else
           let flag =
-            Tn.create ~namespace:tile_namespace (Tn.Specified Ops.byte) ~id:(fresh_tile_id ())
-              ~label:("acc_touched" :: target.Tn.label)
-              ~unpadded_dims:(lazy tile_dims)
-              ~padding:(lazy None)
-              ()
+            new_tile (Tn.Specified Ops.byte) ~label:"acc_touched" ~owner:target tile_dims
           in
-          Tn.Placements.update opt.Low_level.optimize_ctx.placements flag Tn.Local
-            (Site "2546:privatize-acc-touched");
-          ignore (get_node opt.traced_store flag : traced_array);
+          place_local_tile opt flag (Site "2546:privatize-acc-touched");
           Some flag
       in
       let tile_read_idcs =
@@ -3453,11 +3443,8 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
   let block_it = Indexing.Iterator block_index in
   let mint_partials () =
     let partials =
-      Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-        ~label:("partials" :: target.Tn.label)
-        ~unpadded_dims:(lazy (Array.append [| num_blocks |] tgt_dims))
-        ~padding:(lazy None)
-        ()
+      new_tile (Tn.Specified prec) ~label:"partials" ~owner:target
+        (Array.append [| num_blocks |] tgt_dims)
     in
     Tn.Placements.update opt.Low_level.optimize_ctx.placements partials Tn.On_device
       (Site "184:split-reduce-partials");
@@ -3895,15 +3882,8 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
     | Some original_d_idcs, Some (i, j) ->
         let prec = Lazy.force target.Tn.storage_prec in
         let mint ~label ~site =
-          let tn =
-            Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-              ~label:(label :: target.Tn.label)
-              ~unpadded_dims:(lazy [| m; n |])
-              ~padding:(lazy None)
-              ()
-          in
-          Tn.Placements.update opt.optimize_ctx.placements tn Tn.Local site;
-          ignore (get_node opt.traced_store tn : traced_array);
+          let tn = new_tile (Tn.Specified prec) ~label ~owner:target [| m; n |] in
+          place_local_tile opt tn site;
           tn
         in
         let fragment = mint ~label:"fragment" ~site:(Site "178:mma-fragment") in
@@ -5204,17 +5184,8 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
   let dims tn = Lazy.force tn.Tn.dims in
   let bk = (dims site.fs_s).(0) and dv = (dims site.fs_u).(0) in
   let mint ~label ~like d =
-    let tile =
-      Tn.create ~namespace:tile_namespace
-        (Tn.Specified (Lazy.force like.Tn.storage_prec))
-        ~id:(fresh_tile_id ()) ~label:(label :: like.Tn.label)
-        ~unpadded_dims:(lazy d)
-        ~padding:(lazy None)
-        ()
-    in
-    Tn.Placements.update opt.optimize_ctx.placements tile Tn.Local
-      (Site "1003:fold-mma-shared-tile");
-    ignore (get_node opt.traced_store tile : traced_array);
+    let tile = new_tile (Tn.Specified (Lazy.force like.Tn.storage_prec)) ~label ~owner:like d in
+    place_local_tile opt tile (Site "1003:fold-mma-shared-tile");
     tile
   in
   let s2 = mint ~label:"shared" ~like:site.fs_s [| width; bk |] in
@@ -9622,13 +9593,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
         let dims = Array.of_list (List.map outer ~f:snd @ [ packets; rows ]) in
         if Int.min (Array.fold dims ~init:1 ~f:( * )) (rows * channels) < min_parallel then
           raise Decline;
-        let masks =
-          Tn.create ~namespace:tile_namespace (Tn.Specified Ops.uint32) ~id:(fresh_tile_id ())
-            ~label:("scatter_mask" :: tn.Tn.label)
-            ~unpadded_dims:(lazy dims)
-            ~padding:(lazy None)
-            ()
-        in
+        let masks = new_tile (Tn.Specified Ops.uint32) ~label:"scatter_mask" ~owner:tn dims in
         (* Scratch placement belongs to this fresh node. If fission or replay declines, nothing in
            the caller's placement table keeps the discarded node alive. *)
         Tn.update_memory_mode masks On_device (Site "2443:scatter-mask");
