@@ -4144,18 +4144,14 @@ let settled_on_device plc tn =
     thread loops (the GPU block-tiling pipeline's register-tiled store, gh-ocannl-1325), or the
     plain accumulation nest.
 
-    Checks the interface leaves implicit: "elementwise" means no local scopes, dynamic or
-    merge-buffer reads in the tail; the tail's other operands must not be written by the reduction
-    statement; and the store-back tiles must cover [target]'s index space bijectively, with no
-    surplus enclosing loop (extent > 1, not indexing the site) re-executing the store-back per
-    iteration, so the relocated tail writes each output element exactly once, from the completed
-    accumulation. A Serial loop starting above 0 (a [Partition]'s later segment) is descended, its
-    trip count counted for the surplus check. The dependence check (gh-ocannl-1844) reads [target]'s
-    writes from [affine_relations] (scalar-scope bodies and [Tile_mma] fallbacks included). The
-    plain-write sites' scanners do not look inside scope bodies, hence the purity refusal first
-    (gh-ocannl-2266). Nodes related by buffer aliasing ([Tnode.alias_of]) are not analyzed —
-    sole-consumption is judged by node identity. The store-back of [target] itself is kept (v1):
-    [target] may be observable, and eliding it is a separate dead-store concern. *)
+    The checks themselves (what "elementwise" admits, the tail's operands, the exactly-once cover at
+    every site, buffer aliasing left unanalyzed) are stated in schedule.mli's contract, their one
+    owner. Implementation notes: a Serial loop starting above 0 (a [Partition]'s later segment) is
+    descended, its trip count counted for the surplus check. The dependence check (gh-ocannl-1844)
+    reads [target]'s writes from [affine_relations] (scalar-scope bodies and [Tile_mma] fallbacks
+    included). The plain-write sites' scanners do not look inside scope bodies, hence the purity
+    refusal first (gh-ocannl-2266). The store-back of [target] is kept (v1) because [target] may be
+    observable; eliding it is a separate dead-store concern. *)
 let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.optimized =
   let open Low_level in
   let fail msg = refuse ("Schedule.Fuse_epilogue: " ^ msg) in
