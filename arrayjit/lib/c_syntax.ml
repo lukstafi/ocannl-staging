@@ -5142,6 +5142,32 @@ module C_syntax (B : C_syntax_config) = struct
         [ styled_log_arg (guarded widened) ]
     | _ -> [ styled_log_arg (guarded doc) ]
 
+  (* One routine-log statement, through the backend's log sink (the kernel's log parameter, on a
+     backend that passes one). [base_message_literal] is a printf format, so text spliced into it
+     goes through {!log_literal}. *)
+  let log_statement =
+    let log_param_c_expr_doc =
+      Option.map B.kernel_log_param ~f:(fun (_, name) -> PPrint.string name)
+    in
+    fun ~base_message_literal args_docs ->
+      B.pp_log_statement ~log_param_c_expr_doc ~base_message_literal ~args_docs
+
+  (* The per-iteration trace line of loop index [i]. [For_loop] and [Scan_loop] bodies both open
+     with it, index width included, so the two loop kinds' traces read side by side. *)
+  let index_trace i =
+    let spec, arg_doc = B.log_index_arg (pp_symbol i) in
+    log_statement
+      ~base_message_literal:(Printf.sprintf "index %s = %s\n" (symbol_ident i) spec)
+      [ arg_doc ]
+
+  (* A store's trace: its source comment line, then its value lines, then -- where the routine
+     writes the log to a file it opened itself -- a flush. *)
+  let store_trace ~comment value_logs =
+    let open PPrint in
+    log_statement ~base_message_literal:comment []
+    ^^ hardline ^^ separate hardline value_logs ^^ hardline
+    ^^ if B.log_involves_file_management then string "fflush(log_file);" else empty
+
   (* gh-ocannl-2213: the backend facts the scope emission order reads, for [Access_fold]'s [Emitted]
      mode ({!Low_level.Scope_order.emission}): this functor's own select decision and precisions,
      and the precision each rendering unit's scalars render at in [pp_ll] -- before rendering, with
@@ -5901,6 +5927,38 @@ module C_syntax (B : C_syntax_config) = struct
     match private_array_cell_of ctx tn with
     | None -> doc
     | Some cell -> string cell.store_cell ^^ parens doc
+
+  (* The logged form of the cell store [tn[offset] = value] of the [Set] and [Set_dynamic] arms.
+     [value_doc] is already narrowed to the storage precision, so the temporary carrying it into the
+     log statement takes the storage type; the trace prints the cell's old value beside it. [source]
+     is the statement's own text, and [value_trace] {!debug_float}'s rendering of the value. *)
+  let logged_cell_store ctx tn ~ident_doc ~offset_doc ~store_prec ~value_doc ~source
+      ~value_trace:(debug_val_doc, pp_args_docs) =
+    let open PPrint in
+    let new_var = string log_set_temporary in
+    let decl =
+      string (B.typ_of_prec store_prec) ^^ space ^^ new_var ^^ string " = " ^^ value_doc ^^ semi
+    in
+    let offset_spec, offset_arg_doc = B.log_index_arg offset_doc in
+    let log_args_for_printf =
+      offset_arg_doc
+      :: log_value_args store_prec (load_cell ctx tn (ident_doc ^^ brackets offset_doc))
+      @ log_value_args store_prec new_var @ pp_args_docs
+    in
+    let value_base_msg =
+      Printf.sprintf "%s[%s]{=%s} = %s = %s\n" (get_code_ident tn) offset_spec
+        (log_value_spec store_prec) (log_value_spec store_prec)
+        (log_format_of_debug debug_val_doc)
+    in
+    let log_doc =
+      store_trace
+        ~comment:("# " ^ log_literal source ^ "\n")
+        [ log_statement ~base_message_literal:value_base_msg log_args_for_printf ]
+    in
+    let store =
+      ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var ^^ semi
+    in
+    decl ^^ hardline ^^ log_doc ^^ hardline ^^ store
 
   let refuse_unseparated_thread_write ctx ~site ~(deferred : Indexing.symbol list) =
     let thread s = List.Assoc.find !(ctx.current_thread_axes) s ~equal:Indexing.equal_symbol in
@@ -7180,18 +7238,7 @@ module C_syntax (B : C_syntax_config) = struct
                     (pp_ll ctx) ~in_loop:true (Set_local (prev, Get_local next)))
               in
               let doc = separate hardline (doc :: rotation) in
-              if Utils.debug_log_from_routines () then
-                (* Identical to the [For_loop] arm's trace line, index width included: the two loop
-                   kinds' per-iteration traces are read side by side. *)
-                let spec, arg_doc = B.log_index_arg (pp_symbol i) in
-                let base_message = Printf.sprintf "index %s = %s\n" (symbol_ident i) spec in
-                let log_param_doc =
-                  Option.map B.kernel_log_param ~f:(fun (_, name) -> string name)
-                in
-                B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                  ~base_message_literal:base_message ~args_docs:[ arg_doc ]
-                ^^ hardline ^^ doc
-              else doc)
+              if Utils.debug_log_from_routines () then index_trace i ^^ hardline ^^ doc else doc)
             ~finally:(fun () -> ctx.serial_loop_stack := List.tl_exn !(ctx.serial_loop_stack))
         in
         let pragma_doc =
@@ -7309,49 +7356,12 @@ module C_syntax (B : C_syntax_config) = struct
               | Some (_, flag) -> string ("int " ^ flag ^ " = 0;") ^^ hardline ^^ doc
             in
             if Utils.debug_log_from_routines () then
-              (* [val_doc] is already narrowed to the storage precision, so the temporary carrying
-                 it into the log statement takes the storage type. *)
-              let num_typ = string (B.typ_of_prec store_prec) in
-              let new_var = string log_set_temporary in
-              let decl = num_typ ^^ space ^^ new_var ^^ string " = " ^^ val_doc ^^ semi in
-              let debug_val_doc, pp_args_docs = (debug_float ctx) prec llsc in
-              let debug_val_str = log_format_of_debug debug_val_doc in
-              let offset_spec, offset_arg_doc = B.log_index_arg offset_doc in
-              let log_args_for_printf =
-                offset_arg_doc
-                :: log_value_args store_prec (load_cell ctx tn (ident_doc ^^ brackets offset_doc))
-                @ log_value_args store_prec new_var @ pp_args_docs
+              let logged =
+                logged_cell_store ctx tn ~ident_doc ~offset_doc ~store_prec ~value_doc:val_doc
+                  ~source:debug
+                  ~value_trace:((debug_float ctx) prec llsc)
               in
-              let log_doc =
-                let log_param_doc =
-                  Option.map B.kernel_log_param ~f:(fun (_, name) -> string name)
-                in
-                let comment_base_msg = "# " ^ log_literal debug ^ "\n" in
-                let value_base_msg =
-                  Printf.sprintf "%s[%s]{=%s} = %s = %s\n" (get_code_ident tn) offset_spec
-                    (log_value_spec store_prec) (log_value_spec store_prec) debug_val_str
-                in
-                let comment_log =
-                  B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                    ~base_message_literal:comment_base_msg ~args_docs:[]
-                in
-                let value_log =
-                  B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                    ~base_message_literal:value_base_msg ~args_docs:log_args_for_printf
-                in
-                let flush_log =
-                  if B.log_involves_file_management then string "fflush(log_file);" else empty
-                in
-                comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
-              in
-              let assignment' =
-                ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var
-                ^^ semi
-              in
-              let store_doc =
-                guard_store (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment')
-              in
-              brace_block (prepend_flag_decl (after_local_defs local_defs store_doc))
+              brace_block (prepend_flag_decl (after_local_defs local_defs (guard_store logged)))
             else if PPrint.is_empty local_defs && Option.is_none touched_flag then assignment
             else
               let store_doc = guard_store assignment in
@@ -7401,52 +7411,16 @@ module C_syntax (B : C_syntax_config) = struct
             ^^ semi)
         in
         if Utils.debug_log_from_routines () then
-          (* [val_doc] is already narrowed to the storage precision, so the temporary carrying it
-             into the log statement takes the storage type. *)
-          let num_typ = string (B.typ_of_prec store_prec) in
-          let new_var = string log_set_temporary in
-          let decl = num_typ ^^ space ^^ new_var ^^ string " = " ^^ val_doc ^^ semi in
-          let debug_val_doc, pp_args_docs = (debug_float ctx) prec llsc in
-          let debug_val_str = log_format_of_debug debug_val_doc in
-          let offset_spec, offset_arg_doc = B.log_index_arg offset_doc in
-          let log_args_for_printf =
-            offset_arg_doc
-            :: log_value_args store_prec (load_cell ctx tn (ident_doc ^^ brackets offset_doc))
-            @ log_value_args store_prec new_var @ pp_args_docs
-          in
-          let log_doc =
-            let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-            let comment_base_msg = "# " ^ log_literal debug ^ "\n" in
-            let value_base_msg =
-              Printf.sprintf "%s[%s]{=%s} = %s = %s\n" (get_code_ident tn) offset_spec
-                (log_value_spec store_prec) (log_value_spec store_prec) debug_val_str
-            in
-            let comment_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:comment_base_msg ~args_docs:[]
-            in
-            let value_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:value_base_msg ~args_docs:log_args_for_printf
-            in
-            let flush_log =
-              if B.log_involves_file_management then string "fflush(log_file);" else empty
-            in
-            comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
-          in
-          let assignment' =
-            ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var ^^ semi
-          in
           brace_block
-            (after_local_defs local_defs (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'))
+            (after_local_defs local_defs
+               (logged_cell_store ctx tn ~ident_doc ~offset_doc ~store_prec ~value_doc:val_doc
+                  ~source:debug
+                  ~value_trace:((debug_float ctx) prec llsc)))
         else if PPrint.is_empty local_defs then assignment
         else brace_block (local_defs ^^ hardline ^^ assignment)
     | Comment message ->
         if Utils.debug_log_from_routines () then
-          let base_message = "COMMENT: " ^ log_literal message ^ "\n" in
-          let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-          B.pp_log_statement ~log_param_c_expr_doc:log_param_doc ~base_message_literal:base_message
-            ~args_docs:[]
+          log_statement ~base_message_literal:("COMMENT: " ^ log_literal message ^ "\n") []
         else string "/* " ^^ string message ^^ string " */"
     | Staged_compilation callback -> callback ()
     | Set_from_vec { tn; idcs; length; vec_unop; arg = arg, arg_prec; debug } ->
@@ -7514,12 +7488,6 @@ module C_syntax (B : C_syntax_config) = struct
         in
         if Utils.debug_log_from_routines () then
           let open PPrint in
-          let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-          let comment_base_msg = "# " ^ log_literal debug ^ "\n" in
-          let comment_log =
-            B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-              ~base_message_literal:comment_base_msg ~args_docs:[]
-          in
           let value_logs =
             List.init length ~f:(fun i ->
                 let offset_doc = element_offset i in
@@ -7534,15 +7502,9 @@ module C_syntax (B : C_syntax_config) = struct
                   @ log_value_args prec
                       (string (vec_result_temporary ^ ".v[" ^ Int.to_string i ^ "]"))
                 in
-                B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                  ~base_message_literal:value_base_msg ~args_docs:log_args)
+                log_statement ~base_message_literal:value_base_msg log_args)
           in
-          let flush_log =
-            if B.log_involves_file_management then string "fflush(log_file);" else empty
-          in
-          let log_docs =
-            comment_log ^^ hardline ^^ separate hardline value_logs ^^ hardline ^^ flush_log
-          in
+          let log_docs = store_trace ~comment:("# " ^ log_literal debug ^ "\n") value_logs in
           brace_block
             (after_local_defs local_defs
                (vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments))
@@ -7619,7 +7581,6 @@ module C_syntax (B : C_syntax_config) = struct
           let debug_val_doc, pp_args_docs = (debug_float ctx) value_prec value in
           let debug_val_str = log_format_of_debug debug_val_doc in
           let log_doc =
-            let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
             let scope_doc = pp_scope_id id in
             let comment_base_msg =
               "# local " ^ doc_to_string scope_doc ^ " := "
@@ -7630,20 +7591,11 @@ module C_syntax (B : C_syntax_config) = struct
               Printf.sprintf "%s{=%s} = %s = %s\n" (doc_to_string scope_doc) (log_value_spec prec)
                 (log_value_spec prec) debug_val_str
             in
-            let comment_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:comment_base_msg ~args_docs:[]
-            in
-            let value_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:value_base_msg
-                ~args_docs:
-                  (log_value_args prec scope_doc @ log_value_args prec new_var @ pp_args_docs)
-            in
-            let flush_log =
-              if B.log_involves_file_management then string "fflush(log_file);" else empty
-            in
-            comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
+            store_trace ~comment:comment_base_msg
+              [
+                log_statement ~base_message_literal:value_base_msg
+                  (log_value_args prec scope_doc @ log_value_args prec new_var @ pp_args_docs);
+              ]
           in
           let assignment' = with_touched (pp_scope_id id ^^ string " = " ^^ new_var ^^ semi) in
           brace_block
@@ -8325,17 +8277,8 @@ module C_syntax (B : C_syntax_config) = struct
 
   and body_doc ctx ({ i; body; _ } : loop_ctx) ?(body = body) () =
     let open PPrint in
-    let doc = ref ((pp_ll ctx) ~in_loop:true body) in
-    (if Utils.debug_log_from_routines () then
-       let log_doc =
-         let spec, arg_doc = B.log_index_arg (pp_symbol i) in
-         let base_message = Printf.sprintf "index %s = %s\n" (symbol_ident i) spec in
-         let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-         B.pp_log_statement ~log_param_c_expr_doc:log_param_doc ~base_message_literal:base_message
-           ~args_docs:[ arg_doc ]
-       in
-       doc := log_doc ^^ hardline ^^ !doc);
-    !doc
+    let doc = (pp_ll ctx) ~in_loop:true body in
+    if Utils.debug_log_from_routines () then index_trace i ^^ hardline ^^ doc else doc
 
   and serial_loop ctx ?(leading_doc = PPrint.empty) ?(rendering = Render_serial)
       ({ i; from_; to_; body; _ } as loop) () : rendered_loop =
@@ -10783,32 +10726,26 @@ module C_syntax (B : C_syntax_config) = struct
          ^^ hardline
          ^^ separate_map hardline
               (fun (p_name_and_type, source) ->
-                let log_param_doc =
-                  Option.map B.kernel_log_param ~f:(fun (_, name) -> string name)
-                in
                 match source with
                 | Merge_buffer ->
                     let merge_tn = Option.value_exn ~here:[%here] merge_node in
                     let base_msg =
                       Printf.sprintf "%s &[%d] = %%p\n" p_name_and_type (Tnode.num_elems merge_tn)
                     in
-                    B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                      ~base_message_literal:base_msg
-                      ~args_docs:[ string @@ "(" ^ B.buffer_prefix ^ "void*)merge_buffer" ]
+                    log_statement ~base_message_literal:base_msg
+                      [ string @@ "(" ^ B.buffer_prefix ^ "void*)merge_buffer" ]
                 | Kparam_serial_scratch _ | Log_file_name -> empty
                 | Kparam_ptr tn ->
                     let base_msg =
                       Printf.sprintf "%s &[%d] = %%p\n" p_name_and_type (Tnode.num_elems tn)
                     in
                     let ident_doc = string (get_ident tn) in
-                    B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                      ~base_message_literal:base_msg
-                      ~args_docs:[ string ("(" ^ B.buffer_prefix ^ "void*)") ^^ ident_doc ]
+                    log_statement ~base_message_literal:base_msg
+                      [ string ("(" ^ B.buffer_prefix ^ "void*)") ^^ ident_doc ]
                 | Static_idx s ->
                     let base_msg = Printf.sprintf "%s = %%d\n" p_name_and_type in
                     let ident_doc = pp_symbol s.static_symbol in
-                    B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                      ~base_message_literal:base_msg ~args_docs:[ ident_doc ]
+                    log_statement ~base_message_literal:base_msg [ ident_doc ]
                 | Kparam_pool_slab _ | Kparam_pool_slots _ ->
                     (* Pooled (Metal): the per-node pointers are materialized as locals in the pool
                        prologue and logged at their first [Set]; the pool bases / slot table
