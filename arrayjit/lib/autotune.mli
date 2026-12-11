@@ -167,11 +167,13 @@ include module type of struct
   end
   with module Seeded_memo := Autotune_types.Seeded_memo
 
+(** {2 Candidate labels and the seeded candidate space} *)
+
 val digest_tag : string -> string
 (** The short tag of a candidate's post-schedule digest (the [~digest] {!on_candidate_measured}
     receives; a fissioned candidate's is its segments' digests joined by ['+']) that the
     [autotune_log] lines print and that a beam-round candidate's label names its parent by
-    ([F_saved[N segs from <tag>]+seg<i>:<move>], gh-ocannl-1230). *)
+    ([F_saved[N segs from <tag>]+seg<i>:<move>], gh-ocannl-1230). Exposed for tests. *)
 
 val sketch_params_label : sketch_params -> string
 (** How a sketch's parameters print inside its candidate label ([W_sketch[...]], and each entry of
@@ -284,7 +286,7 @@ val sketch_replay :
     key's — scheduled by [sketch], every other one left to its preset. *)
 
 val log_seeding_enabled : unit -> bool
-(** Config [autotune_log_seeding], read once per process. *)
+(** Config [autotune_log_seeding], read once per process. Exposed for tests. *)
 
 val log_seeding :
   ?coalesced:bool ->
@@ -295,7 +297,10 @@ val log_seeding :
   limits:Ir.Backend_intf.hardware_limits ->
   Ir.Low_level.optimized ->
   unit
-(** The census of one lowering on stderr, tagged [where]; a no-op unless {!log_seeding_enabled}. *)
+(** The census of one lowering on stderr, tagged [where]; a no-op unless {!log_seeding_enabled}.
+    Exposed for tests. *)
+
+(** {2 Privatization and split-reduce sites; the beam's action menu} *)
 
 val privatize_extension :
   accum_prec:(Ir.Ops.prec -> Ir.Ops.prec) ->
@@ -313,7 +318,8 @@ val privatize_extension :
     the proposals it dropped, in detection order. Where a search's privatized presets drop
     proposals, they reach its report as [privatize_drops] (gh-ocannl-1438); this is where a census
     of [Privatize]'s refusals on segments no search compiles reads them (gh-ocannl-1395:
-    [test/operations/privatize_census]). Empty when the input schedule itself does not apply. *)
+    [test/operations/privatize_census]). Empty when the input schedule itself does not apply.
+    Exposed for tests. *)
 
 val split_sites_label : ?staff:(sr_site * int) list -> (sr_site * int) list -> string
 (** The label of a split-reduce candidate ([F_split[...]]) over its [(site, num_blocks)] entries, in
@@ -357,7 +363,7 @@ val split_reduce_sites :
 val same_split_site : sr_site -> sr_site -> bool
 (** Whether two {!split_reduce_sites} enumerations' sites are one site (gh-ocannl-1697): the same
     target, and the same split loop -- or, for a coalesced site, whose merged loop each enumeration
-    mints afresh, the same pair of loops merged. *)
+    mints afresh, the same pair of loops merged. Exposed for tests. *)
 
 val split_reduce_prelude : (sr_site * int) list -> Ir.Schedule.schedule
 (** The whole-routine prelude splitting each [(site, num_blocks)]: per site its interchange
@@ -407,6 +413,8 @@ val menu :
     only be expanded through a move that binds one. It may record its refusals. Exposed for tests.
 *)
 
+(** {2 Reading a report: admission, the beam finals and the crown} *)
+
 val admitted_timing_ms : timing_result -> float option
 (** The shared admission gate for the consumers that RANK: candidate selection, the calibration
     rows, the roofline consistency check, cache attribution. Returns a positive finite [ms] only for
@@ -425,7 +433,7 @@ val timing_admission : timing_result -> batch_admission
     cause in {!report}, what its [NOT TIMED] log lines name, and the [admission] of each
     {!timing_call} all come from here -- the last applied to the PHYSICAL reading, as calibration
     took it, before the test scopes and {!on_candidate_measured} act on admission (see
-    {!with_contended_test_windows}). *)
+    {!with_contended_test_windows}). Exposed for tests. *)
 
 val batch_settle_name : batch_settle -> string
 (** The settle's spelling in the benchmarks' timing trace and result line: [isolated],
@@ -437,7 +445,7 @@ val batch_admission_name : batch_admission -> string
 (** Likewise: {!Ir.Cost_model.Calibration.admission_name}. *)
 
 val finals_outcome_name : finals_outcome -> string
-(** ["not run"], ["kept"], ["swapped"] or ["inconclusive"]. *)
+(** ["not run"], ["kept"], ["swapped"] or ["inconclusive"]. Exposed for tests. *)
 
 val finals_contenders : margin:float -> width:int -> ('a * float) list -> ('a * float) list
 (** The beam finals' contenders (gh-ocannl-1635) among [pool], each entry paired with its search
@@ -464,19 +472,20 @@ val finals_contenders : margin:float -> width:int -> ('a * float) list -> ('a * 
     playoff's windows are such entries, ranked by their search readings like any candidate's: its
     swaps choose which composites are built and timed next, never the crown, so the same holds for a
     fissioned crown, and a playoff swap needs no record of its own (gh-ocannl-1725). A staffed join
-    likewise chooses only the staff the later keys' singles are timed with (gh-ocannl-1698). *)
+    likewise chooses only the staff the later keys' singles are timed with (gh-ocannl-1698). Exposed
+    for tests. *)
 
 val finals_order : 'a list -> 'a list
 (** The finals' windows, in order: the contenders, then the same in reverse, so each is timed twice
     and a drift across the finals reaches every contender alike. Every window is a compile of its
     own, the adjacent pair in the middle included, so each starts from the state a search
-    candidate's window starts from. *)
+    candidate's window starts from. Exposed for tests. *)
 
 val finals_crown : ('a * float list) list -> ('a * float) option
 (** The finals' crown from each contender's admitted finals readings: a contender's finals reading
     is the least of its readings, and the crown is the contender with the least, ties to the
     earlier, beside that reading; [None] when some contender has no reading -- it cannot be compared
-    in the shared round, so the search keeps its own head. *)
+    in the shared round, so the search keeps its own head. Exposed for tests. *)
 
 val schedule_asks_grid : Ir.Schedule_cache.saved_schedule -> bool
 (** Whether a candidate's schedule places a loop on the [Grid] axis: a [Split] with a [Grid] side or
@@ -494,14 +503,15 @@ val contention_refusals : report -> int
 (** The refused windows a report puts down to host contention alone (gh-ocannl-1517):
     [timings_contended] minus its [timings_unbatched] and [timings_unreadable] subsets, so the three
     causes {!timing_admission} names partition the report's refusals. A skip or a retry excused by a
-    loaded host reads this, not [timings_contended], which a degenerate clock reading also grows. *)
+    loaded host reads this, not [timings_contended], which a degenerate clock reading also grows.
+    Exposed for tests. *)
 
 val min_progress : float
 (** The fraction (0.01) by which a beam round's best reading must undercut the incumbent's for the
     round to be adopted. A round that improves by less is timed and discarded with the incumbent
     still crowned, so an entry of that round can read below [best_ms] by less than this fraction
     (gh-ocannl-716): the band, beside {!finals_outranked}, in which another entry's search reading
-    may sit below the crown's. *)
+    may sit below the crown's. Exposed for tests. *)
 
 val finals_outranked : report -> search_ms:float -> bool
 (** Whether the beam finals crowned the report's winner over a contender that read [search_ms] in
@@ -513,7 +523,7 @@ val finals_outranked : report -> search_ms:float -> bool
     exceed the search reading of another entry the beam ranked -- the untuned default's [default_ms]
     among them ({!finals_contenders}) -- and by up to the finals' margin, config
     [autotune_finals_margin]: a claim that another entry's reading undercuts [best_ms] only inside
-    the round band reads [|| finals_outranked r ~search_ms] (gh-ocannl-1716). *)
+    the round band reads [|| finals_outranked r ~search_ms] (gh-ocannl-1716). Exposed for tests. *)
 
 val no_search_report : timing:timing_mode -> report
 (** The report of a {!tune} call that never searched (config [autotune_search=false], gh-ocannl-559,
@@ -526,7 +536,8 @@ val no_search_report : timing:timing_mode -> report
     another: it names what the (absent) times {e would} have been measured under, and keeps
     {!report.timing} a plain field rather than an option every consumer of a real report would have
     to unwrap. A caller synthesizing a report — a test building a search outcome to feed
-    {!family_profit_of_reports}, say — passes whichever objective its scenario is about. *)
+    {!family_profit_of_reports}, say — passes whichever objective its scenario is about. Exposed for
+    tests. *)
 
 (** {2 Progress lines (gh-ocannl-1061)}
 
@@ -639,6 +650,8 @@ val progress_ms : float -> string
 val progress_stopwatch : unit -> unit -> float
 (** Starts a clock; the returned function reads the seconds since. *)
 
+(** {2 Rendering a report} *)
+
 val outcome_name : outcome -> string
 (** The stable one-word name of an outcome state — ["searched"], ["searched-untimed"],
     ["searched-budget-fallback"], ["searched-replay-fallback"], ["search-died"], ["cache-replay"],
@@ -671,6 +684,8 @@ val crown_fields : report -> string
 val finals_fields : report -> string
 (** The finals' {!finals_outcome_name}, its spaces as underscores ([finals=not_run]), and how many
     contenders they re-timed ([finals_contenders=<n>], zero when they did not run). *)
+
+(** {2 The cost model's readings, the ranking and the placement prefilter} *)
 
 val model_score :
   static_indices:Ir.Indexing.static_symbol list ->
@@ -731,33 +746,35 @@ val ranking_staged_idle_rate : limits:Ir.Backend_intf.hardware_limits -> float o
 (** The ranking score's staged-idle rate, in refused bytes/s (gh-ocannl-2280,
     {!Ir.Cost_model.operand_census}'s [oc_idle]): config [model_staged_idle_rate] ([none]: no
     staged-idle term) over the backend's advisory [staged_idle_rate]. Read by the leaf ranking, not
-    the [auto] seeding gate. An [Untimed] reading, like {!ranking_capacity}. *)
+    the [auto] seeding gate. An [Untimed] reading, like {!ranking_capacity}. Exposed for tests. *)
 
 val ranking_shared_load_rate : limits:Ir.Backend_intf.hardware_limits -> float option
 (** The ranking score's shared-load rate, in cells/s (gh-ocannl-2262,
     {!Ir.Cost_model.excess_shared_loads}): config [model_shared_load_rate] ([none]: no
     register-reuse term) over the backend's advisory [shared_load_rate]. Read by the leaf ranking,
-    not the [auto] seeding gate. An [Untimed] reading, like {!ranking_capacity}. *)
+    not the [auto] seeding gate. An [Untimed] reading, like {!ranking_capacity}. Exposed for tests.
+*)
 
 val ranking_fill_lane_width : limits:Ir.Backend_intf.hardware_limits -> int
 (** The launch fill's lane group (gh-ocannl-2262, {!Ir.Cost_model.fill_model}'s [fm_lane_width]):
     config [model_fill_lane_width] ([none]: 1) over the backend's advisory [fill_lane_width], 1 --
     the thread-only fill -- where neither states one. {!ranking_fill_model} carries it; the [auto]
-    seeding gate resets it to 1. An [Untimed] reading, like {!ranking_capacity}. *)
+    seeding gate resets it to 1. An [Untimed] reading, like {!ranking_capacity}. Exposed for tests.
+*)
 
 val ranking_barrier_rate : limits:Ir.Backend_intf.hardware_limits -> float option
 (** The ranking score's workgroup-barrier rate, in explicit thread-barriers/s (gh-ocannl-2516,
     {!Ir.Cost_model.operand_census}'s [oc_barriers]): config [model_barrier_rate] ([none]: no
     barrier term) over the backend's advisory [barrier_rate]. Read by the leaf ranking and
     model-ordered seeding, not the [auto] seeding gate's preset comparison. An [Untimed] reading,
-    like {!ranking_capacity}. *)
+    like {!ranking_capacity}. Exposed for tests. *)
 
 val ranking_fill_chains : limits:Ir.Backend_intf.hardware_limits -> int
 (** The launch fill's per-thread ILP cap (gh-ocannl-1639, {!Ir.Cost_model.fill_model}'s
     [fm_chains]): config [model_fill_chains] ([none]: 1) over the backend's advisory [fill_chains],
     1 -- the thread-only fill -- where neither states one. Resolved on its own, whether or not the
     fill model's other two constants do: [tools/calibrate_issue_rate.exe] fits [fill_threads] under
-    it. An [Untimed] reading, like {!ranking_capacity}. *)
+    it. An [Untimed] reading, like {!ranking_capacity}. Exposed for tests. *)
 
 val ranking_fill_model : limits:Ir.Backend_intf.hardware_limits -> Ir.Cost_model.fill_model option
 (** The ranking score's launch fill model (gh-ocannl-1479, {!Ir.Cost_model.context_fill}): config
@@ -765,7 +782,7 @@ val ranking_fill_model : limits:Ir.Backend_intf.hardware_limits -> Ir.Cost_model
     backend's advisory [multiprocessors] / [fill_threads]; [None] unless both resolve. Continuous
     ([fm_tail] off): the score switches the launch tail on exactly where it prices a staged-copy
     rate (gh-ocannl-1821). Its lane group is {!ranking_fill_lane_width}. An [Untimed] reading, like
-    {!ranking_capacity}. *)
+    {!ranking_capacity}. Exposed for tests. *)
 
 val ranking_dram_bandwidth : limits:Ir.Backend_intf.hardware_limits -> float option
 (** The ranking score's achieved DRAM rate, in bytes/s (gh-ocannl-1442): config
@@ -828,7 +845,8 @@ val placement_enablement :
       {!rank_flip_candidates} demotes those.
 
     Empty on backends without an [mma] capability. A classified fission failure degrades to
-    whole-routine detection; the classification is a ranking prior, never a legality fact. *)
+    whole-routine detection; the classification is a ranking prior, never a legality fact. Exposed
+    for tests. *)
 
 val flip_profit_margin_of_string : string -> float
 (** Parse config [tune_flip_profit_margin] (gh-ocannl-579): a ratio of at least 1.0. Anything else —
@@ -858,7 +876,7 @@ exception Search_abandoned of abandonment
 val best_after : (int * float) list -> int -> float
 (** [best_after steps k]: the best after the first [k] admitted timings of the search whose
     {!report.best_steps} is [steps] — its final best when it timed fewer than [k], [infinity] when
-    it timed nothing. *)
+    it timed nothing. Exposed for tests. *)
 
 val abandon_verdict : abandon_rule -> k:int -> steps:(int * float) list -> abandonment option
 (** [Some] exactly when [best_after steps k] exceeds [trailing_ratio] times the incumbent's
@@ -949,6 +967,8 @@ val flip_twin_identity :
     inherited-computation refusal with everything else held fixed ([inherited] swapped on the same
     lowering). *)
 
+(** {2 The untuned default: the model's choice and the seeded plan} *)
+
 val model_default_enabled : bool Lazy.t
 (** Config [model_default_schedule]: recipe-level untuned compiles ({!Train.to_routine},
     {!Train.run_once}, the benchmark runners) route through {!model_default} instead of
@@ -962,7 +982,7 @@ val model_operand_loads :
     [mma_operand_fragments] structure, for the statements its [mma_accepts] hook probe accepts: the
     count {!model_family_search} breaks exact ties with and {!model_explain} reports
     (gh-ocannl-1254): [Undescribed] where the backend describes no arm for some statement (every
-    backend but CUDA). The walk keys only [Loads]. *)
+    backend but CUDA). The walk keys only [Loads]. Exposed for tests. *)
 
 val scalar_blocktile : sketch_params -> bool
 (** The unfused GPU scalar blocktile with no twin flavor. The seeded untuned default draws from this
@@ -1009,7 +1029,8 @@ val model_ranks_coalesced : limits:Ir.Backend_intf.hardware_limits -> bool
     backend states its [simdgroup_width], and a geometry term is priced: the occupancy factor
     ([ranking_workgroup_capacity], the device residency and {!ranking_fill_model} all resolve) or,
     since gh-ocannl-1821, the staged-copy term ([ranking_staged_copy_rate] and {!ranking_fill_model}
-    resolve). Its numerics-preserving set then also admits a coalesced scalar blocktile. *)
+    resolve). Its numerics-preserving set then also admits a coalesced scalar blocktile. Exposed for
+    tests. *)
 
 val seeded_params :
   ?capabilities:Ir.Backend_intf.codegen_capabilities ->
@@ -1037,12 +1058,12 @@ val seeded_params :
 
 val seeded_default_backend : Ir.Backend_intf.backend_facts -> bool
 (** Whether {!seeded_default} seeds on a backend with these facts: its [seeds_untuned_default] (CUDA
-    and HIP). *)
+    and HIP). Exposed for tests. *)
 
 val seeded_split_backend : Ir.Backend_intf.backend_facts -> bool
 (** Whether {!seeded_default} splits long reductions on this backend: its
     [splits_untuned_reductions] (CUDA, HIP and Metal; see {!seeded_split_sites}). A test states what
-    each backend promises through these, never a restated list. *)
+    each backend promises through these, never a restated list. Exposed for tests. *)
 
 val search_shaping_key_read : facts:Ir.Backend_intf.backend_facts -> string -> bool
 (** Whether a search on a backend with [facts] can read the [Utils.Search_shaping] configuration key
@@ -1051,14 +1072,15 @@ val search_shaping_key_read : facts:Ir.Backend_intf.backend_facts -> string -> b
     sketches. [autotune_register_tile_rm_twin] is read where {!Ir.Backend_intf.renders_on_host_pool}
     does (only the CPU register-tiled rendering reads it), the default pipeline's keys per
     {!Ir.Schedule.search_shaping_key_read}, and every other key everywhere. A key a backend's search
-    cannot read keys nothing in its trajectory identity ({!search_shaping_identity}). *)
+    cannot read keys nothing in its trajectory identity ({!search_shaping_identity}). Exposed for
+    tests. *)
 
 val search_shaping_identity :
   facts:Ir.Backend_intf.backend_facts -> limits:Ir.Backend_intf.hardware_limits -> string
 (** The [Search_shaping] part of {!tune}'s search-trajectory identity on a backend with [facts] at
     [limits]: [Utils.config_class_fingerprint] of the class, over the keys
     {!search_shaping_key_read} says the backend reads, with defaults resolved per device
-    ({!Ir.Schedule.resolve_search_shaping_value}). *)
+    ({!Ir.Schedule.resolve_search_shaping_value}). Exposed for tests. *)
 
 val seeded_split_sites :
   facts:Ir.Backend_intf.backend_facts ->
@@ -1082,7 +1104,7 @@ val seeded_split_sites :
 val seed_gate_setting : unit -> [ `Auto of [ `Delivery | `Legacy ] | `Threshold of int ]
 (** The configured [gpu_default_sketch_min_reduction], unresolved: [`Auto] (either pricing) or a
     threshold, as {!seeded_default_gate} reads it before resolving [auto] (gh-ocannl-2306). Raises
-    [Utils.Invalid_config_value] naming the key on anything else. *)
+    [Utils.Invalid_config_value] naming the key on anything else. Exposed for tests. *)
 
 val seeded_default_gate : limits:Ir.Backend_intf.hardware_limits -> seed_gate
 (** Config [gpu_default_sketch_min_reduction]: an integer is [Min_reduction]; [auto] is [Ranked]
@@ -1092,7 +1114,7 @@ val seeded_default_gate : limits:Ir.Backend_intf.hardware_limits -> seed_gate
     calibration and keeps [Ranked], even with both tiers off. [auto-legacy] uses the same rule with
     no operand-delivery charge or launch tail in the gate score, leaving leaf pricing intact
     (gh-ocannl-2335). Raises [Utils.Invalid_config_value] naming the key on anything else
-    (gh-ocannl-1332). *)
+    (gh-ocannl-1332). Exposed for tests. *)
 
 val model_seeding :
   facts:Ir.Backend_intf.backend_facts ->
@@ -1100,10 +1122,10 @@ val model_seeding :
   (seed_gate * int * bool * bool) option
 (** Whether {!model_default} uses the seeded plan's sketch admission policy, and the settings it
     uses there. A backend with only reduction sinking can use the sunk incumbent while ranking the
-    ordinary sketch menu. *)
+    ordinary sketch menu. Exposed for tests. *)
 
 val seeded_memo : unit -> seeded_memo
-(** An empty {!seeded_memo}. *)
+(** An empty {!seeded_memo}. Exposed for tests. *)
 
 val seeded_plan :
   ?min_reduction:int ->
@@ -1144,17 +1166,18 @@ val seeded_resplit :
     leaves alone is decided as [plan] decided it, by the same rule on the same code, which [memo]
     (default: a fresh one) shares instead of probing again; it prints no seeding census. [None] for
     a plan without a rule (one the untuned compile builds for itself) or where the prelude does not
-    apply. With [plan]'s own split it is [plan] again. *)
+    apply. With [plan]'s own split it is [plan] again. Exposed for tests. *)
 
 val seeded_resplit_label : from:string -> sr_site -> int option -> string
 (** A seeded split single's label: [F_resplit[<site at its block count>; plan <prefix of from>]],
     the site rendered as a split-reduce label renders it, [b0 unsplit] for [None]; [from] is the
-    {!seeded_plan_digest} of the plan the single changes. Never prefixed [F_seeded] or [F_swap]. *)
+    {!seeded_plan_digest} of the plan the single changes. Never prefixed [F_seeded] or [F_swap].
+    Exposed for tests. *)
 
 val seeded_plan_digest : seeded_plan -> string
 (** The plan's identity from its content (split sites by target name, extents and block count; the
     segmentation; each segment's decision and the structural digest it was decided on), alike in
-    every process deriving it from the same lowering under the same settings. *)
+    every process deriving it from the same lowering under the same settings. Exposed for tests. *)
 
 val seeded_plan_label : seeded_plan -> string
 (** The search's label for the plan's seed:
@@ -1166,13 +1189,13 @@ val seeded_swap : seeded_plan -> (seg_key * sketch_params) list -> seeded_plan
     parameters, under the key's structural digest. The split prelude, the segmentation, every other
     decision and the narrow-storage admission are [plan]'s own, so the swapped plan's replay cuts
     and schedules as [plan]'s does except on the named segments. [plan] itself where it has no
-    segmentation of its own. *)
+    segmentation of its own. Exposed for tests. *)
 
 val seeded_swap_label :
   ?staff:(seg_key * sketch_params) list -> seeded_plan -> (seg_key * sketch_params) list -> string
 (** A seeded single's label: [F_swap[<entries>[ | staff <staff>]; plan <digest prefix>]], the
     entries and staff rendered as {!fiss_sketch_label} renders its entries, the digest prefix the
-    one {!seeded_plan_label} prints for [plan]. *)
+    one {!seeded_plan_label} prints for [plan]. Exposed for tests. *)
 
 val seeded_single_seeds :
   ?census:(where:string -> Ir.Low_level.optimized -> unit) ->
@@ -1192,7 +1215,7 @@ val seeded_single_seeds :
     ({!sketch_seed_params} then {!coalesced_seed_params}); a segment with none is left out. Keys are
     {!seg_key}s of that segmentation, so {!seeded_swap} finds their segments. Empty where the plan
     has no segmentation of its own or it no longer applies. [census] as {!search_seeding}'s, tagged
-    [tune seeded segment <key tag>]. *)
+    [tune seeded segment <key tag>]. Exposed for tests. *)
 
 val refine_segments :
   coarse:(int * 'k * int * 'p) list ->
@@ -1204,12 +1227,15 @@ val refine_segments :
     block, a block being a maximal run of units whose ends are segment boundaries in both. A block
     takes its [fine] segments when more of them [seed] than of its [coarse] ones, and keeps its
     coarse segments otherwise. Returns the result with each segment's seed, and the number of coarse
-    segments replaced. *)
+    segments replaced. Exposed for tests. *)
+
+(** {2 The timing instrument: calibration, windows and their observers} *)
 
 val ranking_multiprocessors : limits:Ir.Backend_intf.hardware_limits -> int option
 (** The launch fill's multiprocessor count alone (gh-ocannl-1479): config [model_multiprocessors]
     over the backend's advisory [multiprocessors]; the calibration's input, which needs it before a
-    saturating thread count exists. An [Untimed] reading, like {!ranking_capacity}. *)
+    saturating thread count exists. An [Untimed] reading, like {!ranking_capacity}. Exposed for
+    tests. *)
 
 val queued_batch_ms : float
 (** The wall time, in milliseconds, one {!Queued} batch aims for (10 ms). Exposed so a test can
@@ -1225,7 +1251,7 @@ val queue_calibration_wall_ms : float
 val queue_batch_probe_runs : int
 (** The minima one queued calibration batch probe takes when its wall stays within twice the target
     (12); an over-target probe may stop at three. Exposed so a dispatch bound is stated against the
-    policy's own count. *)
+    policy's own count. Exposed for tests. *)
 
 val queue_calibration_max_probes : int
 (** The most batch probes one CUDA/HIP queued calibration dispatches (9): the provisional probe,
@@ -1244,7 +1270,7 @@ val slow_singles_ratio : float
 val max_depth_validation_probes : int
 (** The maximum number of queued depth validations (4), including measured doublings toward an
     unmeasured cap. Exposed so synthetic timing fixtures hold convergence against its probe budget.
-*)
+    Exposed for tests. *)
 
 val queue_depth_projection_factor : int
 (** How far past the deepest batch it probed a CUDA/HIP queued calibration may settle, as a multiple
@@ -1258,7 +1284,7 @@ val queue_depth_cap_for_backend : Ir.Backend_intf.backend_facts -> int
 (** Queue-memory bound selected by the backend's [queued_timing] fact: 2048 under [Queued_deep]
     (CUDA/HIP), and the historical 200 under [Queued_legacy] (cc/Metal). Exposed with the
     neighboring pure calibration seams so the backend scoping of gh-ocannl-892 is pinned without
-    running a full search. *)
+    running a full search. Exposed for tests. *)
 
 val queued_batch_depth_with_cap : max_depth:int -> timing_result -> int
 (** How many launches {!Queued} puts in one batch, given an estimate of what one launch plus one
@@ -1277,7 +1303,7 @@ val queued_batch_depth_with_cap : max_depth:int -> timing_result -> int
     round trip's own tail; refusing on it starved every search on both GPU backends. A depth is not
     a measurement — an overestimate only shortens the batch, an underestimate is capped — and a
     deeper batch is the remedy for that dispersion, so the refusal belongs downstream in the timed
-    loop, where the window judged IS a batch. *)
+    loop, where the window judged IS a batch. Exposed for tests. *)
 
 val rescue_depth : observed:(int * float) list -> int option
 (** The depth of the one rescue probe a CUDA/HIP calibration makes before refusing a candidate whose
@@ -1312,20 +1338,21 @@ val sample_window :
     oldest first, and when it answers the loop raises {!Timing_hopeless} at once (gh-ocannl-1527).
     [bounded] (default: never, gh-ocannl-1666) is asked before each fresh sample once the window
     holds [max 1 repeats] samples; when it answers [true] the window ends there and is returned --
-    an admitted reading, unlike a hopeless one. {!window_bounded} is the rule the tuner passes. *)
+    an admitted reading, unlike a hopeless one. {!window_bounded} is the rule the tuner passes.
+    Exposed for tests. *)
 
 val window_result : timing_sample list -> timing_result
 (** A window's reading: its minimum [per_launch_ms], its sample count, its [spread], and a
     dispersion-only verdict, as both [dispersed] and [contended]: at least half the raw
     [contention_ms] samples exceed their minimum by 2x. A minimum that is non-positive or non-finite
-    is refused by {!admitted_timing_ms} instead. *)
+    is refused by {!admitted_timing_ms} instead. Exposed for tests. *)
 
 val hopeless_ratio : float
 (** 4: how far over its reference a window's minimum must be for {!hopeless_window} to cut it --
-    twice the 2x {!window_result} ratio at which a sample counts as a stall. *)
+    twice the 2x {!window_result} ratio at which a sample counts as a stall. Exposed for tests. *)
 
 val hopeless_min_samples : int
-(** 3: the fewest samples {!hopeless_window} cuts on. *)
+(** 3: the fewest samples {!hopeless_window} cuts on. Exposed for tests. *)
 
 val seeded_hopeless_ratio : float
 (** 1.05: the ratio {!tune} cuts a seeded single's window at (gh-ocannl-1697), where
@@ -1337,14 +1364,18 @@ val seeded_hopeless_ratio : float
     the window's own noise rather than a stall: noise only adds time, and those windows' medians sat
     within 2% of their minima, so a full window reading under the reference needs every one of its
     first samples more than 5% over a later one. The stated boundary is {!hopeless_window}'s at this
-    ratio: a uniform delay of more than 5% over the first samples that then leaves. *)
+    ratio: a uniform delay of more than 5% over the first samples that then leaves. Exposed for
+    tests. *)
 
 val baseline_window_ms : float
 (** 3000: the sampled time at which the serial baseline's timing window may end ({!window_bounded},
-    gh-ocannl-1666). *)
+    gh-ocannl-1666). Exposed for tests. *)
 
 val wait_bound_floor_s : float
+(** The floor of {!wait_bound_s}, in seconds. Exposed for tests. *)
+
 val wait_bound_multiple : float
+(** The multiple of the reference wait in {!wait_bound_s}. Exposed for tests. *)
 
 val wait_bound_s : ?reference_ms:float -> depth:int -> unit -> float
 (** The host-side bound, in seconds, on one wait of a tuner timing window that closes [depth]
@@ -1353,7 +1384,7 @@ val wait_bound_s : ?reference_ms:float -> depth:int -> unit -> float
     own completed waits' per-launch wall; the floor alone where it is absent, non-finite or not
     positive. An expiry raises {!Ir.Schedule_outcome.Wait_bound_expired}, a decline that may have
     written, so the search counts it once and ends; the device is left marked
-    ({!Ir.Backend_intf.Device_wedged}). *)
+    ({!Ir.Backend_intf.Device_wedged}). Exposed for tests. *)
 
 val window_bounded : ?at_least_ms:float -> bound_ms:float -> timing_sample list -> bool
 (** Whether a timing window, oldest sample first, has sampled enough to end before its sample floor
@@ -1366,7 +1397,7 @@ val window_bounded : ?at_least_ms:float -> bound_ms:float -> timing_sample list 
     a window under the bound keeps it. Noise only adds time, so a bounded reading is at least the
     full window's: the baseline can lose a near-tie it would have won, never win one it would have
     lost. The candidates keep the floor. [at_least_ms] gates a queued calibration's singles as
-    {!hopeless_window}'s does. *)
+    {!hopeless_window}'s does. Exposed for tests. *)
 
 val hopeless_window :
   ?ratio:float -> ?at_least_ms:float -> reference_ms:float -> timing_sample list -> hopeless option
@@ -1391,27 +1422,28 @@ val hopeless_window :
     singles are the reading. On CUDA/HIP a depth-2 probe follows and could settle deeper; a single
     of at least the target over the ratio stays out of the running at any depth unless the fixed
     per-batch synchronization term exceeds three quarters of it (7.5 ms, against a ~60 us round
-    trip). *)
+    trip). Exposed for tests. *)
 
 val dispersion_policy_for_backend : Ir.Backend_intf.backend_facts -> dispersion_policy
 (** [Attribute_dispersion] where the backend's facts state [host_load_attributable] (the CPU
     backends), [Refuse_dispersed] elsewhere: host CPU accounting cannot see a device co-tenant, and
     Metal's queued retry is for a transient device-scheduler burst. On a quiet many-core host a
     many-thread cc routine's own run-to-run spread meets the 2x rule (step p90 1.7-4.9x p10 on a
-    32-thread Zen 5, gh-ocannl-1482), and refusing it made every search there uncacheable. *)
+    32-thread Zen 5, gh-ocannl-1482), and refusing it made every search there uncacheable. Exposed
+    for tests. *)
 
 val attribute_dispersion : Utils.Host_load.verdict -> timing_result -> timing_result
 (** Pure. A window that is [dispersed] and [contended] is admitted ([contended] cleared, [dispersed]
     and [spread] kept) on a [Quiet] verdict; every other window and verdict is returned unchanged. A
     co-tenant refuses only a dispersed window: a window that is not dispersed is admitted under load
     exactly as before, since a uniformly delayed window is a valid reading. An [Unavailable] signal
-    keeps the refusal: no evidence of quiet is not evidence of it. *)
+    keeps the refusal: no evidence of quiet is not evidence of it. Exposed for tests. *)
 
 val search_measurements_cacheable : nothing_timed:bool -> timings_contended:int -> bool
 (** Pure cache-policy seam (gh-ocannl-855). A search result is cacheable only when at least one
     candidate was timed and no timing window was refused as unusable. The current call may still
     ship its best usable candidate, but an incomplete measurement set must be retried by a later
-    cache-cold search. *)
+    cache-cold search. Exposed for tests. *)
 
 val timing_string : timing_mode -> string
 (** The mode's canonical spelling ([isolated] / [queued]) — what a cache key's ["timing"] component
@@ -1526,7 +1558,9 @@ val calibrate_and_time_with_retry_observer :
 
 val retry_contended_window_for_backend : Ir.Backend_intf.backend_facts -> bool
 (** Whether a backend's contended queued windows get one immediate retry: its
-    [retries_contended_window] fact (Metal only). *)
+    [retries_contended_window] fact (Metal only). Exposed for tests. *)
+
+(** {2 Seams, settings and the one-search-at-a-time lock} *)
 
 module Seam : sig
   type 'a t
@@ -1587,7 +1621,7 @@ val seeded_hopeless_cut : bool Seam.t
     (unified memory, minix) the cut bought 7-12% more seeded singles per 600 s budget, but its arm's
     tuned step p50 lost to the base in 5 of 6 pairs (median ratio 1.009 over 4 pairs) where the
     split singles alone lost in none, and the 1.05 ratio is the suspect. Kept, and exercised by its
-    tests, for the follow-up that measures another ratio. *)
+    tests, for the follow-up that measures another ratio. Exposed for tests. *)
 
 val on_privatize_proposal : (target:Ir.Tnode.t -> over:Ir.Indexing.symbol -> unit) Seam.t
 (** Fault-injection seam (gh-ocannl-1438): called with each proposal just before
@@ -1665,7 +1699,7 @@ val lineage_accesses : Ir.Low_level.optimized -> Ir.Tnode.t -> string
 val budget_setting : unit -> float option
 (** Config [autotune_budget_seconds] as {!tune} resolves it (gh-ocannl-1409): [Some] seconds when
     the setting is a positive number, [None] (no budget) when it is empty, zero or negative; text
-    that is no number raises [Utils.Invalid_config_value] (gh-ocannl-1332). *)
+    that is no number raises [Utils.Invalid_config_value] (gh-ocannl-1332). Exposed for tests. *)
 
 val budget_floor_unmeasured :
   budget_cut:bool -> auto_sched:bool -> baseline_dispatched:bool -> floor_measured:bool -> bool
@@ -1674,7 +1708,7 @@ val budget_floor_unmeasured :
     seed's time, the baseline's when automatic scheduling is off, or the seeded plan's), and the
     untuned default is a form a timed candidate could be slower than -- a scheduled pipeline
     ([auto_sched]) or a dispatched serial baseline ([baseline_dispatched]), not the undispatched
-    serial form of a GPU with automatic scheduling off. *)
+    serial form of a GPU with automatic scheduling off. Exposed for tests. *)
 
 val budget_elapsed : (float -> float) Seam.t
 (** Test seam (gh-ocannl-1409): maps the call's real elapsed seconds to the seconds a budget check
@@ -1777,13 +1811,13 @@ val apply_measurement_seam : label:string -> digest:string -> timing_result -> t
     opposing controls. Production refuses contended and unbatched windows before calling
     {!on_candidate_measured}; {!with_uncontended_test_windows} explicitly opts a scripted fixture
     out of those refusals only, and {!with_contended_test_windows} into the first for every window.
-*)
+    Exposed for tests. *)
 
 val staffed_singles_setting : unit -> bool
 (** Config [autotune_staffed_singles] as {!tune} resolves it (gh-ocannl-1138, default [false]):
     whether its per-segment singles are swept against a running composite. A staffed search times
     its recombination composites inside the sweep, so a test counting the bare search's extra
-    composite window reads this rather than restating the default. *)
+    composite window reads this rather than restating the default. Exposed for tests. *)
 
 val default_seed_label : facts:Ir.Backend_intf.backend_facts -> string option
 (** The label {!on_candidate_measured} receives for the candidate a search on a backend with [facts]
@@ -1794,7 +1828,7 @@ val default_seed_label : facts:Ir.Backend_intf.backend_facts -> string option
     fissioning; [None] when it is active without fission, where no candidate reproduces the default.
     {!tune}'s own attribution reads this, so the two cannot disagree. One case it cannot foresee: a
     default seed whose code equals the serial baseline's dedups against it, and is timed only under
-    the label ["baseline"]. *)
+    the label ["baseline"]. Exposed for tests. *)
 
 (** {2 The context driver (gh-ocannl-1754)}
 
@@ -1851,7 +1885,7 @@ module Make (D : Driver) : sig
       classified rejection alone, never on a fatal failure (gh-ocannl-1390). For advisory transforms
       only: a failure of the default pipeline itself propagates. [name] names the routine, exactly
       as {!Context.compile}'s does, and reaches the fallback compile too. See {!model_default}
-      (gh-ocannl-519). *)
+      (gh-ocannl-519). Exposed for tests. *)
 
   val model_default :
     ?name:string ->
@@ -2013,7 +2047,7 @@ module Make (D : Driver) : sig
       fallback, which only a backend compile triggers: where {!model_default}'s compile of the pick
       fails, it reports ["default"] and this reports the pick. The context is untouched. [target]
       (default: the context's) is the target the selection judges for ({!model_target}): a host
-      judging a GPU's pick on cc, which no compile could. *)
+      judging a GPU's pick on cc, which no compile could. Exposed for tests. *)
 
   val model_explain :
     ?name:string ->
@@ -2432,7 +2466,8 @@ module Make (D : Driver) : sig
       call so far (gh-ocannl-1440): 0 before it, and after it 0 for a cache hit, whose routine is
       the validating replay's code linked again, one compile's count (1, or 2 on Metal, whose device
       compile is counted at link) for a searched winner recompiled from its saved form, and the
-      untuned default's compiles where the call ships that. A memoized second call adds nothing. *)
+      untuned default's compiles where the call ships that. A memoized second call adds nothing.
+      Exposed for tests. *)
 
   val shipped_substitute : deferred -> bool
   (** Whether {!compile_deferred} shipped the untuned default IN PLACE of the schedule the call's
