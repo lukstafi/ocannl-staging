@@ -62,8 +62,15 @@ product first: solves: true
 product first: a takes the data's 1_default, b the broadcast top: true
 [a; b] then [b] with total 1, 2_default ⊑ b: solves: true
 both factors take the broadcast top: true
-1_rgb bounds both: solves: true
-1_rgb bounds both: both factors take the broadcast top: true
-1_rgb bounds r: solves: true
-1_rgb bounds r: both factors take the broadcast top: true
+r^o = a plain 2, 1_rgb bounds both: solves: true
+r^o = a plain 2, 1_rgb bounds both: r = 1_bcast_if_1, o = 1_bcast_if_1
+r^o = a plain 2, 1_rgb bounds r: solves: true
+r^o = a plain 2, 1_rgb bounds r: r = 1_bcast_if_1, o = 1_default
+r^o = 2_rgb, 1_rgb bounds both: solves: true
+r^o = 2_rgb, 1_rgb bounds both: r = 1_bcast_if_1, o = 1_rgb
+r^o = 2_rgb, 1_rgb bounds r: solves: true
+r^o = 2_rgb, 1_rgb bounds r: r = 1_bcast_if_1, o = 1_rgb
+Stage1 holds a size claim on each of o and k: true
+the window with o and k sized by their own totals: solves: true
+window: o = 1_bcast_if_1, k = 1_default
 set_equal refuses a closed broadcast top against a plain 1: true

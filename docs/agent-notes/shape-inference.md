@@ -544,9 +544,13 @@ files.
   `1_default` or a concatenation's residual under its shared claim, supplies the basis in every
   order, and otherwise the axis takes the top the quotient always gave. A use-site GLB does not name
   it: the top admits every size-1 bound, and naming `r * o = 1`'s factors after `1_rgb` bounds
-  refused `r^o = 2_default`. The top claims resolve in a tier of their own, and what they emit runs
-  through the ordinary worklist before a `default` claim is spent: the top forces whatever it bounds
-  (`top ⊑ o` only by `o` = top), which a `default` spent in the same fold refuses. Thus
+  refused `r^o = 2_default`. The top claims resolve ahead of the `default` claims, one at a time,
+  each followed by the ordinary worklist: the top forces whatever it bounds (`top ⊑ o` only by `o` =
+  top), which a `default` spent in the same fold refuses, and a pending window or concatenation
+  names what the top leaves (`2*o<+k` over a plain 1 needs one of `o`, `k` plain; `r^o = 2_rgb`
+  needs one `rgb`). Each commitment is vetted against the ordinary worklist; where that refuses
+  (`r^o = 2_default` under `1_rgb` bounds on both, whose residual would be plain), the remaining
+  tops commit together, as the quotient always gave them. Thus
   `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1 both take the broadcast
   top, and a bound `r ⊑ o` carries it to a setter-sized `o` (all pinned in
   `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`. A held row total no

@@ -7742,40 +7742,69 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       (* Give held sizes their turn once the ordinary worklist stops changing. A size can select its
          use-site basis before a retry of an arithmetic total would choose a default. *)
       (* gh-ocannl-2677: the top claims go first. The top forces whatever it bounds ([top ⊑ o] only
-         by [o] = top), which a [default] spent in the same fold would refuse, so a top tier that
-         binds anything returns to the ordinary worklist before the [default] claims are spent. *)
-      let top_sizes', top_env = List.fold top_sizes ~init:([], env) ~f in
-      let top_sizes' = List.rev top_sizes' in
-      if not (List.equal equal_constraint_up_to_origin top_sizes' top_sizes) then
-        solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
-      else
-        let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
-        let sizes' = top_sizes' @ List.rev sizes' in
-        (* An unchanged constraint can still gain information from a binding solved later in the
-           pass. Retry it before spending any window or closing choice. *)
-        if
-          (not (List.equal equal_constraint_up_to_origin sizes' sizes))
-          || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
-        then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
-        else
-          match if is_stage2_up stage then settle () else None with
-          | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
-          | None -> (
-              (* Only at the final fixpoint, when nothing else can close, let one waiting dimension
-                 use ordinary closing and retry. Prefer a kernel, but a cycle with no fixed extent
-                 has only first-arm dependencies. Keep the choice even if it emits no guess. *)
-              let next_guess =
-                if not (is_stage7 stage) then None
-                else
-                  match Set.min_elt deferred_kernels with
-                  | Some _ as kernel -> kernel
-                  | None -> Set.min_elt deferred_dims
-              in
-              match next_guess with
-              | Some dim ->
-                  solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
-                    (ineqs' @ sizes) env
-              | None -> (ineqs' @ sizes, env))
+         by [o] = top), which a [default] spent in the same fold would refuse, so a top claim that
+         binds anything returns to the ordinary worklist before the [default] claims are spent. They
+         commit one at a time, so that a pending equation names what the top leaves: a window's
+         input or a named concatenation can need the other factor plain or named. Each commitment
+         is vetted against the ordinary worklist alone. Where that refuses (a concatenation naming
+         a plain residual that a bound refuses), the remaining top claims commit together, as the
+         quotient always gave them. *)
+      let rec spend_top held env = function
+        | [] -> Either.First (List.rev held, env)
+        | claim :: rest -> (
+            let saved = capture_globals () in
+            match f ([], env) claim with
+            | [ same ], _ when phys_equal same claim -> spend_top (claim :: held) env rest
+            | emitted, env' ->
+                let fits =
+                  bindings_unchanged env env'
+                  ||
+                  let probe = capture_globals () in
+                  Exn.protect
+                    ~finally:(fun () -> restore_globals probe)
+                    ~f:(fun () ->
+                      match solve ~extra_total_vars ~unblocked_dims (ineqs' @ emitted) env' with
+                      | _ -> true
+                      | exception Shape_error _ -> false)
+                in
+                if fits then Either.Second (List.rev_append held (emitted @ rest), env')
+                else (
+                  restore_globals saved;
+                  let all', env = List.fold (claim :: rest) ~init:([], env) ~f in
+                  Either.Second (List.rev_append held (List.rev all'), env)))
+      in
+      match spend_top [] env top_sizes with
+      | Either.Second (top_sizes', top_env) ->
+          solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
+      | Either.First (top_sizes', top_env) -> (
+          let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
+          let sizes' = top_sizes' @ List.rev sizes' in
+          (* An unchanged constraint can still gain information from a binding solved later in the
+             pass. Retry it before spending any window or closing choice. *)
+          if
+            (not (List.equal equal_constraint_up_to_origin sizes' sizes))
+            || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
+          then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
+          else
+            match if is_stage2_up stage then settle () else None with
+            | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
+            | None -> (
+                (* Only at the final fixpoint, when nothing else can close, let one waiting
+                   dimension use ordinary closing and retry. Prefer a kernel, but a cycle with no
+                   fixed extent has only first-arm dependencies. Keep the choice even if it emits no
+                   guess. *)
+                let next_guess =
+                  if not (is_stage7 stage) then None
+                  else
+                    match Set.min_elt deferred_kernels with
+                    | Some _ as kernel -> kernel
+                    | None -> Set.min_elt deferred_dims
+                in
+                match next_guess with
+                | Some dim ->
+                    solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
+                      (ineqs' @ sizes) env
+                | None -> (ineqs' @ sizes, env)))
     in
     if List.is_empty ineqs' || List.equal equal_constraint_up_to_origin ineqs' ineqs then
       finish_pass ()

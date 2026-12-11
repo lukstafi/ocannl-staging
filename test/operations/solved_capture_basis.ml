@@ -335,23 +335,68 @@ let () =
       solves_with "[a; b] then [b] with total 1, 2_default ⊑ b"
         [ [ total_1 [ Var a; Var b ] ]; [ total_1 [ Var b ]; bound (plain 2) b ] ]
         ~f:(fun env -> p_all ~min:2 "both factors take the broadcast top" [ a; b ] ~f:(top env)));
-  case "a product's factors concatenated to a plain 2 keep the top under named bounds" (fun () ->
-      (* [r * o = 1] and [r^o = 2_default]: two tops concatenate to the plain 2. Naming a factor
-         after its [1_rgb] bound would make the concatenation [rgb], or leave the other factor a
-         plain residual its bound refuses. *)
-      List.iter [ true; false ] ~f:(fun both_named ->
-          let r = Row.get_var () and o = Row.get_var () in
-          let label = if both_named then "1_rgb bounds both" else "1_rgb bounds r" in
-          let concat : Row.constraint_ =
-            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] }
-          in
-          solves_with label
-            [
-              unit_product r o :: concat :: bound rgb_1 r
-              :: (if both_named then [ bound rgb_1 o ] else []);
-            ]
-            ~f:(fun env ->
-              p_all ~min:2 (label ^ ": both factors take the broadcast top") [ r; o ] ~f:(top env))));
+  let basis_of env v =
+    match Row.get_dim_from_env env v with
+    | Some (Dim { d = 1; basis; _ }) -> basis
+    | Some _ | None -> "(not 1)"
+  in
+  case "a product's factors concatenated, under named bounds" (fun () ->
+      (* [r * o = 1] and [r^o] equal to a plain or an [rgb] 2, under [1_rgb ⊑ r] (and [⊑ o]). The
+         top claims commit one at a time, each vetted against the pending equations, so the
+         concatenation names what is left: [o] takes [rgb] from [r^o = 2_rgb]. Where it would name a
+         plain residual a bound refuses ([r^o = 2_default] with both bounded), the product's tops
+         commit together, as the quotient always gave them. *)
+      List.iter
+        [ ("a plain 2", plain 2); ("2_rgb", Row.get_dim ~d:2 ~basis:"rgb" ()) ]
+        ~f:(fun (name, two) ->
+          List.iter [ true; false ] ~f:(fun both_named ->
+              let r = Row.get_var () and o = Row.get_var () in
+              let label =
+                "r^o = " ^ name ^ if both_named then ", 1_rgb bounds both" else ", 1_rgb bounds r"
+              in
+              let concat : Row.constraint_ =
+                Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = two; origin = [] }
+              in
+              solves_with label
+                [
+                  unit_product r o :: concat :: bound rgb_1 r
+                  :: (if both_named then [ bound rgb_1 o ] else []);
+                ]
+                ~f:(fun env ->
+                  Stdio.printf "%s: r = 1_%s, o = 1_%s\n" label (basis_of env r) (basis_of env o)))));
+  case "a stride-2 window over a plain 1 with both unit claims held" (fun () ->
+      (* [2*o<+k] reading a plain 1, [o] and [k] each sized by its own total of 1. Committed
+         together, the two tops make the window's input a top, which the plain 1 refuses; one at a
+         time, the window names the other axis. *)
+      let o = Row.get_var () and k = Row.get_var () in
+      let window : Row.constraint_ =
+        Dim_eq
+          {
+            d1 =
+              Affine
+                {
+                  stride = 2;
+                  over = Var o;
+                  conv = Some { dilation = 1; kernel = Var k; use_padding = false };
+                  stride_offset = 0;
+                };
+            d2 = plain 1;
+            origin = [];
+          }
+      in
+      let pending, _ =
+        Row.solve_inequalities ~stage:Stage1
+          [ total_1 [ Var o ]; total_1 [ Var k ]; window ]
+          Row.empty_env
+      in
+      p_all ~min:2 "Stage1 holds a size claim on each of o and k" [ o; k ] ~f:(fun v ->
+          List.exists pending ~f:(function
+            | Row.Dim_size { dim = Var x; size = 1; _ } -> Row.equal_dim_var x v
+            | _ -> false));
+      solves_with "the window with o and k sized by their own totals"
+        [ [ total_1 [ Var o ]; total_1 [ Var k ]; window ] ]
+        ~f:(fun env ->
+          Stdio.printf "window: o = 1_%s, k = 1_%s\n" (basis_of env o) (basis_of env k)));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));
