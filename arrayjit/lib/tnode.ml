@@ -318,12 +318,12 @@ let fresh_uid =
    frontend session sees the no-op defaults. *)
 let session_gate : (unit -> unit) ref = ref (fun () -> ())
 let validity_check : (t -> unit) option ref = ref None
+let elems_of dims = Array.fold (Lazy.force dims) ~init:1 ~f:( * )
+let num_elems tn = elems_of tn.dims
 
-let num_elems tn =
-  let dims = Lazy.force tn.dims in
-  Array.fold dims ~init:1 ~f:( * )
-
-let size_in_bytes_peek tn = num_elems tn * Ops.prec_in_bytes (Lazy.force tn.storage_prec)
+(* A node's byte size from its dimensions and storage precision, forcing the dimensions first. *)
+let bytes_of ~dims ~storage_prec = elems_of dims * Ops.prec_in_bytes (Lazy.force storage_prec)
+let size_in_bytes_peek tn = bytes_of ~dims:tn.dims ~storage_prec:tn.storage_prec
 
 let dims_without_padding tn =
   match Lazy.force tn.padding with
@@ -1028,10 +1028,7 @@ let make ?size_in_bytes ~prec_cell ~dims ~padding ~precision_from_data ~layout_a
   let size_in_bytes =
     match size_in_bytes with
     | Some size_in_bytes -> size_in_bytes
-    | None ->
-        lazy
-          (let n = Array.fold (Lazy.force dims) ~init:1 ~f:( * ) in
-           n * Ops.prec_in_bytes (Lazy.force storage_prec))
+    | None -> lazy (bytes_of ~dims ~storage_prec)
   in
   {
     delayed_prec_unsafe = prec_cell;
