@@ -149,20 +149,7 @@ let timing_of_setting s =
   | other ->
       invalid_arg ("ocannl_autotune_timing setting should be isolated or queued; found: " ^ other)
 
-(* The spellings the benchmark trace and result line use, one per constructor. *)
-let batch_settle_name = function
-  | Isolated_objective -> "isolated"
-  | Single_estimate -> "single_estimate"
-  | Singles_reach_target -> "singles_reach_target"
-  | Singles_far_over_target -> "singles_far_over_target"
-  | Prior_depth -> "prior_depth"
-  | Measured_batch -> "measured_batch"
-  | Affine_projection -> "affine_projection"
-  | Wall_scaled -> "wall_scaled"
-  | Cap_measured -> "cap_measured"
-  | Cap_unresolved -> "cap_unresolved"
-  | Budget_exhausted -> "budget_exhausted"
-
+let batch_settle_name = Ir.Cost_model.Calibration.settle_name
 let batch_admission_name = Ir.Cost_model.Calibration.admission_name
 
 (* The one admission verdict for a timing window, naming the cause of a refusal (gh-ocannl-1517). An
@@ -3628,7 +3615,7 @@ let append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms ~admi
       bytes_approx;
       opaque;
       admission;
-      settle = batch_settle_name settle;
+      settle = Some settle;
     }
 
 let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest ~settle ~measured_ms

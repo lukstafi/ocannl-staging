@@ -435,10 +435,8 @@ val timing_admission : timing_result -> batch_admission
     {!with_contended_test_windows}). Exposed for tests. *)
 
 val batch_settle_name : batch_settle -> string
-(** The settle's spelling in the benchmarks' timing trace and result line: [isolated],
-    [single_estimate], [singles_reach_target], [singles_far_over_target], [prior_depth],
-    [measured_batch], [affine_projection], [wall_scaled], [cap_measured], [cap_unresolved],
-    [budget_exhausted]. *)
+(** The settle's spelling in the calibration TSV and the benchmarks' timing trace and result line:
+    {!Ir.Cost_model.Calibration.settle_name}. *)
 
 val batch_admission_name : batch_admission -> string
 (** Likewise: {!Ir.Cost_model.Calibration.admission_name}. *)

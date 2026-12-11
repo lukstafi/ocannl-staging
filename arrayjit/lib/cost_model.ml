@@ -2512,6 +2512,37 @@ module Calibration = struct
   let admission_of_name s =
     List.find all_of_admission ~f:(fun a -> String.equal (admission_name a) s)
 
+  type settle =
+    | Isolated_objective
+    | Single_estimate
+    | Singles_reach_target
+    | Singles_far_over_target
+    | Prior_depth
+    | Measured_batch
+    | Affine_projection
+    | Wall_scaled
+    | Cap_measured
+    | Cap_unresolved
+    | Budget_exhausted
+  [@@deriving equal, enumerate]
+
+  let settle_name = function
+    | Isolated_objective -> "isolated"
+    | Single_estimate -> "single_estimate"
+    | Singles_reach_target -> "singles_reach_target"
+    | Singles_far_over_target -> "singles_far_over_target"
+    | Prior_depth -> "prior_depth"
+    | Measured_batch -> "measured_batch"
+    | Affine_projection -> "affine_projection"
+    | Wall_scaled -> "wall_scaled"
+    | Cap_measured -> "cap_measured"
+    | Cap_unresolved -> "cap_unresolved"
+    | Budget_exhausted -> "budget_exhausted"
+
+  (* Like the admission, a row's diagnostic sexp shows the settle as the TSV spells it. *)
+  let sexp_of_settle s = Sexp.Atom (settle_name s)
+  let settle_of_name s = List.find all_of_settle ~f:(fun e -> String.equal (settle_name e) s)
+
   type row = {
     backend : string;
     digest : string;
@@ -2531,7 +2562,7 @@ module Calibration = struct
     bytes_approx : bool;
     opaque : bool;
     admission : admission;
-    settle : string;
+    settle : settle option;
   }
   [@@deriving sexp_of]
 
@@ -2557,7 +2588,7 @@ module Calibration = struct
       (match r.measured_ms with Some ms -> Printf.sprintf "%.6f" (floor6 ms) | None -> "")
       (match r.model_ms with Some m -> Printf.sprintf "%.6f" (floor6 m) | None -> "")
       r.kernels r.flops r.bytes r.flops_approx r.bytes_approx r.opaque (admission_name r.admission)
-      (cell r.settle)
+      (Option.value_map r.settle ~default:"" ~f:settle_name)
 
   (* The Stdlib parsers accept what Base's do and raise only [Failure]: Base's wrappers re-raise
      every exception, [Out_of_memory] and [Sys.Break] included, as a parse failure, which [of_line]
@@ -2578,13 +2609,20 @@ module Calibration = struct
           | Some admission -> admission
           | None -> invalid_arg "unrecognized admission"
         in
+        let settle =
+          if String.is_empty settle then None
+          else
+            match settle_of_name settle with
+            | Some settle -> Some settle
+            | None -> invalid_arg "unrecognized settle"
+        in
         let measured_ms =
           match admission with
           | Admitted ->
               if String.is_empty measured then invalid_arg "missing measured_ms"
               else Some (parse_finite_float measured)
           | Refused_unbatched | Refused_contended | Refused_unreadable ->
-              if (not (String.is_empty measured)) || String.is_empty settle then
+              if (not (String.is_empty measured)) || Option.is_none settle then
                 invalid_arg "invalid refused calibration row"
               else None
         in

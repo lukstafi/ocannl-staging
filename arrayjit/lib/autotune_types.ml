@@ -271,7 +271,7 @@ type timing_result = {
 (** Which exit of the calibration chose the depth, before the post-calibration bounds
     ({!batch_decision}'s [bounded_from], [fallback_from], [rescue]) adjusted it. *)
 
-type batch_settle =
+type batch_settle = Ir.Cost_model.Calibration.settle =
   | Isolated_objective  (** {!Isolated}: no calibration, depth 1. *)
   | Single_estimate  (** The cc/Metal policy: the synchronized singles' estimate alone. *)
   | Singles_reach_target

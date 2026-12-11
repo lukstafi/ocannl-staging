@@ -9,7 +9,7 @@ module Cal = Ir.Cost_model.Calibration
 
 let row ~backend ~digest ?(routine = "") ~label ~measured_ms ~model_ms ~kernels ~flops ~bytes
     ?(flops_approx = false) ?(bytes_approx = false) ?(opaque = false) ?(admission = Cal.Admitted)
-    ?(settle = "measured_batch") () =
+    ?(settle = Some Cal.Measured_batch) () =
   {
     Cal.backend;
     digest;
@@ -57,10 +57,11 @@ let () =
          [fit_rows], [fit_opaque], [fit_violations], and the per-backend list. *)
       row ~backend:"cc" ~digest:"12345678/87654321" ~routine:"matmul_fwd" ~label:"F_seeded[refused]"
         ~measured_ms:None ~model_ms:(Some 100.0) ~kernels:1 ~flops:99_000_000_000 ~bytes:99_000_000
-        ~admission:Cal.Refused_unbatched ~settle:"cap_unresolved" ();
+        ~admission:Cal.Refused_unbatched ~settle:(Some Cal.Cap_unresolved) ();
       row ~backend:"refused_only" ~digest:"abababab/cdcdcdcd" ~routine:"only_refused"
         ~label:"baseline" ~measured_ms:None ~model_ms:None ~kernels:1 ~flops:1_000_000
-        ~bytes:1_000_000 ~opaque:true ~admission:Cal.Refused_contended ~settle:"measured_batch" ();
+        ~bytes:1_000_000 ~opaque:true ~admission:Cal.Refused_contended
+        ~settle:(Some Cal.Measured_batch) ();
       (* Second backend, multi-kernel aggregate row: fits are grouped per backend. With both legs
          binding on this single row, each leg's necessary maximum alone equals the measured time, so
          the aggregate sufficient condition (flops/pf + bytes/pb <= t) forces fission slack 2 — the
@@ -108,7 +109,7 @@ let () =
     (Option.exists legacy12 ~f:(fun r ->
          Cal.is_admitted r
          && String.equal r.Cal.routine "legacy_rt"
-         && String.is_empty r.Cal.settle
+         && Option.is_none r.Cal.settle
          && Option.is_some (Cal.of_line (Cal.to_line r))));
   let legacy =
     Cal.of_line
@@ -120,7 +121,7 @@ let () =
         (String.substr_replace_all (Cal.to_line r) ~pattern:"\t" ~with_:" | ");
       Verdict.p "legacy row carries no routine" (String.is_empty r.Cal.routine);
       Verdict.p "legacy 11-column row parses as admitted with empty settle"
-        (Cal.is_admitted r && String.is_empty r.Cal.settle
+        (Cal.is_admitted r && Option.is_none r.Cal.settle
         && Option.is_some (Cal.of_line (Cal.to_line r)));
       Verdict.p "an unnamed row names itself by its label alone"
         (String.equal (Cal.row_name r) "legacy_preset"));

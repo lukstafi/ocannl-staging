@@ -817,6 +817,29 @@ module Calibration : sig
   (** The spelling the TSV, the benchmarks' timing trace and result line use: [admitted],
       [refused_unbatched], [refused_contended], [refused_unreadable]. *)
 
+  (** Which exit of a timing call's calibration chose its batch depth, which [Autotune] re-exports
+      as [Autotune.batch_settle], documenting each exit there. Its sexp is the atom {!settle_name}
+      spells. *)
+  type settle =
+    | Isolated_objective
+    | Single_estimate
+    | Singles_reach_target
+    | Singles_far_over_target
+    | Prior_depth
+    | Measured_batch
+    | Affine_projection
+    | Wall_scaled
+    | Cap_measured
+    | Cap_unresolved
+    | Budget_exhausted
+  [@@deriving sexp_of, equal]
+
+  val settle_name : settle -> string
+  (** The spelling the TSV, the benchmarks' timing trace and result line use: [isolated],
+      [single_estimate], [singles_reach_target], [singles_far_over_target], [prior_depth],
+      [measured_batch], [affine_projection], [wall_scaled], [cap_measured], [cap_unresolved],
+      [budget_exhausted]. *)
+
   type row = {
     backend : string;
     digest : string;  (** The candidate's digest tag, already shortened at emission. *)
@@ -852,9 +875,10 @@ module Calibration : sig
     admission : admission;
         (** Timing admission verdict (gh-ocannl-2523), written as its {!admission_name}. Legacy 11-
             and 12-column rows predate refusal recording and parse as [Admitted]. *)
-    settle : string;
-        (** Calibration settle exit ({!Autotune.batch_settle_name}, gh-ocannl-2523), or [""] for
-            legacy 11- and 12-column rows recorded before the column existed. *)
+    settle : settle option;
+        (** Calibration settle exit (gh-ocannl-2523), written as its {!settle_name}; [None] for
+            legacy 11- and 12-column rows recorded before the column existed, written as an empty
+            cell. *)
   }
   [@@deriving sexp_of]
 
@@ -874,13 +898,13 @@ module Calibration : sig
 
   val of_line : string -> row option
   (** [None] on malformed lines (wrong column count, unparseable numbers, non-finite [measured_ms],
-      unrecognized [admission], an [Admitted] row without [measured_ms], or a refused row carrying
-      [measured_ms] or an empty [settle]). Diagnostic [model_ms] accepts any [Float.of_string]
-      (including [inf] from a tiny peak override) so admitted measurements stay usable for
-      refitting. Rows in the legacy 12-column schema (pre-gh-ocannl-2523) and 11-column schema
-      (pre-gh-ocannl-635, empty [routine]) still parse as [Admitted] with an empty [settle]: they
-      carry every exactness flag the fit needs, so a file accumulated across builds keeps its old
-      rows. *)
+      unrecognized [admission], a non-empty [settle] cell outside {!settle_name}'s spellings, an
+      [Admitted] row without [measured_ms], or a refused row carrying [measured_ms] or an empty
+      [settle]). Diagnostic [model_ms] accepts any [Float.of_string] (including [inf] from a tiny
+      peak override) so admitted measurements stay usable for refitting. Rows in the legacy
+      12-column schema (pre-gh-ocannl-2523) and 11-column schema (pre-gh-ocannl-635, empty
+      [routine]) still parse as [Admitted] with no [settle]: they carry every exactness flag the fit
+      needs, so a file accumulated across builds keeps its old rows. *)
 
   val qualified : routine:string -> label:string -> string
   (** How a row names itself in a report: ["routine/label"], or just the label when the routine is
