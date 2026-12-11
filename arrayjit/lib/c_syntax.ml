@@ -16,6 +16,14 @@ module Tn = Tnode
     generated source starts there ([Test_utils.Generated.main_logic]). *)
 let main_logic_marker = "/* Main logic. */"
 
+(* The C compound statement every emitted block takes: [{], then [doc] indented by two on the
+   following lines, then [}] on a line of its own. *)
+let brace_block doc = PPrint.(lbrace ^^ nest 2 (hardline ^^ doc) ^^ hardline ^^ rbrace)
+
+(* [doc] preceded by the local definitions it reads, when there are any. *)
+let after_local_defs local_defs doc =
+  if PPrint.is_empty local_defs then doc else PPrint.(local_defs ^^ hardline ^^ doc)
+
 (** Ordered XOR lane masks for one warp-shuffle reduction phase. The renderer and numeric reference
     models consume the same association (gh-ocannl-875). [width] is the active power-of-two prefix,
     either the warp width or the number of staged warp partials; a singleton needs no shuffle. Each
@@ -1599,6 +1607,13 @@ module type C_syntax_config = sig
         captured_log_prefix) to the format string and arguments. *)
 end
 
+(* Whether a backend stages through hardware workgroups: it declares workgroup-shared memory and has
+   a barrier. Without either, workgroup-shared staging and explicit barriers lower to serial,
+   loop-fissioned C (gh-ocannl-678), and no collective stages partials in shared memory -- the
+   renderer and the workgroup-memory estimates of {!codegen_capabilities} ask this one question. *)
+let has_workgroup_staging (module Config : C_syntax_config) =
+  Option.is_some Config.shared_decl_prefix && Option.is_some Config.barrier_syntax
+
 let codegen_capabilities (module Config : C_syntax_config) =
   {
     Backend_intf.supports_f64 = Config.supports_f64;
@@ -1669,8 +1684,7 @@ let codegen_capabilities (module Config : C_syntax_config) =
         | (Ops.Single_prec _ | Ops.Double_prec _)
           when warp > 1 && extent > warp
                && extent % warp = 0
-               && Option.is_some Config.barrier_syntax
-               && Option.is_some Config.shared_decl_prefix
+               && has_workgroup_staging (module Config)
                && not (Utils.debug_log_from_routines ()) ->
             extent / warp * Ops.prec_in_bytes prec
         | _ -> 0);
@@ -1689,8 +1703,7 @@ let codegen_capabilities (module Config : C_syntax_config) =
                && extent % warp = 0
                && Int.is_pow2 (extent / warp)
                && extent / warp <= warp
-               && Option.is_some Config.barrier_syntax
-               && Option.is_some Config.shared_decl_prefix ->
+               && has_workgroup_staging (module Config) ->
             extent / warp * Ops.prec_in_bytes prec
         | _ -> 0);
     select_blend =
@@ -3731,6 +3744,7 @@ module C_syntax (B : C_syntax_config) = struct
     Printf.sprintf "memset(%s, 0xff, %d);" ident total_bytes
 
   let shared_poison_idents = extract_idents (shared_poison_line ~ident:"?" ~total_bytes:0)
+  let serial_workgroup_lowering = not (has_workgroup_staging (module B))
 
   (* Identifiers a tensor node's code name must not take: what the backend declares reserved (the
      language's keywords, its builtins, its intrinsic globals) plus what its own operator rendering
@@ -3742,9 +3756,7 @@ module C_syntax (B : C_syntax_config) = struct
         ~unop_syntax:B.unop_syntax ~vec_unop_syntax:B.vec_unop_syntax
         ~convert_precision:B.convert_precision
     @ (if B.heap_local_arrays then heap_local_idents ~typ:(B.typ_of_prec Ops.single) else [])
-    @ (if Option.is_none B.shared_decl_prefix || Option.is_none B.barrier_syntax then
-         shared_poison_idents
-       else [])
+    @ (if serial_workgroup_lowering then shared_poison_idents else [])
     (* A node declared under a predefined macro is expanded, not declared (gh-ocannl-1338). *)
     @ system_macro_idents
 
@@ -5134,6 +5146,32 @@ module C_syntax (B : C_syntax_config) = struct
         [ styled_log_arg (guarded widened) ]
     | _ -> [ styled_log_arg (guarded doc) ]
 
+  (* One routine-log statement, through the backend's log sink (the kernel's log parameter, on a
+     backend that passes one). [base_message_literal] is a printf format, so text spliced into it
+     goes through {!log_literal}. *)
+  let log_statement =
+    let log_param_c_expr_doc =
+      Option.map B.kernel_log_param ~f:(fun (_, name) -> PPrint.string name)
+    in
+    fun ~base_message_literal args_docs ->
+      B.pp_log_statement ~log_param_c_expr_doc ~base_message_literal ~args_docs
+
+  (* The per-iteration trace line of loop index [i]. [For_loop] and [Scan_loop] bodies both open
+     with it, index width included, so the two loop kinds' traces read side by side. *)
+  let index_trace i =
+    let spec, arg_doc = B.log_index_arg (pp_symbol i) in
+    log_statement
+      ~base_message_literal:(Printf.sprintf "index %s = %s\n" (symbol_ident i) spec)
+      [ arg_doc ]
+
+  (* A store's trace: its source comment line, then its value lines, then -- where the routine
+     writes the log to a file it opened itself -- a flush. *)
+  let store_trace ~comment value_logs =
+    let open PPrint in
+    log_statement ~base_message_literal:comment []
+    ^^ hardline ^^ separate hardline value_logs ^^ hardline
+    ^^ if B.log_involves_file_management then string "fflush(log_file);" else empty
+
   (* gh-ocannl-2213: the backend facts the scope emission order reads, for [Access_fold]'s [Emitted]
      mode ({!Low_level.Scope_order.emission}): this functor's own select decision and precisions,
      and the precision each rendering unit's scalars render at in [pp_ll] -- before rendering, with
@@ -5228,7 +5266,6 @@ module C_syntax (B : C_syntax_config) = struct
           publish_def def;
           def.decl ^^ hardline ^^ def.body)
     in
-    let block doc = lbrace ^^ nest 2 (hardline ^^ doc) ^^ hardline ^^ rbrace in
     let literal ~alone (l : guard_lit) =
       charge_reads l.payload.reads;
       if not l.holds then string "!" ^^ parens l.payload.doc
@@ -5249,7 +5286,7 @@ module C_syntax (B : C_syntax_config) = struct
         List.map plan.conditional ~f:(fun (_, def) -> def.zeroed_decl)
         @ List.map plan.groups ~f:(fun (paths, defs) ->
             string "if (" ^^ test paths ^^ string ") "
-            ^^ block
+            ^^ brace_block
                  (separate hardline
                     (List.map defs ~f:(fun (_, def) ->
                          publish_def def;
@@ -5471,9 +5508,7 @@ module C_syntax (B : C_syntax_config) = struct
         parens (string (Printf.sprintf "(%socannl_u16_alias *)" qual) ^^ base mem)
         ^^ string (Printf.sprintf "[%d]" l)
       in
-      let block stmts =
-        lbrace ^^ nest 2 (hardline ^^ separate hardline stmts) ^^ hardline ^^ rbrace
-      in
+      let block stmts = brace_block (separate hardline stmts) in
       let bridge ?conv ~widen ~narrow () =
         let bridged ~qual =
           string (Printf.sprintf "(%s%s *)&%s" qual elt (if Option.is_some conv then pc else pv))
@@ -5859,6 +5894,98 @@ module C_syntax (B : C_syntax_config) = struct
     let hw_slot = match a.ha_kind with `Grid when a.ha_slot >= 2 -> 2 | _ -> a.ha_slot in
     B.hardware_index ~kind:a.ha_kind ~slot:hw_slot
 
+  (* The hardware-axis entry of the loop over [i] in this render, if the loop is
+     hardware-annotated. *)
+  let find_hardware_axis ctx i =
+    List.find !(ctx.current_hardware_axes) ~f:(fun a ->
+        Indexing.equal_symbol a.Low_level.ha_index i)
+
+  (* The entry of a loop the caller knows is hardware-annotated: [create_render_ctx] tabulates every
+     such loop of the kernel ({!Low_level.hardware_axes}), so a miss is an emitter bug. *)
+  let hardware_axis_exn ctx i =
+    match find_hardware_axis ctx i with
+    | Some a -> a
+    | None ->
+        invalid_arg
+          ("C_syntax.pp_ll: hardware-annotated loop " ^ symbol_ident i
+         ^ " missing from this render context's hardware-axis table")
+
+  (* The launch width of the workgroup's [.x] dimension: the largest extent among the slot-0
+     workgroup axes, 1 when there are none. *)
+  let workgroup_x_extent axes =
+    List.fold axes ~init:1 ~f:(fun m a ->
+        match a.Low_level.ha_kind with
+        | `Workgroup when a.Low_level.ha_slot = 0 -> max m a.Low_level.ha_extent
+        | _ -> m)
+
+  (* The two warp-shuffle collectives, the cell-target warp reduce ([try_warp_reduce]) and the
+     scope-local lane all-reduce ([try_lane_all_reduce]), emit the same lane-level C: what follows
+     is that shared text, so the two cannot drift apart. *)
+
+  (* [vname = combine(vname, ocannl_shfl_xor(vname, off))] for each stage of the butterfly over
+     [width] lanes ({!warp_shuffle_stages}). *)
+  let shuffle_stages ~combine ~vname ~width =
+    let open PPrint in
+    separate hardline
+      (List.map (warp_shuffle_stages ~width) ~f:(fun off ->
+           string (vname ^ " = ")
+           ^^ combine (string vname) (string (Printf.sprintf "ocannl_shfl_xor(%s, %d)" vname off))
+           ^^ semi))
+
+  (* A collective's block, opened by the comment line [header]: the loop index [i] bound to the lane
+     register [reg], the contribution's [local_defs], [vname] holding this lane's contribution, the
+     butterfly over one warp, then [tail]. *)
+  let warp_shuffle_block ~header ~i ~reg ~ctyp ~vname ~combine ~local_defs ~contrib_doc tail =
+    let open PPrint in
+    let cast = "(" ^ String.strip B.loop_index_type ^ ")" in
+    string header
+    ^^ nest 2
+         (hardline
+         ^^ string ("const " ^ B.loop_index_type)
+         ^^ pp_symbol i
+         ^^ string (" = " ^ cast ^ reg ^ ";")
+         ^^ hardline
+         ^^ (if PPrint.is_empty local_defs then empty else local_defs ^^ hardline)
+         ^^ string (ctyp ^ " " ^ vname ^ " = ")
+         ^^ contrib_doc ^^ semi ^^ hardline
+         ^^ shuffle_stages ~combine ~vname ~width:B.warp_size
+         ^^ hardline ^^ tail)
+    ^^ hardline ^^ rbrace
+
+  let workgroup_barrier () = PPrint.string (Option.value_exn ~here:[%here] B.barrier_syntax)
+
+  (* The vectorized renderings' common gate: a vector file of at least 8 bytes, a loop from 0, and
+     no routine logging (logged runs stay serial and deterministic). *)
+  let simd_declined ~from_ =
+    B.vector_file.bytes < 8 || from_ <> 0 || Utils.debug_log_from_routines ()
+
+  (* The counter a vectorized rendering's main loop and its serial tail both advance, declared ahead
+     of them. *)
+  let simd_counter_decl ivar = PPrint.string (Printf.sprintf "%s%s = 0;" B.loop_index_type ivar)
+
+  (* A vectorized rendering's serial tail: the iterations past the last whole vector, through the
+     scalar [body]. *)
+  let simd_tail_loop ~ivar ~to_ body =
+    let open PPrint in
+    string (Printf.sprintf "for (; %s <= %d; ++%s) {" ivar to_ ivar)
+    ^^ nest 2 (hardline ^^ body)
+    ^^ hardline ^^ string "}"
+
+  (* Past one warp: the workgroup-shared slots [pname] of the [num_warps] per-warp totals, lane 0 of
+     each warp storing its [vname] there, then the barrier before any lane reads them. *)
+  let stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps =
+    let open PPrint in
+    let warp = B.warp_size in
+    string
+      (Printf.sprintf "%s%s %s[%d];"
+         (Option.value_exn ~here:[%here] B.shared_decl_prefix)
+         ctyp pname num_warps)
+    ^^ hardline
+    ^^ string
+         (Printf.sprintf "if ((%s & %d) == 0) { %s[%s >> %d] = %s; }" ident (warp - 1) pname ident
+            (Int.ceil_log2 warp) vname)
+    ^^ hardline ^^ workgroup_barrier () ^^ hardline
+
   (* The one storage classification this renderer makes: workgroup-shared when [compile_proc] placed
      the node there, else device-resident when the placements materialize it, else a per-thread
      local array. Both the binding-legality query (gh-ocannl-959) and the tile-MMA operand sites
@@ -5896,6 +6023,46 @@ module C_syntax (B : C_syntax_config) = struct
     match private_array_cell_of ctx tn with
     | None -> doc
     | Some cell -> string cell.store_cell ^^ parens doc
+
+  (* The logged form of the cell store [tn[offset] = value] of the [Set] and [Set_dynamic] arms.
+     [value_doc] is already narrowed to the storage precision, so the temporary carrying it into the
+     log statement takes the storage type; the trace prints the cell's old value beside it. [source]
+     is the statement's own text, and [value_trace] {!debug_float}'s rendering of the value. *)
+  let logged_cell_store ctx tn ~ident_doc ~offset_doc ~store_prec ~value_doc ~source
+      ~value_trace:(debug_val_doc, pp_args_docs) =
+    let open PPrint in
+    let new_var = string log_set_temporary in
+    let decl =
+      string (B.typ_of_prec store_prec) ^^ space ^^ new_var ^^ string " = " ^^ value_doc ^^ semi
+    in
+    let offset_spec, offset_arg_doc = B.log_index_arg offset_doc in
+    let log_args_for_printf =
+      offset_arg_doc
+      :: log_value_args store_prec (load_cell ctx tn (ident_doc ^^ brackets offset_doc))
+      @ log_value_args store_prec new_var @ pp_args_docs
+    in
+    let value_base_msg =
+      Printf.sprintf "%s[%s]{=%s} = %s = %s\n" (get_code_ident tn) offset_spec
+        (log_value_spec store_prec) (log_value_spec store_prec)
+        (log_format_of_debug debug_val_doc)
+    in
+    let log_doc =
+      store_trace
+        ~comment:("# " ^ log_literal source ^ "\n")
+        [ log_statement ~base_message_literal:value_base_msg log_args_for_printf ]
+    in
+    let store =
+      ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var ^^ semi
+    in
+    decl ^^ hardline ^^ log_doc ^^ hardline ^^ store
+
+  (* After an update to the guarded localized accumulator [id] (gh-ocannl-2500), the line raising
+     its flag, so the closing store knows the guard let at least one update through; nothing for an
+     unguarded one. *)
+  let touched_epilogue ctx (id : Low_level.scope_id) =
+    match Hashtbl.find ctx.touched_flags id.scope_id with
+    | Some (flag, _) -> PPrint.(hardline ^^ string (flag ^ " = 1;"))
+    | None -> PPrint.empty
 
   let refuse_unseparated_thread_write ctx ~site ~(deferred : Indexing.symbol list) =
     let thread s = List.Assoc.find !(ctx.current_thread_axes) s ~equal:Indexing.equal_symbol in
@@ -6857,18 +7024,13 @@ module C_syntax (B : C_syntax_config) = struct
     else
       match !(ctx.render_stmt_reads) with
       | None -> (f (), [])
-      | Some outer -> (
+      | Some outer ->
           let buf = ref [] in
           ctx.render_stmt_reads := Some buf;
-          match f () with
-          | res ->
-              ctx.render_stmt_reads := Some outer;
-              let reads = !buf in
-              outer := reads @ !outer;
-              (res, reads)
-          | exception e ->
-              ctx.render_stmt_reads := Some outer;
-              raise e)
+          let res = Exn.protect ~f ~finally:(fun () -> ctx.render_stmt_reads := Some outer) in
+          let reads = !buf in
+          outer := reads @ !outer;
+          (res, reads)
 
   let capture_stmt_reads ctx f =
     if not !(ctx.render_census_enabled) then (f (), [])
@@ -6876,13 +7038,8 @@ module C_syntax (B : C_syntax_config) = struct
       let saved = !(ctx.render_stmt_reads) in
       let buf = ref [] in
       ctx.render_stmt_reads := Some buf;
-      match f () with
-      | r ->
-          ctx.render_stmt_reads := saved;
-          (r, !buf)
-      | exception e ->
-          ctx.render_stmt_reads := saved;
-          raise e
+      let r = Exn.protect ~f ~finally:(fun () -> ctx.render_stmt_reads := saved) in
+      (r, !buf)
 
   (* Roll back speculative read-census entries recorded during an attempted rendering (such as
      [try_vectorize] / [try_vectorize_reduce]'s [uniform_scalar] calls) if that rendering declines
@@ -7134,10 +7291,7 @@ module C_syntax (B : C_syntax_config) = struct
                             ^^ pp_symbol i
                             ^^ string (" = " ^ Int.to_string (from_ + k) ^ ";")
                           in
-                          group
-                            (lbrace
-                            ^^ nest 2 (hardline ^^ binding ^^ hardline ^^ (body_doc ctx loop) ())
-                            ^^ hardline ^^ rbrace))))
+                          group (brace_block (binding ^^ hardline ^^ (body_doc ctx loop) ())))))
         in
         doc
     | Scan_loop { index = i; from_; to_; direction; carried; body } ->
@@ -7178,18 +7332,7 @@ module C_syntax (B : C_syntax_config) = struct
                     (pp_ll ctx) ~in_loop:true (Set_local (prev, Get_local next)))
               in
               let doc = separate hardline (doc :: rotation) in
-              if Utils.debug_log_from_routines () then
-                (* Identical to the [For_loop] arm's trace line, index width included: the two loop
-                   kinds' per-iteration traces are read side by side. *)
-                let spec, arg_doc = B.log_index_arg (pp_symbol i) in
-                let base_message = Printf.sprintf "index %s = %s\n" (symbol_ident i) spec in
-                let log_param_doc =
-                  Option.map B.kernel_log_param ~f:(fun (_, name) -> string name)
-                in
-                B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                  ~base_message_literal:base_message ~args_docs:[ arg_doc ]
-                ^^ hardline ^^ doc
-              else doc)
+              if Utils.debug_log_from_routines () then index_trace i ^^ hardline ^^ doc else doc)
             ~finally:(fun () -> ctx.serial_loop_stack := List.tl_exn !(ctx.serial_loop_stack))
         in
         let pragma_doc =
@@ -7199,13 +7342,8 @@ module C_syntax (B : C_syntax_config) = struct
               string pragma ^^ hardline
           | _ -> empty
         in
-        let loop_doc =
-          pragma_doc
-          ^^ group (header ^^ space ^^ lbrace ^^ nest 2 (hardline ^^ body_doc) ^^ hardline ^^ rbrace)
-        in
-        lbrace
-        ^^ nest 2 (hardline ^^ separate hardline decls ^^ hardline ^^ loop_doc)
-        ^^ hardline ^^ rbrace
+        let loop_doc = pragma_doc ^^ group (header ^^ space ^^ brace_block body_doc) in
+        brace_block (separate hardline decls ^^ hardline ^^ loop_doc)
     | Zero_out tn ->
         let first_touch = not (Hash_set.mem ctx.zero_out_seen tn.Tn.uid) in
         Hash_set.add ctx.zero_out_seen tn.Tn.uid;
@@ -7304,11 +7442,7 @@ module C_syntax (B : C_syntax_config) = struct
             let guard_store doc =
               match touched_flag with
               | None -> doc
-              | Some (_, flag) ->
-                  string ("if (" ^ flag ^ ") ")
-                  ^^ lbrace
-                  ^^ nest 2 (hardline ^^ doc)
-                  ^^ hardline ^^ rbrace
+              | Some (_, flag) -> string ("if (" ^ flag ^ ") ") ^^ brace_block doc
             in
             let prepend_flag_decl doc =
               match touched_flag with
@@ -7316,63 +7450,16 @@ module C_syntax (B : C_syntax_config) = struct
               | Some (_, flag) -> string ("int " ^ flag ^ " = 0;") ^^ hardline ^^ doc
             in
             if Utils.debug_log_from_routines () then
-              (* [val_doc] is already narrowed to the storage precision, so the temporary carrying
-                 it into the log statement takes the storage type. *)
-              let num_typ = string (B.typ_of_prec store_prec) in
-              let new_var = string log_set_temporary in
-              let decl = num_typ ^^ space ^^ new_var ^^ string " = " ^^ val_doc ^^ semi in
-              let debug_val_doc, pp_args_docs = (debug_float ctx) prec llsc in
-              let debug_val_str = log_format_of_debug debug_val_doc in
-              let offset_spec, offset_arg_doc = B.log_index_arg offset_doc in
-              let log_args_for_printf =
-                offset_arg_doc
-                :: log_value_args store_prec (load_cell ctx tn (ident_doc ^^ brackets offset_doc))
-                @ log_value_args store_prec new_var @ pp_args_docs
+              let logged =
+                logged_cell_store ctx tn ~ident_doc ~offset_doc ~store_prec ~value_doc:val_doc
+                  ~source:debug
+                  ~value_trace:((debug_float ctx) prec llsc)
               in
-              let log_doc =
-                let log_param_doc =
-                  Option.map B.kernel_log_param ~f:(fun (_, name) -> string name)
-                in
-                let comment_base_msg = "# " ^ log_literal debug ^ "\n" in
-                let value_base_msg =
-                  Printf.sprintf "%s[%s]{=%s} = %s = %s\n" (get_code_ident tn) offset_spec
-                    (log_value_spec store_prec) (log_value_spec store_prec) debug_val_str
-                in
-                let comment_log =
-                  B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                    ~base_message_literal:comment_base_msg ~args_docs:[]
-                in
-                let value_log =
-                  B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                    ~base_message_literal:value_base_msg ~args_docs:log_args_for_printf
-                in
-                let flush_log =
-                  if B.log_involves_file_management then string "fflush(log_file);" else empty
-                in
-                comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
-              in
-              let assignment' =
-                ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var
-                ^^ semi
-              in
-              let store_doc =
-                guard_store (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment')
-              in
-              let block_content =
-                prepend_flag_decl
-                  (if PPrint.is_empty local_defs then store_doc
-                   else local_defs ^^ hardline ^^ store_doc)
-              in
-              lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+              brace_block (prepend_flag_decl (after_local_defs local_defs (guard_store logged)))
             else if PPrint.is_empty local_defs && Option.is_none touched_flag then assignment
             else
               let store_doc = guard_store assignment in
-              let block_content =
-                prepend_flag_decl
-                  (if PPrint.is_empty local_defs then store_doc
-                   else local_defs ^^ hardline ^^ store_doc)
-              in
-              lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace)
+              brace_block (prepend_flag_decl (after_local_defs local_defs store_doc)))
     | Set_dynamic { tn; idcs; dyn_axis; dyn_value = iv, iprec; llsc; debug } ->
         (* gh-466: the scatter counterpart of the [Get_dynamic] gather — the write offset splices
            the runtime index (cast to [Ops.index_prec ()], mirroring the gather) at [dyn_axis]. The
@@ -7418,58 +7505,16 @@ module C_syntax (B : C_syntax_config) = struct
             ^^ semi)
         in
         if Utils.debug_log_from_routines () then
-          (* [val_doc] is already narrowed to the storage precision, so the temporary carrying it
-             into the log statement takes the storage type. *)
-          let num_typ = string (B.typ_of_prec store_prec) in
-          let new_var = string log_set_temporary in
-          let decl = num_typ ^^ space ^^ new_var ^^ string " = " ^^ val_doc ^^ semi in
-          let debug_val_doc, pp_args_docs = (debug_float ctx) prec llsc in
-          let debug_val_str = log_format_of_debug debug_val_doc in
-          let offset_spec, offset_arg_doc = B.log_index_arg offset_doc in
-          let log_args_for_printf =
-            offset_arg_doc
-            :: log_value_args store_prec (load_cell ctx tn (ident_doc ^^ brackets offset_doc))
-            @ log_value_args store_prec new_var @ pp_args_docs
-          in
-          let log_doc =
-            let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-            let comment_base_msg = "# " ^ log_literal debug ^ "\n" in
-            let value_base_msg =
-              Printf.sprintf "%s[%s]{=%s} = %s = %s\n" (get_code_ident tn) offset_spec
-                (log_value_spec store_prec) (log_value_spec store_prec) debug_val_str
-            in
-            let comment_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:comment_base_msg ~args_docs:[]
-            in
-            let value_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:value_base_msg ~args_docs:log_args_for_printf
-            in
-            let flush_log =
-              if B.log_involves_file_management then string "fflush(log_file);" else empty
-            in
-            comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
-          in
-          let assignment' =
-            ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var ^^ semi
-          in
-          let block_content =
-            if PPrint.is_empty local_defs then
-              decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-            else local_defs ^^ hardline ^^ decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block
+            (after_local_defs local_defs
+               (logged_cell_store ctx tn ~ident_doc ~offset_doc ~store_prec ~value_doc:val_doc
+                  ~source:debug
+                  ~value_trace:((debug_float ctx) prec llsc)))
         else if PPrint.is_empty local_defs then assignment
-        else
-          let block_content = local_defs ^^ hardline ^^ assignment in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+        else brace_block (local_defs ^^ hardline ^^ assignment)
     | Comment message ->
         if Utils.debug_log_from_routines () then
-          let base_message = "COMMENT: " ^ log_literal message ^ "\n" in
-          let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-          B.pp_log_statement ~log_param_c_expr_doc:log_param_doc ~base_message_literal:base_message
-            ~args_docs:[]
+          log_statement ~base_message_literal:("COMMENT: " ^ log_literal message ^ "\n") []
         else string "/* " ^^ string message ^^ string " */"
     | Staged_compilation callback -> callback ()
     | Set_from_vec { tn; idcs; length; vec_unop; arg = arg, arg_prec; debug } ->
@@ -7537,12 +7582,6 @@ module C_syntax (B : C_syntax_config) = struct
         in
         if Utils.debug_log_from_routines () then
           let open PPrint in
-          let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-          let comment_base_msg = "# " ^ log_literal debug ^ "\n" in
-          let comment_log =
-            B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-              ~base_message_literal:comment_base_msg ~args_docs:[]
-          in
           let value_logs =
             List.init length ~f:(fun i ->
                 let offset_doc = element_offset i in
@@ -7557,32 +7596,18 @@ module C_syntax (B : C_syntax_config) = struct
                   @ log_value_args prec
                       (string (vec_result_temporary ^ ".v[" ^ Int.to_string i ^ "]"))
                 in
-                B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                  ~base_message_literal:value_base_msg ~args_docs:log_args)
+                log_statement ~base_message_literal:value_base_msg log_args)
           in
-          let flush_log =
-            if B.log_involves_file_management then string "fflush(log_file);" else empty
-          in
-          let log_docs =
-            comment_log ^^ hardline ^^ separate hardline value_logs ^^ hardline ^^ flush_log
-          in
-          let block_content =
-            if PPrint.is_empty local_defs then
-              vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments
-            else
-              local_defs ^^ hardline ^^ vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          let log_docs = store_trace ~comment:("# " ^ log_literal debug ^ "\n") value_logs in
+          brace_block
+            (after_local_defs local_defs
+               (vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments))
         else
           (* Always a block of its own: every [Set_from_vec] names its temporary [vec_result], so
              two in one C scope would redeclare it -- and an argument with no local definitions (key
              and counter collapsed into the threefry, gh-ocannl-1498, or read from materialized
              nodes) leaves nothing else to open one. *)
-          let block_content =
-            if PPrint.is_empty local_defs then vec_decl ^^ hardline ^^ assignments
-            else local_defs ^^ hardline ^^ vec_decl ^^ hardline ^^ assignments
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block (after_local_defs local_defs (vec_decl ^^ hardline ^^ assignments))
     | Set_local (({ tn = { storage_prec = _; _ }; _ } as id), value) ->
         (* A scope-local scalar is declared at [scope_prec_of] its node (see [Declare_local] and
            [pp_scalar]'s [Local_scope]), so a self-referential update renders there too: an inlined
@@ -7634,14 +7659,13 @@ module C_syntax (B : C_syntax_config) = struct
             local_defs
         in
         let assignment = pp_scope_id id ^^ string " = " ^^ value_doc ^^ semi in
+        (* The opening [Set_local] seeds the accumulator and raises no flag. *)
         let with_touched doc =
           match Hashtbl.find ctx.touched_flags id.Low_level.scope_id with
-          | Some (flag, opening_seen) ->
-              if !opening_seen then doc ^^ hardline ^^ string (flag ^ " = 1;")
-              else (
-                opening_seen := true;
-                doc)
-          | None -> doc
+          | Some (_, opening_seen) when not !opening_seen ->
+              opening_seen := true;
+              doc
+          | _ -> doc ^^ touched_epilogue ctx id
         in
         if Utils.debug_log_from_routines () then
           let new_var = string log_set_local_temporary in
@@ -7650,7 +7674,6 @@ module C_syntax (B : C_syntax_config) = struct
           let debug_val_doc, pp_args_docs = (debug_float ctx) value_prec value in
           let debug_val_str = log_format_of_debug debug_val_doc in
           let log_doc =
-            let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
             let scope_doc = pp_scope_id id in
             let comment_base_msg =
               "# local " ^ doc_to_string scope_doc ^ " := "
@@ -7661,32 +7684,17 @@ module C_syntax (B : C_syntax_config) = struct
               Printf.sprintf "%s{=%s} = %s = %s\n" (doc_to_string scope_doc) (log_value_spec prec)
                 (log_value_spec prec) debug_val_str
             in
-            let comment_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:comment_base_msg ~args_docs:[]
-            in
-            let value_log =
-              B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                ~base_message_literal:value_base_msg
-                ~args_docs:
-                  (log_value_args prec scope_doc @ log_value_args prec new_var @ pp_args_docs)
-            in
-            let flush_log =
-              if B.log_involves_file_management then string "fflush(log_file);" else empty
-            in
-            comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
+            store_trace ~comment:comment_base_msg
+              [
+                log_statement ~base_message_literal:value_base_msg
+                  (log_value_args prec scope_doc @ log_value_args prec new_var @ pp_args_docs);
+              ]
           in
           let assignment' = with_touched (pp_scope_id id ^^ string " = " ^^ new_var ^^ semi) in
-          let block_content =
-            if PPrint.is_empty local_defs then
-              decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-            else local_defs ^^ hardline ^^ decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block
+            (after_local_defs local_defs (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'))
         else if PPrint.is_empty local_defs then with_touched assignment
-        else
-          let block_content = local_defs ^^ hardline ^^ with_touched assignment in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+        else brace_block (local_defs ^^ hardline ^^ with_touched assignment)
     | Declare_local { id = { tn = { storage_prec = _; _ }; _ } as id; needs_init } ->
         (record_accumulation_scope ctx) id;
         let scope_prec = (scope_prec_of ctx) id in
@@ -7783,10 +7791,7 @@ module C_syntax (B : C_syntax_config) = struct
         in
         let lane0_guarded body_doc =
           let guarded =
-            group
-              (string "if (" ^^ pp_symbol lane ^^ string " == 0) " ^^ lbrace
-              ^^ nest 2 (hardline ^^ body_doc)
-              ^^ hardline ^^ rbrace)
+            group (string "if (" ^^ pp_symbol lane ^^ string " == 0) " ^^ brace_block body_doc)
           in
           (* On backends that bind the lane loop in hardware, sibling statements (e.g. the zeroing
              of [d]) execute lane-partitioned: bracket the single-lane fallback in barriers so lane
@@ -8156,26 +8161,25 @@ module C_syntax (B : C_syntax_config) = struct
                       in
                       fence ^^ d_store ~width ~src:grid.(r).(c) ~mem:(d_mem r off)))
           in
-          let block doc = lbrace ^^ nest 2 (hardline ^^ doc) ^^ hardline ^^ rbrace in
           (* A band of [rows] rows: the full-width passes, then the column tail from [n_full]. *)
           let band ~rows ~i =
             (string
                (Printf.sprintf "for (%stmma_j__ = 0; tmma_j__ + %d <= %d; tmma_j__ += %d) " it bw n
                   bw)
-            ^^ block (pass ~rows ~i ~cols:full_cols ~j:"tmma_j__"))
+            ^^ brace_block (pass ~rows ~i ~cols:full_cols ~j:"tmma_j__"))
             ::
             (if n_tail = 0 then []
-             else [ block (pass ~rows ~i ~cols:tail_cols ~j:(Int.to_string n_full)) ])
+             else [ brace_block (pass ~rows ~i ~cols:tail_cols ~j:(Int.to_string n_full)) ])
           in
           (* The full-height bands, then the row band from [m_full]. *)
           let bands =
             (string
                (Printf.sprintf "for (%stmma_i__ = 0; tmma_i__ + %d <= %d; tmma_i__ += %d) " it rm m
                   rm)
-            ^^ block (stmts (band ~rows:rm ~i:"tmma_i__")))
+            ^^ brace_block (stmts (band ~rows:rm ~i:"tmma_i__")))
             ::
             (if m_tail = 0 then []
-             else [ block (stmts (band ~rows:m_tail ~i:(Int.to_string m_full))) ])
+             else [ brace_block (stmts (band ~rows:m_tail ~i:(Int.to_string m_full))) ])
           in
           let body =
             (typedef_doc :: registered_typedefs extra_typedefs)
@@ -8361,28 +8365,13 @@ module C_syntax (B : C_syntax_config) = struct
                 ~finally:(fun () -> ctx.current_localized_zero_seed := saved)
           | None | Some _ -> (pp_ll ctx) ~in_loop:true body
         in
-        let if_doc =
-          group
-            (string "if (" ^^ cond_doc ^^ string ") " ^^ lbrace
-            ^^ nest 2 (hardline ^^ body_doc)
-            ^^ hardline ^^ rbrace)
-        in
-        if PPrint.is_empty local_defs then if_doc
-        else lbrace ^^ nest 2 (hardline ^^ local_defs ^^ hardline ^^ if_doc) ^^ hardline ^^ rbrace
+        let if_doc = group (string "if (" ^^ cond_doc ^^ string ") " ^^ brace_block body_doc) in
+        if PPrint.is_empty local_defs then if_doc else brace_block (local_defs ^^ hardline ^^ if_doc)
 
   and body_doc ctx ({ i; body; _ } : loop_ctx) ?(body = body) () =
     let open PPrint in
-    let doc = ref ((pp_ll ctx) ~in_loop:true body) in
-    (if Utils.debug_log_from_routines () then
-       let log_doc =
-         let spec, arg_doc = B.log_index_arg (pp_symbol i) in
-         let base_message = Printf.sprintf "index %s = %s\n" (symbol_ident i) spec in
-         let log_param_doc = Option.map B.kernel_log_param ~f:(fun (_, name) -> string name) in
-         B.pp_log_statement ~log_param_c_expr_doc:log_param_doc ~base_message_literal:base_message
-           ~args_docs:[ arg_doc ]
-       in
-       doc := log_doc ^^ hardline ^^ !doc);
-    !doc
+    let doc = (pp_ll ctx) ~in_loop:true body in
+    if Utils.debug_log_from_routines () then index_trace i ^^ hardline ^^ doc else doc
 
   and serial_loop ctx ?(leading_doc = PPrint.empty) ?(rendering = Render_serial)
       ({ i; from_; to_; body; _ } as loop) () : rendered_loop =
@@ -8470,11 +8459,7 @@ module C_syntax (B : C_syntax_config) = struct
                 string pragma ^^ hardline
             | _ -> empty
         in
-        pragma_doc
-        ^^ group
-             (header ^^ space ^^ lbrace
-             ^^ nest 2 (hardline ^^ async_prefix ^^ body)
-             ^^ hardline ^^ rbrace))
+        pragma_doc ^^ group (header ^^ space ^^ brace_block (async_prefix ^^ body)))
   (* [fallback] renders the loop when the backend binds no hardware register for it — the dispatch
      passes the gh-ocannl-639 widening-then-serial fallback, so a hardware-annotated reduction
      serialized for lack of a hardware index (cc's [Workgroup_reduce] among others) keeps the same
@@ -8483,17 +8468,7 @@ module C_syntax (B : C_syntax_config) = struct
   and hardware_binding ctx ({ i; _ } as loop) ?(fallback = serial_loop ctx loop) kind :
       rendered_loop =
     let open PPrint in
-    let axis_info =
-      match
-        List.find !(ctx.current_hardware_axes) ~f:(fun a ->
-            Indexing.equal_symbol a.Low_level.ha_index i)
-      with
-      | Some a -> a
-      | None ->
-          invalid_arg
-            ("C_syntax.pp_ll: hardware-annotated loop " ^ symbol_ident i
-           ^ " missing from this render context's hardware-axis table")
-    in
+    let axis_info = hardware_axis_exn ctx i in
     let slot = axis_info.Low_level.ha_slot in
     (* Grid slots [>= 2] fold onto the hardware [.z] register (gh-ocannl-643, the [Low_level]
        hardware-axis section comment): the loop binds [(z / stride) % cap], with the divisor/modulo
@@ -8520,10 +8495,7 @@ module C_syntax (B : C_syntax_config) = struct
             let binding =
               string ("const " ^ B.loop_index_type) ^^ pp_symbol i ^^ string (" = " ^ expr ^ ";")
             in
-            group
-              (lbrace
-              ^^ nest 2 (hardline ^^ binding ^^ hardline ^^ (body_doc ctx loop) ())
-              ^^ hardline ^^ rbrace))
+            group (brace_block (binding ^^ hardline ^^ (body_doc ctx loop) ())))
 
   and parallel_grid_loop ctx ({ i; to_; _ } as loop) () : rendered_loop =
     let open PPrint in
@@ -8581,9 +8553,8 @@ module C_syntax (B : C_syntax_config) = struct
         in
         let inner =
           string (Printf.sprintf "for (%s%s = %s; %s < %s; ++%s)" it ident lo ident hi ident)
-          ^^ space ^^ lbrace
-          ^^ nest 2 (hardline ^^ (body_doc ctx loop) ())
-          ^^ hardline ^^ rbrace
+          ^^ space
+          ^^ brace_block ((body_doc ctx loop) ())
           ^^ concat_map
                (fun tn -> hardline ^^ heap_local_free tn)
                (List.filter privatized ~f:(Set.mem heap))
@@ -8605,9 +8576,8 @@ module C_syntax (B : C_syntax_config) = struct
             ^^ string "#pragma omp parallel for schedule(static)"
             ^^ hardline
             ^^ string (Printf.sprintf "for (%s%s = 0; %s < %d; ++%s)" it chunk chunk nchunks chunk)
-            ^^ space ^^ lbrace
-            ^^ nest 2 (hardline ^^ decls ^^ hardline ^^ inner)
-            ^^ hardline ^^ rbrace
+            ^^ space
+            ^^ brace_block (decls ^^ hardline ^^ inner)
         | `None -> assert false)
   (* --- Shared analysis for the explicit-SIMD ([Vectorized]) and warp-shuffle ([Workgroup_reduce])
      renderings below. --- *)
@@ -8631,10 +8601,7 @@ module C_syntax (B : C_syntax_config) = struct
            remaining outer iteration. *)
   and serialized_hardware ctx index = function
     | Low_level.Workgroup_reduce -> (
-        match
-          List.find !(ctx.current_hardware_axes) ~f:(fun a ->
-              Indexing.equal_symbol a.Low_level.ha_index index)
-        with
+        match find_hardware_axis ctx index with
         | Some a -> Option.is_none (bound_register a)
         | None -> false)
     | _ -> false
@@ -8888,8 +8855,7 @@ module C_syntax (B : C_syntax_config) = struct
     let open PPrint in
     with_speculative_reads ctx (fun () ->
         try
-          if B.vector_file.bytes < 8 || from_ <> 0 || Utils.debug_log_from_routines () then
-            raise Vectorization_declined;
+          if simd_declined ~from_ then raise Vectorization_declined;
           let extent = to_ + 1 in
           let stmts = Low_level.nonempty_stmts body in
           let sets =
@@ -9098,7 +9064,6 @@ module C_syntax (B : C_syntax_config) = struct
                 (empty, recorded_sets)
           in
           let ivar = symbol_ident i in
-          let it = B.loop_index_type in
           let body_vec = separate hardline (List.rev !stmts_docs) in
           note_vector_width ctx ~prec ~lanes;
           Some
@@ -9111,17 +9076,13 @@ module C_syntax (B : C_syntax_config) = struct
                    (Printf.sprintf "{ /* Vectorized rendering: %d lanes of %s. */" lanes
                       (B.typ_of_prec prec))
                  ^^ nest 2
-                      (hardline ^^ prelude
-                      ^^ string (Printf.sprintf "%s%s = 0;" it ivar)
-                      ^^ hardline
+                      (hardline ^^ prelude ^^ simd_counter_decl ivar ^^ hardline
                       ^^ string
                            (Printf.sprintf "for (; %s + %d <= %d; %s += %d) {" ivar lanes extent
                               ivar lanes)
                       ^^ nest 2 (hardline ^^ body_vec)
                       ^^ hardline ^^ string "}" ^^ hardline
-                      ^^ string (Printf.sprintf "for (; %s <= %d; ++%s) {" ivar to_ ivar)
-                      ^^ nest 2 (hardline ^^ (body_doc ctx loop) ())
-                      ^^ hardline ^^ string "}")
+                      ^^ simd_tail_loop ~ivar ~to_ ((body_doc ctx loop) ()))
                  ^^ hardline ^^ string "}"))
         with Vectorization_declined -> None)
   (* SIMD reduction rendering of a [Vectorized] accumulation loop (gh-ocannl-468; ggml's
@@ -9145,8 +9106,7 @@ module C_syntax (B : C_syntax_config) = struct
           (match B.vector_style with
           | `Vec_extensions -> ()
           | `Packed_struct -> raise Vectorization_declined);
-          if B.vector_file.bytes < 8 || from_ <> 0 || Utils.debug_log_from_routines () then
-            raise Vectorization_declined;
+          if simd_declined ~from_ then raise Vectorization_declined;
           (* Two accumulator targets: a memory cell (the ordinary form), or the scope LOCAL of a
              widened reduction (gh-ocannl-639: the loop sits inside the accumulator's [Local_scope],
              its update is a [Set_local] — recognizing it here is what lets a vectorized inner
@@ -9344,15 +9304,13 @@ module C_syntax (B : C_syntax_config) = struct
                     ^^ wrap_conversion narrow
                          (B.binop_syntax prec op (wrap_conversion widen (cell ())) (string total))
                     ^^ semi
-                | `Local id -> (
+                | `Local id ->
                     let update =
                       pp_scope_id id ^^ string " = "
                       ^^ B.binop_syntax prec op (pp_scope_id id) (string total)
                       ^^ semi
                     in
-                    match Hashtbl.find ctx.touched_flags id.Low_level.scope_id with
-                    | Some (flag, _) -> update ^^ hardline ^^ string (flag ^ " = 1;")
-                    | None -> update)
+                    update ^^ touched_epilogue ctx id
               in
               (init_docs, update_docs, folds, tail_body, store)
             in
@@ -9360,7 +9318,6 @@ module C_syntax (B : C_syntax_config) = struct
             | `Cell _ -> capture_stmt_reads ctx render_body
             | `Local _ -> (render_body (), [])
           in
-          let it = B.loop_index_type in
           (* Past every bail-out: the grid renders, and the census says which decision it took its
              width from. A scope-local target sits inside a scope that was censused when it was
              minted, so it records nothing here. *)
@@ -9387,17 +9344,15 @@ module C_syntax (B : C_syntax_config) = struct
                  ^^ nest 2
                       (hardline
                       ^^ separate hardline (typedef_doc :: registered_typedefs extra_typedefs)
-                      ^^ hardline
-                      ^^ string (Printf.sprintf "%s%s = 0;" it ivar)
-                      ^^ hardline ^^ separate hardline init_docs ^^ hardline
+                      ^^ hardline ^^ simd_counter_decl ivar ^^ hardline
+                      ^^ separate hardline init_docs ^^ hardline
                       ^^ string
                            (Printf.sprintf "for (%s = %d; %s + %d <= %d; %s += %d) {" ivar step ivar
                               step extent ivar step)
                       ^^ nest 2 (hardline ^^ separate hardline update_docs)
                       ^^ hardline ^^ string "}" ^^ hardline ^^ separate hardline folds ^^ hardline
-                      ^^ string (Printf.sprintf "for (; %s <= %d; ++%s) {" ivar to_ ivar)
-                      ^^ nest 2 (hardline ^^ tail_body)
-                      ^^ hardline ^^ string "}" ^^ hardline ^^ store)
+                      ^^ simd_tail_loop ~ivar ~to_ tail_body
+                      ^^ hardline ^^ store)
                  ^^ hardline ^^ string "}"))
         with Vectorization_declined -> None)
 
@@ -9455,14 +9410,8 @@ module C_syntax (B : C_syntax_config) = struct
         | None -> None
         | Some (op, contrib) ->
             let prec = (scope_prec_of ctx) id in
-            let axes = !(ctx.current_hardware_axes) in
-            let axis = List.find axes ~f:(fun a -> Indexing.equal_symbol a.Low_level.ha_index i) in
-            let slot_max =
-              List.fold axes ~init:1 ~f:(fun m a ->
-                  match a.Low_level.ha_kind with
-                  | `Workgroup when a.Low_level.ha_slot = 0 -> max m a.Low_level.ha_extent
-                  | _ -> m)
-            in
+            let axis = find_hardware_axis ctx i in
+            let slot_max = workgroup_x_extent !(ctx.current_hardware_axes) in
             let register =
               match axis with Some a when a.Low_level.ha_slot = 0 -> bound_register a | _ -> None
             in
@@ -9512,41 +9461,19 @@ module C_syntax (B : C_syntax_config) = struct
                     (fun () ->
                       let ident = symbol_ident i in
                       let ctyp = B.typ_of_prec prec in
-                      let cast = "(" ^ String.strip B.loop_index_type ^ ")" in
                       let vname = derived_name (fst lane_reduce_derivations) ident in
                       let combine a b = B.binop_syntax prec op a b in
-                      let shuffle_stage off =
-                        string (vname ^ " = ")
-                        ^^ combine (string vname)
-                             (string (Printf.sprintf "ocannl_shfl_xor(%s, %d)" vname off))
-                        ^^ semi
-                      in
                       let local_defs, contrib_doc = (pp_scalar ctx) prec contrib in
                       let local_defs =
                         pp_local_defs ctx ~check:(None, [ (prec, contrib) ]) local_defs
                       in
-                      let binding =
-                        string ("const " ^ B.loop_index_type)
-                        ^^ pp_symbol i
-                        ^^ string (" = " ^ cast ^ reg ^ ";")
-                      in
-                      let warp = B.warp_size in
                       (* Past one simdgroup: the partials through workgroup-shared memory, between
                          the two barriers every lane reaches (see the comment above). *)
                       let across_simdgroups =
                         if num_warps = 1 then empty
                         else
                           let pname = derived_name (snd lane_reduce_derivations) ident in
-                          let barrier = string (Option.value_exn ~here:[%here] B.barrier_syntax) in
-                          string
-                            (Printf.sprintf "%s%s %s[%d];"
-                               (Option.value_exn ~here:[%here] B.shared_decl_prefix)
-                               ctyp pname num_warps)
-                          ^^ hardline
-                          ^^ string
-                               (Printf.sprintf "if ((%s & %d) == 0) { %s[%s >> %d] = %s; }" ident
-                                  (warp - 1) pname ident (Int.ceil_log2 warp) vname)
-                          ^^ hardline ^^ barrier ^^ hardline
+                          stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps
                           ^^ string (Printf.sprintf "%s = %s[0];" vname pname)
                           ^^ concat
                                (List.map (List.range 1 num_warps) ~f:(fun w ->
@@ -9555,30 +9482,20 @@ module C_syntax (B : C_syntax_config) = struct
                                     ^^ combine (string vname)
                                          (string (Printf.sprintf "%s[%d]" pname w))
                                     ^^ semi))
-                          ^^ hardline ^^ barrier ^^ hardline
+                          ^^ hardline ^^ workgroup_barrier () ^^ hardline
                       in
-                      string
-                        (Printf.sprintf
-                           "{ /* Workgroup_reduce lane all-reduce into a scope local: extent %d = \
-                            %s; the total lands in every lane. */"
-                           extent
-                           (if num_warps = 1 then "one simdgroup"
-                            else Printf.sprintf "%d simdgroups of %d" num_warps warp))
-                      ^^ nest 2
-                           (hardline ^^ binding ^^ hardline
-                           ^^ (if PPrint.is_empty local_defs then empty else local_defs ^^ hardline)
-                           ^^ string (ctyp ^ " " ^ vname ^ " = ")
-                           ^^ contrib_doc ^^ semi ^^ hardline
-                           ^^ separate hardline
-                                (List.map (warp_shuffle_stages ~width:warp) ~f:shuffle_stage)
-                           ^^ hardline ^^ across_simdgroups ^^ pp_scope_id id ^^ string " = "
-                           ^^ combine (pp_scope_id id) (string vname)
-                           ^^ semi
-                           ^^
-                           match Hashtbl.find ctx.touched_flags id.Low_level.scope_id with
-                           | Some (flag, _) -> hardline ^^ string (flag ^ " = 1;")
-                           | None -> empty)
-                      ^^ hardline ^^ rbrace)))
+                      warp_shuffle_block
+                        ~header:
+                          (Printf.sprintf
+                             "{ /* Workgroup_reduce lane all-reduce into a scope local: extent %d \
+                              = %s; the total lands in every lane. */"
+                             extent
+                             (if num_warps = 1 then "one simdgroup"
+                              else Printf.sprintf "%d simdgroups of %d" num_warps B.warp_size))
+                        ~i ~reg ~ctyp ~vname ~combine ~local_defs ~contrib_doc
+                        (across_simdgroups ^^ pp_scope_id id ^^ string " = "
+                        ^^ combine (pp_scope_id id) (string vname)
+                        ^^ semi ^^ touched_epilogue ctx id))))
     | _ -> None
   (* Warp-shuffle rendering of a [Workgroup_reduce] accumulation loop (gh-ocannl-462; llm.c's
      [warpReduceSum] / [blockReduce] idiom, llmc/cuda_utils.cuh). Recognizes a body that is a single
@@ -9653,10 +9570,7 @@ module C_syntax (B : C_syntax_config) = struct
                  legality question is asked here, of this lane alone (the kernel's other bound axes
                  were judged before rendering): does every store under the level separate it
                  ([Low_level.unseparated_thread_write], gh-ocannl-959)? *)
-              (match
-                 List.find !(ctx.current_hardware_axes) ~f:(fun a ->
-                     Indexing.equal_symbol a.Low_level.ha_index i)
-               with
+              (match find_hardware_axis ctx i with
               | Some a when Option.is_some (bound_register a) ->
                   (refuse_unseparated_thread_write ctx)
                     ~site:
@@ -9724,21 +9638,9 @@ module C_syntax (B : C_syntax_config) = struct
               (Printf.sprintf "the extent (%d) to be a multiple of the warp size (%d)" extent warp);
           let num_warps = extent / warp in
           let axes = !(ctx.current_hardware_axes) in
-          (match List.find axes ~f:(fun a -> Indexing.equal_symbol a.Low_level.ha_index i) with
-          | Some a when a.Low_level.ha_slot = 0 -> ()
-          | Some _ ->
-              fail "the reduce axis at workgroup slot 0 (warp lanes are consecutive .x threads)"
-          | None ->
-              invalid_arg
-                ("C_syntax.pp_ll: hardware-annotated loop " ^ symbol_ident i
-               ^ " missing from this render context's hardware-axis table"));
-          let slot_max =
-            List.fold axes ~init:1 ~f:(fun m a ->
-                match a.Low_level.ha_kind with
-                | `Workgroup when a.Low_level.ha_slot = 0 -> max m a.Low_level.ha_extent
-                | _ -> m)
-          in
-          if extent <> slot_max then
+          if (hardware_axis_exn ctx i).Low_level.ha_slot <> 0 then
+            fail "the reduce axis at workgroup slot 0 (warp lanes are consecutive .x threads)";
+          if extent <> workgroup_x_extent axes then
             fail
               "the extent to cover the whole workgroup .x dimension (a smaller sibling extent \
                would diverge the shuffles)";
@@ -9751,8 +9653,7 @@ module C_syntax (B : C_syntax_config) = struct
             if not (Int.is_pow2 num_warps) then
               fail "a power-of-two number of warps (for the identity-free second phase)";
             if num_warps > warp then fail "at most warp-size warps (one second-phase slot per warp)";
-            if Option.is_none B.barrier_syntax || Option.is_none B.shared_decl_prefix then
-              fail "barrier and workgroup-shared support";
+            if serial_workgroup_lowering then fail "barrier and workgroup-shared support";
             if
               List.exists axes ~f:(fun a ->
                   match a.Low_level.ha_kind with
@@ -9798,14 +9699,8 @@ module C_syntax (B : C_syntax_config) = struct
                        would leave the rest shuffling with inactive lanes"));
           let ident = symbol_ident i in
           let ctyp = B.typ_of_prec prec in
-          let cast = "(" ^ String.strip B.loop_index_type ^ ")" in
           let vname = derived_name (fst warp_reduce_derivations) ident in
           let combine a b = B.binop_syntax prec op a b in
-          let shuffle_stage off =
-            string (vname ^ " = ")
-            ^^ combine (string vname) (string (Printf.sprintf "ocannl_shfl_xor(%s, %d)" vname off))
-            ^^ semi
-          in
           let acc_doc =
             string (get_ident tn) ^^ brackets (pp_array_offset (idcs, Lazy.force tn.Tn.dims))
           in
@@ -9819,9 +9714,8 @@ module C_syntax (B : C_syntax_config) = struct
             let previous = wrap_conversion widen (load_cell ctx tn acc_doc) in
             let updated = wrap_conversion narrow (combine previous (string vname)) in
             group
-              (string "if (" ^^ pp_symbol i ^^ string " == 0) " ^^ lbrace
-              ^^ nest 2 (hardline ^^ acc_doc ^^ string " = " ^^ store_cell ctx tn updated ^^ semi)
-              ^^ hardline ^^ rbrace)
+              (string "if (" ^^ pp_symbol i ^^ string " == 0) "
+              ^^ brace_block (acc_doc ^^ string " = " ^^ store_cell ctx tn updated ^^ semi))
           in
           let tail =
             if num_warps = 1 then fold_total
@@ -9839,33 +9733,17 @@ module C_syntax (B : C_syntax_config) = struct
                        warp_reduce_workgroup_bytes capability the workgroup-memory estimate \
                        charges says %d bytes"
                       ident num_warps (Ops.prec_string prec) charged));
-              let barrier = string (Option.value_exn B.barrier_syntax) in
-              string
-                (Printf.sprintf "%s%s %s[%d];"
-                   (Option.value_exn B.shared_decl_prefix)
-                   ctyp pname num_warps)
-              ^^ hardline
-              ^^ string
-                   (Printf.sprintf "if ((%s & %d) == 0) { %s[%s >> %d] = %s; }" ident (warp - 1)
-                      pname ident (Int.ceil_log2 warp) vname)
-              ^^ hardline ^^ barrier ^^ hardline
+              stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps
               ^^ group
                    (string (Printf.sprintf "if (%s < %d) " ident warp)
-                   ^^ lbrace
-                   ^^ nest 2
-                        (hardline
-                        ^^ string
-                             (Printf.sprintf "if (%s < %d) { %s = %s[%s]; }" ident num_warps vname
-                                pname ident)
+                   ^^ brace_block
+                        (string
+                           (Printf.sprintf "if (%s < %d) { %s = %s[%s]; }" ident num_warps vname
+                              pname ident)
                         ^^ hardline
-                        ^^ separate hardline
-                             (List.map (warp_shuffle_stages ~width:num_warps) ~f:shuffle_stage)
-                        ^^ hardline ^^ fold_total)
-                   ^^ hardline ^^ rbrace)
-              ^^ hardline ^^ barrier
-          in
-          let binding =
-            string ("const " ^ B.loop_index_type) ^^ pp_symbol i ^^ string (" = " ^ cast ^ reg ^ ";")
+                        ^^ shuffle_stages ~combine ~vname ~width:num_warps
+                        ^^ hardline ^^ fold_total))
+              ^^ hardline ^^ workgroup_barrier ()
           in
           (* Past every refusal: the tree renders, and the census says which decision it took its
              width from. *)
@@ -9891,20 +9769,13 @@ module C_syntax (B : C_syntax_config) = struct
                    else []
                  in
                  record_store_render ctx tn ~reads Store_warp_epilogue;
-                 string
-                   (Printf.sprintf
-                      "{ /* Workgroup_reduce warp-shuffle rendering: extent %d = %d simdgroup(s) \
-                       of %d. */"
-                      extent num_warps warp)
-                 ^^ nest 2
-                      (hardline ^^ binding ^^ hardline
-                      ^^ (if PPrint.is_empty local_defs then empty else local_defs ^^ hardline)
-                      ^^ string (ctyp ^ " " ^ vname ^ " = ")
-                      ^^ contrib_doc ^^ semi ^^ hardline
-                      ^^ separate hardline
-                           (List.map (warp_shuffle_stages ~width:warp) ~f:shuffle_stage)
-                      ^^ hardline ^^ tail)
-                 ^^ hardline ^^ rbrace))
+                 warp_shuffle_block
+                   ~header:
+                     (Printf.sprintf
+                        "{ /* Workgroup_reduce warp-shuffle rendering: extent %d = %d simdgroup(s) \
+                         of %d. */"
+                        extent num_warps warp)
+                   ~i ~reg ~ctyp ~vname ~combine ~local_defs ~contrib_doc tail))
   (* gh-ocannl-639 / gh-ocannl-693: the plain-serial fallback of a reduction nest holds its
      accumulator in a scope LOCAL across the whole nest and stores once, after the nest — the same
      residency as [try_vectorize_reduce]'s epilogue, [try_register_tile]'s C-tile and virtual scopes
@@ -10689,7 +10560,7 @@ module C_syntax (B : C_syntax_config) = struct
        [simdgroup_fragments] with no shared storage and no explicit barrier) stay on the CPU
        fork-join path. *)
     let serial_workgroup_staging =
-      (Option.is_none B.shared_decl_prefix || Option.is_none B.barrier_syntax)
+      serial_workgroup_lowering
       && ((not (Set.is_empty workgroup_shared)) || Low_level.contains_explicit_barrier llc)
     in
     (* gh-ocannl-686: the routine name reaches the emitted [void <name>(] verbatim, so it must
@@ -10833,9 +10704,8 @@ module C_syntax (B : C_syntax_config) = struct
       body :=
         !body ^^ string "FILE* log_file = NULL;" ^^ hardline
         ^^ string ("if (" ^ log_file_var_name ^ ") ")
-        ^^ lbrace
-        ^^ nest 2 (hardline ^^ string ("log_file = fopen(" ^ log_file_var_name ^ ", \"w\");"))
-        ^^ hardline ^^ rbrace ^^ hardline
+        ^^ brace_block (string ("log_file = fopen(" ^ log_file_var_name ^ ", \"w\");"))
+        ^^ hardline
     else body := !body ^^ hardline;
 
     (if Utils.debug_log_from_routines () then
@@ -10844,32 +10714,26 @@ module C_syntax (B : C_syntax_config) = struct
          ^^ hardline
          ^^ separate_map hardline
               (fun (p_name_and_type, source) ->
-                let log_param_doc =
-                  Option.map B.kernel_log_param ~f:(fun (_, name) -> string name)
-                in
                 match source with
                 | Merge_buffer ->
                     let merge_tn = Option.value_exn ~here:[%here] merge_node in
                     let base_msg =
                       Printf.sprintf "%s &[%d] = %%p\n" p_name_and_type (Tnode.num_elems merge_tn)
                     in
-                    B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                      ~base_message_literal:base_msg
-                      ~args_docs:[ string @@ "(" ^ B.buffer_prefix ^ "void*)merge_buffer" ]
+                    log_statement ~base_message_literal:base_msg
+                      [ string @@ "(" ^ B.buffer_prefix ^ "void*)merge_buffer" ]
                 | Kparam_serial_scratch _ | Log_file_name -> empty
                 | Kparam_ptr tn ->
                     let base_msg =
                       Printf.sprintf "%s &[%d] = %%p\n" p_name_and_type (Tnode.num_elems tn)
                     in
                     let ident_doc = string (get_ident tn) in
-                    B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                      ~base_message_literal:base_msg
-                      ~args_docs:[ string ("(" ^ B.buffer_prefix ^ "void*)") ^^ ident_doc ]
+                    log_statement ~base_message_literal:base_msg
+                      [ string ("(" ^ B.buffer_prefix ^ "void*)") ^^ ident_doc ]
                 | Static_idx s ->
                     let base_msg = Printf.sprintf "%s = %%d\n" p_name_and_type in
                     let ident_doc = pp_symbol s.static_symbol in
-                    B.pp_log_statement ~log_param_c_expr_doc:log_param_doc
-                      ~base_message_literal:base_msg ~args_docs:[ ident_doc ]
+                    log_statement ~base_message_literal:base_msg [ ident_doc ]
                 | Kparam_pool_slab _ | Kparam_pool_slots _ ->
                     (* Pooled (Metal): the per-node pointers are materialized as locals in the pool
                        prologue and logged at their first [Set]; the pool bases / slot table
@@ -11013,9 +10877,7 @@ module C_syntax (B : C_syntax_config) = struct
               (string ("for (" ^ B.loop_index_type)
               ^^ pp_symbol sym ^^ string " = 0; " ^^ pp_symbol sym ^^ string " <= "
               ^^ PPrint.OCaml.int (ext - 1)
-              ^^ string "; ++" ^^ pp_symbol sym ^^ string ") " ^^ lbrace
-              ^^ nest 2 (hardline ^^ body)
-              ^^ hardline ^^ rbrace))
+              ^^ string "; ++" ^^ pp_symbol sym ^^ string ") " ^^ brace_block body))
       else raw_main_doc
     in
     let private_arrays =
@@ -11245,9 +11107,7 @@ module C_syntax (B : C_syntax_config) = struct
         ^^ string "if (log_file) { fclose(log_file); log_file = NULL; }"
         ^^ hardline;
 
-    let func_doc =
-      func_header () ^^ space ^^ lbrace ^^ nest 2 (hardline ^^ !body) ^^ hardline ^^ rbrace
-    in
+    let func_doc = func_header () ^^ space ^^ brace_block !body in
     let units =
       if List.is_empty part_docs then [ func_doc ]
       else
@@ -11258,9 +11118,7 @@ module C_syntax (B : C_syntax_config) = struct
           ^^ hardline
         in
         List.mapi part_docs ~f:(fun k part_doc ->
-            guard ^^ part_header k ^^ space ^^ lbrace
-            ^^ nest 2 (hardline ^^ part_doc)
-            ^^ hardline ^^ rbrace)
+            guard ^^ part_header k ^^ space ^^ brace_block part_doc)
         @ [
             guard
             ^^ separate_map hardline
