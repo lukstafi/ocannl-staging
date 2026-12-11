@@ -2439,11 +2439,15 @@ val eval_axis_index :
     in [env], computed in {!Indexing.Doc_helpers.pp_axis_index} order with every symbol value,
     coefficient, product, left-associated partial sum and offset (and [-offset] for a negative one)
     checked to fit the signed [prec]. [None] when one does not, when a symbol is unbound, when
-    [prec] is not [Int32]/[Int64], or for [Sub_axis] and [Concat]. On singleton symbol intervals, at
-    an [Int32]/[Int64] [prec], and while every symbol value, coefficient, product and partial sum
-    stays below {!Interval.exact_int_cutoff} in magnitude, it is [Some] exactly when
-    {!axis_index_total} holds; past that cutoff the interval analysis declines what this checked
-    integer arithmetic still evaluates. *)
+    [prec] is not [Int32]/[Int64], or for [Sub_axis] and [Concat].
+
+    Parity, the one statement of it: on singleton symbol intervals, at an [Int32]/[Int64] [prec],
+    and while every checked operand and intermediate -- each symbol value, coefficient, product and
+    partial sum, the offset and its negation, and the result -- stays below
+    {!Interval.exact_int_cutoff} in magnitude, it is [Some] exactly when {!axis_index_total} holds.
+    Past that cutoff the interval analysis declines what this checked integer arithmetic still
+    evaluates, even where the result itself is small (an offset of [2^53] cancelled by a negative
+    symbol value). *)
 
 val eval_index_condition :
   prec:Ops.prec -> env:(Indexing.symbol * int64) list -> scalar_t -> bool option

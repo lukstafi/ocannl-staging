@@ -6529,9 +6529,9 @@ let axis_index_total ~prec ~sym_interval = function
   | Sub_axis | Concat _ -> false
 
 (* The concrete-value twin of {!axis_index_total}: the checked signed 64-bit arithmetic below
-   evaluates in the same order and declines exactly where it does, so a transform proving a guard
-   true on one iteration ([Schedule.Privatize]'s touched-flag elision) and the totality check that
-   lets it hoist a bounds test outside that guard cannot drift apart. *)
+   evaluates in the same order, with the parity [eval_axis_index]'s interface states, so a transform
+   proving a guard true on one iteration ([Schedule.Privatize]'s touched-flag elision) and the
+   totality check that lets it hoist a bounds test outside that guard cannot drift apart. *)
 let signed_index_bounds = function
   | Ops.Int32_prec _ -> Some (Int64.of_int32 Int32.min_value, Int64.of_int32 Int32.max_value)
   | Ops.Int64_prec _ -> Some (Int64.min_value, Int64.max_value)
