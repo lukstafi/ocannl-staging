@@ -1566,25 +1566,27 @@ val validate_parallel :
 (** Backend-independent well-formedness of hardware annotations (axis-types proposal §2); a no-op
     for all-[Serial] code. Raises [Invalid_argument] on structural violations: nonzero [from_], more
     than 3 [Workgroup] slots (any number of [Grid] slots is legal: slots [>= 2] fold onto [.z], see
-    the hardware-axis section), annotated loops inside [Local_scope] bodies, barriers under
-    divergent workgroup extents or [If] guards, a [Tile_mma] whose [lane] is not an enclosing
-    [Workgroup] loop or whose base indices mention it, writes to materialized nodes not nested under
-    annotated loops covering {e every} active (non-unit) hardware dimension — launch dimensions are
-    global to the kernel, so an uncovered dimension executes the write once per hardware index — and
-    whole-node [Zero_out] of materialized nodes in multi-threaded kernels (nesting never distributes
-    it). With [warp_size] (and the lane all-reduce's [reassociable],
-    [Online_softmax.reassociable_local]) it also refuses a lane collective the renderer inserts
-    ({!inserted_collectives}) under control flow that is not uniform across the lanes it spans
-    (gh-ocannl-1238 for barriers, gh-ocannl-1334 for warp shuffles); the default [warp_size] of 0 is
-    a backend rendering no warp shuffles. [fork_join] (default [false], hardware-thread semantics)
-    states the C backends' execution model (gh-ocannl-1458): each pool-parallel [Grid] loop is one
-    synchronous dispatch joined before the next statement, and code outside every [Grid] loop runs
-    once, on the calling thread. Every other annotated loop renders serially, so no write can
-    execute once per index of an uncovered dimension: the coverage rule counts nothing for any
-    write, and of the write rules only a whole-node [Zero_out] of a materialized node under a [Grid]
-    loop stays refused (every iteration zeroes the whole node). Does not prove iteration
-    independence: an annotating pass proves it for the annotations it mints, and the renderer asks
-    {!unseparated_thread_write} of every binding it actually emits. *)
+    the hardware-axis section), annotated loops inside [Local_scope] bodies, a kernel containing a
+    barrier anywhere whose [Workgroup] loops sharing a slot differ in extent (wherever the barrier
+    sits relative to them: a barrier under divergent control flow is UB), a barrier under an [If]
+    guard, a [Tile_mma] whose [lane] is not an enclosing [Workgroup] loop or whose base indices
+    mention it, writes to materialized nodes not nested under annotated loops covering {e every}
+    active (non-unit) hardware dimension — launch dimensions are global to the kernel, so an
+    uncovered dimension executes the write once per hardware index — and whole-node [Zero_out] of
+    materialized nodes in multi-threaded kernels (nesting never distributes it). With [warp_size]
+    (and the lane all-reduce's [reassociable], [Online_softmax.reassociable_local]) it also refuses
+    a lane collective the renderer inserts ({!inserted_collectives}) under control flow that is not
+    uniform across the lanes it spans (gh-ocannl-1238 for barriers, gh-ocannl-1334 for warp
+    shuffles); the default [warp_size] of 0 is a backend rendering no warp shuffles. [fork_join]
+    (default [false], hardware-thread semantics) states the C backends' execution model
+    (gh-ocannl-1458): each pool-parallel [Grid] loop is one synchronous dispatch joined before the
+    next statement, and code outside every [Grid] loop runs once, on the calling thread. Every other
+    annotated loop renders serially, so no write can execute once per index of an uncovered
+    dimension: the coverage rule counts nothing for any write, and of the write rules only a
+    whole-node [Zero_out] of a materialized node under a [Grid] loop stays refused (every iteration
+    zeroes the whole node). Does not prove iteration independence: an annotating pass proves it for
+    the annotations it mints, and the renderer asks {!unseparated_thread_write} of every binding it
+    actually emits. *)
 
 val validate_parallel_classified :
   warp_size:int ->
