@@ -1474,11 +1474,13 @@ if harness_leg '13: a bandwidth or calibrate cell rejecting its arguments stops 
       [[ $got == 1 ]] && ! grep -qF 'stopping' "$TMP/runs/$2/stdout" &&
       grep -q '^calibrate' "$TMP/runs/$2/calls"
   }
-  drive "$SRC" capacity "${capacity_mode[@]}"
-  check 'the bandwidth and calibrate cells run and fit under valid arguments' test "$got" = 0
-  check 'the calibrate cell receives the fitted bandwidth' grep -qF \
-    'gh1253_cells: CAPACITY_ONLY: fitted --ocannl_model_dram_bandwidth=1.000000e+11' \
-    "$TMP/runs/capacity/stdout"
+  # The calibrate cell's launched command line, as cells.py recorded it, not the driver's summary.
+  hands_bandwidth_on() { # SUBJECT RUN
+    drive "$1" "$2" "${capacity_mode[@]}" && [[ $got == 0 ]] &&
+      python3 -c 'import json, sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["argv"])' \
+        "$TMP/runs/$2/out/calibrate/cell.json" --ocannl_model_dram_bandwidth=1.000000e+11
+  }
+  check 'the calibrate cell is launched with the fitted bandwidth' hands_bandwidth_on "$SRC" capacity
   check 'a bandwidth cell rejecting its arguments stops the driver before the calibrate cell' \
     stops_on_bandwidth_usage "$SRC" bandwidth-usage
   check 'a calibrate cell rejecting its arguments stops the driver before its summary' \
@@ -1493,5 +1495,8 @@ if harness_leg '13: a bandwidth or calibrate cell rejecting its arguments stops 
   crash_stop=$(mutant crash-stop '{ sub(/\[\[ \$last_rc -eq 64 \]\]/, "[[ $last_rc -eq 2 ]]") } { print }') || exit 2
   expect_rejected 'a bandwidth crash read as an argument refusal' "$crash_stop" \
     runs_on_after_bandwidth_crash 'stopping$'
+  no_handoff=$(mutant no-handoff '/^  cell calibrate / { sub(/ \$\{calibrate_flags.*$/, "") } { print }') || exit 2
+  expect_rejected 'a calibrate cell launched without the fitted bandwidth' "$no_handoff" \
+    hands_bandwidth_on '^gh1253_cells: CAPACITY_ONLY: fitted --ocannl_model_dram_bandwidth=1.000000e\+11'
 fi
 finish

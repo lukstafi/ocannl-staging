@@ -22,12 +22,13 @@
    fill fit -- and config-pasteable lines: [model_issue_rate=] (when the fill fit succeeds, the
    reduction-extent sweep's slope over its kernel's fill-normalized operations, or the launch
    sweep's lead rate where there is no such sweep; the raw slope otherwise), [model_fill_threads=]
-   and [model_multiprocessors=] when it succeeds. Exit 64 (EX_USAGE) on an argument it rejects
-   ([Usage_refusal]). Exit 1 when no rate fits. Exit 4, with no config-pasteable line, when the fill
-   fit sits at the upper edge of its grid (gh-ocannl-2734): that saturation is only a lower bound,
-   and a pasted [model_fill_threads=] would cap the device there; extend [--candidates] past it, or
-   pass [--admit-upper-edge] to emit the capped fit as a success. Calibrate on an otherwise idle
-   device: the fits read times. Startup chatter goes to stderr. *)
+   and [model_multiprocessors=] when it succeeds. Exit 64 (EX_USAGE) on an argument it rejects or a
+   malformed ranking setting ([Autotune.ranking_config_refusal], [Usage_refusal]). Exit 1 when no
+   rate fits. Exit 4, with no config-pasteable line, when the fill fit sits at the upper edge of its
+   grid (gh-ocannl-2734): that saturation is only a lower bound, and a pasted [model_fill_threads=]
+   would cap the device there; extend [--candidates] past it, or pass [--admit-upper-edge] to emit
+   the capped fit as a success. Calibrate on an otherwise idle device: the fits read times. Startup
+   chatter goes to stderr. *)
 
 open Base
 module Cal = Ocannl.Calibrate
@@ -73,6 +74,7 @@ let () =
           if String.equal a "--no-launch" then launch := false
           else if String.equal a "--admit-upper-edge" then admit_upper_edge := true
           else if not (Utils.cmdline_arg_is_config_key a) then usage ());
+  Option.iter (Autotune.ranking_config_refusal ()) ~f:Usage_refusal.refuse;
   let ctx = Context.auto () in
   let backend = Context.backend_name ctx in
   let limits = Context.hardware_limits ctx in

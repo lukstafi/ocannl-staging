@@ -19,7 +19,8 @@
    bytes-exact. Backend and device follow the ordinary config (--ocannl_backend=...). Linking
    [ocannl] makes this a config consumer like any OCANNL executable; its startup chatter goes to
    stderr, leaving stdout a clean redirectable data channel. Exit 64 (EX_USAGE) on an argument it
-   rejects or an unset [autotune_calibration_file] ([Usage_refusal]). *)
+   rejects, a malformed ranking setting ([Autotune.ranking_config_refusal]) or an unset
+   [autotune_calibration_file] ([Usage_refusal]). *)
 
 open Base
 module Cal = Ir.Cost_model.Calibration
@@ -49,6 +50,7 @@ let () =
     Usage_refusal.refuse
       "calibrate_bandwidth: config autotune_calibration_file is not set — pass \
        --ocannl_autotune_calibration_file=PATH (or set it in the config file / environment)";
+  Option.iter (Autotune.ranking_config_refusal ()) ~f:Usage_refusal.refuse;
   let read_lines () =
     if Stdlib.Sys.file_exists file then Stdio.In_channel.read_lines file else []
   in

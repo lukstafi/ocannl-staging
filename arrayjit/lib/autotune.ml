@@ -2869,6 +2869,35 @@ let workgroup_capacity_override =
        ~what:"workgroup byte count per multiprocessor"
        (Utils.get_global_arg ~arg_name:"model_workgroup_bytes_per_multiprocessor" ~default:""))
 
+(* Every ranking-score override's parse, forced: each is a lazy that a malformed value makes raise
+   on first use, deep inside a sweep. *)
+let ranking_config_refusal () =
+  let force l = ignore (Lazy.force l : _) in
+  match
+    force peak_flops_override;
+    force peak_bandwidth_override;
+    force cache_capacity_override;
+    force cache_bandwidth_override;
+    force issue_rate_override;
+    force dram_bandwidth_override;
+    force mma_rate_override;
+    force device_gather_rate_override;
+    force transaction_rate_override;
+    force staged_copy_rate_override;
+    force staged_idle_rate_override;
+    force shared_load_rate_override;
+    force barrier_rate_override;
+    force multiprocessors_override;
+    force fill_threads_override;
+    force fill_chains_override;
+    force fill_lane_width_override;
+    force workgroup_capacity_override
+  with
+  | () -> None
+  | exception Utils.User_error message -> Some message
+  | exception Utils.Invalid_config_value { key; value; expected } ->
+      Some (Printf.sprintf "Autotune: ocannl_%s should be %s; found: %s" key expected value)
+
 let ranking_capacity ~limits =
   let (u : Ir.Backend_intf.untimed_limits) = Ir.Backend_intf.untimed_limits limits in
   (resolve cache_capacity_override u.cache_capacity, u.resident_threads)

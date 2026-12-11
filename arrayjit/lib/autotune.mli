@@ -722,6 +722,13 @@ val mma_peak_leg :
     compute leg. Reporting-only: never consulted by {!model_score}, {!model_default},
     {!seeded_default}, or {!tune} ([test/operations/limits_field_classes] enforces this). *)
 
+val ranking_config_refusal : unit -> string option
+(** Why a ranking-score setting is malformed -- the first of the [model_*] overrides the ranking
+    readings below and the envelope ({!envelope_legs}) resolve -- or [None] when every one parses.
+    Each is otherwise refused only when a sweep first reads it. The calibration tools check it with
+    their own arguments, so a malformed ranking setting on their command line is an argument
+    refusal, not a crash. *)
+
 val ranking_capacity : limits:Ir.Backend_intf.hardware_limits -> int option * int option
 (** The cache capacity (bytes) and device residency (threads) the ranking score
     ({!Ir.Cost_model.ranking_seconds_of}, gh-ocannl-1253) uses: config [model_cache_capacity]
