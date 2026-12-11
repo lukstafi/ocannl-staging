@@ -449,61 +449,43 @@ let get_as_float ?padding arr idx =
   | Single_nd arr -> A.get arr adjusted_idx
   | Double_nd arr -> A.get arr adjusted_idx
 
-let retrieve_2d_points ?from_axis ?padding ~xdim ~ydim arr =
+(* One entry per index of the axes other than [from_axis] (default: the last), in row-major order:
+   [point read] builds it, where [read d] is the value at coordinate [d] of [from_axis]. [arr] has
+   at least one axis. *)
+let retrieve_points ?from_axis ?padding arr ~point =
   let dims = dims arr in
-  if Array.is_empty dims then [||]
+  let n_axes = Array.length dims in
+  let from_axis = Option.value from_axis ~default:(n_axes - 1) in
+  let result = ref [] in
+  let idx = Array.create ~len:n_axes 0 in
+  let read d =
+    idx.(from_axis) <- d;
+    get_as_float ?padding arr idx
+  in
+  let rec iter axis =
+    if axis = n_axes then result := point read :: !result
+    else if axis = from_axis then iter (axis + 1)
+    else
+      let end_idx = compute_end_idx ?padding dims axis in
+      for p = 0 to end_idx do
+        idx.(axis) <- p;
+        iter (axis + 1)
+      done
+  in
+  iter 0;
+  Array.of_list_rev !result
+
+let retrieve_2d_points ?from_axis ?padding ~xdim ~ydim arr =
+  if Array.is_empty (dims arr) then [||]
   else
-    let n_axes = Array.length dims in
-    let from_axis = Option.value from_axis ~default:(n_axes - 1) in
-    let result = ref [] in
-    let idx = Array.create ~len:n_axes 0 in
-    let rec iter axis =
-      if axis = n_axes then
-        let x =
-          idx.(from_axis) <- xdim;
-          get_as_float ?padding arr idx
-        in
-        let y =
-          idx.(from_axis) <- ydim;
-          get_as_float ?padding arr idx
-        in
-        result := (x, y) :: !result
-      else if axis = from_axis then iter (axis + 1)
-      else
-        let end_idx = compute_end_idx ?padding dims axis in
-        for p = 0 to end_idx do
-          idx.(axis) <- p;
-          iter (axis + 1)
-        done
-    in
-    iter 0;
-    Array.of_list_rev !result
+    retrieve_points ?from_axis ?padding arr ~point:(fun read ->
+        let x = read xdim in
+        let y = read ydim in
+        (x, y))
 
 let retrieve_1d_points ?from_axis ?padding ~xdim arr =
-  let dims = dims arr in
-  if Array.is_empty dims then [| get_as_float ?padding arr [||] |]
-  else
-    let n_axes = Array.length dims in
-    let from_axis = Option.value from_axis ~default:(n_axes - 1) in
-    let result = ref [] in
-    let idx = Array.create ~len:n_axes 0 in
-    let rec iter axis =
-      if axis = n_axes then
-        let x =
-          idx.(from_axis) <- xdim;
-          get_as_float ?padding arr idx
-        in
-        result := x :: !result
-      else if axis = from_axis then iter (axis + 1)
-      else
-        let end_idx = compute_end_idx ?padding dims axis in
-        for p = 0 to end_idx do
-          idx.(axis) <- p;
-          iter (axis + 1)
-        done
-    in
-    iter 0;
-    Array.of_list_rev !result
+  if Array.is_empty (dims arr) then [| get_as_float ?padding arr [||] |]
+  else retrieve_points ?from_axis ?padding arr ~point:(fun read -> read xdim)
 
 (** [flat_reader arr buf] is [read src dst len]: converts the [len] cells of [arr] at row-major
     linear indices [src], [src + 1], ... into [buf.(dst)], [buf.(dst + 1)], ..., through the same
@@ -1052,96 +1034,64 @@ let count_logical_elems ?padding nd =
             acc * (d - padding_arr.(axis).Ops.left - padding_arr.(axis).Ops.right)
         | Some _ -> acc * d)
 
-let write_payload_to_channel ?padding nd oc =
-  let prec = get_prec nd in
-  let elem_bytes = Ops.prec_in_bytes prec in
-  let n_elems = count_logical_elems ?padding nd in
-  let buf = Bytes.create (n_elems * elem_bytes) in
+(* Calls [f idx pos] for each logical element of an array of [dims], in row-major order: [idx] is
+   its padding-adjusted index, [pos] its byte offset in the payload. A rank-0 array has one element,
+   at the empty index. *)
+let iter_payload_cells ?padding dims ~elem_bytes ~f =
+  let idx = Array.create ~len:(Array.length dims) 0 in
   let pos = ref 0 in
-  let write_elem (type ocaml elt_t) (prec : (ocaml, elt_t) Ops.precision)
-      (arr : (ocaml, elt_t) bigarray) =
-    let dims = A.dims arr in
-    let idx = Array.create ~len:(Array.length dims) 0 in
-    let rec iter axis =
-      if axis = Array.length dims then begin
-        let adjusted_idx = adjust_idx_for_padding ?padding idx in
-        (match prec with
-        | Ops.Byte ->
-            let v = A.get arr adjusted_idx in
-            Bytes.set buf !pos v
-        | Ops.Fp8 ->
-            let v = A.get arr adjusted_idx in
-            Bytes.set buf !pos v
-        | Ops.Uint16 ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int16_le buf !pos v
-        | Ops.Bfloat16 ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int16_le buf !pos v
-        | Ops.Half ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int16_le buf !pos (Ops.single_to_half v)
-        | Ops.Int32 ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int32_le buf !pos v
-        | Ops.Uint32 ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int32_le buf !pos v
-        | Ops.Single ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int32_le buf !pos (Int32.bits_of_float v)
-        | Ops.Int64 ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int64_le buf !pos v
-        | Ops.Uint64 ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int64_le buf !pos v
-        | Ops.Double ->
-            let v = A.get arr adjusted_idx in
-            Stdlib.Bytes.set_int64_le buf !pos (Int64.bits_of_float v)
-        | Ops.Uint4x32 ->
-            (* Raw byte access to preserve arbitrary bit patterns without float conversion. *)
-            let base = bigarray_start_not_managed arr in
-            let lin_off = linear_offset_of_idx dims adjusted_idx in
-            let byte_off = lin_off * 16 in
-            let char_ptr = Ctypes.(from_voidp char (ptr_of_raw_address base)) in
-            for j = 0 to 15 do
-              Bytes.set buf (!pos + j) Ctypes.(!@(char_ptr +@ (byte_off + j)))
-            done);
-        pos := !pos + elem_bytes
-      end
-      else
-        let end_idx = compute_end_idx ?padding dims axis in
-        for p = 0 to end_idx do
-          idx.(axis) <- p;
-          iter (axis + 1)
-        done
-    in
-    if Array.is_empty dims then begin
-      (* Scalar: single element *)
-      (match prec with
-      | Ops.Byte -> Bytes.set buf !pos (A.get arr [||])
-      | Ops.Fp8 -> Bytes.set buf !pos (A.get arr [||])
-      | Ops.Uint16 -> Stdlib.Bytes.set_int16_le buf !pos (A.get arr [||])
-      | Ops.Bfloat16 -> Stdlib.Bytes.set_int16_le buf !pos (A.get arr [||])
-      | Ops.Half -> Stdlib.Bytes.set_int16_le buf !pos (Ops.single_to_half (A.get arr [||]))
-      | Ops.Int32 -> Stdlib.Bytes.set_int32_le buf !pos (A.get arr [||])
-      | Ops.Uint32 -> Stdlib.Bytes.set_int32_le buf !pos (A.get arr [||])
-      | Ops.Single -> Stdlib.Bytes.set_int32_le buf !pos (Int32.bits_of_float (A.get arr [||]))
-      | Ops.Int64 -> Stdlib.Bytes.set_int64_le buf !pos (A.get arr [||])
-      | Ops.Uint64 -> Stdlib.Bytes.set_int64_le buf !pos (A.get arr [||])
-      | Ops.Double -> Stdlib.Bytes.set_int64_le buf !pos (Int64.bits_of_float (A.get arr [||]))
-      | Ops.Uint4x32 ->
-          let base = bigarray_start_not_managed arr in
-          let char_ptr = Ctypes.(from_voidp char (ptr_of_raw_address base)) in
-          for j = 0 to 15 do
-            Bytes.set buf (!pos + j) Ctypes.(!@(char_ptr +@ j))
-          done);
+  let rec iter axis =
+    if axis = Array.length dims then begin
+      f (adjust_idx_for_padding ?padding idx) !pos;
       pos := !pos + elem_bytes
     end
-    else iter 0
+    else
+      let end_idx = compute_end_idx ?padding dims axis in
+      for p = 0 to end_idx do
+        idx.(axis) <- p;
+        iter (axis + 1)
+      done
   in
-  apply_with_prec { f = write_elem } nd;
+  iter 0
+
+(* A [uint4x32] cell's 16 bytes, copied raw to preserve arbitrary bit patterns without float
+   conversion. *)
+let uint4x32_cell_pointer arr dims idx =
+  let base = bigarray_start_not_managed arr in
+  Ctypes.(from_voidp char (ptr_of_raw_address base) +@ (linear_offset_of_idx dims idx * 16))
+
+(* The logical payload of [nd], little-endian, element after element: the format
+   {!read_payload_from_channel} decodes. *)
+let payload_bytes ?padding nd =
+  let elem_bytes = Ops.prec_in_bytes (get_prec nd) in
+  let buf = Bytes.create (count_logical_elems ?padding nd * elem_bytes) in
+  let encode (type ocaml elt_t) (prec : (ocaml, elt_t) Ops.precision)
+      (arr : (ocaml, elt_t) bigarray) =
+    let dims = A.dims arr in
+    iter_payload_cells ?padding dims ~elem_bytes ~f:(fun idx pos ->
+        match prec with
+        | Ops.Byte -> Bytes.set buf pos (A.get arr idx)
+        | Ops.Fp8 -> Bytes.set buf pos (A.get arr idx)
+        | Ops.Uint16 -> Stdlib.Bytes.set_int16_le buf pos (A.get arr idx)
+        | Ops.Bfloat16 -> Stdlib.Bytes.set_int16_le buf pos (A.get arr idx)
+        | Ops.Half -> Stdlib.Bytes.set_int16_le buf pos (Ops.single_to_half (A.get arr idx))
+        | Ops.Int32 -> Stdlib.Bytes.set_int32_le buf pos (A.get arr idx)
+        | Ops.Uint32 -> Stdlib.Bytes.set_int32_le buf pos (A.get arr idx)
+        | Ops.Single -> Stdlib.Bytes.set_int32_le buf pos (Int32.bits_of_float (A.get arr idx))
+        | Ops.Int64 -> Stdlib.Bytes.set_int64_le buf pos (A.get arr idx)
+        | Ops.Uint64 -> Stdlib.Bytes.set_int64_le buf pos (A.get arr idx)
+        | Ops.Double -> Stdlib.Bytes.set_int64_le buf pos (Int64.bits_of_float (A.get arr idx))
+        | Ops.Uint4x32 ->
+            let cell = uint4x32_cell_pointer arr dims idx in
+            for j = 0 to 15 do
+              Bytes.set buf (pos + j) Ctypes.(!@(cell +@ j))
+            done)
+  in
+  apply_with_prec { f = encode } nd;
+  buf
+
+let write_payload_to_channel ?padding nd oc =
+  let buf = payload_bytes ?padding nd in
   Stdlib.Out_channel.output_bytes oc buf;
   Bytes.length buf
 
@@ -1149,72 +1099,30 @@ let read_payload_from_channel ?padding nd ic n_bytes =
   let buf = Bytes.create n_bytes in
   (try Stdlib.really_input ic buf 0 n_bytes
    with End_of_file -> failwith "read_payload_from_channel: unexpected end of file");
-  let prec = get_prec nd in
-  let elem_bytes = Ops.prec_in_bytes prec in
-  let pos = ref 0 in
-  let read_elem (type ocaml elt_t) (prec : (ocaml, elt_t) Ops.precision)
+  let elem_bytes = Ops.prec_in_bytes (get_prec nd) in
+  let decode (type ocaml elt_t) (prec : (ocaml, elt_t) Ops.precision)
       (arr : (ocaml, elt_t) bigarray) =
     let dims = A.dims arr in
-    let idx = Array.create ~len:(Array.length dims) 0 in
-    let rec iter axis =
-      if axis = Array.length dims then begin
-        let adjusted_idx = adjust_idx_for_padding ?padding idx in
-        (match prec with
-        | Ops.Byte -> A.set arr adjusted_idx (Bytes.get buf !pos)
-        | Ops.Fp8 -> A.set arr adjusted_idx (Bytes.get buf !pos)
-        | Ops.Uint16 -> A.set arr adjusted_idx (Stdlib.Bytes.get_uint16_le buf !pos)
-        | Ops.Bfloat16 -> A.set arr adjusted_idx (Stdlib.Bytes.get_uint16_le buf !pos)
-        | Ops.Half ->
-            A.set arr adjusted_idx (Ops.half_to_single (Stdlib.Bytes.get_uint16_le buf !pos))
-        | Ops.Int32 -> A.set arr adjusted_idx (Stdlib.Bytes.get_int32_le buf !pos)
-        | Ops.Uint32 -> A.set arr adjusted_idx (Stdlib.Bytes.get_int32_le buf !pos)
-        | Ops.Single ->
-            A.set arr adjusted_idx (Int32.float_of_bits (Stdlib.Bytes.get_int32_le buf !pos))
-        | Ops.Int64 -> A.set arr adjusted_idx (Stdlib.Bytes.get_int64_le buf !pos)
-        | Ops.Uint64 -> A.set arr adjusted_idx (Stdlib.Bytes.get_int64_le buf !pos)
-        | Ops.Double ->
-            A.set arr adjusted_idx (Int64.float_of_bits (Stdlib.Bytes.get_int64_le buf !pos))
+    iter_payload_cells ?padding dims ~elem_bytes ~f:(fun idx pos ->
+        match prec with
+        | Ops.Byte -> A.set arr idx (Bytes.get buf pos)
+        | Ops.Fp8 -> A.set arr idx (Bytes.get buf pos)
+        | Ops.Uint16 -> A.set arr idx (Stdlib.Bytes.get_uint16_le buf pos)
+        | Ops.Bfloat16 -> A.set arr idx (Stdlib.Bytes.get_uint16_le buf pos)
+        | Ops.Half -> A.set arr idx (Ops.half_to_single (Stdlib.Bytes.get_uint16_le buf pos))
+        | Ops.Int32 -> A.set arr idx (Stdlib.Bytes.get_int32_le buf pos)
+        | Ops.Uint32 -> A.set arr idx (Stdlib.Bytes.get_int32_le buf pos)
+        | Ops.Single -> A.set arr idx (Int32.float_of_bits (Stdlib.Bytes.get_int32_le buf pos))
+        | Ops.Int64 -> A.set arr idx (Stdlib.Bytes.get_int64_le buf pos)
+        | Ops.Uint64 -> A.set arr idx (Stdlib.Bytes.get_int64_le buf pos)
+        | Ops.Double -> A.set arr idx (Int64.float_of_bits (Stdlib.Bytes.get_int64_le buf pos))
         | Ops.Uint4x32 ->
-            let base = bigarray_start_not_managed arr in
-            let lin_off = linear_offset_of_idx dims adjusted_idx in
-            let byte_off = lin_off * 16 in
-            let char_ptr = Ctypes.(from_voidp char (ptr_of_raw_address base)) in
+            let cell = uint4x32_cell_pointer arr dims idx in
             for j = 0 to 15 do
-              Ctypes.(char_ptr +@ (byte_off + j) <-@ Bytes.get buf (!pos + j))
-            done);
-        pos := !pos + elem_bytes
-      end
-      else
-        let end_idx = compute_end_idx ?padding dims axis in
-        for p = 0 to end_idx do
-          idx.(axis) <- p;
-          iter (axis + 1)
-        done
-    in
-    if Array.is_empty dims then begin
-      (match prec with
-      | Ops.Byte -> A.set arr [||] (Bytes.get buf !pos)
-      | Ops.Fp8 -> A.set arr [||] (Bytes.get buf !pos)
-      | Ops.Uint16 -> A.set arr [||] (Stdlib.Bytes.get_uint16_le buf !pos)
-      | Ops.Bfloat16 -> A.set arr [||] (Stdlib.Bytes.get_uint16_le buf !pos)
-      | Ops.Half -> A.set arr [||] (Ops.half_to_single (Stdlib.Bytes.get_uint16_le buf !pos))
-      | Ops.Int32 -> A.set arr [||] (Stdlib.Bytes.get_int32_le buf !pos)
-      | Ops.Uint32 -> A.set arr [||] (Stdlib.Bytes.get_int32_le buf !pos)
-      | Ops.Single -> A.set arr [||] (Int32.float_of_bits (Stdlib.Bytes.get_int32_le buf !pos))
-      | Ops.Int64 -> A.set arr [||] (Stdlib.Bytes.get_int64_le buf !pos)
-      | Ops.Uint64 -> A.set arr [||] (Stdlib.Bytes.get_int64_le buf !pos)
-      | Ops.Double -> A.set arr [||] (Int64.float_of_bits (Stdlib.Bytes.get_int64_le buf !pos))
-      | Ops.Uint4x32 ->
-          let base = bigarray_start_not_managed arr in
-          let char_ptr = Ctypes.(from_voidp char (ptr_of_raw_address base)) in
-          for j = 0 to 15 do
-            Ctypes.(char_ptr +@ j <-@ Bytes.get buf (!pos + j))
-          done);
-      pos := !pos + elem_bytes
-    end
-    else iter 0
+              Ctypes.(cell +@ j <-@ Bytes.get buf (pos + j))
+            done)
   in
-  apply_with_prec { f = read_elem } nd
+  apply_with_prec { f = decode } nd
 
 (** {2 *** Payload ingestion: mapped or decoded ***} *)
 
@@ -1245,79 +1153,5 @@ let ingest_payload ?padding ?(mmap = true) ~(debug : string) (prec : Ops.prec) ~
   end
 
 let payloads_equal ?padding nd1 nd2 =
-  let prec1 = get_prec nd1 and prec2 = get_prec nd2 in
-  if not (Ops.equal_prec prec1 prec2) then false
-  else
-    let elem_bytes = Ops.prec_in_bytes prec1 in
-    let n_elems = count_logical_elems ?padding nd1 in
-    let n_bytes = n_elems * elem_bytes in
-    let buf1 = Bytes.create n_bytes and buf2 = Bytes.create n_bytes in
-    let write_to_buf buf nd =
-      let pos = ref 0 in
-      let write_elem (type ocaml elt_t) (prec : (ocaml, elt_t) Ops.precision)
-          (arr : (ocaml, elt_t) bigarray) =
-        let dims = A.dims arr in
-        let idx = Array.create ~len:(Array.length dims) 0 in
-        let rec iter axis =
-          if axis = Array.length dims then begin
-            let adjusted_idx = adjust_idx_for_padding ?padding idx in
-            (match prec with
-            | Ops.Byte -> Bytes.set buf !pos (A.get arr adjusted_idx)
-            | Ops.Fp8 -> Bytes.set buf !pos (A.get arr adjusted_idx)
-            | Ops.Uint16 -> Stdlib.Bytes.set_int16_le buf !pos (A.get arr adjusted_idx)
-            | Ops.Bfloat16 -> Stdlib.Bytes.set_int16_le buf !pos (A.get arr adjusted_idx)
-            | Ops.Half ->
-                Stdlib.Bytes.set_int16_le buf !pos (Ops.single_to_half (A.get arr adjusted_idx))
-            | Ops.Int32 -> Stdlib.Bytes.set_int32_le buf !pos (A.get arr adjusted_idx)
-            | Ops.Uint32 -> Stdlib.Bytes.set_int32_le buf !pos (A.get arr adjusted_idx)
-            | Ops.Single ->
-                Stdlib.Bytes.set_int32_le buf !pos (Int32.bits_of_float (A.get arr adjusted_idx))
-            | Ops.Int64 -> Stdlib.Bytes.set_int64_le buf !pos (A.get arr adjusted_idx)
-            | Ops.Uint64 -> Stdlib.Bytes.set_int64_le buf !pos (A.get arr adjusted_idx)
-            | Ops.Double ->
-                Stdlib.Bytes.set_int64_le buf !pos (Int64.bits_of_float (A.get arr adjusted_idx))
-            | Ops.Uint4x32 ->
-                let base = bigarray_start_not_managed arr in
-                let lin_off = linear_offset_of_idx dims adjusted_idx in
-                let byte_off = lin_off * 16 in
-                let char_ptr = Ctypes.(from_voidp char (ptr_of_raw_address base)) in
-                for j = 0 to 15 do
-                  Bytes.set buf (!pos + j) Ctypes.(!@(char_ptr +@ (byte_off + j)))
-                done);
-            pos := !pos + elem_bytes
-          end
-          else
-            let end_idx = compute_end_idx ?padding dims axis in
-            for p = 0 to end_idx do
-              idx.(axis) <- p;
-              iter (axis + 1)
-            done
-        in
-        if Array.is_empty dims then begin
-          (match prec with
-          | Ops.Byte -> Bytes.set buf !pos (A.get arr [||])
-          | Ops.Fp8 -> Bytes.set buf !pos (A.get arr [||])
-          | Ops.Uint16 -> Stdlib.Bytes.set_int16_le buf !pos (A.get arr [||])
-          | Ops.Bfloat16 -> Stdlib.Bytes.set_int16_le buf !pos (A.get arr [||])
-          | Ops.Half -> Stdlib.Bytes.set_int16_le buf !pos (Ops.single_to_half (A.get arr [||]))
-          | Ops.Int32 -> Stdlib.Bytes.set_int32_le buf !pos (A.get arr [||])
-          | Ops.Uint32 -> Stdlib.Bytes.set_int32_le buf !pos (A.get arr [||])
-          | Ops.Single -> Stdlib.Bytes.set_int32_le buf !pos (Int32.bits_of_float (A.get arr [||]))
-          | Ops.Int64 -> Stdlib.Bytes.set_int64_le buf !pos (A.get arr [||])
-          | Ops.Uint64 -> Stdlib.Bytes.set_int64_le buf !pos (A.get arr [||])
-          | Ops.Double -> Stdlib.Bytes.set_int64_le buf !pos (Int64.bits_of_float (A.get arr [||]))
-          | Ops.Uint4x32 ->
-              let base = bigarray_start_not_managed arr in
-              let char_ptr = Ctypes.(from_voidp char (ptr_of_raw_address base)) in
-              for j = 0 to 15 do
-                Bytes.set buf (!pos + j) Ctypes.(!@(char_ptr +@ j))
-              done);
-          pos := !pos + elem_bytes
-        end
-        else iter 0
-      in
-      apply_with_prec { f = write_elem } nd
-    in
-    write_to_buf buf1 nd1;
-    write_to_buf buf2 nd2;
-    Bytes.equal buf1 buf2
+  Ops.equal_prec (get_prec nd1) (get_prec nd2)
+  && Bytes.equal (payload_bytes ?padding nd1) (payload_bytes ?padding nd2)
