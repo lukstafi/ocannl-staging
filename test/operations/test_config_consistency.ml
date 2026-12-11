@@ -36,10 +36,11 @@ let uncomment line =
   | None -> line
 
 (* Each setting [filename] states or documents, as [(key, value)]: the key as the configuration
-   reader spells it, the value the text after its first [=]. *)
+   reader spells it, the value the text after its first [=] as written, blanks included -- a row
+   copied into an [ocannl_config] keeps them, and which are significant is each reader's to say. *)
 let reference_settings filename =
   In_channel.read_lines filename
-  |> List.map ~f:(fun line -> uncomment (String.strip line))
+  |> List.map ~f:(fun line -> uncomment (String.lstrip line))
   |> List.filter_map ~f:(fun line ->
       if
         String.is_empty line || String.is_prefix ~prefix:"#" line
@@ -63,9 +64,36 @@ let reference_settings filename =
 let extract_keys filename =
   reference_settings filename |> List.map ~f:fst |> Set.of_list (module String)
 
+(* The wrong-value control of check 10 (its rule runs it beside the plain run and requires exit 1):
+   every check runs over the same inputs, but check 10 sees these values in place of the
+   reference's: another literal default, an exactly matched default with a trailing blank, the same
+   with a leading blank and a case change, and the unset default given a blank. Each is announced on
+   stdout for [config_scan_lexing], which requires the refusal to name every announced key. *)
+let drifts =
+  [
+    ("default_prec", "double");
+    ("cd_ident_style", "heuristic ");
+    ("ll_ident_style", " HEURISTIC");
+    ("backend", " ");
+  ]
+
+let drifted, argv =
+  if Array.length argv > 1 && String.equal argv.(1) "--drifted" then
+    (true, Array.append [| argv.(0) |] (Array.subo argv ~pos:2))
+  else (false, argv)
+
+let drift_rows rows =
+  if not drifted then rows
+  else (
+    List.iter drifts ~f:(fun (key, wrong) ->
+        printf "drift %S %S %s\n" key wrong
+          (if List.Assoc.mem rows key ~equal:String.equal then "found" else "absent"));
+    List.map rows ~f:(fun (key, value) ->
+        (key, Option.value (List.Assoc.find drifts key ~equal:String.equal) ~default:value)))
+
 let () =
   if Array.length argv < 3 then (
-    eprintf "Usage: %s <reference_file> <source_file...>\n" argv.(0);
+    eprintf "Usage: %s [--drifted] <reference_file> <source_file...>\n" argv.(0);
     Stdlib.exit 1);
   let reference_file = argv.(1) in
   (* The rest is the rule's whole dependency set, globbed over the library directories rather than
@@ -406,7 +434,7 @@ let () =
       ("ll_ident_style", (Option.some, Ir.Tnode.default_ident_style));
     ]
   in
-  let reference_rows = reference_settings reference_file in
+  let reference_rows = drift_rows (reference_settings reference_file) in
   let code_default key =
     let literal =
       Option.map (Map.find literal_defaults key) ~f:(fun reads ->
