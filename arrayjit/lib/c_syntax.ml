@@ -5950,6 +5950,23 @@ module C_syntax (B : C_syntax_config) = struct
 
   let workgroup_barrier () = PPrint.string (Option.value_exn ~here:[%here] B.barrier_syntax)
 
+  (* The vectorized renderings' common gate: a vector file of at least 8 bytes, a loop from 0, and
+     no routine logging (logged runs stay serial and deterministic). *)
+  let simd_declined ~from_ =
+    B.vector_file.bytes < 8 || from_ <> 0 || Utils.debug_log_from_routines ()
+
+  (* The counter a vectorized rendering's main loop and its serial tail both advance, declared ahead
+     of them. *)
+  let simd_counter_decl ivar = PPrint.string (Printf.sprintf "%s%s = 0;" B.loop_index_type ivar)
+
+  (* A vectorized rendering's serial tail: the iterations past the last whole vector, through the
+     scalar [body]. *)
+  let simd_tail_loop ~ivar ~to_ body =
+    let open PPrint in
+    string (Printf.sprintf "for (; %s <= %d; ++%s) {" ivar to_ ivar)
+    ^^ nest 2 (hardline ^^ body)
+    ^^ hardline ^^ string "}"
+
   (* Past one warp: the workgroup-shared slots [pname] of the [num_warps] per-warp totals, lane 0 of
      each warp storing its [vname] there, then the barrier before any lane reads them. *)
   let stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps =
@@ -8844,8 +8861,7 @@ module C_syntax (B : C_syntax_config) = struct
     let open PPrint in
     with_speculative_reads ctx (fun () ->
         try
-          if B.vector_file.bytes < 8 || from_ <> 0 || Utils.debug_log_from_routines () then
-            raise Vectorization_declined;
+          if simd_declined ~from_ then raise Vectorization_declined;
           let extent = to_ + 1 in
           let stmts = Low_level.nonempty_stmts body in
           let sets =
@@ -9054,7 +9070,6 @@ module C_syntax (B : C_syntax_config) = struct
                 (empty, recorded_sets)
           in
           let ivar = symbol_ident i in
-          let it = B.loop_index_type in
           let body_vec = separate hardline (List.rev !stmts_docs) in
           note_vector_width ctx ~prec ~lanes;
           Some
@@ -9067,17 +9082,13 @@ module C_syntax (B : C_syntax_config) = struct
                    (Printf.sprintf "{ /* Vectorized rendering: %d lanes of %s. */" lanes
                       (B.typ_of_prec prec))
                  ^^ nest 2
-                      (hardline ^^ prelude
-                      ^^ string (Printf.sprintf "%s%s = 0;" it ivar)
-                      ^^ hardline
+                      (hardline ^^ prelude ^^ simd_counter_decl ivar ^^ hardline
                       ^^ string
                            (Printf.sprintf "for (; %s + %d <= %d; %s += %d) {" ivar lanes extent
                               ivar lanes)
                       ^^ nest 2 (hardline ^^ body_vec)
                       ^^ hardline ^^ string "}" ^^ hardline
-                      ^^ string (Printf.sprintf "for (; %s <= %d; ++%s) {" ivar to_ ivar)
-                      ^^ nest 2 (hardline ^^ (body_doc ctx loop) ())
-                      ^^ hardline ^^ string "}")
+                      ^^ simd_tail_loop ~ivar ~to_ ((body_doc ctx loop) ()))
                  ^^ hardline ^^ string "}"))
         with Vectorization_declined -> None)
   (* SIMD reduction rendering of a [Vectorized] accumulation loop (gh-ocannl-468; ggml's
@@ -9101,8 +9112,7 @@ module C_syntax (B : C_syntax_config) = struct
           (match B.vector_style with
           | `Vec_extensions -> ()
           | `Packed_struct -> raise Vectorization_declined);
-          if B.vector_file.bytes < 8 || from_ <> 0 || Utils.debug_log_from_routines () then
-            raise Vectorization_declined;
+          if simd_declined ~from_ then raise Vectorization_declined;
           (* Two accumulator targets: a memory cell (the ordinary form), or the scope LOCAL of a
              widened reduction (gh-ocannl-639: the loop sits inside the accumulator's [Local_scope],
              its update is a [Set_local] — recognizing it here is what lets a vectorized inner
@@ -9314,7 +9324,6 @@ module C_syntax (B : C_syntax_config) = struct
             | `Cell _ -> capture_stmt_reads ctx render_body
             | `Local _ -> (render_body (), [])
           in
-          let it = B.loop_index_type in
           (* Past every bail-out: the grid renders, and the census says which decision it took its
              width from. A scope-local target sits inside a scope that was censused when it was
              minted, so it records nothing here. *)
@@ -9341,17 +9350,15 @@ module C_syntax (B : C_syntax_config) = struct
                  ^^ nest 2
                       (hardline
                       ^^ separate hardline (typedef_doc :: registered_typedefs extra_typedefs)
-                      ^^ hardline
-                      ^^ string (Printf.sprintf "%s%s = 0;" it ivar)
-                      ^^ hardline ^^ separate hardline init_docs ^^ hardline
+                      ^^ hardline ^^ simd_counter_decl ivar ^^ hardline
+                      ^^ separate hardline init_docs ^^ hardline
                       ^^ string
                            (Printf.sprintf "for (%s = %d; %s + %d <= %d; %s += %d) {" ivar step ivar
                               step extent ivar step)
                       ^^ nest 2 (hardline ^^ separate hardline update_docs)
                       ^^ hardline ^^ string "}" ^^ hardline ^^ separate hardline folds ^^ hardline
-                      ^^ string (Printf.sprintf "for (; %s <= %d; ++%s) {" ivar to_ ivar)
-                      ^^ nest 2 (hardline ^^ tail_body)
-                      ^^ hardline ^^ string "}" ^^ hardline ^^ store)
+                      ^^ simd_tail_loop ~ivar ~to_ tail_body
+                      ^^ hardline ^^ store)
                  ^^ hardline ^^ string "}"))
         with Vectorization_declined -> None)
 
