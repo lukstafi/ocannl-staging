@@ -4855,6 +4855,13 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
     `autotune_mma_companion`); the ALIAS REFUSED digest now also names a refused per-test alias's
     siblings under the other families. It reads names, not the build graph: a helper module names no
     test (exit 1, pointing at `affected --files`).
+  - A test's alias is not always `runtest-NAME`. Some tests have only variant aliases:
+    `declared_temporaries` runs as `runtest-declared_temporaries-plain` and
+    `runtest-declared_temporaries-logged`, with no bare `runtest-declared_temporaries`. Others have
+    only `slow-NAME`, such as the three autotune tests above. A targets list spelled from test or file
+    names therefore meets `ALIAS REFUSED` (exit 2, nothing ran) on them. Take the list from
+    `affected`, or name the family with `tools/test-run.sh aliases PATH...`, which prints each test's
+    own aliases under `runtest`/`slow`/`train` headers; `dune show aliases DIR` is the raw listing.
   - The pre-push run is one command (gh-ocannl-1829): `tools/test-run.sh prepush --since BASE
     [--start] [--cap N] [--test-cap N] [--expect-backend B]... [build -j 4]` asks `affected --since BASE`
     for its list (including link-only aliases except for comment-only library edits), leaves off
