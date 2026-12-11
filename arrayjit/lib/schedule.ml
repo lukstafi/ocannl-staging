@@ -8114,10 +8114,11 @@ let cpu_fork_join_loops (opt : Low_level.optimized) : Low_level.t list =
               nest_chain ~plc ~lanes:false ~preamble_reductions:false ~shared_locals:true
                 ~select_chain:Fn.id ~max_chain:1 n
             with
-            | [ l ], _ when l.cl_extent > 1 -> (
-                match nest_hazards ~plc n [ l.cl_index ] with
+            (* The inclusive bound, not [cl_extent]: [to_ + 1] wraps at [max_int]. *)
+            | [ { cl_stmt = For_loop fc as loop; _ } ], _ when fc.to_ >= 1 -> (
+                match nest_hazards ~plc n [ fc.index ] with
                 | exception Bail -> None
-                | () -> Some l.cl_stmt)
+                | () -> Some loop)
             | _ -> None))
 
 let default_cpu ?min_work (opt : Low_level.optimized) : schedule =
