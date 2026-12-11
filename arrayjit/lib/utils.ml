@@ -3758,14 +3758,19 @@ let current_capture_window : capture_window option Stdlib.Domain.DLS.key =
 let capture_owner : int option Atomic.t = Atomic.make None
 let this_domain () = (Stdlib.Domain.self () :> int)
 
+let other_domains_window ~what owner =
+  failwith
+    (Printf.sprintf
+       "Utils: %s in domain %d while %s capture window is live: one capture window is live per \
+        process at a time, and only its own domain may use it"
+       what (this_domain ())
+       (match owner with
+       | Some owner -> Printf.sprintf "domain %d's" owner
+       | None -> "another domain's"))
+
 let refuse_other_domains_window ~what =
   match Atomic.get capture_owner with
-  | Some owner when owner <> this_domain () ->
-      failwith
-        (Printf.sprintf
-           "Utils: %s in domain %d while domain %d's capture window is live: one capture window is \
-            live per process at a time, and only its own domain may use it"
-           what (this_domain ()) owner)
+  | Some owner when owner <> this_domain () -> other_domains_window ~what (Some owner)
   | _ -> ()
 
 let add_log_processor ~prefix process_logs =
@@ -3925,8 +3930,10 @@ let capture_stdout_logs arg =
       invalid_arg "Utils.capture_stdout_logs: the captured log prefix is empty";
     let enclosing = Stdlib.Domain.DLS.get current_capture_window in
     let owned = Option.is_some enclosing in
+    (* A failed compare-and-set refuses even when the owner it lost to has closed since: this domain
+       does not own the window. *)
     if (not owned) && not (Atomic.compare_and_set capture_owner None (Some (this_domain ()))) then
-      refuse_other_domains_window ~what:"a capture window opened";
+      other_domains_window ~what:"a capture window opened" (Atomic.get capture_owner);
     (* Once, when stdout is the enclosing window's again (or the process's): before the processors
        run, so a window one of them opens saves the restored one, which the [finally] must not
        overwrite, and so the outermost window is no longer live for them -- a processor may wait on
