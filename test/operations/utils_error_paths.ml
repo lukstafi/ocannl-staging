@@ -326,12 +326,6 @@ let () =
 let () =
   with_stdout_capture @@ fun () ->
   let print_log text = Stdio.print_endline (!Utils.captured_log_prefix ^ "scope:" ^ text) in
-  (* Straight to descriptor 1, below the program's stdout buffer, as a kernel's device-side [printf]
-     reaches it. *)
-  let device_log text =
-    let line = !Utils.captured_log_prefix ^ text ^ "\n" in
-    ignore (Unix.write_substring Unix.stdout line 0 (String.length line) : int)
-  in
   (* A processor recording the lines of each of its calls, in call order. *)
   let received () =
     let calls = ref [] in
@@ -410,31 +404,31 @@ let () =
             (* Flushed, as a progress message can be, so the window opens inside the line. *)
             Stdio.print_string "a line begun ";
             Stdio.Out_channel.flush Stdio.stdout;
-            Utils.capture_stdout_logs (fun () -> device_log "scope:inside");
+            Utils.capture_stdout_logs (fun () -> write_tagged "scope:inside");
             Stdio.print_endline "and finished around a nested window";
             Stdio.print_endline incidental;
             (* The line a nested window opens inside goes on after it, even where its rest starts
                like a log line. *)
             Stdio.print_string "status: ";
             Stdio.Out_channel.flush Stdio.stdout;
-            Utils.capture_stdout_logs (fun () -> device_log "scope:between");
+            Utils.capture_stdout_logs (fun () -> write_tagged "scope:between");
             Stdio.print_endline continued;
             Stdio.print_string "progress\r\n";
             (* Longer than a read: the window opens wherever the reads split the line. *)
             Stdio.print_string long_fragment;
             Stdio.Out_channel.flush Stdio.stdout;
-            Utils.capture_stdout_logs (fun () -> device_log "scope:long");
+            Utils.capture_stdout_logs (fun () -> write_tagged "scope:long");
             Stdio.print_endline "";
-            device_log "scope:crlf\r";
+            write_tagged "scope:crlf\r";
             (* A nested window opened inside a log line, and inside a possible log prefix: its
                marker leaves the line as it was, and its record follows the line's. *)
             Stdio.print_string (!Utils.captured_log_prefix ^ "scope:before");
             Stdio.Out_channel.flush Stdio.stdout;
-            Utils.capture_stdout_logs (fun () -> device_log "scope:nested in a log line");
+            Utils.capture_stdout_logs (fun () -> write_tagged "scope:nested in a log line");
             Stdio.print_endline "";
             Stdio.print_string (String.prefix !Utils.captured_log_prefix 1);
             Stdio.Out_channel.flush Stdio.stdout;
-            Utils.capture_stdout_logs (fun () -> device_log "scope:nested in a prefix");
+            Utils.capture_stdout_logs (fun () -> write_tagged "scope:nested in a prefix");
             Stdio.print_endline (String.drop_prefix !Utils.captured_log_prefix 1 ^ "scope:after");
             Stdio.print_string "an unended last line"))
   in
@@ -511,7 +505,7 @@ let () =
               drained_inside := [ List.is_empty !launched ])
             (fun () ->
               Utils.add_log_processor ~prefix:"launch:" launched_processor;
-              device_log "launch:from a launch")))
+              write_tagged "launch:from a launch")))
   in
   let process_stdout =
     stdout_of (fun () ->
