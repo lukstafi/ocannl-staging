@@ -9528,10 +9528,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
         let set_bit = Set_local (mask, bin Ops.Add (bin Ops.Mul (read_word mask) two) hit) in
         let set_bit =
           if positions % packet_size = 0 then set_bit
-          else
-            when_
-              (bin Ops.Cmplt (Embed_index (back_index (it position))) (fst (uint positions)))
-              set_bit
+          else when_ (range_guard ~iprec:word (back_index (it position)) positions) set_bit
         in
         let idcs_mask = mask_idcs build_loops packet row in
         let build =
@@ -9562,9 +9559,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
           else
             (* The mask excludes tail positions, but the access proof needs the affine bound at the
                read site. *)
-            when_
-              (bin Ops.Cmplt (Embed_index (forward_index (it position))) (fst (uint positions)))
-              hit
+            when_ (range_guard ~iprec:word (forward_index (it position)) positions) hit
         in
         let decode =
           loop (position, packet_size)
