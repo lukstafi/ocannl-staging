@@ -43,14 +43,11 @@ let all_global (_ : Ir.Tnode.t) = true
 let excess ?(is_global = all_global) code =
   List.sum
     (module Float)
-    (CM.memory_transactions ~lane_width:32 ~is_global code)
-    ~f:(fun t -> t.CM.tx_excess)
+    (CM.memory_transactions ~lane_width:32 ~is_global code).CM.tx_excess
+    ~f:(fun c -> c.CM.cx_count)
 
 let uncovered code =
-  List.sum
-    (module Int)
-    (CM.memory_transactions ~lane_width:32 ~is_global:all_global code)
-    ~f:(fun t -> t.CM.tx_uncovered)
+  (CM.memory_transactions ~lane_width:32 ~is_global:all_global code).CM.tx_uncovered
 
 (* A one-slot block of [n] lanes copying [x] at [xi w] into a contiguous [d]. *)
 let lanes ?half ~tag ~n ~xdims xi =
@@ -144,8 +141,8 @@ let () =
     (Float.equal (excess grid) 48.);
   p "and the context is the 4 blocks of 32 threads"
     (List.equal Poly.equal
-       (List.map (CM.memory_transactions ~lane_width:32 ~is_global:all_global grid) ~f:(fun t ->
-            (t.CM.tx_blocks, t.CM.tx_threads)))
+       (List.map (CM.memory_transactions ~lane_width:32 ~is_global:all_global grid).CM.tx_excess
+          ~f:(fun c -> (c.CM.cx_blocks, c.CM.cx_threads)))
        [ (4, 32) ])
 
 let () =
@@ -286,7 +283,7 @@ let () =
   in
   let s = CM.analyze code in
   let transactions = CM.memory_transactions ~lane_width:32 ~is_global:all_global code in
-  let compute ?launch ?(transactions = []) ?transaction_rate ?occupancy () =
+  let compute ?launch ?(transactions = CM.no_transactions) ?transaction_rate ?occupancy () =
     let rates =
       {
         CM.no_rates with

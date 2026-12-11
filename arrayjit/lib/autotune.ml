@@ -3038,9 +3038,9 @@ type kernel_legs = {
   kl_transactions : float;
   kl_transactions_uncovered : int;
       (** gh-ocannl-1600: the excess memory transactions as the compute leg divides them by the
-          transaction rate ({!Ir.Cost_model.filled_transactions}), and how many global accesses were
-          estimated rather than counted; 0 where they were not counted (no rate and no request, or
-          no lane width). *)
+          transaction rate ({!Ir.Cost_model.filled} over its [tx_excess]), and how many global
+          accesses were estimated rather than counted; 0 where they were not counted (no rate and no
+          request, or no lane width). *)
   kl_transactions_by_sector : (int * float) list;
       (** The same fill-weighted excess at the 64- and 128-byte sector sizes, on request only: a
           diagnostic for whether the counting unit changes the ordering. *)
@@ -3136,7 +3136,7 @@ let kernel_counts ?capabilities ~(limits : Ir.Backend_intf.hardware_limits) ~(ra
     kernel_occupancy ~limits ~rates ~threads_per_mp ~workgroup_bytes ~grid_blocks ~block_threads
   in
   let count sector =
-    Option.value_map lane_width ~default:[] ~f:(fun lane_width ->
+    Option.value_map lane_width ~default:CM.no_transactions ~f:(fun lane_width ->
         CM.memory_transactions ?sector ~lane_width ~is_global:(CM.global_in o) o.LL.llc)
   in
   let transactions = count None in
@@ -3190,7 +3190,7 @@ let kernel_counts ?capabilities ~(limits : Ir.Backend_intf.hardware_limits) ~(ra
   let transactions_by_sector =
     if count_transactions && Option.is_some lane_width then
       List.map [ 64; 128 ] ~f:(fun b ->
-          (b, CM.filled_transactions ?fill_model:rates.CM.preset.fill (count (Some b))))
+          (b, CM.filled ?fill_model:rates.CM.preset.fill (count (Some b)).CM.tx_excess))
     else []
   in
   (counts, workgroup_bytes, block_threads, transactions_by_sector)
@@ -3239,9 +3239,8 @@ let segments_legs ?capabilities ?rates ?(count_transactions = false) ?(price_dir
               {
                 kl_mma_work;
                 kl_device_gathers;
-                kl_transactions = CM.filled_transactions ?fill_model counts.CM.transactions;
-                kl_transactions_uncovered =
-                  List.sum (module Int) counts.CM.transactions ~f:(fun t -> t.CM.tx_uncovered);
+                kl_transactions = CM.filled ?fill_model counts.CM.transactions.tx_excess;
+                kl_transactions_uncovered = counts.CM.transactions.tx_uncovered;
                 kl_transactions_by_sector;
                 kl_staged_bytes = CM.filled ?fill_model counts.CM.staged_copies;
                 kl_idle_bytes = CM.filled ?fill_model counts.CM.idle_copies;

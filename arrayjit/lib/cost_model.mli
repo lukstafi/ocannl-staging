@@ -391,30 +391,34 @@ val launch_fill : fill_model -> launch_context list -> float
     context's operations divided by its fill. 1 without scalar work. A diagnostic: the score sums
     per context. *)
 
-type transaction_context = {
-  tx_blocks : int;
-  tx_threads : int;
-  tx_excess : float;
-      (** The excess sector transactions of the context's global accesses over the compact count for
-          the same distinct bytes, per launch block and summed over every execution: zero for a
+type context_count = { cx_blocks : int; cx_threads : int; cx_count : float } [@@deriving sexp_of]
+(** A count in one parallel context of a kernel: the enclosing [Grid] extents multiply to
+    [cx_blocks] and [Workgroup] extents to [cx_threads], and [cx_count] counts over all executions
+    in that context. Each {!operand_census} field says what it counts. *)
+
+val filled : ?fill_model:fill_model -> context_count list -> float
+(** The counts as the compute leg divides them by their rate: each context's over its
+    {!context_fill} under a fill model, the plain sum without one. *)
+
+type transactions = {
+  tx_excess : context_count list;
+      (** Per parallel context in first-access order (contexts with no global access are absent):
+          the excess sector transactions of the context's global accesses over the compact count for
+          the same distinct bytes, per launch block and summed over every execution -- zero for a
           fully coalesced access. Residue-averaged, hence fractional. *)
   tx_uncovered : int;
       (** How many of those accesses had an [Unknown] coordinate (a dynamic axis, a [Concat]) and
           were counted one sector per active lane: an estimate, not exact evidence. *)
 }
 [@@deriving sexp_of]
-(** gh-ocannl-1600: the memory transactions of one parallel context of a kernel -- the global
-    accesses whose enclosing [Grid] loop extents multiply to [tx_blocks] and enclosing [Workgroup] /
-    [Workgroup_reduce] extents to [tx_threads]. *)
+(** gh-ocannl-1600: the memory transactions of one kernel. *)
+
+val no_transactions : transactions
+(** No context and nothing uncovered: the transactions of a kernel no lane width counts. *)
 
 val memory_transactions :
-  ?sector:int ->
-  lane_width:int ->
-  is_global:(Tnode.t -> bool) ->
-  Low_level.t ->
-  transaction_context list
-(** The excess memory transactions of one kernel, per parallel context in first-access order
-    (contexts with no global access are absent). The sectors are the ones the kernel's launch block
+  ?sector:int -> lane_width:int -> is_global:(Tnode.t -> bool) -> Low_level.t -> transactions
+(** The excess memory transactions of one kernel. The sectors are the ones the kernel's launch block
     touches together (slot [.x] fastest): its lane groups, [lane_width] consecutive threads each,
     share what L1 serves (gh-ocannl-1661's partitioned copies: two warps reading the halves of the
     same sectors carry no excess); [lane_width] sizes the run window and the estimate of an
@@ -434,18 +438,6 @@ val occupancy :
     resident -- [min (bytes_per_mp / workgroup_bytes) (threads_per_mp / block_threads)], at least
     one -- times [block_threads], over [threads_per_mp]. Positive, at most 1. Not a launch-size
     reading: a grid too small to fill the resident slots is the launch fill's to price. *)
-
-type context_count = { cx_blocks : int; cx_threads : int; cx_count : float } [@@deriving sexp_of]
-(** A count in one parallel context of a kernel: the enclosing [Grid] extents multiply to
-    [cx_blocks] and [Workgroup] extents to [cx_threads], and [cx_count] counts over all executions
-    in that context. Each {!operand_census} field says what it counts. *)
-
-val filled : ?fill_model:fill_model -> context_count list -> float
-(** The counts as the compute leg divides them by their rate: each context's over its
-    {!context_fill} under a fill model, the plain sum without one. *)
-
-val filled_transactions : ?fill_model:fill_model -> transaction_context list -> float
-(** {!filled} over the excess transactions ([tx_excess]). *)
 
 type operand_census = {
   oc_staged : context_count list;
@@ -600,8 +592,7 @@ type counts = {
       (** Accepted [Tile_mma] operations ({!accepted_tile_mma_flops}), capped at [summary.flops]. *)
   device_gathers : int;
       (** Accepted [Tile_mma] per-lane device gathers ({!device_operand_gathers}). *)
-  transactions : transaction_context list;
-      (** Excess memory transactions ({!memory_transactions}). *)
+  transactions : transactions;  (** Excess memory transactions ({!memory_transactions}). *)
   staged_copies : context_count list;
       (** Operand staging copies ({!operand_census}'s [oc_staged]). *)
   idle_copies : context_count list;

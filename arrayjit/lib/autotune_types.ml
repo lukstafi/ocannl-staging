@@ -1261,9 +1261,9 @@ type explain_kernel = {
   ek_transactions : float;
   ek_transactions_uncovered : int;
       (** gh-ocannl-1600: the kernel's excess memory transactions (32-byte sectors) as the compute
-          leg divides them by the transaction rate ({!Ir.Cost_model.filled_transactions}: over each
-          context's fill), counted whether or not a rate prices them (0 without a lane width), and
-          how many global accesses were estimated rather than counted. *)
+          leg divides them by the transaction rate ({!Ir.Cost_model.filled} over its [tx_excess]:
+          over each context's fill), counted whether or not a rate prices them (0 without a lane
+          width), and how many global accesses were estimated rather than counted. *)
   ek_transactions_by_sector : (int * float) list;
       (** The same at 64- and 128-byte sectors: whether the counting unit changes an ordering. *)
   ek_workgroup_bytes : int;

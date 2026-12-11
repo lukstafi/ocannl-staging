@@ -1603,13 +1603,9 @@ let excess_shared_loads (contexts : launch_context list) (loads : context_count 
 let transaction_sector_bytes = 32
 let transaction_tile_bytes = 8192
 
-type transaction_context = {
-  tx_blocks : int;
-  tx_threads : int;
-  tx_excess : float;
-  tx_uncovered : int;
-}
-[@@deriving sexp_of]
+type transactions = { tx_excess : context_count list; tx_uncovered : int } [@@deriving sexp_of]
+
+let no_transactions = { tx_excess = []; tx_uncovered = 0 }
 
 let rec without_tile_mma : Low_level.t -> Low_level.t = function
   | Low_level.Tile_mma _ -> Low_level.Noop
@@ -1646,7 +1642,7 @@ let span_union_bytes (spans : (int * int) array) =
   !total
 
 let memory_transactions ?(sector = transaction_sector_bytes) ~lane_width ~is_global
-    (code : Low_level.t) : transaction_context list =
+    (code : Low_level.t) : transactions =
   let code = without_tile_mma code in
   let lane_width = max 1 lane_width and sector = max 1 sector in
   let hw = Hashtbl.create (module Idx.Symbol) in
@@ -1659,11 +1655,8 @@ let memory_transactions ?(sector = transaction_sector_bytes) ~lane_width ~is_glo
     let b0 = max 1 block.(0) and b1 = max 1 block.(1) in
     fun l slot -> match slot with 0 -> l % b0 | 1 -> l / b0 % b1 | _ -> l / (b0 * b1)
   in
-  let add, totals =
-    ordered_tally (Hashtbl.Poly.create ()) ~first:Fn.id ~combine:(fun (e, u) (e', u') ->
-        (e +. e', u + u'))
-  in
-  let add key ~excess ~uncovered = add key (excess, uncovered) in
+  let add, totals = ordered_tally (Hashtbl.Poly.create ()) ~first:Fn.id ~combine:( +. ) in
+  let uncovered = ref 0 in
   List.iter (Low_level.affine_accesses code) ~f:(fun (a : Tn.t Affine.access) ->
       if is_global a.a_tn && not a.a_whole then (
         let width (lo, hi) = max 0 (hi - lo + 1) in
@@ -1830,14 +1823,12 @@ let memory_transactions ?(sector = transaction_sector_bytes) ~lane_width ~is_glo
              let avg = Float.of_int total /. Float.of_int (List.length residues) in
              excess := Float.max 0. (avg -. Float.of_int compact)));
         let executions = Float.of_int (!blocks * !serial) in
-        add (!blocks, !threads) ~excess:(executions *. !excess) ~uncovered:(if known then 0 else 1)));
-  totals ~f:(fun (b, t) (e, u) ->
-      { tx_blocks = b; tx_threads = t; tx_excess = e; tx_uncovered = u })
-
-let filled_transactions ?fill_model (contexts : transaction_context list) =
-  filled ?fill_model
-    (List.map contexts ~f:(fun t ->
-         { cx_blocks = t.tx_blocks; cx_threads = t.tx_threads; cx_count = t.tx_excess }))
+        if not known then Int.incr uncovered;
+        add (!blocks, !threads) (executions *. !excess)));
+  {
+    tx_excess = totals ~f:(fun (b, t) count -> { cx_blocks = b; cx_threads = t; cx_count = count });
+    tx_uncovered = !uncovered;
+  }
 
 (* gh-ocannl-1600: theoretical occupancy -- the occupancy calculator's, registers aside: the blocks
    of [block_threads] threads and [workgroup_bytes] workgroup bytes one multiprocessor keeps
@@ -1937,7 +1928,7 @@ type counts = {
   contexts : launch_context list;
   mma_flops : int;
   device_gathers : int;
-  transactions : transaction_context list;
+  transactions : transactions;
   staged_copies : context_count list;
   idle_copies : context_count list;
   direct_loads : context_count list;
@@ -1954,7 +1945,7 @@ let counts_of (summary : summary) =
     contexts = [];
     mma_flops = 0;
     device_gathers = 0;
-    transactions = [];
+    transactions = no_transactions;
     staged_copies = [];
     idle_copies = [];
     direct_loads = [];
@@ -2099,7 +2090,7 @@ let ranking_legs_of ?peak_flops ?peak_memory_bandwidth (rates : rates) (counts :
         base
         (* gh-ocannl-1600: the excess memory transactions, each context's over its own fill, at the
            fitted transaction rate. *)
-        |> add_term transaction_rate (fun () -> filled_transactions ?fill_model transactions)
+        |> add_term transaction_rate (fun () -> filled transactions.tx_excess)
         (* gh-ocannl-1821/2279: operand delivery, each context's bytes over its own fill. The auto
            gate compares both delivery paths at the same rate. *)
         |> add_term staged_copy_rate (fun () -> filled staged_copies +. filled direct_loads)
