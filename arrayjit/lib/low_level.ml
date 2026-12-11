@@ -7537,6 +7537,9 @@ let simplify_llc static_indices llc =
        semantics in a heterogeneous slot, and in a homogeneous one the slot's precision or the
        scope's -- the latter, when the two differ, describes neither the value nor the slot, which
        {!describe_operand_precisions} repairs downstream. *)
+    (* The [dims] forces in the three [Local_scope] collapse arms below keep [check_fp16]'s order
+       of forcing [dims] before reading [storage_prec], though their [when] guards already read
+       [storage_prec]. *)
     | Local_scope { id; body = Set_local (id2, v); _ }
       when equal_scope_id id id2 && unreferenced_externally id && collapsible id v
            && rng_collapsible id v ->
@@ -7747,7 +7750,9 @@ let simplify_llc static_indices llc =
     match fp16_tn with
     | None -> ()
     | Some tn ->
-        (* Prevent triggering over-eager guard against forcing precision. *)
+        (* Forces [dims] before this site's own [storage_prec] read. Precision does not wait on it:
+           consumers install top-down precision links as they register, and those links are guarded
+           by shape closure, not by [dims] readiness (gh-ocannl-2026). *)
         ignore (Lazy.force tn.Tn.dims);
         if
           Ops.exceeds_fp16_cutoff c && Ops.is_up_to_fp16 eval
@@ -7796,6 +7801,7 @@ let simplify_llc static_indices llc =
   let rec round_proc ~within llc =
     let loop = round_proc ~within in
     let at_storage tn llsc =
+      (* [dims] before [storage_prec], the order [check_fp16] above keeps. *)
       ignore (Lazy.force tn.Tn.dims);
       round_float ~tn:(Some tn) ~scope:None ~eval:(Lazy.force tn.Tn.storage_prec) llsc
     in
@@ -7822,6 +7828,8 @@ let simplify_llc static_indices llc =
     | Set_local (id, llsc) -> (
         match within with
         | Some dest ->
+            (* [dims] before [storage_prec], the order [check_fp16] above keeps (though [loop_proc]
+               already reads [storage_prec] on [Set_local]). *)
             ignore (Lazy.force id.tn.Tn.dims);
             Set_local
               ( id,

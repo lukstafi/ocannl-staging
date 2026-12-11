@@ -1538,7 +1538,9 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
         let full_length =
           match op with
           | Ops.Uint4x32_to_prec_uniform ->
-              (* Prevent over-eager guard against forcing precision. *)
+              (* Forces [dims] before this site's own [storage_prec] read. For a frontend packed
+                 draw, resolving the [projections] forced above can already have read [storage_prec]
+                 for the packing coefficient, settling it before this site. *)
               ignore (Lazy.force lhs.dims);
               Ops.vec_unop_lanes (Lazy.force lhs.storage_prec)
         in

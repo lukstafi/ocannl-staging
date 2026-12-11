@@ -31,6 +31,8 @@ type dim_cmp = Dim_var.comparator_witness
 type dim_var_set = Set.M(Dim_var).t [@@deriving equal, hash, compare, sexp]
 type 'a dim_map = 'a Map.M(Dim_var).t [@@deriving equal, sexp]
 
+let dim_var_id (v : dim_var) = v.id
+
 (* A projection id is minted only by [fresh], or by [For_testing.literal] for tests that hand-build
    projection equations: the type is private, so no solver site can write a literal one
    (gh-ocannl-2630). *)
@@ -5164,7 +5166,6 @@ let globals_differences
    is an id comparison. *)
 
 let var_mark () = !uid
-let dim_var_id (v : dim_var) = v.id
 let discardable_vars env = env.discardable_vars
 let emptiable_vars env = env.emptiable_vars
 let non_zero_vars env = env.non_zero_vars
