@@ -140,8 +140,9 @@ let () =
   let attempts = 16 in
   let refusals = List.init attempts ~f:(fun _ -> save_refusal ~ctx ~appending:true [] path) in
   show_refusal (List.hd_exn refusals);
-  p_all "every attempt is refused by the header reader" refusals ~f:(function
-    | Some (`Failure, msg) -> mentions msg "read_header: unexpected end of file (header length)"
+  p_all "every attempt is refused by the header reader, naming the file" refusals ~f:(function
+    | Some (`Failure, msg) ->
+        mentions msg "unexpected end of file (header length)" && mentions msg path
     | _ -> false);
   in_leg ~leg:fd_leg "no attempt leaves a descriptor open" (fun label ->
       let after = Test_utils.Descriptors.count () in

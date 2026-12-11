@@ -293,24 +293,26 @@ let write_header oc ~header_str ~padded_len =
 (* The only bound on the header is the file it sits in (gh-ocannl-2654): a length field claiming
    more bytes than follow it is corrupt, and is refused before a buffer of that size is allocated.
    The field itself is a signed 32-bit count, so no header past 2^31 - 1 bytes can be expressed at
-   all. *)
-let read_header ic =
+   all. Its refusals name the file, as {!validate_header}'s do: they are the first a truncated or
+   foreign file hits. *)
+let read_header ~path ic =
+  let refuse reason = failwith ("checkpoint " ^ path ^ ": " ^ reason) in
   let len =
     try Stdlib.input_binary_int ic
-    with End_of_file -> failwith "read_header: unexpected end of file (header length)"
+    with End_of_file -> refuse "unexpected end of file (header length)"
   in
   let remaining = Stdlib.in_channel_length ic - Stdlib.pos_in ic in
   if len < 0 || len > remaining then
-    failwith
+    refuse
       [%string
-        "read_header: invalid header length %{len#Int}: the file has %{remaining#Int} bytes after \
-         the length field"];
+        "invalid header length %{len#Int}: the file has %{remaining#Int} bytes after the length \
+         field"];
   (* Read straight into a string, with no [Bytes] buffer copied into one afterwards. A corrupt
      length that still fits the file (the payloads count toward it) is still read in full, up to the
      field's 2 GiB, and [String.strip] may copy it again, before the parse rejects it. *)
   let header_str =
     try String.strip (Stdlib.really_input_string ic len)
-    with End_of_file -> failwith "read_header: unexpected end of file (header data)"
+    with End_of_file -> refuse "unexpected end of file (header data)"
   in
   let sexp = Sexplib.Sexp.of_string header_str in
   checkpoint_header_of_sexp sexp
@@ -412,7 +414,7 @@ let validate_extents ~path ~ic ~data_start header =
 let with_checked_header ?check_metadata path ~after_open ~f =
   Stdlib.In_channel.with_open_bin path @@ fun ic ->
   let opened = after_open () in
-  let header = read_header ic in
+  let header = read_header ~path ic in
   validate_header ~path header;
   Option.iter check_metadata ~f:(fun check -> check header.metadata);
   let data_start = Stdlib.pos_in ic in
@@ -601,7 +603,7 @@ let metadata path =
   Exn.protect
     ~finally:(fun () -> Stdlib.close_in_noerr ic)
     ~f:(fun () ->
-      let header = read_header ic in
+      let header = read_header ~path ic in
       validate_header ~path header;
       header.metadata)
 

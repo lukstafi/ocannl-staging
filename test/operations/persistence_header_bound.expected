@@ -2,10 +2,13 @@
 is accepted, its metadata read back: true
 === A length field one byte past the end of the file ===
 is refused, naming the remaining byte count: true
+names the checkpoint file: true
 === A corrupt length field far past the end of the file ===
 is refused, naming the claimed length and the remaining byte count: true
+names the checkpoint file: true
 === A negative length field ===
 is refused, naming the negative length: true
+names the checkpoint file: true
 === A header of 100,000,001 bytes ===
 is accepted, its metadata read back: true
 max_header_bytes matches the 4-byte signed length field limit: true
