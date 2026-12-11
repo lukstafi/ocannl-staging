@@ -32,15 +32,15 @@
    program's unfinished line, a continuation starting like a log line, a carriage return and a line
    longer than a read all reach stdout unchanged. A nested window refused a descriptor partway
    through its setup releases what it took and restores stdout, so the enclosing window still
-   closes; and a second domain's window waits for the first domain's to close rather than nest in
-   it. Those two run in a child process under a watchdog alarm, since their failure is a hang, as
-   does a processor joining another domain whose logged launch opens a window: the outermost
-   window's domain gives up its ownership before its processors run. A nested window opened inside a
-   log line, or inside a possible log prefix, leaves that line as it was, its record following the
+   closes. One capture window is live per process at a time, and only its own domain may use it: a
+   window opened, a logged launch made or a log processor registered from another domain beside it
+   is refused with a failure naming both domains, and the live window still serves its own line.
+   These run in a child process under a watchdog alarm, since their failure is a hang, as does a
+   processor joining another domain whose logged launch opens a window: the outermost window's
+   domain gives up its ownership before its processors run. A nested window opened inside a log
+   line, or inside a possible log prefix, leaves that line as it was, its record following the
    line's. Bytes held back until end of file fail the window when they cannot be written. A window
-   refuses an empty log prefix. A logged launch beside another domain's open window waits for it to
-   close and opens and drains its own, rather than borrow one that neither drains it nor outlives it
-   (a child under the alarm too).
+   refuses an empty log prefix.
 
    2. The artifacts directories. [Utils.log_files_dir] creates [log_files/<prefix>/], and the base
    alone when only the prefix's directory is missing, by explicit checks: they were [assert]s used
@@ -151,44 +151,42 @@ let nested_setup_refused free =
   && (Unix.fstat Unix.stdout).st_ino = stdout_before
   && List.equal String.equal !served [ "after" ]
 
-(* The second domain asks for a window while the first domain's is open, and the first window closes
-   first: had the second nested in it, the second would hold a duplicate of the first's pipe, whose
-   reader would then never reach its end of file. *)
-let overlapping_domains () =
+(* [f ()] in a domain of its own while another domain holds a capture window open: whether [f]
+   raised a failure naming both domains, and whether the holding window still served its own line.
+   One capture window is live per process at a time, and only its own domain may use it. *)
+let refused_beside_other_window f =
   with_stdout_capture @@ fun () ->
-  let first_open = Atomic.make false
-  and second_asking = Atomic.make false
-  and first_closing = Atomic.make false in
-  let first_lines = ref [] and second_lines = ref [] in
+  let holder_open = Atomic.make false and attempted = Atomic.make false in
+  let holder_id = Atomic.make (-1) and holder_lines = ref [] in
   let await flag =
     while not (Atomic.get flag) do
       Domain.cpu_relax ()
     done
   in
-  let first =
+  let holder =
     Domain.spawn (fun () ->
         Utils.capture_stdout_logs (fun () ->
-            Utils.add_log_processor ~prefix:"first:" (fun lines -> first_lines := lines);
-            Atomic.set first_open true;
-            await second_asking;
-            Unix.sleepf 0.2;
-            print_tagged "first:line";
-            Atomic.set first_closing true))
+            Atomic.set holder_id (Stdlib.Domain.self () :> int);
+            Utils.add_log_processor ~prefix:"holder:" (fun lines -> holder_lines := lines);
+            Atomic.set holder_open true;
+            await attempted;
+            print_tagged "holder:line"))
   in
-  let second =
+  let attempt =
     Domain.spawn (fun () ->
-        await first_open;
-        Atomic.set second_asking true;
-        Utils.capture_stdout_logs (fun () ->
-            Utils.add_log_processor ~prefix:"second:" (fun lines -> second_lines := lines);
-            await first_closing;
-            Unix.sleepf 0.2;
-            print_tagged "second:line"))
+        await holder_open;
+        let names_both msg =
+          List.for_all
+            [ Atomic.get holder_id; (Stdlib.Domain.self () :> int) ]
+            ~f:(fun id -> String.is_substring msg ~substring:(Printf.sprintf "domain %d" id))
+        in
+        Exn.protect
+          ~finally:(fun () -> Atomic.set attempted true)
+          ~f:(fun () -> match f () with () -> false | exception Failure msg -> names_both msg))
   in
-  Domain.join first;
-  Domain.join second;
-  List.equal String.equal !first_lines [ "line" ]
-  && List.equal String.equal !second_lines [ "line" ]
+  let refused = Domain.join attempt in
+  Domain.join holder;
+  refused && List.equal String.equal !holder_lines [ "line" ]
 
 (* A processor of the outermost window joins a domain whose logged launch opens a window of its own,
    as [routine_log_window] does under stream files: the window's domain must have given up its
@@ -210,42 +208,6 @@ let processor_joins_launch () =
                       print_tagged "launch:from a worker")))));
   List.equal String.equal !launched [ "from a worker" ]
 
-(* A logged launch under stream files while another domain's window is open: the device writes its
-   line only when drained. The launch must not borrow that window, which neither drains it nor
-   outlives it, but open its own once that window closes. *)
-let launch_beside_other_window () =
-  with_stdout_capture @@ fun () ->
-  let launched = ref [] in
-  let process_stdout =
-    stdout_of (fun () ->
-        let other_open = Atomic.make false and launching = Atomic.make false in
-        let await flag =
-          while not (Atomic.get flag) do
-            Domain.cpu_relax ()
-          done
-        in
-        let other =
-          Domain.spawn (fun () ->
-              Utils.capture_stdout_logs (fun () ->
-                  Atomic.set other_open true;
-                  await launching;
-                  Unix.sleepf 0.2))
-        in
-        await other_open;
-        Atomic.set launching true;
-        Utils.with_stated_config
-          [ ("debug_log_to_stream_files", "true") ]
-          (fun () ->
-            Utils.routine_log_window
-              ~drain:(fun () -> write_tagged "launch:from the drain")
-              (fun () ->
-                Utils.add_log_processor ~prefix:"launch:" (fun lines ->
-                    launched := !launched @ [ lines ])));
-        Domain.join other)
-  in
-  List.equal (List.equal String.equal) !launched [ [ "from the drain" ] ]
-  && not (String.is_substring process_stdout ~substring:!Utils.captured_log_prefix)
-
 let () =
   match Stdlib.Sys.argv with
   | [| _; "--child"; scenario |] ->
@@ -254,9 +216,20 @@ let () =
         match scenario with
         | "nested-setup-refused-1" -> nested_setup_refused 1
         | "nested-setup-refused-3" -> nested_setup_refused 3
-        | "overlapping-domains" -> overlapping_domains ()
+        | "window-beside-other-window" ->
+            refused_beside_other_window (fun () -> Utils.capture_stdout_logs (fun () -> ()))
         | "processor-joins-launch" -> processor_joins_launch ()
-        | "launch-beside-other-window" -> launch_beside_other_window ()
+        | "launch-beside-other-window" ->
+            refused_beside_other_window (fun () ->
+                Utils.with_stated_config
+                  [ ("debug_log_to_stream_files", "true") ]
+                  (fun () ->
+                    Utils.routine_log_window
+                      ~drain:(fun () -> write_tagged "launch:from the drain")
+                      (fun () -> Utils.add_log_processor ~prefix:"launch:" (fun _ -> ()))))
+        | "registration-beside-other-window" ->
+            refused_beside_other_window (fun () ->
+                Utils.add_log_processor ~prefix:"launch:" (fun _ -> ()))
         | _ -> false
       in
       Stdlib.exit (if holds then 0 else 1)
@@ -566,15 +539,15 @@ let () =
      serve its line" (fun label -> p label (child_holds ~fd_limit:256 "nested-setup-refused-1"));
   in_leg ~leg "a nested window refused its reader's descriptor leaves the enclosing window the same"
     (fun label -> p label (child_holds ~fd_limit:256 "nested-setup-refused-3"));
-  in_leg ~leg
-    "a second domain's window waits for the first domain's to close, and both serve their lines"
-    (fun label -> p label (child_holds "overlapping-domains"));
+  in_leg ~leg "a window opened beside another domain's live window is refused, naming both domains"
+    (fun label -> p label (child_holds "window-beside-other-window"));
   in_leg ~leg
     "a processor joining another domain's logged launch, which opens a window of its own, returns"
     (fun label -> p label (child_holds "processor-joins-launch"));
-  in_leg ~leg
-    "a logged launch beside another domain's window opens and drains its own, its line served and \
-     kept off stdout" (fun label -> p label (child_holds "launch-beside-other-window"))
+  in_leg ~leg "a logged launch beside another domain's live window is refused, naming both domains"
+    (fun label -> p label (child_holds "launch-beside-other-window"));
+  in_leg ~leg "a log processor registered beside another domain's live window is refused, likewise"
+    (fun label -> p label (child_holds "registration-beside-other-window"))
 
 let rec remove_tree path =
   if Stdlib.Sys.is_directory path then (

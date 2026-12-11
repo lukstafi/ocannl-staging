@@ -38,9 +38,10 @@ that window serves the launch's processor its line: true
 none of their log lines reaches the process's stdout: true
 a nested window refused its pipe leaves the enclosing window to close, restore stdout and serve its line: true
 a nested window refused its reader's descriptor leaves the enclosing window the same: true
-a second domain's window waits for the first domain's to close, and both serve their lines: true
+a window opened beside another domain's live window is refused, naming both domains: true
 a processor joining another domain's logged launch, which opens a window of its own, returns: true
-a logged launch beside another domain's window opens and drains its own, its line served and kept off stdout: true
+a logged launch beside another domain's live window is refused, naming both domains: true
+a log processor registered beside another domain's live window is refused, likewise: true
 the log directory is log_files/<prefix>: true
 a missing log directory is created, with its parent: true
 a writer's log directory, once created, is required without error: true
