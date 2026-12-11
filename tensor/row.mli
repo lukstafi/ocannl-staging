@@ -283,7 +283,11 @@ val row_group_to_list : row_group -> t list
     a total's unit quotient, a size fact only, the claim-free broadcast top [1_(bcast_if_1)] it has
     always produced, which every size-1 bound admits (gh-ocannl-2677). [Fallback_broadcast_top]'s
     site is trace provenance. *)
-type size_fallback = Fallback_default | Fallback_broadcast_top of site_tag
+type size_fallback =
+  | Fallback_default
+  | Fallback_broadcast_top of { site : site_tag; group : dim_var }
+      (** [group] names the deduction: the factors one quotient sized share it, as the first
+          factor's variable, kept as an identity and never substituted. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =

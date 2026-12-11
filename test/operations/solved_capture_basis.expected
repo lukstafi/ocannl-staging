@@ -75,4 +75,16 @@ the window with o and k sized by their own totals: solves: true
 window: o = 1_bcast_if_1, k = 1_default
 r^o = a plain 2 under 1_rgb bounds, beside the window: solves: true
 joint: r = 1_bcast_if_1, o = 1_bcast_if_1; window: o = 1_bcast_if_1, k = 1_default
+r^o = 2_rgb, 1_rgb ⊑ r, 2_default ⊑ o, r first: solves: true
+r^o = 2_rgb, 1_rgb ⊑ r, 2_default ⊑ o, r first: r = 1_rgb, o = 1_bcast_if_1
+r^o = 2_default under 1_rgb bounds, o the window's output, r first: solves: true
+r^o = 2_default under 1_rgb bounds, o the window's output, r first: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, r first: solves: true
+r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, r first: r = 1_default, x = 1_bcast_if_1, o = 1_bcast_if_1
+r^o = 2_rgb, 1_rgb ⊑ r, 2_default ⊑ o, r second: solves: true
+r^o = 2_rgb, 1_rgb ⊑ r, 2_default ⊑ o, r second: r = 1_rgb, o = 1_bcast_if_1
+r^o = 2_default under 1_rgb bounds, o the window's output, r second: solves: true
+r^o = 2_default under 1_rgb bounds, o the window's output, r second: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, r second: solves: true
+r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, r second: r = 1_default, x = 1_bcast_if_1, o = 1_bcast_if_1
 set_equal refuses a closed broadcast top against a plain 1: true

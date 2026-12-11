@@ -419,6 +419,61 @@ let () =
         ~f:(fun env ->
           Stdio.printf "joint: r = 1_%s, o = 1_%s; window: o = 1_%s, k = 1_%s\n" (basis_of env r)
             (basis_of env o) (basis_of env wo) (basis_of env k)));
+  case "a product's factors apart, as pending equations and stored bounds need them" (fun () ->
+      (* Each with the product's factors in both orders. The satisfying choice puts one factor, or
+         the whole product, at the top and lets the equations name the rest. *)
+      let edge v w : Row.constraint_ =
+        Dim_ineq { res = Var v; opnd = Var w; from_ = Sexp.Atom "use site"; origin = [] }
+      in
+      let concat r o two : Row.constraint_ =
+        Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = two; origin = [] }
+      in
+      List.iter [ true; false ] ~f:(fun r_first ->
+          let order = if r_first then "r first" else "r second" in
+          let product r o =
+            if r_first then total_1 [ Var r; Var o ] else total_1 [ Var o; Var r ]
+          in
+          (* [o] must take the top: [2_default ⊑ o], and [r^o = 2_rgb] names [r]. *)
+          (let r = Row.get_var () and o = Row.get_var () in
+           let label = "r^o = 2_rgb, 1_rgb ⊑ r, 2_default ⊑ o, " ^ order in
+           solves_with label
+             [
+               [
+                 product r o;
+                 concat r o (Row.get_dim ~d:2 ~basis:"rgb" ());
+                 bound rgb_1 r;
+                 bound (plain 2) o;
+               ];
+             ]
+             ~f:(fun env ->
+               Stdio.printf "%s: r = 1_%s, o = 1_%s\n" label (basis_of env r) (basis_of env o)));
+          (* The concatenation's factor [o] is also the window's output: [r] and [o] at the top
+             together, and the window names [k] plain. *)
+          (let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+           let label = "r^o = 2_default under 1_rgb bounds, o the window's output, " ^ order in
+           solves_with label
+             [
+               [
+                 product r o;
+                 total_1 [ Var k ];
+                 concat r o (plain 2);
+                 bound rgb_1 r;
+                 bound rgb_1 o;
+                 stride2_window o k;
+               ];
+             ]
+             ~f:(fun env ->
+               Stdio.printf "%s: r = 1_%s, o = 1_%s, k = 1_%s\n" label (basis_of env r)
+                 (basis_of env o) (basis_of env k)));
+          (* A stored edge [x ⊑ o]: [x] at the top forces [o] to it, and the concatenation names [r]
+             plain. *)
+          let r = Row.get_var () and x = Row.get_var () and o = Row.get_var () in
+          let label = "r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, " ^ order in
+          solves_with label
+            [ [ product r x; concat r o (plain 2); bound rgb_1 o; edge x o ] ]
+            ~f:(fun env ->
+              Stdio.printf "%s: r = 1_%s, x = 1_%s, o = 1_%s\n" label (basis_of env r)
+                (basis_of env x) (basis_of env o))));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));
