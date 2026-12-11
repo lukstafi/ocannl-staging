@@ -28,6 +28,13 @@
    [Utils.routine_log_window] opens and drains a window of its own, and no log line reaches the
    process's stdout.
 
+   The window's reader reads bytes, not lines: a log line written while a nested window holds the
+   program's unfinished line, a continuation starting like a log line, a carriage return and a line
+   longer than a read all reach stdout unchanged. A nested window refused a descriptor partway
+   through its setup releases what it took and restores stdout, so the enclosing window still
+   closes; and a second domain's window waits for the first domain's to close rather than nest in
+   it. Those two run in a child process under a watchdog alarm, since their failure is a hang.
+
    2. The artifacts directories. [Utils.log_files_dir] creates [log_files/<prefix>/], and the base
    alone when only the prefix's directory is missing, by explicit checks: they were [assert]s used
    as control flow, which [-noassert] skips, creating nothing. Creation stays best effort: a
@@ -99,6 +106,113 @@ let failing_window ~body_raises ~process_logs =
           | exception _ -> true))
 
 let starts_with prefix line = String.is_prefix line ~prefix
+
+(* Scenarios that can hang their process run in a child of the test, under a watchdog alarm; each
+   exits 0 when its outcome holds. *)
+let print_tagged text = Stdio.print_endline (!Utils.captured_log_prefix ^ text)
+
+(* With [free] descriptors left under the child's limit, a nested window's setup is refused partway:
+   after one descriptor its pipe, after three its reader's duplicate of stdout. The enclosing window
+   must still reach its end of file, restore stdout and serve its processor. *)
+let nested_setup_refused free =
+  with_stdout_capture @@ fun () ->
+  let stdout_before = (Unix.fstat Unix.stdout).st_ino in
+  let served = ref [] and refused = ref false and enough = ref false in
+  Utils.capture_stdout_logs (fun () ->
+      Utils.add_log_processor ~prefix:"scope:" (fun lines -> served := !served @ lines);
+      let rec exhaust held =
+        match Unix.openfile "/dev/null" [ Unix.O_RDONLY ] 0 with
+        | fd -> exhaust (fd :: held)
+        | exception Unix.Unix_error (EMFILE, _, _) -> held
+      in
+      let held = exhaust [] in
+      enough := List.length held >= free;
+      let freed, kept = List.split_n held free in
+      List.iter freed ~f:Unix.close;
+      (match Utils.capture_stdout_logs (fun () -> ()) with
+      | () -> ()
+      | exception Unix.Unix_error (EMFILE, _, _) -> refused := true);
+      List.iter kept ~f:Unix.close;
+      print_tagged "scope:after");
+  !enough && !refused
+  && (Unix.fstat Unix.stdout).st_ino = stdout_before
+  && List.equal String.equal !served [ "after" ]
+
+(* The second domain asks for a window while the first domain's is open, and the first window closes
+   first: had the second nested in it, the second would hold a duplicate of the first's pipe, whose
+   reader would then never reach its end of file. *)
+let overlapping_domains () =
+  with_stdout_capture @@ fun () ->
+  let first_open = Atomic.make false
+  and second_asking = Atomic.make false
+  and first_closing = Atomic.make false in
+  let first_lines = ref [] and second_lines = ref [] in
+  let await flag =
+    while not (Atomic.get flag) do
+      Domain.cpu_relax ()
+    done
+  in
+  let first =
+    Domain.spawn (fun () ->
+        Utils.capture_stdout_logs (fun () ->
+            Utils.add_log_processor ~prefix:"first:" (fun lines -> first_lines := lines);
+            Atomic.set first_open true;
+            await second_asking;
+            Unix.sleepf 0.2;
+            print_tagged "first:line";
+            Atomic.set first_closing true))
+  in
+  let second =
+    Domain.spawn (fun () ->
+        await first_open;
+        Atomic.set second_asking true;
+        Utils.capture_stdout_logs (fun () ->
+            Utils.add_log_processor ~prefix:"second:" (fun lines -> second_lines := lines);
+            await first_closing;
+            Unix.sleepf 0.2;
+            print_tagged "second:line"))
+  in
+  Domain.join first;
+  Domain.join second;
+  List.equal String.equal !first_lines [ "line" ]
+  && List.equal String.equal !second_lines [ "line" ]
+
+let () =
+  match Stdlib.Sys.argv with
+  | [| _; "--child"; scenario |] ->
+      ignore (Unix.alarm 60 : int);
+      let holds =
+        match scenario with
+        | "nested-setup-refused-1" -> nested_setup_refused 1
+        | "nested-setup-refused-3" -> nested_setup_refused 3
+        | "overlapping-domains" -> overlapping_domains ()
+        | _ -> false
+      in
+      Stdlib.exit (if holds then 0 else 1)
+  | _ -> ()
+
+(* Whether the child running [scenario] exits 0; [fd_limit] caps its descriptors. *)
+let child_holds ?fd_limit scenario =
+  let exe = Stdlib.Sys.executable_name in
+  let program, argv =
+    match fd_limit with
+    | None -> (exe, [| exe; "--child"; scenario |])
+    | Some limit ->
+        ( "/bin/sh",
+          [|
+            "/bin/sh";
+            "-c";
+            Printf.sprintf "ulimit -n %d && exec \"$0\" --child %s" limit scenario;
+            exe;
+          |] )
+  in
+  let null = Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0 in
+  let pid =
+    Exn.protect
+      ~finally:(fun () -> Unix.close null)
+      ~f:(fun () -> Unix.create_process program argv null null Unix.stderr)
+  in
+  match Unix.waitpid [] pid with _, WEXITED 0 -> true | _ -> false
 
 let () =
   List.iter
@@ -227,6 +341,8 @@ let () =
     (calls_are second [ [ "served" ] ]);
   let outer, outer_processor = received () in
   let incidental = "status: " ^ !Utils.captured_log_prefix ^ " ready" in
+  let continued = !Utils.captured_log_prefix ^ "scope:ready" in
+  let long_fragment = String.make 65535 'x' in
   let process_stdout =
     stdout_of (fun () ->
         Utils.capture_stdout_logs (fun () ->
@@ -237,13 +353,35 @@ let () =
             Utils.capture_stdout_logs (fun () -> device_log "scope:inside");
             Stdio.print_endline "and finished around a nested window";
             Stdio.print_endline incidental;
+            (* The line a nested window opens inside goes on after it, even where its rest starts
+               like a log line. *)
+            Stdio.print_string "status: ";
+            Stdio.Out_channel.flush Stdio.stdout;
+            Utils.capture_stdout_logs (fun () -> device_log "scope:between");
+            Stdio.print_endline continued;
+            Stdio.print_string "progress\r\n";
+            (* Longer than a read: the window opens wherever the reads split the line. *)
+            Stdio.print_string long_fragment;
+            Stdio.Out_channel.flush Stdio.stdout;
+            Utils.capture_stdout_logs (fun () -> device_log "scope:long");
+            Stdio.print_endline "";
+            device_log "scope:crlf\r";
             Stdio.print_string "an unended last line"))
   in
-  p "a log line written while the program's line is unfinished reaches the outer processor"
-    (calls_are outer [ [ "inside" ] ]);
+  p "the log lines written around the program's lines reach the outer processor, in order"
+    (calls_are outer [ [ "inside"; "between"; "long"; "crlf" ] ]);
   p "the program's output reaches stdout byte for byte"
     (String.equal process_stdout
-       ("a line begun and finished around a nested window\n" ^ incidental ^ "\nan unended last line"));
+       (String.concat
+          [
+            "a line begun and finished around a nested window\n";
+            incidental;
+            "\nstatus: ";
+            continued;
+            "\nprogress\r\n";
+            long_fragment;
+            "\nan unended last line";
+          ]));
   let stray, stray_processor = received () and next, next_processor = received () in
   Utils.add_log_processor ~prefix:"launch:" stray_processor;
   Utils.capture_stdout_logs (fun () ->
@@ -297,6 +435,20 @@ let () =
     (List.filter
        (String.split_lines process_stdout)
        ~f:(String.is_substring ~substring:!Utils.captured_log_prefix))
+
+let () =
+  let leg =
+    Verdict.leg ~aggregation:`Environment ~when_:(not Stdlib.Sys.win32)
+      ~on:"windows (no ulimit, no alarm)" ()
+  in
+  in_leg ~leg
+    "a nested window refused its pipe leaves the enclosing window to close, restore stdout and \
+     serve its line" (fun label -> p label (child_holds ~fd_limit:256 "nested-setup-refused-1"));
+  in_leg ~leg "a nested window refused its reader's descriptor leaves the enclosing window the same"
+    (fun label -> p label (child_holds ~fd_limit:256 "nested-setup-refused-3"));
+  in_leg ~leg
+    "a second domain's window waits for the first domain's to close, and both serve their lines"
+    (fun label -> p label (child_holds "overlapping-domains"))
 
 let rec remove_tree path =
   if Stdlib.Sys.is_directory path then (

@@ -674,7 +674,9 @@ external flush_c_streams : unit -> unit = "ocannl_flush_c_streams"
 val capture_stdout_logs : (unit -> 'a) -> 'a
 (** Runs [f], handing the log lines printed while it runs to the processors registered with this
     window, then restoring the enclosing window. A nested window hands its lines on to the enclosing
-    window too, in their place in stdout order. *)
+    window too, in their place in stdout order. Program output passes through byte for byte. Windows
+    belong to one domain at a time: another domain's window waits for the owner's outermost window
+    to close. *)
 
 val routine_log_window : drain:(unit -> unit) -> (unit -> unit) -> unit
 (** Runs a logged GPU [launch] (then [drain]) in a capture window when stream-file logs need one. *)

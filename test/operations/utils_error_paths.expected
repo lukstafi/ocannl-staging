@@ -23,7 +23,7 @@ an inner processor's failure reaches the caller of the inner window: true
 the outer processor is still served the lines inside and after that window: true
 a window whose processor fails raises that failure: true
 a processor registered after the failing one is still served its line: true
-a log line written while the program's line is unfinished reaches the outer processor: true
+the log lines written around the program's lines reach the outer processor, in order: true
 the program's output reaches stdout byte for byte: true
 a processor registered with no window open is never called, though the next window prints its prefix: true
 a processor registered in an open window while capture is turned off is still served: true
@@ -31,6 +31,9 @@ a window a processor opens receives its own line: true
 a logged launch from a processor is drained inside a window of its own: true
 that window serves the launch's processor its line: true
 none of their log lines reaches the process's stdout: true
+a nested window refused its pipe leaves the enclosing window to close, restore stdout and serve its line: true
+a nested window refused its reader's descriptor leaves the enclosing window the same: true
+a second domain's window waits for the first domain's to close, and both serve their lines: true
 the log directory is log_files/<prefix>: true
 a missing log directory is created, with its parent: true
 a writer's log directory, once created, is required without error: true
