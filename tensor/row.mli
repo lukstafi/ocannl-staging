@@ -278,6 +278,11 @@ type row_group = One_row of t | Two_rows of t * t | Three_rows of t * t * t
 
 val row_group_to_list : row_group -> t list
 
+(** What the deduction bound before gh-ocannl-2677: the top always ([Eager_top]), or, for a closed
+    row's total, [default] when one factor is left open and the top otherwise ([Eager_closed_row]),
+    as its singleton and product arms did. *)
+type eager_choice = Eager_top | Eager_closed_row [@@deriving compare, equal, sexp_of]
+
 (** The basis a {!constraint_.Dim_size} claim takes when an ordinary equation has not solved its
     dimension first: for a setter's number, a use-site GLB's basis of its size, else [default]; for
     a total's unit quotient, a size fact only, the claim-free broadcast top [1_(bcast_if_1)] it has
@@ -288,15 +293,15 @@ type size_fallback =
   | Fallback_broadcast_top of {
       site : site_tag;
       group : dim_var list;
-      eager_basis : string;
+      eager : eager_choice;
       arrival : int;
     }
       (** [group] names the deduction: the factors one quotient sized share it, as the list of their
           variables, kept as an identity and never substituted. Two deductions sharing a factor stay
-          apart. [eager_basis] is what the deduction bound before gh-ocannl-2677: the top for a
-          product's factors, [default] for a single remaining factor, the first candidate's answer.
-          [arrival] orders deductions as they were made, so that answer lets an earlier deduction's
-          binding stand before a later one's, as substitution did. *)
+          apart. [eager] is how the deduction bound its factors before gh-ocannl-2677, the first
+          candidate's answer. [arrival] orders deductions as they were made: that answer replays the
+          oldest deduction against what earlier ones and the ordinary equations since have bound, as
+          substitution did. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =

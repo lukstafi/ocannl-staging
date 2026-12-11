@@ -549,17 +549,20 @@ files.
   top), which a `default` spent in the same fold refuses, and a pending window, concatenation or
   stored bound names what the top leaves, so a quotient's factors can need to part (`2*o<+k` over a
   plain 1 needs one of `o`, `k` plain; `r^o = 2_rgb` with `2_default ⊑ o` needs `o` at the top and
-  `r` named). From Stage2 the first candidate is the eager deductions' own answer: each claim's
-  `eager_basis` (the top for a product's factors, `default` for a single remaining factor), in
-  `arrival` order, an axis an earlier deduction sized left as it is. Then each claim alone, in
+  `r` named). From Stage2 the first candidate replays the eager deductions: the oldest by `arrival`,
+  its factors still open bound as it bound them (`eager`: the top, or for a closed row's total
+  `default` when one factor is left open), then the ordinary worklist before the next, as
+  substitution sequenced them (`[x]` then `[x; k]` leaves `k` plain). Then each claim alone, in
   order, then each deduction's claims together (its `group`). Each candidate is vetted against the
   ordinary worklist, the held `default` claims and the other top claims as checked sizes
   (`hold_tops`); a candidate whose own commitment refuses is skipped too. The first that fits
-  commits. With none fitting, the eager answer commits unvetted and the ordinary solver refuses as
-  it did before. Boundary: no proper subset of one deduction and no longer chain is tried, so one
-  total over `[r; o; k]` needing `r`, `o` at the top and `k` named is refused, as the eager tops
-  refused it (pinned in `solved_capture_basis.ml`); a complete search, or keeping a unit size's
-  basis open while strict equations decide it, would lift this. Thus
+  commits. With none fitting, the oldest deduction's eager answer commits unvetted and the ordinary
+  solver refuses as it did before. An ordinary equation that arrived with a later deduction now runs
+  before it, so bases can differ from the eager ones where both solve. Boundary: no proper subset of
+  one deduction and no longer chain is tried, so one total over `[r; o; k]` needing `r`, `o` at the
+  top and `k` named is refused, as the eager tops refused it (pinned in `solved_capture_basis.ml`);
+  a complete search, or keeping a unit size's basis open while strict equations decide it, would
+  lift this. Thus
   `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1 both take the broadcast
   top, and a bound `r ⊑ o` carries it to a setter-sized `o` (all pinned in
   `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`. A held row total no

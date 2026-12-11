@@ -98,10 +98,16 @@ r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: r = 1_rgb, o = 1_bcast_i
 [o; r] then [k; r], each with total 1: solves: true
 shared factor: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
 [o; q], [r], r^o = 2, w ⊑ o, w^q = 3, r's total first: solves: true
-[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, r's total first: r = 1_default, o = 1_bcast_if_1, q = 1_bcast_if_1, w = 2_default
+[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, r's total first: r = 1_default, o = 1_bcast_if_1, q = 1_default, w = 2_default
 [o; q], [r], r^o = 2, w ⊑ o, w^q = 3, [o; q]'s total first: solves: true
 [o; q], [r], r^o = 2, w ⊑ o, w^q = 3, [o; q]'s total first: r = 1_default, o = 1_bcast_if_1, q = 1_bcast_if_1, w = 2_default
 [k], then [r; o; k] under the concatenation and the window: solves: true
 earlier [k]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+[x], then [x; k]: solves: true
+[x], then [x; k]: x = 1_default, k = 1_default
+[a; b], a^k = 2, then [k; r]: solves: true
+[a; b], a^k = 2, then [k; r]: a = 1_bcast_if_1, b = 1_bcast_if_1, k = 1_default, r = 1_default
+[x], [x; k], then [r; o; k] under the concatenation and the window: solves: true
+[x], [x; k], [r; o; k]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
 one total over [r; o; k] under the concatenation and the window is refused: true
 set_equal refuses a closed broadcast top against a plain 1: true

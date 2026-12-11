@@ -597,6 +597,47 @@ let () =
         ~f:(fun env ->
           Stdio.printf "earlier [k]: r = 1_%s, o = 1_%s, k = 1_%s\n" (basis_of env r)
             (basis_of env o) (basis_of env k)));
+  case "the eager answer replays each deduction against what earlier ones left open" (fun () ->
+      let show env v = basis_of env v in
+      (* [x], then [x; k], each with total 1: the second leaves [k] alone, which its closed row
+         bound [default]. *)
+      (let x = Row.get_var () and k = Row.get_var () in
+       solves_with "[x], then [x; k]"
+         [ [ total_1 [ Var x ] ]; [ total_1 [ Var x; Var k ] ] ]
+         ~f:(fun env ->
+           Stdio.printf "[x], then [x; k]: x = 1_%s, k = 1_%s\n" (show env x) (show env k)));
+      (* [a; b], then [a^k = 2_default], then [k; r]: the tops on [a], [b] let the concatenation
+         name [k] plain before [k; r] leaves [r] alone. *)
+      (let a = Row.get_var ()
+       and b = Row.get_var ()
+       and k = Row.get_var ()
+       and r = Row.get_var () in
+       solves_with "[a; b], a^k = 2, then [k; r]"
+         [
+           [ total_1 [ Var a; Var b ] ];
+           [ Dim_eq { d1 = Concat [ Var a; Var k ]; d2 = plain 2; origin = [] } ];
+           [ total_1 [ Var k; Var r ] ];
+         ]
+         ~f:(fun env ->
+           Stdio.printf "[a; b], a^k = 2, then [k; r]: a = 1_%s, b = 1_%s, k = 1_%s, r = 1_%s\n"
+             (show env a) (show env b) (show env k) (show env r)));
+      (* [x], [x; k], then the boundary's three-factor system: [k] is plain before [r; o; k]. *)
+      let x = Row.get_var () and r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      solves_with "[x], [x; k], then [r; o; k] under the concatenation and the window"
+        [
+          [ total_1 [ Var x ] ];
+          [ total_1 [ Var x; Var k ] ];
+          [
+            total_1 [ Var r; Var o; Var k ];
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            stride2_window o k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "[x], [x; k], [r; o; k]: r = 1_%s, o = 1_%s, k = 1_%s\n" (show env r)
+            (show env o) (show env k)));
   case "boundary: a proper subset of one deduction at the top is not tried" (fun () ->
       (* Known refusal, deferred to the follow-up "complete search (or backtracking) for
          unit-quotient fallback". One total of 1 over [r; o; k], [r^o = 2_default] under [1_rgb]

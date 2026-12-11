@@ -1228,20 +1228,26 @@ let row_group_map ~f = function
    ordinary equation solving the axis first supplies its basis, and otherwise it keeps the
    claim-free broadcast top it has always produced, which every size-1 bound admits
    (gh-ocannl-2677). *)
+
+(** What the deduction bound before gh-ocannl-2677: the top always ([Eager_top]), or, for a closed
+    row's total, [default] when one factor is left open and the top otherwise ([Eager_closed_row]),
+    as its singleton and product arms did. *)
+type eager_choice = Eager_top | Eager_closed_row [@@deriving compare, equal, sexp_of]
+
 type size_fallback =
   | Fallback_default
   | Fallback_broadcast_top of {
       site : site_tag;
       group : dim_var list;
-      eager_basis : string;
+      eager : eager_choice;
       arrival : int;
     }
       (** [group] names the deduction: the factors one quotient sized share it, as the list of their
           variables, kept as an identity and never substituted. Two deductions sharing a factor stay
-          apart. [eager_basis] is what the deduction bound before gh-ocannl-2677: the top for a
-          product's factors, [default] for a single remaining factor, the first candidate's answer.
-          [arrival] orders deductions as they were made, so that answer lets an earlier deduction's
-          binding stand before a later one's, as substitution did. *)
+          apart. [eager] is how the deduction bound its factors before gh-ocannl-2677, the first
+          candidate's answer. [arrival] orders deductions as they were made: that answer replays the
+          oldest deduction against what earlier ones and the ordinary equations since have bound, as
+          substitution did. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =
@@ -1354,27 +1360,27 @@ let next_arrival () =
   Int.incr quotient_arrivals;
   !quotient_arrivals
 
-let unit_quotient ?(eager_basis = bcast_if_1) ~arrival ~site ~group ~origin v =
+let unit_quotient ?(eager = Eager_top) ~arrival ~site ~group ~origin v =
   Dim_size
     {
       dim = Var v;
       size = 1;
-      fallback = Fallback_broadcast_top { site = Site site; group; eager_basis; arrival };
+      fallback = Fallback_broadcast_top { site = Site site; group; eager; arrival };
       origin;
     }
 
 (* The unit claims of one deduction, siblings of one group. *)
-let unit_quotients ~site ~origin = function
+let unit_quotients ?eager ~site ~origin = function
   | [] -> []
   | _ :: _ as group ->
       let arrival = next_arrival () in
-      List.map group ~f:(unit_quotient ~arrival ~site ~group ~origin)
+      List.map group ~f:(unit_quotient ?eager ~arrival ~site ~group ~origin)
 
 (* A total's quotient [n] for its one remaining factor: a size fact at 1 ([unit_quotient]), also
    when substitution left the factor alone; the [default] atom above 1. *)
 let single_factor_quotient ~site ~origin v n =
   if n = 1 then
-    unit_quotient ~eager_basis:default_basis ~arrival:(next_arrival ()) ~site ~group:[ v ] ~origin v
+    unit_quotient ~eager:Eager_closed_row ~arrival:(next_arrival ()) ~site ~group:[ v ] ~origin v
   else Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
@@ -2818,7 +2824,10 @@ let%track5_sexp rec apply_row_constraint stage origin (r : row) (constr : row_co
           | Num_elems n, [ v ], [] | Num_elems n, [], [ v ] ->
               Settled (Env_result.make (single_factor_quotient ~site:46 ~origin v n :: extras) env)
           | Num_elems 1, vs1, vs2 ->
-              Settled (Env_result.make (unit_quotients ~site:46 ~origin (vs1 @ vs2) @ extras) env)
+              Settled
+                (Env_result.make
+                   (unit_quotients ~eager:Eager_closed_row ~site:46 ~origin (vs1 @ vs2) @ extras)
+                   env)
           | _ -> Pending (extras, env)
         with Given_up -> Pending (extras, env))
     (* Once stored, [constr] is what [v] holds: the conjunction of the constraint reduced by [r]'s
@@ -7777,43 +7786,47 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
          by [o] = top), which a [default] spent in the same fold would refuse, so a top claim that
          binds anything returns to the ordinary worklist before the [default] claims are spent.
          Ordinary equations have run by then, so a data flank's basis is already in place. From
-         Stage2 the first candidate is the eager deductions' own answer: each claim's
-         [eager_basis], in [arrival] order, an axis an earlier claim sized left as it is. Where a
-         pending window, concatenation or stored bound refuses that, the factors can need to part:
-         then each claim alone, in order, and each deduction's claims together. Each candidate is
-         vetted against the ordinary worklist, the held [default] claims, and the other top claims
-         as checked sizes; the first that fits commits, the rest wait for the next pass. With none
-         fitting, the eager answer commits unvetted, and the ordinary solver refuses as it did
-         before. Boundary: no proper subset of one deduction and no longer chain is tried (pinned in
+         Stage2 the first candidate replays the eager deductions: the oldest by [arrival], its
+         factors still open bound as it bound them ([eager]), then the ordinary worklist before the
+         next, as substitution sequenced them. Where a pending window, concatenation or stored
+         bound refuses that, the factors can need to part: then each claim alone, in order, and
+         each deduction's claims together. Each candidate is vetted against the ordinary worklist,
+         the held [default] claims, and the other top claims as checked sizes; the first that fits
+         commits, the rest wait for the next pass. With none fitting, the oldest deduction's eager
+         answer commits unvetted, and the ordinary solver refuses as it did before. Boundary: no proper subset of one deduction and no longer chain is tried (pinned in
          [solved_capture_basis]). *)
       let fold_claims env claims =
         let out, env = List.fold claims ~init:([], env) ~f in
         (List.rev out, env)
       in
+      let arrival_of = function
+        | Dim_size { fallback = Fallback_broadcast_top { arrival; _ }; _ } -> arrival
+        | _ -> 0
+      in
+      (* The oldest deduction, replayed as the eager deduction bound it against what is open now. *)
       let eager_commit env claims =
-        let arrival = function
-          | Dim_size { fallback = Fallback_broadcast_top { arrival; _ }; _ } -> arrival
-          | _ -> 0
+        let open_claims =
+          List.filter claims ~f:(function
+            | Dim_size { dim; size; _ } -> (
+                match subst_dim env dim with Dim { d; _ } -> d <> size | _ -> true)
+            | _ -> true)
         in
-        let claims =
-          List.stable_sort claims ~compare:(fun c1 c2 -> Int.compare (arrival c1) (arrival c2))
+        let basis = function
+          | Eager_top -> bcast_if_1
+          | Eager_closed_row -> if List.length open_claims = 1 then default_basis else bcast_if_1
         in
         let out, env =
-          List.fold claims ~init:([], env) ~f:(fun (acc, env) claim ->
+          List.fold open_claims ~init:([], env) ~f:(fun (acc, env) claim ->
               match claim with
               | Dim_size
                   {
                     dim;
                     size;
-                    fallback = Fallback_broadcast_top { site = Site site; eager_basis; _ };
+                    fallback = Fallback_broadcast_top { site = Site site; eager; _ };
                     origin;
-                  } -> (
-                  match subst_dim env dim with
-                  | Dim { d; _ } when d = size -> (acc, env)
-                  | _ ->
-                      f (acc, env)
-                        (Dim_eq
-                           { d1 = dim; d2 = get_dim ~d:size ~basis:eager_basis ~site (); origin }))
+                  } ->
+                  f (acc, env)
+                    (Dim_eq { d1 = dim; d2 = get_dim ~d:size ~basis:(basis eager) ~site (); origin })
               | claim -> f (acc, env) claim)
         in
         (List.rev out, env)
@@ -7884,15 +7897,24 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                 | _ :: _ :: _ as siblings -> Some siblings
                 | _ -> None)
           in
+          let oldest =
+            let first =
+              List.fold top_sizes ~init:Int.max_value ~f:(fun m c -> min m (arrival_of c))
+            in
+            List.filter top_sizes ~f:(fun c -> arrival_of c = first)
+          in
           let candidates =
-            ((top_sizes, eager_commit) :: List.map top_sizes ~f:(fun c -> ([ c ], fold_claims)))
+            ((oldest, eager_commit) :: List.map top_sizes ~f:(fun c -> ([ c ], fold_claims)))
             @ List.map groups ~f:(fun g -> (g, fold_claims))
           in
           match List.find_map candidates ~f:vetted with
           | Some (out, env') -> Either.Second (out, env')
           | None ->
-              let out, env' = eager_commit env top_sizes in
-              Either.Second (out, env')
+              let out, env' = eager_commit env oldest in
+              let rest =
+                List.filter top_sizes ~f:(fun c -> not (List.mem oldest c ~equal:phys_equal))
+              in
+              Either.Second (out @ rest, env')
       in
       match spend_top env with
       | Either.Second (top_sizes', top_env) ->
