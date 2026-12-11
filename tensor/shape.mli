@@ -214,9 +214,11 @@ type transpose_type =
   | Batch_slice of Ir.Indexing.static_symbol  (** Removes the leftmost batch axis. *)
   | Uint4x32_to_prec
       (** Converts precision in a bit-effient way, with a corresponding conversion in total number
-          of elements: the packing factor is the result node's storage precision, read from the
-          step's {!field-result_prec}. Currently, assumes the incoming tensor (RHS) has just a
-          single axis to not force unnecessary minimum sizes on output axes. *)
+          of elements: the packing factor, the number of output values per 128-bit block
+          ([16 / prec_in_bytes], e.g. four single or eight half values), is computed from the result
+          node's storage precision, read from the step's {!field-result_prec}. Currently, assumes
+          the incoming tensor (RHS) has just a single axis to not force unnecessary minimum sizes on
+          output axes. *)
   | Defined_by_cd_logic
       (** A placeholder for operations where the shape logic is defined by the %cd extension. *)
 [@@deriving equal, sexp_of]
@@ -322,9 +324,10 @@ type update_step = private {
           assignments are known -- see [Tensor.op]. *)
   result_prec : Ir.Ops.prec Lazy.t option;
       (** The storage precision of the node the step writes, where the caller has that node (every
-          [Tensor] step does): {!constructor-Uint4x32_to_prec}'s packing factor reads it, and a step
-          of that logic made with [None] is refused when its constraints are generated. Lazy, as the
-          node's precision may settle after the step is made; left out of sexps. *)
+          [Tensor] step does): {!constructor-Uint4x32_to_prec}'s packing factor reads it, so
+          {!make_update_step} refuses a step of that logic made with [None], before anything is
+          registered. Lazy, as the node's precision may settle after the step is made; left out of
+          sexps. *)
   mutable discarded_by : string option;
       (** The provenance of the rewind that discarded the step, which {!get_projections} then
           refuses (gh-ocannl-1789); left out of sexps. *)
@@ -347,7 +350,8 @@ val make_update_step :
   result_prec:Ir.Ops.prec Lazy.t option ->
   update_step
 (** A fresh update step with a new id and no projections yet. It is not registered: see
-    {!propagate_shapes}. *)
+    {!propagate_shapes}. Raises [Invalid_argument] for a [Transpose (Uint4x32_to_prec, _)] logic
+    without [result_prec]: refused here, the step never reaches a solver it could mutate. *)
 
 val to_dims : t -> int array
 (** Uses the matrix convention of putting the input axes last. *)

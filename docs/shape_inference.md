@@ -312,8 +312,9 @@ type transpose_type =
   | Batch_slice of Ir.Indexing.static_symbol  (** Removes the leftmost batch axis. *)
   | Uint4x32_to_prec
       (** Converts precision in a bit-effient way, with a corresponding conversion in total number
-          of elements: the packing factor is the result node's storage precision, read from the
-          step's [result_prec]. Currently, assumes the incoming tensor (RHS) has just a single
+          of elements: the packing factor, the number of output values per 128-bit block
+          ([16 / prec_in_bytes], e.g. four single or eight half values), is computed from the
+          result node's storage precision, read from the step's [result_prec]. Currently, assumes the incoming tensor (RHS) has just a single
           axis to not force unnecessary minimum sizes on output axes. *)
 
 (** If you miss expressivity here, leave a note on

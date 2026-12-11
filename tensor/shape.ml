@@ -806,6 +806,15 @@ end = struct
      state"]
 
   let make ~shape ~logic ~neutral_elem ~result_prec =
+    (* Refused before the step exists: [get_inequalities] reads the precision only after
+       [unmark_unused], a mutation, so a refusal there would taint the session (gh-ocannl-1301). *)
+    (match (logic, result_prec) with
+    | Transpose (Uint4x32_to_prec, _), None ->
+        invalid_arg
+          [%string
+            "Shape.make_update_step: the Uint4x32_to_prec step of %{shape.debug_name} needs its \
+             result node's precision (~result_prec)"]
+    | _ -> ());
     let step =
       {
         shape;
@@ -2573,10 +2582,8 @@ let%debug4_sexp get_inequalities ?projection_sizing
         match result_prec with
         | Some prec -> prec
         | None ->
-            invalid_arg
-              [%string
-                "Shape: the Uint4x32_to_prec step of %{cur_sh.debug_name} was made without its \
-                 result node's precision (make_update_step ~result_prec)"]
+            (* [make] refuses this logic without a precision, and [with_logic] keeps the step's. *)
+            assert false
       in
       let var = get_var () in
       let own_coeff () =
