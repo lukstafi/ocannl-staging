@@ -107,6 +107,18 @@ val windows_path_length_note : ?win32:bool -> string -> string option
     which names nothing about length, so a refused staging open appends this note to its [Sys_error]
     (gh-ocannl-1228). Exposed with [?win32] so the note can be tested on any host. *)
 
+external os_process_id : unit -> int = "ocannl_os_process_id"
+(** The operating system's id of this process, which [Utils] re-exports. Not [Unix.getpid], which on
+    Windows answers a process-local handle that need not differ between two processes. *)
+
+val digest_tailed_prefix : budget:int -> separator:char -> digest:string -> string -> string
+(** [digest_tailed_prefix ~budget ~separator ~digest name] is a prefix of [name], then [separator],
+    then [digest], in at most [budget] bytes: the prefix is all of [name] when it fits, else cut
+    back to a byte that does not continue a UTF-8 sequence, so no character is split. A digest of
+    the whole name keeps apart two long names sharing their opening bytes. Shared by staging stems
+    and [Utils]' artifact names. Raises [Invalid_argument] when [budget] is below
+    [1 + String.length digest], the room the separator and digest take. *)
+
 val ensure_dir : string -> unit
 (** Creates the directory and its missing parents, tolerating concurrent creators. A no-op for
     ["."], ["/"] and the empty string, so a bare filename's [Filename.dirname] is safe to pass. *)

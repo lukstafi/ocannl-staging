@@ -2290,9 +2290,7 @@ let require_artifact_dir file =
          ("cannot create the artifacts directory " ^ dir ^ " that " ^ file
         ^ " is to be written in: a path along it is not a directory, or not writable"))
 
-external os_process_id : unit -> int = "ocannl_os_process_id"
-(** The operating system's id of this process. Not [Unix.getpid], which on Windows answers a
-    process-local handle that need not differ between two processes. *)
+let os_process_id = Atomic_file.os_process_id
 
 (* Concurrently running processes of one executable share its artifact subdirectories, and each
    process empties them just before it first writes there ([remove_scoped_artifacts_dir] below,
@@ -2394,13 +2392,7 @@ let library_kernel_name_limit = 64
 
 let shortened_kernel_name ~separator ~digest_length ~original name =
   let digest = String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string original)) digest_length in
-  (* Back off from a UTF-8 continuation byte, so no character is split. *)
-  let rec cut i = if i > 0 && Char.to_int name.[i] land 0xC0 = 0x80 then cut (i - 1) else i in
-  let prefix_budget = library_kernel_name_limit - 1 - digest_length in
-  let prefix =
-    if String.length name <= prefix_budget then name else String.prefix name (cut prefix_budget)
-  in
-  Printf.sprintf "%s%c%s" prefix separator digest
+  Atomic_file.digest_tailed_prefix ~budget:library_kernel_name_limit ~separator ~digest name
 
 (** [library_kernel_name base_name] is the kernel name such a file name carries:
     {!clean_filename}[ base_name] when it fits in {!library_kernel_name_limit} bytes; otherwise a
