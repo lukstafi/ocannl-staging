@@ -656,19 +656,10 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
      symbols; [None] when a symbol's range is unknown (e.g. a static routine binding), leaving the
      access unguarded (conservative: such accesses are in-range by construction). *)
   let index_interval ~sizes (idx : Indexing.axis_index) : (int * int) option =
-    match idx with
-    | Indexing.Fixed_idx i -> Some (i, i)
-    | Indexing.Iterator s -> Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))
-    | Indexing.Affine { symbols; offset } ->
-        List.fold
-          (Indexing.coalesce_affine_terms symbols)
-          ~init:(Some (offset, offset))
-          ~f:(fun acc (c, s) ->
-            match (acc, Map.find sizes s) with
-            | Some (lo, hi), Some d ->
-                if c >= 0 then Some (lo, hi + (c * (d - 1))) else Some (lo + (c * (d - 1)), hi)
-            | _ -> None)
-    | Indexing.Sub_axis | Indexing.Concat _ -> None
+    Option.bind (Indexing.affine_terms idx)
+      ~f:
+        (Indexing.affine_range ~range:(fun s ->
+             Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
   in
   (* Range-guard conditions for the axes of an access at (semantic, pre-padding-shift) [idcs] that
      can escape the operand's valid region [0, N) — unless the escape is covered by committed

@@ -3944,16 +3944,9 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
       let within_loop () =
         match (canon idx, Map.find def_loop_ranges s) with
         | Some (terms, offset), Some (from_, width) -> (
-            let bounds =
-              List.fold terms
-                ~init:(Some (offset, offset))
-                ~f:(fun acc (c, cs) ->
-                  match (acc, call_range cs) with
-                  | Some (lo, hi), Some (slo, shi) ->
-                      Some (lo + min (c * slo) (c * shi), hi + max (c * slo) (c * shi))
-                  | _ -> None)
-            in
-            match bounds with Some (lo, hi) -> from_ <= lo && hi < from_ + width | None -> false)
+            match Indexing.affine_range ~range:call_range (terms, offset) with
+            | Some (lo, hi) -> from_ <= lo && hi < from_ + width
+            | None -> false)
         | _ -> false
       in
       set_computation_count > 1 || ((has_zero_init || coverage_exempt) && not (within_loop ()))

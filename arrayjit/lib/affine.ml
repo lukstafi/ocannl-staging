@@ -119,16 +119,6 @@ let merge (cs : coord list) : coord =
   | Some (terms, offset) -> Known { span; size; terms = Idx.coalesce_affine_terms terms; offset }
   | None -> Unknown { span; size }
 
-(* The interval a known coordinate's index ranges over, when every symbol's range is known. *)
-let interval ~range (terms, offset) =
-  List.fold terms
-    ~init:(Some (offset, offset))
-    ~f:(fun acc (c, s) ->
-      match (acc, range s) with
-      | Some (lo, hi), Some (slo, shi) ->
-          Some (lo + min (c * slo) (c * shi), hi + max (c * slo) (c * shi))
-      | _ -> None)
-
 (* The minor coordinate a vector run moves along: the group holding the innermost axis of extent [>
    1] merged with every (unit-extent) group after it — stride 1, so a run of [len] consecutive flat
    cells from base [v] is [v .. v + len - 1] of it while it does not spill. *)
@@ -150,7 +140,7 @@ let run_stays_in_minor ~range ~len outer minor =
   ||
   match minor with
   | Known k -> (
-      match interval ~range (k.terms, k.offset) with
+      match Idx.affine_range ~range (k.terms, k.offset) with
       | Some (lo, hi) -> lo >= 0 && hi + len <= k.size
       | None -> false)
   | Unknown _ -> false
@@ -391,16 +381,9 @@ let infeasible (rg : ranges) (terms, rhs) =
       let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
       rhs % g <> 0
       ||
-      let bounds =
-        List.fold terms
-          ~init:(Some (0, 0))
-          ~f:(fun acc (c, v) ->
-            match (acc, var_range rg v) with
-            | Some (lo, hi), Some (vlo, vhi) ->
-                Some (lo + min (c * vlo) (c * vhi), hi + max (c * vlo) (c * vhi))
-            | _ -> None)
-      in
-      match bounds with Some (lo, hi) -> rhs < lo || rhs > hi | None -> false)
+      match Idx.affine_range ~range:(var_range rg) (terms, 0) with
+      | Some (lo, hi) -> rhs < lo || rhs > hi
+      | None -> false)
 
 (* A unit difference [x - y = 0] forces [x = y] without bounds, including for shared launch symbols.
    For a mixed-radix equation [Σ_k c_k·(x_k − y_k) = 0] with [x_k] all-[Left_v], [y_k]
@@ -611,7 +594,7 @@ let within_box ~range (coords : coord array) : bool =
   Array.for_all coords ~f:(function
     | Unknown _ -> false
     | Known { size; terms; offset; _ } -> (
-        match interval ~range (terms, offset) with
+        match Idx.affine_range ~range (terms, offset) with
         | Some (lo, hi) -> lo >= 0 && hi < size
         | None -> false))
 
@@ -966,10 +949,7 @@ let ap_of_form ~exact terms offset : ap option =
   match terms with
   | [] -> Some { ap_lo = offset; ap_hi = offset; ap_step = 0 }
   | _ ->
-      let lo, hi =
-        List.fold terms ~init:(offset, offset) ~f:(fun (lo, hi) (c, (vlo, vhi)) ->
-            (lo + min (c * vlo) (c * vhi), hi + max (c * vlo) (c * vhi)))
-      in
+      let lo, hi = Option.value_exn (Idx.affine_range ~range:Option.some (terms, offset)) in
       let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
       let dense =
         (* Sorted by ascending magnitude, each coefficient must not out-jump the span already
@@ -1087,10 +1067,10 @@ let is_surjective (proj : Idx.projections) =
       if not (Array.exists proj.project_lhs ~f:(function Idx.Sub_axis -> true | _ -> false)) then
         Array.iteri proj.project_lhs ~f:(fun ax idx ->
             let bound symbols offset =
-              List.fold symbols ~init:(offset, offset) ~f:(fun (lo, hi) (c, sym) ->
-                  let w = Map.find_exn !widths (coordinate [ sym ]) in
-                  let delta = mul c (w - 1) in
-                  (add lo (min 0 delta), add hi (max 0 delta)))
+              Option.value_exn
+                (Idx.affine_range ~add ~mul
+                   ~range:(fun sym -> Some (0, Map.find_exn !widths (coordinate [ sym ]) - 1))
+                   (symbols, offset))
             in
             let lo, hi =
               match idx with
@@ -1517,10 +1497,7 @@ let vec_runs_disjoint ~dims (a : 'tn access) : bool =
       match ranged with
       | None -> false
       | Some cts ->
-          let lo, hi =
-            List.fold cts ~init:(offset, offset) ~f:(fun (lo, hi) (c, (vlo, vhi)) ->
-                (lo + min (c * vlo) (c * vhi), hi + max (c * vlo) (c * vhi)))
-          in
+          let lo, hi = Option.value_exn (Idx.affine_range ~range:Option.some (cts, offset)) in
           let g = List.fold cts ~init:0 ~f:(fun g (c, _) -> gcd g c) in
           lo >= 0 && hi + a.a_vec_len <= size && (g = 0 || g >= a.a_vec_len))
 

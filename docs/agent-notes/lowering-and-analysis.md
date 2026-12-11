@@ -738,6 +738,16 @@ files.
   interpreter does not hoist definitions. `--only <descriptor> [--brief]` dumps a program,
   `--plant-swap` shows the order check failing, `--widen` is `slow-where_scope_generator-widen`.
 
+- `Indexing` owns the index algebra the optimizer and the rewrite tier share (row D4 of
+  ahrefs/ocannl#2666): the symbols an index mentions (`symbols_of_index`, `mentions_nonstatic`,
+  `statics_set`), its affine decomposition (`terms_of_index`, `affine_terms`), renaming and
+  substitution (`rename_symbols`, `subst_affine`, `subst_symbol`) and the integer range of an affine
+  form (`affine_range`, polymorphic in the symbol type, with optional checked arithmetic). A pass
+  that needs one of these calls it and states only its own policy for a `Sub_axis` or a `Concat`
+  in a match arm before the call (the inliner's `subst_step` drops a term bound to a `Sub_axis`).
+  The concrete-value twin of `Low_level.axis_index_total` is `Low_level.eval_axis_index` beside it,
+  with `eval_index_condition` over guards; `index_totality_and_bounds` pins their parity on
+  overflow and negated-offset bounds.
 - `Indexing.affine` is the construction boundary for affine indices (gh-ocannl-774): its private
   payload preserves pattern matching while forcing coalescing and `Fixed_idx`/`Iterator`
   normalization; sexp decoding normalizes too. `Affine.is_surjective` proves dense row-major

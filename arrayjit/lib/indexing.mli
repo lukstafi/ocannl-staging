@@ -191,6 +191,18 @@ val subst_symbol : symbol -> by:axis_index -> axis_index -> axis_index
     unchanged, so a caller to whom a [Concat] mentioning [sym] is an error matches it first. Raises
     [Invalid_argument] when [idx] mentions [sym] and [by] has no affine decomposition. *)
 
+val affine_range :
+  ?add:(int -> int -> int) ->
+  ?mul:(int -> int -> int) ->
+  range:('s -> (int * int) option) ->
+  (int * 's) list * int ->
+  (int * int) option
+(** The inclusive integer range of [Σ c * s + offset] when each [s] ranges over the inclusive
+    [range s]; [None] when some symbol's range is unknown. [add] and [mul] (default the unchecked
+    [( + )] and [( * )]) let a caller check the arithmetic for overflow by raising. Polymorphic in
+    the symbol type so a caller may range over its own variables or over pre-resolved ranges
+    ([~range:Option.some]). *)
+
 val statics_set : static_symbol list -> Set.M(Symbol).t
 (** The symbols of [statics]. *)
 

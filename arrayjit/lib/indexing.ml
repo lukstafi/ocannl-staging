@@ -404,6 +404,16 @@ let subst_symbol sym ~by (idx : axis_index) : axis_index =
       | Some idx -> idx
       | None -> invalid_arg "Indexing.subst_symbol: the image has no affine decomposition")
 
+let affine_range ?(add = ( + )) ?(mul = ( * )) ~range (terms, offset) =
+  List.fold terms
+    ~init:(Some (offset, offset))
+    ~f:(fun acc (c, s) ->
+      match (acc, range s) with
+      | Some (lo, hi), Some (slo, shi) ->
+          let a = mul c slo and b = mul c shi in
+          Some (add lo (min a b), add hi (max a b))
+      | _ -> None)
+
 let statics_set (statics : static_symbol list) : Set.M(Symbol).t =
   Set.of_list (module Symbol) (List.map statics ~f:(fun s -> s.static_symbol))
 
