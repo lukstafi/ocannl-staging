@@ -37,7 +37,10 @@
    does a processor joining another domain whose logged launch opens a window: the outermost
    window's domain gives up its ownership before its processors run. A nested window opened inside a
    log line, or inside a possible log prefix, leaves that line as it was, its record following the
-   line's. Bytes held back until end of file fail the window when they cannot be written.
+   line's. Bytes held back until end of file fail the window when they cannot be written. A window
+   refuses an empty log prefix. A logged launch beside another domain's open window waits for it to
+   close and opens and drains its own, rather than borrow one that neither drains it nor outlives it
+   (a child under the alarm too).
 
    2. The artifacts directories. [Utils.log_files_dir] creates [log_files/<prefix>/], and the base
    alone when only the prefix's directory is missing, by explicit checks: they were [assert]s used
@@ -114,6 +117,12 @@ let starts_with prefix line = String.is_prefix line ~prefix
 (* Scenarios that can hang their process run in a child of the test, under a watchdog alarm; each
    exits 0 when its outcome holds. *)
 let print_tagged text = Stdio.print_endline (!Utils.captured_log_prefix ^ text)
+
+(* Straight to descriptor 1, below the program's stdout buffer, as a kernel's device-side [printf]
+   reaches it. *)
+let write_tagged text =
+  let line = !Utils.captured_log_prefix ^ text ^ "\n" in
+  ignore (Unix.write_substring Unix.stdout line 0 (String.length line) : int)
 
 (* With [free] descriptors left under the child's limit, a nested window's setup is refused partway:
    after one descriptor its pipe, after three its reader's duplicate of stdout. The enclosing window
@@ -201,6 +210,42 @@ let processor_joins_launch () =
                       print_tagged "launch:from a worker")))));
   List.equal String.equal !launched [ "from a worker" ]
 
+(* A logged launch under stream files while another domain's window is open: the device writes its
+   line only when drained. The launch must not borrow that window, which neither drains it nor
+   outlives it, but open its own once that window closes. *)
+let launch_beside_other_window () =
+  with_stdout_capture @@ fun () ->
+  let launched = ref [] in
+  let process_stdout =
+    stdout_of (fun () ->
+        let other_open = Atomic.make false and launching = Atomic.make false in
+        let await flag =
+          while not (Atomic.get flag) do
+            Domain.cpu_relax ()
+          done
+        in
+        let other =
+          Domain.spawn (fun () ->
+              Utils.capture_stdout_logs (fun () ->
+                  Atomic.set other_open true;
+                  await launching;
+                  Unix.sleepf 0.2))
+        in
+        await other_open;
+        Atomic.set launching true;
+        Utils.with_stated_config
+          [ ("debug_log_to_stream_files", "true") ]
+          (fun () ->
+            Utils.routine_log_window
+              ~drain:(fun () -> write_tagged "launch:from the drain")
+              (fun () ->
+                Utils.add_log_processor ~prefix:"launch:" (fun lines ->
+                    launched := !launched @ [ lines ])));
+        Domain.join other)
+  in
+  List.equal (List.equal String.equal) !launched [ [ "from the drain" ] ]
+  && not (String.is_substring process_stdout ~substring:!Utils.captured_log_prefix)
+
 let () =
   match Stdlib.Sys.argv with
   | [| _; "--child"; scenario |] ->
@@ -211,6 +256,7 @@ let () =
         | "nested-setup-refused-3" -> nested_setup_refused 3
         | "overlapping-domains" -> overlapping_domains ()
         | "processor-joins-launch" -> processor_joins_launch ()
+        | "launch-beside-other-window" -> launch_beside_other_window ()
         | _ -> false
       in
       Stdlib.exit (if holds then 0 else 1)
@@ -460,6 +506,17 @@ let () =
         [ ("never_capture_stdout", "true") ]
         (fun () -> Utils.add_log_processor ~prefix:"scope:" late_processor);
       print_log "captured all along");
+  let saved_prefix = !Utils.captured_log_prefix in
+  let refused =
+    Exn.protect
+      ~finally:(fun () -> Utils.captured_log_prefix := saved_prefix)
+      ~f:(fun () ->
+        Utils.captured_log_prefix := "";
+        match Utils.capture_stdout_logs (fun () -> ()) with
+        | () -> false
+        | exception Invalid_argument _ -> true)
+  in
+  p "a window refuses an empty log prefix, which would leave a line's start undecidable" refused;
   p "a processor registered in an open window while capture is turned off is still served"
     (calls_are late [ [ "captured all along" ] ]);
   let reopened, reopened_processor = received () in
@@ -514,7 +571,10 @@ let () =
     (fun label -> p label (child_holds "overlapping-domains"));
   in_leg ~leg
     "a processor joining another domain's logged launch, which opens a window of its own, returns"
-    (fun label -> p label (child_holds "processor-joins-launch"))
+    (fun label -> p label (child_holds "processor-joins-launch"));
+  in_leg ~leg
+    "a logged launch beside another domain's window opens and drains its own, its line served and \
+     kept off stdout" (fun label -> p label (child_holds "launch-beside-other-window"))
 
 let rec remove_tree path =
   if Stdlib.Sys.is_directory path then (

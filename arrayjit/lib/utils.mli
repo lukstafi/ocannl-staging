@@ -659,7 +659,8 @@ val open_build_file : ?suffix:String.t -> extension:String.t -> String.t -> buil
     file with a bounded prefix and [extension]. *)
 
 val captured_log_prefix : string ref
-(** The prefix marking a routine log line on stdout for {!capture_stdout_logs} to collect. *)
+(** The prefix marking a routine log line on stdout for {!capture_stdout_logs} to collect; never
+    empty, which {!capture_stdout_logs} refuses. *)
 
 type captured_log_processor = { log_processor_prefix : string; process_logs : string list -> unit }
 (** A handler of the captured log lines carrying its prefix. *)

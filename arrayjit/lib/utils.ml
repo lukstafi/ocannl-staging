@@ -3733,31 +3733,30 @@ let captured_log_prefix = ref "!@#"
 type captured_log_processor = { log_processor_prefix : string; process_logs : string list -> unit }
 
 (* A capturing window (gh-ocannl-2767): the processors registered while it is the innermost one, and
-   the records of the windows nested in it, which each hands over at its close. Another domain's
-   launch can register while this one is open, hence the atomic list. *)
+   the records of the windows nested in it, which each hands over at its close. *)
 type capture_window = {
-  processors : captured_log_processor list Atomic.t;
+  mutable processors : captured_log_processor list;
   pipe : (int * int) option;
       (** Its pipe's device and inode, to tell whether stdout is still it. *)
   nested_records : (int, string list) Hashtbl.t;
 }
 
-(* The innermost capturing window. Each window saves the one it nests in and restores it on exit, on
-   every path. A registration with none open is dropped: no window collects the lines it is for, and
-   kept, it would outlive its launch's output into an unrelated window. A CUDA or HIP launch
-   registers whenever routine logging is on, so refusing it would make logging without a window an
-   error; without stream files, its caller owns the window. *)
-let current_capture_window : capture_window option Atomic.t = Atomic.make None
+(* The calling domain's innermost capturing window. Windows belong to one domain at a time (stdout
+   is the process's, so two domains' windows cannot overlap): a domain holding one holds
+   [capture_lock], its own windows nest, and another domain's wait for its outermost window to
+   close. Each window saves the one it nests in and restores it on exit, on every path. A
+   registration with none open in its domain is dropped: no window of its domain collects the lines
+   it is for, and kept, it would outlive its launch's output into an unrelated window. A CUDA or HIP
+   launch registers whenever routine logging is on, so refusing it would make logging without a
+   window an error; without stream files, its caller owns the window. *)
+let current_capture_window : capture_window option Stdlib.Domain.DLS.key =
+  Stdlib.Domain.DLS.new_key (fun () -> None)
+
+let capture_lock = Stdlib.Mutex.create ()
 
 let add_log_processor ~prefix process_logs =
-  Option.iter (Atomic.get current_capture_window) ~f:(fun window ->
-      let processor = { log_processor_prefix = prefix; process_logs } in
-      let rec register () =
-        let registered = Atomic.get window.processors in
-        if not (Atomic.compare_and_set window.processors registered (processor :: registered)) then
-          register ()
-      in
-      register ())
+  Option.iter (Stdlib.Domain.DLS.get current_capture_window) ~f:(fun window ->
+      window.processors <- { log_processor_prefix = prefix; process_logs } :: window.processors)
 
 external flush_c_streams : unit -> unit = "ocannl_flush_c_streams"
 
@@ -3811,10 +3810,9 @@ type line_state =
    decoded before the line sees any byte, so it leaves the line as it found it. *)
 type reader_state = { line : line_state; marker : Stdlib.Buffer.t option }
 
-let reader_line_start ~prefix =
-  if String.is_empty prefix then In_log { line = Stdlib.Buffer.create 80; deferred = [] }
-  else At_line_start { started = Stdlib.Buffer.create 8; deferred = [] }
-
+(* An empty [started] is the boundary between lines: no byte of the next one has arrived, which a
+   non-empty log prefix makes distinct from every log line. *)
+let reader_line_start () = At_line_start { started = Stdlib.Buffer.create 8; deferred = [] }
 let log_deferred ~logged deferred = List.iter (List.rev deferred) ~f:(fun id -> logged (`Nested id))
 
 (* The line state after data byte [c], with program bytes added to [text] and each finished log line
@@ -3826,7 +3824,7 @@ let feed_line ~prefix ~text ~logged line c =
         logged
           (`Record (String.chop_suffix_if_exists ~suffix:"\r" (Stdlib.Buffer.contents log_line)));
         log_deferred ~logged deferred;
-        reader_line_start ~prefix)
+        reader_line_start ())
       else (
         Stdlib.Buffer.add_char log_line c;
         line)
@@ -3838,10 +3836,10 @@ let feed_line ~prefix ~text ~logged line c =
       else (
         Stdlib.Buffer.add_string text bytes;
         log_deferred ~logged deferred;
-        if Char.equal c '\n' then reader_line_start ~prefix else In_text)
+        if Char.equal c '\n' then reader_line_start () else In_text)
   | In_text ->
       Stdlib.Buffer.add_char text c;
-      if Char.equal c '\n' then reader_line_start ~prefix else In_text
+      if Char.equal c '\n' then reader_line_start () else In_text
 
 (* [feed_reader ~head ~prefix ~text ~logged state c]: the state after byte [c]. *)
 let rec feed_reader ~head ~prefix ~text ~logged state c =
@@ -3897,21 +3895,16 @@ let finish_reader ~prefix ~text ~logged state =
       logged (`Record (Stdlib.Buffer.contents line));
       log_deferred ~logged deferred
 
-(* Windows are owned by one domain at a time: stdout is the process's, so two domains' windows
-   cannot overlap. A window of the owning domain nests; another domain's waits for the owner's
-   outermost window to close. *)
-let capture_lock = Stdlib.Mutex.create ()
-let capture_owner : int option Atomic.t = Atomic.make None
-
 let capture_stdout_logs arg =
   if never_capture_stdout () || not (debug_log_from_routines ()) then arg ()
-  else
-    let self = (Stdlib.Domain.self () :> int) in
-    let owned = Option.equal Int.equal (Atomic.get capture_owner) (Some self) in
-    if not owned then (
-      Stdlib.Mutex.lock capture_lock;
-      Atomic.set capture_owner (Some self));
-    let enclosing = Atomic.get current_capture_window in
+  else (
+    (* Only a log line's prefix tells it from program output, and its absence the start of a
+       line. *)
+    if String.is_empty !captured_log_prefix then
+      invalid_arg "Utils.capture_stdout_logs: the captured log prefix is empty";
+    let enclosing = Stdlib.Domain.DLS.get current_capture_window in
+    let owned = Option.is_some enclosing in
+    if not owned then Stdlib.Mutex.lock capture_lock;
     (* Once, when stdout is the enclosing window's again (or the process's): before the processors
        run, so a window one of them opens saves the restored one, which the [finally] must not
        overwrite, and so the outermost window's domain gives up ownership before them -- a processor
@@ -3920,10 +3913,8 @@ let capture_stdout_logs arg =
     let restore () =
       if not !restored then (
         restored := true;
-        Atomic.set current_capture_window enclosing;
-        if not owned then (
-          Atomic.set capture_owner None;
-          Stdlib.Mutex.unlock capture_lock))
+        Stdlib.Domain.DLS.set current_capture_window enclosing;
+        if not owned then Stdlib.Mutex.unlock capture_lock)
     in
     Exn.protect ~finally:restore ~f:(fun () ->
         Stdlib.flush Stdlib.stdout;
@@ -4004,7 +3995,7 @@ let capture_stdout_logs arg =
             | exception Unix.Unix_error (EINTR, _, _) -> read_all state
           in
           try
-            read_all { line = reader_line_start ~prefix; marker = None };
+            read_all { line = reader_line_start (); marker = None };
             Stdlib.Buffer.output_buffer orig_out text;
             (* Flushed here: the close below would hide a write that failed. *)
             Stdlib.flush orig_out;
@@ -4024,7 +4015,7 @@ let capture_stdout_logs arg =
 
         let window =
           {
-            processors = Atomic.make [];
+            processors = [];
             pipe = descriptor_identity pipe_write_fd;
             nested_records = Hashtbl.create (module Int);
           }
@@ -4044,9 +4035,7 @@ let capture_stdout_logs arg =
             (* Every processor runs before the first failure is raised: these lines are read
                once. *)
             let first_failure = ref None in
-            List.iter
-              (List.rev (Atomic.get window.processors))
-              ~f:(fun { log_processor_prefix; process_logs } ->
+            List.iter (List.rev window.processors) ~f:(fun { log_processor_prefix; process_logs } ->
                 try
                   process_logs
                   @@ List.filter_map captured_output
@@ -4058,7 +4047,7 @@ let capture_stdout_logs arg =
                 Stdlib.Printexc.raise_with_backtrace exn backtrace))
         in
         let reader_domain = set_up (fun () -> Domain.spawn reader_domain_logic) in
-        Atomic.set current_capture_window (Some window);
+        Stdlib.Domain.DLS.set current_capture_window (Some window);
 
         let result =
           try arg ()
@@ -4110,7 +4099,7 @@ let capture_stdout_logs arg =
              Stdlib.Printexc.raise_with_backtrace e (Stdlib.Printexc.get_raw_backtrace ()));
 
         process_captured_logs ();
-        result)
+        result))
 
 (** [routine_log_window ~drain launch] runs a logged CUDA or HIP routine's [launch] -- which
     registers the routine's log processor and launches its kernel -- so that, while
@@ -4120,14 +4109,16 @@ let capture_stdout_logs arg =
     [capture_stdout_logs] window hands the lines to the processor that writes the stream file. So
     outside every window it opens one around [launch] followed by [drain], the synchronization that
     empties the device's printf buffer, and every line of this launch is in the stream file when it
-    returns. Inside a caller's window it only runs [launch]: that window collects the lines, as
-    before. With the key off the lines are relogged through the debug trace, which needs the
-    caller's window, as before -- and a default build compiles that trace out, so there the lines
-    are dropped with {!log_debug_routine_logs}'s one notice (gh-ocannl-1999); [never_capture_stdout]
-    still turns every capture off. *)
+    returns. Inside a window of the calling domain it only runs [launch]: that window collects the
+    lines, as before. Another domain's window is no such window: there it waits for that window to
+    close and opens its own, so registration, launch and drain share one live window. With the key
+    off the lines are relogged through the debug trace, which needs the caller's window, as before
+    -- and a default build compiles that trace out, so there the lines are dropped with
+    {!log_debug_routine_logs}'s one notice (gh-ocannl-1999); [never_capture_stdout] still turns
+    every capture off. *)
 let routine_log_window ~drain launch =
   if
-    Option.is_some (Atomic.get current_capture_window)
+    Option.is_some (Stdlib.Domain.DLS.get current_capture_window)
     || not (get_global_flag ~default:false ~arg_name:"debug_log_to_stream_files")
   then launch ()
   else
