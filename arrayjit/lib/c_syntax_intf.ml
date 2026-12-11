@@ -437,8 +437,8 @@ module type C_syntax_config = sig
   (** File-scope names the backend's own vendor headers declare (or its compiler predefines) that a
       kernel DEFINITION cannot take, beyond the C floor [c_stdlib_idents] already covers: global
       type names, macros, dialect keywords, and C-linkage functions (gh-ocannl-707). Constrains
-      routine names only ({!C_syntax.kernel_ident}), for the reason [c_stdlib_idents] does: a
-      parameter or a local may shadow these, a file-scope definition may not. Names in the
+      routine names only ({!C_syntax.C_syntax.kernel_ident}), for the reason [c_stdlib_idents] does:
+      a parameter or a local may shadow these, a file-scope definition may not. Names in the
       implementation's reserved namespace ([__x], [_X]) need no entry:
       {!C_syntax.implementation_reserved} closes that class by rule. [[]] for a dialect whose
       headers stop at the C floor. *)
