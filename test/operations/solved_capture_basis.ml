@@ -256,6 +256,33 @@ let () =
           p_empty "the bound and both claims solve" ~over:constraints pending;
           p_all ~min:3 "the product's axes and the bounded setter axis take the broadcast top"
             [ r; m; o ] ~f:(top env));
+  case "a product's broadcast top reaches a product axis a named use site bounds" (fun () ->
+      (* [r * o = 1], [r ⊑ o] and [1_rgb ⊑ o]: the top on both axes satisfies every bound. Taking
+         [o]'s use-site [rgb] in the same fold as [r]'s top would refuse [top ⊑ o]. *)
+      let r = Row.get_var () and o = Row.get_var () in
+      let constraints : Row.constraint_ list =
+        [
+          Dim_ineq { res = Var r; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+          Dim_ineq
+            {
+              res = Row.get_dim ~d:1 ~basis:"rgb" ();
+              opnd = Var o;
+              from_ = Sexp.Atom "use site";
+              origin = [];
+            };
+          unit_product r o;
+        ]
+      in
+      match
+        let pending, env = Row.solve_inequalities ~stage:Stage1 constraints Row.empty_env in
+        Row.solve_inequalities ~stage:Stage2 pending env
+      with
+      | exception Row.Shape_error (msg, _) ->
+          Stdio.printf "refused: %s\n" msg;
+          p "the bounds and the product's claims solve" false
+      | pending, env ->
+          p_empty "the bounds and the product's claims solve" ~over:constraints pending;
+          p_all ~min:2 "both product axes take the broadcast top" [ r; o ] ~f:(top env));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));

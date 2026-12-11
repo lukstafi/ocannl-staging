@@ -539,16 +539,19 @@ files.
   before a held output size reached it (review of gh-ocannl-2131). An open size takes its matching
   use-site basis or else its `fallback`: `default` for a setter's number. A total's unit quotient
   (the arms that once bound a factor to `1_(bcast_if_1)`) is a `Dim_size` too, with the broadcast
-  top as its fallback (`unit_quotient` in `tensor/row.ml`, gh-ocannl-2677), so an ordinary equation such as a data
-  flank's strict `1_default` supplies the basis in every order. The top claims resolve in a tier of
-  their own, and what they emit runs through the ordinary worklist before a `default` claim is
-  spent. Thus `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1
-  both take the broadcast top, and a bound `r ⊑ o` carries it to a setter-sized `o` (pinned in
-  `solved_capture_basis.ml`; sorting the claims without the tier refuses the bound). A quotient
-  above 1, and a closed-row total's single remaining factor (`apply_row_constraint`'s
-  `Num_elems n, [v], []`, even at 1), still bind an eager `default`:
-  `test_concat_dim_solver`'s held-row-total case relies on that tag reaching a concatenation
-  residual first. A dimension publication records the actual tag even
+  top as its fallback (`unit_quotient` in `tensor/row.ml`, gh-ocannl-2677), so an ordinary equation
+  such as a data flank's strict `1_default` supplies the basis in every order. The top claims
+  resolve in tiers of their own, those taking the top itself before those a use-site GLB names, and
+  what each tier emits runs through the ordinary worklist before the next is spent: the top forces
+  whatever it bounds (`top ⊑ o` only by `o` = top), which a named basis committed in the same fold
+  refuses, while a GLB admits the top. A `default` claim is spent last. Thus `set_dim n 1` alone
+  closes a free axis to `default`, but two open axes with total 1 both take the broadcast top, and a
+  bound `r ⊑ o` carries it to a setter-sized `o` (pinned in `solved_capture_basis.ml`, with
+  `r * o = 1` under `r ⊑ o` and `1_rgb ⊑ o`; sorting the claims without the tiers refuses the bound). A
+  quotient above 1, and a closed-row total's single remaining factor (`apply_row_constraint`'s
+  `Num_elems n, [v], []`, even at 1), still bind an eager `default`: `test_concat_dim_solver`'s
+  held-row-total case relies on that tag reaching a concatenation residual first. A dimension
+  publication records the actual tag even
   when the reference held its size already. `set_equal` between dimensions carries the solved
   tag in either argument order and checks two held tags; any row in the pair keeps only the
   product (the Row-Row arm still compares rows). Two live dimension bindings also retain their

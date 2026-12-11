@@ -54,4 +54,6 @@ setter after: the numeric product and size leave no deferred constraint: true
 setter after: a size-only 1 keeps the broadcast tops implied by a two-axis product of 1: true
 the bound and both claims solve: true
 the product's axes and the bounded setter axis take the broadcast top: true
+the bounds and the product's claims solve: true
+both product axes take the broadcast top: true
 set_equal refuses a closed broadcast top against a plain 1: true
