@@ -461,11 +461,14 @@ val map_stmt_children :
 (** One-layer structural child map (gh-ocannl-2536): rebuilds a statement with [stmt] applied to its
     sub-statements, [scalar] to its scalar operands and, when given, [idx] to each of its
     {!Indexing.axis_index}es (write indices and a [Tile_mma]'s [d]/[a]/[b] base indices). Loop
-    binders, [Tile_mma.lane] and every other field are copied. Exhaustive on {!t} and {!scalar_t},
-    so adding a constructor breaks compilation here rather than in every rewriting pass that would
-    otherwise duplicate the reconstruction: a rewriter intercepts the constructors it customizes
-    (binder shadowing, hardware-loop elimination, replica remapping, [Tile_mma.lane] renaming,
-    [Embed_index] folding) and delegates the rest here.
+    binders, [Tile_mma.lane] and every other field are copied. Exhaustive on {!t}, as
+    {!map_scalar_children} is on {!scalar_t}, so adding a constructor breaks compilation in these
+    two rather than in every rewriting pass that would otherwise duplicate the reconstruction: a
+    rewriter intercepts the statement constructors it customizes (binder shadowing, hardware-loop
+    elimination, replica remapping, [Tile_mma.lane] renaming) and delegates the rest here. [scalar]
+    receives each scalar operand whole, so a rewrite inside expressions ([Embed_index] folding, say)
+    belongs in the [scalar] callback, which delegates the rest to {!map_scalar_children}, as
+    {!map_indices} does.
 
     Children are mapped left to right, in the order the constructor declares them (row D1 of
     gh-ocannl-2666): [Seq]'s first statement before its second, a [Scan_loop]'s carried initializers
@@ -1562,20 +1565,24 @@ val validate_parallel :
   unit
 (** Backend-independent well-formedness of hardware annotations (axis-types proposal §2); a no-op
     for all-[Serial] code. Raises [Invalid_argument] on structural violations: nonzero [from_], more
-    than 3 slots per kind, annotated loops inside [Local_scope] bodies, barriers under divergent
-    extents or [If] guards, writes to materialized nodes not nested under annotated loops covering
-    {e every} active (non-unit) hardware dimension — launch dimensions are global to the kernel, so
-    an uncovered dimension executes the write once per hardware index — and whole-node [Zero_out] of
-    materialized nodes in multi-threaded kernels (nesting never distributes it). With [warp_size]
-    (and the lane all-reduce's [reassociable], [Online_softmax.reassociable_local]) it also refuses
-    a lane collective the renderer inserts ({!inserted_collectives}) under control flow that is not
-    uniform across the lanes it spans (gh-ocannl-1238 for barriers, gh-ocannl-1334 for warp
-    shuffles); the default [warp_size] of 0 is a backend rendering no warp shuffles. [fork_join]
-    (default [false], hardware-thread semantics) states the C backends' execution model
-    (gh-ocannl-1458): each pool-parallel [Grid] loop is one synchronous dispatch joined before the
-    next statement, and code outside every [Grid] loop runs once, on the calling thread — so a
-    materialized write or whole-node [Zero_out] nested under no [Grid] loop is exempt from the
-    coverage rules, while writes under a [Grid] loop keep them. Does not prove iteration
+    than 3 [Workgroup] slots (any number of [Grid] slots is legal: slots [>= 2] fold onto [.z], see
+    the hardware-axis section), annotated loops inside [Local_scope] bodies, barriers under
+    divergent workgroup extents or [If] guards, a [Tile_mma] whose [lane] is not an enclosing
+    [Workgroup] loop or whose base indices mention it, writes to materialized nodes not nested under
+    annotated loops covering {e every} active (non-unit) hardware dimension — launch dimensions are
+    global to the kernel, so an uncovered dimension executes the write once per hardware index — and
+    whole-node [Zero_out] of materialized nodes in multi-threaded kernels (nesting never distributes
+    it). With [warp_size] (and the lane all-reduce's [reassociable],
+    [Online_softmax.reassociable_local]) it also refuses a lane collective the renderer inserts
+    ({!inserted_collectives}) under control flow that is not uniform across the lanes it spans
+    (gh-ocannl-1238 for barriers, gh-ocannl-1334 for warp shuffles); the default [warp_size] of 0 is
+    a backend rendering no warp shuffles. [fork_join] (default [false], hardware-thread semantics)
+    states the C backends' execution model (gh-ocannl-1458): each pool-parallel [Grid] loop is one
+    synchronous dispatch joined before the next statement, and code outside every [Grid] loop runs
+    once, on the calling thread. Every other annotated loop renders serially, so no write can
+    execute once per index of an uncovered dimension: the coverage rule counts nothing for any
+    write, and of the write rules only a whole-node [Zero_out] of a materialized node under a [Grid]
+    loop stays refused (every iteration zeroes the whole node). Does not prove iteration
     independence: an annotating pass proves it for the annotations it mints, and the renderer asks
     {!unseparated_thread_write} of every binding it actually emits. *)
 
@@ -2484,23 +2491,19 @@ val eval_index_condition :
     with a true disjunct, is decided regardless of the other. *)
 
 val canonicalize_sub_accumulations : t -> t
-(** gh-ocannl-2542: rewrite float subtractive self-accumulations [tn[idcs] := tn[idcs] - b] inside a
-    live enclosing [For_loop] whose index does not appear in [idcs] (and with [b] free of [tn]) to
-    [tn[idcs] := tn[idcs] + (-b)], so reduction analysis, localization, zero elision, sinking,
-    split-reduce and accumulator residency treat them uniformly with [Ops.Add]. Excludes integer
-    precisions, pointwise/non-reduction [Sub], right-hand [b - tn[idcs]], pre-existing [Local_scope]
-    [Set_local]s and [Set_dynamic] scatters. Run by [optimize_proc] immediately after the entry
-    validation gates and before [cached_analyze_proc]; exposed for direct testing. The full
-    allowlist is the comment at the implementation. *)
+(** gh-ocannl-2542: rewrites a float subtractive self-accumulation [tn[idcs] := tn[idcs] - b] inside
+    a reduction loop to [tn[idcs] := tn[idcs] + (-b)], so reduction analysis, localization, zero
+    elision, sinking, split-reduce and accumulator residency treat it uniformly with [Ops.Add]. Run
+    by [optimize_proc] immediately after the entry validation gates and before
+    [cached_analyze_proc]; exposed for direct testing. Which accumulations qualify is the comment at
+    the implementation. *)
 
 val sink_narrow_reduction_loops : t -> t
-(** In a perfect serial nest updating a narrow-float node read only at the written cell, put cell
-    loops outside reductions so code generation can hold the whole reduction at [accum_prec]
-    (gh-ocannl-2362). Plain indices and certified injective positive affine axes, including
-    single-term axes (gh-ocannl-2479), need only interchange. For independent positive affine pairs
-    that overlap (gh-ocannl-2423, gh-ocannl-2464), cell loops own every window that reaches the
-    cell. Both preserve each cell's contribution order. Part of {!post_virtualization_pipeline},
-    after {!rewrite_one_hot_reductions}. The full allowlist is the comment at the implementation. *)
+(** In a serial nest updating a narrow-float node, puts the written cell's loops outside its
+    reduction loops, preserving each cell's contribution order, so code generation can hold the
+    whole reduction at [accum_prec] (gh-ocannl-2362). Part of {!post_virtualization_pipeline}, after
+    {!rewrite_one_hot_reductions}. Which nests qualify (the fail-closed allowlist) is the comment at
+    the implementation. *)
 
 val widen_narrow_scatters :
   accum_prec:(Ops.prec -> Ops.prec) ->
@@ -2509,18 +2512,12 @@ val widen_narrow_scatters :
   traced_store ->
   t ->
   t
-(** gh-ocannl-2444: for each allowlisted top-level statement holding a single multi-hit
-    [Half_prec]/[Bfloat16_prec] [Set_dynamic] add-accumulation whose target [T] is strictly and
-    exactly widened by [accum_prec], mint an [accum_prec] buffer [W] (memoized weakly per
-    [(T, acc_prec)] in {!scatter_accum_namespace}, declared [On_device]), register it in
-    [traced_store], and bracket the redirected scatter with an exact widening load [W = T] and a
-    single narrowing store-back [T = W]. Declines under routine logging, RNG-bearing updates, dead
-    or non-serial loops, provably single-hit scatters, FP8 targets (whose reverse cast is not
-    bit-preserving on non-finites), routine [Local] targets without proven full-table coverage ahead
-    of the load, slice-alias or virtual targets, multi-scatter statements, mismatched self-read
-    index precisions, or statements touching [T] elsewhere. Called by {!specialize_proc} directly
-    after {!post_virtualization_pipeline}; exposed for direct testing. The full allowlist is the
-    comment at the implementation. *)
+(** gh-ocannl-2444: accumulates an eligible multi-hit [Half_prec]/[Bfloat16_prec] [Set_dynamic]
+    add-scatter into an [accum_prec] buffer (memoized weakly per target and precision in
+    {!scatter_accum_namespace}, declared [On_device] and registered in [traced_store]), bracketed by
+    an exact widening load and one narrowing store-back, so the target rounds once. Called by
+    {!specialize_proc} directly after {!post_virtualization_pipeline}; exposed for direct testing.
+    Which statements qualify (the fail-closed allowlist) is the comment at the implementation. *)
 
 val rewrite_one_hot_reductions : ?static_indices:Indexing.static_symbol list -> t -> t
 (** gh-343: rewrites the narrow one-hot embedding pattern -- an [Add] reduction over a loop variable

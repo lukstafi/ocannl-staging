@@ -11123,19 +11123,6 @@ let warp_reduce_cell_sites ~(reassociable : Tn.t -> bool) (llc : t) : warp_reduc
           Some { wrc_index = site.wr_index; wrc_extent = site.wr_extent; wrc_cell }
       | Wr_scope_local _ -> None)
 
-(** Backend-independent well-formedness of hardware annotations (axis-types proposal §2). A no-op
-    for all-[Serial] code. Raises [Invalid_argument] on: annotated loops with [from_ <> 0]; more
-    than 3 [Workgroup] slots ([Grid] slots [>= 2] fold onto [.z], see the hardware-axis section
-    comment); annotated loops inside [Local_scope] bodies; a kernel containing barriers whose
-    same-slot workgroup extents differ (a barrier under divergent control flow is UB) or with a
-    barrier lexically under an [If] guard; a lane collective the renderer inserts
-    ({!inserted_collectives}, for a backend whose warp shuffles span [warp_size] lanes; none by
-    default) under control flow that is not uniform across the lanes it spans; and writes to
-    materialized tensor nodes lexically outside all annotated loops (every hardware thread would
-    execute them, racing with the annotated writes — there is no grid-wide synchronization). With
-    [~fork_join] (the C backends' pool dispatches, which launch nothing) the coverage rule counts no
-    slot and only a whole-node [Zero_out] under a [Grid] loop stays refused (see [check_writes]).
-    Cannot prove iteration independence; that is the annotating pass's obligation. *)
 let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_join = false) plc
     (llc : t) : unit =
   let axes = hardware_axes llc in
