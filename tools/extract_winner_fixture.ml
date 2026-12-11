@@ -10,7 +10,8 @@
 open Base
 open Stdio
 
-let usage () = eprintf "usage: extract_winner_fixture <saved-winner.sexp> [-o <fixture.sexp>]\n%!"
+let usage_line = "usage: extract_winner_fixture <saved-winner.sexp> [-o <fixture.sexp>]"
+let usage () = eprintf "%s\n%!" usage_line
 
 let parse_args args =
   let rec go input output = function
@@ -40,8 +41,7 @@ let () =
   match parse_args args with
   | Error msg ->
       eprintf "extract_winner_fixture: %s\n%!" msg;
-      usage ();
-      Stdlib.exit 2
+      Usage_refusal.refuse usage_line
   | Ok (input_path, output_path) -> (
       match Winner_fixture.extract_file input_path with
       | Error msg ->

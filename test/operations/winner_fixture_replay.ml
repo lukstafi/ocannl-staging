@@ -153,7 +153,15 @@ let () =
       check_cli_refuses "CLI refuses saved entries with an empty segment list" "empty_segs.sexp"
         "((key k) (payload ((version 26) (backend cuda) (numerics n) (codegen c) (objective \
          queued) (source_digest d) (saved ()) (segments ()) (best_ms 1.0) (baseline_ms 2.0))))\n"
-        "empty segment list")
+        "empty segment list";
+      (* A malformed command line exits 64 (EX_USAGE, tools/usage_refusal.ml), never 2: that is
+         OCaml's status for an uncaught exception, so a driver could not tell the two apart. *)
+      p_all "CLI refuses a malformed command line with the usage line and exit 64"
+        [ []; [ "--bogus"; winner_path ]; [ winner_path; winner_path ]; [ winner_path; "-o" ] ]
+        ~f:(fun args ->
+          Fresh_process.matches ~stream:`Stderr ~exit:64
+            ~contains:[ "usage: extract_winner_fixture" ]
+            (Fresh_process.run ~exe:extractor_exe args)))
 
 (* --- 2. gh-2347 fixture validation & replay (structural on every backend, executed on CUDA TF32)
    --- *)

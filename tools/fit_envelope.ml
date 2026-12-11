@@ -21,8 +21,7 @@ open Base
 module Cal = Ir.Cost_model.Calibration
 
 let usage () =
-  Stdio.eprintf "usage: fit_envelope [--backend=NAME] [--margin=F] <calibration.tsv>...\n";
-  Stdlib.exit 2
+  Usage_refusal.refuse "usage: fit_envelope [--backend=NAME] [--margin=F] <calibration.tsv>..."
 
 let () =
   let args = List.tl_exn (Array.to_list Stdlib.Sys.argv) in
@@ -38,8 +37,8 @@ let () =
               | _ | (exception _) ->
                   (* Below 1 the "headroom" would shrink the peaks — reintroducing exactly the bound
                      violations the fit just removed. *)
-                  Stdio.eprintf "fit_envelope: --margin needs a float >= 1.0, got %s\n" m;
-                  Stdlib.exit 2)
+                  Usage_refusal.refuse
+                    (Printf.sprintf "fit_envelope: --margin needs a float >= 1.0, got %s" m))
           | None ->
               (* A known config key under any accepted spelling belongs to the config machinery (see
                  [Utils.cmdline_arg_is_config_key]); an unrecognized dash argument is a probable
