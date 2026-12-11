@@ -143,6 +143,22 @@ val affine : symbols:(int * symbol) list -> offset:int -> axis_index
 val axis_index_mentions_symbol : symbol -> axis_index -> bool
 val axis_index_mentions_any : symbol list -> axis_index -> bool
 
+(** {2 Index algebra}
+
+    The one home of the arithmetic on [axis_index] values the optimizer and the rewrite tier share:
+    which symbols an index mentions, its affine decomposition, substitution into it and the integer
+    range it spans. *)
+
+val symbols_of_index : axis_index -> symbol list
+(** The symbols [idx]'s value depends on, in payload order: the iterator, the affine terms' symbols,
+    or a [Concat]'s segment iterators; none for [Fixed_idx] and [Sub_axis]. *)
+
+val mentions_nonstatic : statics:Set.M(Symbol).t -> axis_index -> bool
+(** Whether some symbol of {!symbols_of_index} is outside [statics]: [idx] varies with a loop. *)
+
+val statics_set : static_symbol list -> Set.M(Symbol).t
+(** The symbols of [statics]. *)
+
 type str_osym_map = (string, symbol option, String.comparator_witness) Map.t
 
 type projections_debug = { spec : string; derived_for : Sexp.t; trace : (string * int) list }

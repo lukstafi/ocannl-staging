@@ -734,17 +734,10 @@ let covers_box ~range (coords : coord array) : bool =
     image cell (cells outside the image have zero), otherwise it is a lower bound. *)
 let fiber_cardinality ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index array) :
     [ `Exact of int | `At_least of int ] =
-  let mentions s =
-    Array.exists idcs ~f:(function
-      | Idx.Iterator s' -> Idx.equal_symbol s s'
-      | Idx.Affine { symbols; _ } ->
-          (* Coalesced, so that zero or cancelling terms do not count as mentions —
-             [Indexing.affine_injective] coalesces too, and a symbol it never sees must contribute
-             its width to the fiber (Codex P2 on PR #181). *)
-          List.exists (Idx.coalesce_affine_terms symbols) ~f:(fun (_, s') -> Idx.equal_symbol s s')
-      | Idx.Concat syms -> List.exists syms ~f:(Idx.equal_symbol s)
-      | Idx.Fixed_idx _ | Idx.Sub_axis -> false)
-  in
+  (* An [Affine]'s terms are coalesced ({!Indexing.affine}), so zero or cancelling terms do not
+     count as mentions -- [Indexing.affine_injective] never sees them either, and a symbol it never
+     sees must contribute its width to the fiber (Codex P2 on PR #181). *)
+  let mentions s = Array.exists idcs ~f:(Idx.axis_index_mentions_symbol s) in
   let base = List.fold domain ~init:1 ~f:(fun acc (s, w) -> if mentions s then acc else acc * w) in
   let symbol_range s =
     List.Assoc.find domain s ~equal:Idx.equal_symbol |> Option.value ~default:1
@@ -762,17 +755,11 @@ let fiber_cardinality ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index
     nothing. *)
 let fiber_cardinality_ub ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_index array) :
     [ `Exact of int | `At_most of int ] =
-  let mentioned_in (idx : Idx.axis_index) : Idx.symbol list =
-    match idx with
-    | Idx.Iterator s -> [ s ]
-    | Idx.Affine { symbols; _ } -> List.map (Idx.coalesce_affine_terms symbols) ~f:snd
-    | Idx.Concat syms -> syms
-    | Idx.Fixed_idx _ | Idx.Sub_axis -> []
-  in
   let in_domain s = List.Assoc.mem domain s ~equal:Idx.equal_symbol in
   let width s = List.Assoc.find domain s ~equal:Idx.equal_symbol |> Option.value ~default:1 in
   let mentioned =
-    Array.to_list idcs |> List.concat_map ~f:mentioned_in
+    Array.to_list idcs
+    |> List.concat_map ~f:Idx.symbols_of_index
     |> List.dedup_and_sort ~compare:Idx.compare_symbol
     |> List.filter ~f:in_domain
   in
@@ -787,7 +774,7 @@ let fiber_cardinality_ub ~(domain : (Idx.symbol * int) list) (idcs : Idx.axis_in
       match idx with
       | Idx.Fixed_idx _ | Idx.Sub_axis | Idx.Concat _ -> None
       | Idx.Iterator _ | Idx.Affine _ -> (
-          let syms = List.filter (mentioned_in idx) ~f:in_domain in
+          let syms = List.filter (Idx.symbols_of_index idx) ~f:in_domain in
           match syms with
           | [] -> None
           | _ ->

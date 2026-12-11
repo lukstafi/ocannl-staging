@@ -348,6 +348,19 @@ let axis_index_mentions_symbol (s : symbol) (idx : axis_index) : bool =
 let axis_index_mentions_any (syms : symbol list) (idx : axis_index) : bool =
   List.exists syms ~f:(fun s -> axis_index_mentions_symbol s idx)
 
+let symbols_of_index (idx : axis_index) : symbol list =
+  match idx with
+  | Iterator s -> [ s ]
+  | Affine { symbols; _ } -> List.map symbols ~f:snd
+  | Concat syms -> syms
+  | Fixed_idx _ | Sub_axis -> []
+
+let mentions_nonstatic ~statics idx =
+  List.exists (symbols_of_index idx) ~f:(fun s -> not (Set.mem statics s))
+
+let statics_set (statics : static_symbol list) : Set.M(Symbol).t =
+  Set.of_list (module Symbol) (List.map statics ~f:(fun s -> s.static_symbol))
+
 type str_osym_map = (string, symbol option, Base.String.comparator_witness) Base.Map.t
 
 type projections_debug = { spec : string; derived_for : Sexp.t; trace : (string * int) list }

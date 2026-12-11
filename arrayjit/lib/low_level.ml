@@ -1592,12 +1592,7 @@ let track_symbol reverse_node_map tn idcs ~(enclosing : Access_fold.binder list)
     | Some _ -> ()
   in
   let add s = add_registration s false in
-  Array.iter idcs ~f:(function
-    | Indexing.Fixed_idx _ -> ()
-    | Indexing.Sub_axis -> ()
-    | Indexing.Iterator s -> add s
-    | Indexing.Affine { symbols; _ } -> List.iter symbols ~f:(fun (_, s) -> add s)
-    | Indexing.Concat syms -> List.iter syms ~f:add);
+  Array.iter idcs ~f:(fun idx -> List.iter (Indexing.symbols_of_index idx) ~f:add);
   (* A symbol-free output has no indexing loop to own its capture. Capture at the outermost
      enclosing loop instead, keeping the whole reduction/repetition in the replay (gh-ocannl-2149).
      Without this, per-statement storage loses its binders and refuses valid extent-1 reductions. *)
@@ -1830,13 +1825,6 @@ let merge_charges a b =
     selects = a.selects @ b.selects;
   }
 
-let index_symbols idcs =
-  Array.fold idcs ~init:[] ~f:(fun acc -> function
-    | Indexing.Iterator s -> s :: acc
-    | Affine { symbols; _ } -> List.map symbols ~f:snd @ acc
-    | Concat syms -> syms @ acc
-    | Fixed_idx _ | Sub_axis -> acc)
-
 let eval_reads_traversal ~self ~iterated =
   let open Access_fold in
   let policy = live in
@@ -1844,10 +1832,11 @@ let eval_reads_traversal ~self ~iterated =
      the right-hand side (a [Local_scope] body's), or an enclosing loop absent from [self]'s own
      indices (a reduction, [iterated] where the caller knows it) -- reads a cell per trip. *)
   let iterates (ctx : context) acc idcs =
-    List.exists (index_symbols idcs) ~f:(fun s ->
-        Set.mem iterated s
-        || List.exists ctx.loops ~f:(fun (b : binder) -> Indexing.equal_symbol b.index s)
-           && not (Set.mem acc.e_defining s))
+    Array.exists idcs ~f:(fun idx ->
+        List.exists (Indexing.symbols_of_index idx) ~f:(fun s ->
+            Set.mem iterated s
+            || List.exists ctx.loops ~f:(fun (b : binder) -> Indexing.equal_symbol b.index s)
+               && not (Set.mem acc.e_defining s)))
   in
   let contributor ctx acc q idcs site =
     let site = if iterates ctx acc idcs then Read_site.Iterated site else Read_site.Direct site in
@@ -1869,7 +1858,13 @@ let eval_reads_traversal ~self ~iterated =
           | Tile_mma _ -> Prune acc
           | (Set { tn; idcs; _ } | Set_from_vec { tn; idcs; _ }) when Tn.equal tn self ->
               Continue
-                { acc with e_defining = Set.of_list (module Indexing.Symbol) (index_symbols idcs) }
+                {
+                  acc with
+                  e_defining =
+                    Set.of_list
+                      (module Indexing.Symbol)
+                      (List.concat_map (Array.to_list idcs) ~f:Indexing.symbols_of_index);
+                }
           | _ -> Continue acc);
       scalar =
         (fun _ acc sc ->
@@ -2159,10 +2154,7 @@ let binder_widths (ctx : Access_fold.context) =
    anything {!direct_write} classifies as a write besides [Set], [Set_from_vec] and [Zero_out] -- is
    refused rather than silently passed over. *)
 let trace_node_facts traced_store ~merge_node_ref reverse_node_map ~static_indices llc =
-  let statics_set =
-    Set.of_list (module Indexing.Symbol)
-    @@ List.map static_indices ~f:(fun s -> s.Indexing.static_symbol)
-  in
+  let statics_set = Indexing.statics_set static_indices in
   (* Nodes with a non-exempt read seen so far, in program order — the first-touch state behind
      [is_scalar_constexpr] and [zero_initialized_by_code] (the tracer's accesses-empty test). *)
   let read_seen = Hash_set.create (module Tnode) in
@@ -2201,7 +2193,11 @@ let trace_node_facts traced_store ~merge_node_ref reverse_node_map ~static_indic
     (* gh-ocannl-2196: the enclosing loops absent from the written indices are a reduction one read
        of a cell replays, so a site mentioning one reads a cell per trip. *)
     let iterated =
-      let own = Set.of_list (module Indexing.Symbol) (index_symbols idcs) in
+      let own =
+        Set.of_list
+          (module Indexing.Symbol)
+          (List.concat_map (Array.to_list idcs) ~f:Indexing.symbols_of_index)
+      in
       Map.keys loop_ranges
       |> List.filter ~f:(fun s -> not (Set.mem own s))
       |> Set.of_list (module Indexing.Symbol)
@@ -2891,10 +2887,7 @@ let%diagn2_sexp check_and_store_virtual (optim_ctx : optimize_ctx)
     ~(elide_stored : opaque:(Indexing.symbol -> bool) -> t -> t) ~(capture_hit : capture_hit option)
     ~guarded ~in_scan ~enclosing ~enclosing_locals traced static_indices top_llc =
   let exception Non_virtual of string in
-  let static_indices =
-    Set.of_list (module Indexing.Symbol)
-    @@ List.map ~f:(fun s -> s.Indexing.static_symbol) static_indices
-  in
+  let static_indices = Indexing.statics_set static_indices in
   let at_idcs = ref None in
   let has_setter = ref false in
   let top_tn = traced.tn in
@@ -2964,7 +2957,7 @@ let%diagn2_sexp check_and_store_virtual (optim_ctx : optimize_ctx)
   in
   let check_sibling_escaping ~ctx ~code idcs =
     Array.iter idcs ~f:(fun idx ->
-        List.iter (index_symbols [| idx |]) ~f:(fun s ->
+        List.iter (Indexing.symbols_of_index idx) ~f:(fun s ->
             if not (in_env_dom ctx s) then (
               [%log2
                 "INFO: Inlining candidate has an escaping variable",
@@ -3043,7 +3036,7 @@ let%diagn2_sexp check_and_store_virtual (optim_ctx : optimize_ctx)
             let static_idcs = Array.filteri idcs ~f:(fun i _ -> i <> dyn_axis) in
             check_sibling_escaping ~ctx ~code:"9:sibling-escaping-read-index" static_idcs
       | Embed_index idx ->
-          List.iter (index_symbols [| idx |]) ~f:(fun s ->
+          List.iter (Indexing.symbols_of_index idx) ~f:(fun s ->
               if not (in_env_dom ctx s) then (
                 [%log2
                   "Inlining candidate has an escaping variable",
@@ -3139,13 +3132,7 @@ let%diagn2_sexp check_and_store_virtual (optim_ctx : optimize_ctx)
    through [locals] — accumulated per-scope-id assignment symbols (see {!scope_value_syms}). *)
 let scalar_value_syms ~(locals : (int, Indexing.symbol list) Hashtbl.t) (llsc : scalar_t) :
     Indexing.symbol list =
-  let idx_syms acc (idx : Indexing.axis_index) =
-    match idx with
-    | Indexing.Iterator s -> s :: acc
-    | Indexing.Affine { symbols; _ } -> List.fold symbols ~init:acc ~f:(fun acc (_, s) -> s :: acc)
-    | Indexing.Concat syms -> List.rev_append syms acc
-    | Indexing.Fixed_idx _ | Indexing.Sub_axis -> acc
-  in
+  let idx_syms acc idx = List.rev_append (Indexing.symbols_of_index idx) acc in
   let rec scalar acc (sc : scalar_t) =
     match sc with
     | Local_scope { body; _ } -> body_acc acc body
@@ -3480,13 +3467,7 @@ let collect_replay_facts ~scope_retracts ~(self : Tn.t) (code : t) : replay_fact
   let merge = ref false in
   let free = ref (Set.empty (module Indexing.Symbol)) in
   let note_symbol bound s = if not (Set.mem bound s) then free := Set.add !free s in
-  let note_index bound (idx : Indexing.axis_index) =
-    match idx with
-    | Indexing.Iterator s -> note_symbol bound s
-    | Indexing.Affine { symbols; _ } -> List.iter symbols ~f:(fun (_, s) -> note_symbol bound s)
-    | Indexing.Concat syms -> List.iter syms ~f:(note_symbol bound)
-    | Indexing.Fixed_idx _ | Indexing.Sub_axis -> ()
-  in
+  let note_index bound idx = List.iter (Indexing.symbols_of_index idx) ~f:(note_symbol bound) in
   let note_read tn = if not (Tn.equal tn self) then reads := Set.add !reads tn in
   let rec scalar bound (llsc : scalar_t) =
     match llsc with
@@ -3599,10 +3580,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     (static_indices : Indexing.static_symbol list) (call_args : Indexing.axis_index array) :
     (t, string) Result.t =
   let exception Non_virtual of string in
-  let static_indices =
-    Set.of_list (module Indexing.Symbol)
-    @@ List.map ~f:(fun s -> s.Indexing.static_symbol) static_indices
-  in
+  let static_indices = Indexing.statics_set static_indices in
   (* gh-509 task 4: a packed-uniform producer ([Set_from_vec]) is inlined via the lane-extract
      scalar form [vec_convert(counter[flat / lanes]).v[flat mod lanes]], where [flat] is the read
      cell's flat offset -- bitwise-identical to the vectorized stores (the lane builtins index the
@@ -3665,13 +3643,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     let iprec = Ops.index_prec () in
     let flat_sc = Embed_index flat_idx in
     let lanes_sc = Embed_index (Indexing.Fixed_idx lanes) in
-    let mentions_nonstatic = function
-      | Indexing.Iterator s -> not (Set.mem static_indices s)
-      | Indexing.Affine { symbols; _ } ->
-          List.exists symbols ~f:(fun (_, s) -> not (Set.mem static_indices s))
-      | Indexing.Fixed_idx _ | Indexing.Sub_axis -> false
-      | Indexing.Concat syms -> List.exists syms ~f:(fun s -> not (Set.mem static_indices s))
-    in
+    let mentions_nonstatic = Indexing.mentions_nonstatic ~statics:static_indices in
     let ctr_read =
       match arg_scalar with
       | Get (ctr, ctr_idcs) ->
@@ -4171,14 +4143,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
        between two fixed cells omitted the component above, and a [Sub_axis] position equals its
        counterpart (the layout gate above). Guards are materialized at the [Set] node with the live
        (freshened) env. *)
-    let depends_on_symbol (idx : Indexing.axis_index) =
-      match idx with
-      | Indexing.Iterator s -> not (Set.mem static_indices s)
-      | Indexing.Affine { symbols; _ } ->
-          List.exists symbols ~f:(fun (_, s) -> not (Set.mem static_indices s))
-      | Indexing.Fixed_idx _ | Indexing.Sub_axis -> false
-      | Indexing.Concat _ -> false (* unreachable: rejected by check_idcs *)
-    in
+    let depends_on_symbol = Indexing.mentions_nonstatic ~statics:static_indices in
     (* gh-ocannl-1690: a coordinate of extent 1 has one cell, so a producer position [Fixed_idx 0]
        there addresses the same cell as every in-bounds symbolic call index -- typically a read
        through a one-iteration loop. The two forms are equal: no guard, no refusal. The extent is
@@ -5309,10 +5274,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
      reader's statement for an inherited template — and [current_writers] (that statement's written
      nodes) is what lets the setter arms tell a single-writer nest, which may host a footprint read,
      from a shared loop, which may not. *)
-  let statics =
-    Set.of_list (module Indexing.Symbol)
-    @@ List.map ~f:(fun s -> s.Indexing.static_symbol) static_indices
-  in
+  let statics = Indexing.statics_set static_indices in
   let footprint_prologue ~opaque ~process_for (traced : traced_array)
       (indices : Indexing.axis_index array) ~enclosing =
     let tn = traced.tn in
@@ -6303,10 +6265,7 @@ let cleanup_virtual_llc ?retractable_observable_scopes plc ~input_scopes ~static
         Binop (op, (v1, prec1), (v2, prec2))
     | Unop (op, (llsc, prec)) -> Unop (op, (loop llsc, prec))
   in
-  let static_indices =
-    Set.of_list (module Indexing.Symbol)
-    @@ List.map ~f:(fun s -> s.Indexing.static_symbol) static_indices
-  in
+  let static_indices = Indexing.statics_set static_indices in
   (* gh-611: a routine whose every statement virtualizes away is legal, not a crash — its runtime
      schedule is empty while its stored computations and placements persist in the lineage, awaiting
      consumption by later routines (the incremental flows: [Context.decide_inline], the as-written
@@ -12138,11 +12097,6 @@ and pin_scalar_written_bounds (llsc : scalar_t) : unit =
     ~scalar:(fun () s -> pin_scalar_written_bounds s)
     ~init:() llsc
 
-let statics_set_of static_indices =
-  Set.of_list
-    (module Indexing.Symbol)
-    (List.map static_indices ~f:(fun s -> s.Indexing.static_symbol))
-
 (* The [inline_complex_computations] read-modify-write exemption over access records: a read at its
    enclosing statement's write position (same {!same_position} map as the write the read is
    subordinate to — [a_stmt_write] — whichever nodes are involved) is a self-read of the statement's
@@ -12198,7 +12152,7 @@ let reads_covered_query ?(guards_dominate = false) (static_indices : Indexing.st
     Tn.t -> [ `Covered | `Covered_rmw_exempt of string | `Unknown of string ] =
   let by_tn = Hashtbl.create (module Tn) in
   List.iter accs ~f:(fun a -> Hashtbl.add_multi by_tn ~key:a.Affine.a_tn ~data:a);
-  let statics_set = statics_set_of static_indices in
+  let statics_set = Indexing.statics_set static_indices in
   let static_range = static_bounds static_indices in
   (* The three-way verdict is the gh-ocannl-618 split, decided in one pass: [`Covered] holds without
      leaning on the read-modify-write exemption; [`Covered_rmw_exempt] means the only uncovered
@@ -12249,7 +12203,7 @@ let reads_covered_query ?(guards_dominate = false) (static_indices : Indexing.st
    safe direction for the visit cap. *)
 let read_multiplicity_query (static_indices : Indexing.static_symbol list)
     (accs : Tn.t Affine.access list) : Tn.t -> int =
-  let statics_set = statics_set_of static_indices in
+  let statics_set = Indexing.statics_set static_indices in
   let static_range = static_bounds static_indices in
   let exempt = rmw_exempt ~statics_set in
   let reads_by_tn = Hashtbl.create (module Tn) in
@@ -12339,7 +12293,7 @@ end
 let footprint_eligibility_query (static_indices : Indexing.static_symbol list)
     (accs : Tn.t Affine.access list) (effs : Tn.t Affine.statement_effect list) :
     Tn.t -> footprint_eligibility =
-  let statics_set = statics_set_of static_indices in
+  let statics_set = Indexing.statics_set static_indices in
   (* The top-level statements (indexed as the access paths index them) carrying any effect —
      [effectful] — and those carrying a LOCAL effect — [local_effects]: a [Set_local] between two of
      a producer's components is a snapshot hazard exactly like a tensor write there. Both are
@@ -13967,7 +13921,7 @@ let sink_narrow_reduction_loops (llc : t) : t =
     match cond with
     | Binop (_, (a, _), (b, _)) ->
         List.concat_map [ a; b ] ~f:(function
-          | Embed_index idx -> index_symbols [| idx |]
+          | Embed_index idx -> Indexing.symbols_of_index idx
           | _ -> [])
     | _ -> []
   in
@@ -14322,7 +14276,7 @@ let sink_narrow_reduction_loops (llc : t) : t =
       when Ops.is_narrow_float (Lazy.force d.Tn.storage_prec)
            && reads_self d di llsc && only_self_reads d di llsc ->
         let syms = List.map loops ~f:(fun (s, _, _) -> s) in
-        let mentions s idx = List.mem (index_symbols [| idx |]) s ~equal:Indexing.equal_symbol in
+        let mentions = Indexing.axis_index_mentions_symbol in
         let is_write s = Array.exists di ~f:(mentions s) in
         let plain s =
           Array.count di ~f:(mentions s) = 1
@@ -14698,17 +14652,8 @@ let walked_computations ~(ctx : optimize_ctx) ~placements ~traced_store ~reverse
    inliner or the pipeline refuses the read. *)
 let instantiate_at_synthetic_read ~(placements : Tn.Placements.t) ~static_indices (self : Tn.t)
     (computations : (Indexing.axis_index array option * t) list) : (t, string) Result.t =
-  let statics =
-    Set.of_list (module Indexing.Symbol)
-    @@ List.map static_indices ~f:(fun s -> s.Indexing.static_symbol)
-  in
-  let nonstatic = function
-    | Indexing.Iterator s -> not (Set.mem statics s)
-    | Indexing.Affine { symbols; _ } ->
-        List.exists symbols ~f:(fun (_, s) -> not (Set.mem statics s))
-    | Indexing.Concat _ -> true
-    | Indexing.Fixed_idx _ | Indexing.Sub_axis -> false
-  in
+  let statics = Indexing.statics_set static_indices in
+  let nonstatic = Indexing.mentions_nonstatic ~statics in
   let ats = List.filter_map computations ~f:fst in
   let rank = List.fold ats ~init:0 ~f:(fun m at -> max m (Array.length at)) in
   let dims = Lazy.force self.Tn.dims in
@@ -15381,9 +15326,7 @@ let loop_binder_violation (static_indices : Indexing.static_symbol list) (root :
   let exception Malformed of string in
   let reject msg = raise (Malformed msg) in
   let ident = Indexing.symbol_ident in
-  let statics =
-    Set.of_list (module Indexing.Symbol) (List.map static_indices ~f:(fun s -> s.static_symbol))
-  in
+  let statics = Indexing.statics_set static_indices in
   (* Every binder seen so far in the routine, with a description of the loop that bound it. *)
   let bound = Hashtbl.create (module Indexing.Symbol) in
   let bind ~what index ~from_ ~to_ =
@@ -15407,13 +15350,7 @@ let loop_binder_violation (static_indices : Indexing.static_symbol list) (root :
             index of the routine"
            where (ident s))
   in
-  let idx ~scope ~where (i : Indexing.axis_index) =
-    match i with
-    | Fixed_idx _ | Sub_axis -> ()
-    | Iterator s -> use ~scope ~where s
-    | Affine { symbols; _ } -> List.iter symbols ~f:(fun (_, s) -> use ~scope ~where s)
-    | Concat syms -> List.iter syms ~f:(use ~scope ~where)
-  in
+  let idx ~scope ~where i = List.iter (Indexing.symbols_of_index i) ~f:(use ~scope ~where) in
   let idcs ~scope ~where tn a =
     Array.iter a ~f:(idx ~scope ~where:(where ^ " of " ^ Tn.debug_name tn))
   in
