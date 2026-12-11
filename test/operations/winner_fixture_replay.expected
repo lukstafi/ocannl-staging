@@ -5,6 +5,7 @@ CLI refuses placements- cache entries by namespace: true
 CLI refuses abandonment- cache entries by namespace: true
 CLI refuses malformed sexp files: true
 CLI refuses saved entries with an empty segment list: true
+CLI refuses a malformed command line with the usage line and exit 64: true
 gh-2347 extracted fixture validates against a fresh lowering: true
 gh-2347 extracted fixture replays to two kernels sharing the on-device accumulator: true
 gh-2347 fixture operands fit TF32's significand: true

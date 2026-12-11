@@ -204,4 +204,21 @@ let () =
              [ "fit_envelope: skipped 1 malformed line(s)" ]
       in
       if not ok then Fresh_process.report ~label:"fit_envelope malformed" res;
-      Verdict.p "fit_envelope still counts genuinely malformed lines alongside # comments" ok)
+      Verdict.p "fit_envelope still counts genuinely malformed lines alongside # comments" ok;
+      (* Argument refusals exit 64 (EX_USAGE, tools/usage_refusal.ml) so a driver can tell them from
+         OCaml's 2 for an uncaught exception, which an unreadable calibration file still is. *)
+      let refuses ~label ~exit ~contains args =
+        let res = Fresh_process.run ~exe:fit_exe args in
+        let ok = Fresh_process.matches ~stream:`Stderr ~exit ~contains res in
+        if not ok then Fresh_process.report ~label res;
+        ok
+      in
+      Verdict.p "fit_envelope refuses a missing file list with the usage line and exit 64"
+        (refuses ~label:"fit_envelope no files" ~exit:64 ~contains:[ "usage: fit_envelope" ] []);
+      Verdict.p "fit_envelope refuses --margin below 1.0 with exit 64"
+        (refuses ~label:"fit_envelope margin" ~exit:64
+           ~contains:[ "fit_envelope: --margin needs a float >= 1.0, got 0.5" ]
+           [ "--margin=0.5"; path ]);
+      Verdict.p "fit_envelope crashing on an unreadable calibration file still exits 2"
+        (refuses ~label:"fit_envelope unreadable" ~exit:2 ~contains:[ "Sys_error" ]
+           [ path ^ ".absent" ]))

@@ -32,9 +32,9 @@
 (executable
  (name fit_envelope)
  (modules fit_envelope)
- (libraries base stdio arrayjit.utils arrayjit.ir))
+ (libraries base stdio arrayjit.utils arrayjit.ir usage_refusal))
 
-; The calibration tools' shared refusal of their arguments: exit 64, apart from a crash's 2.
+; The tools' shared refusal of their arguments: exit 64, apart from a crash's 2.
 
 (library
  (name usage_refusal)
@@ -195,7 +195,7 @@
 (executable
  (name extract_winner_fixture)
  (modules extract_winner_fixture)
- (libraries base stdio winner_fixture))
+ (libraries base stdio winner_fixture usage_refusal))
 
 ; gh-ocannl-2683: parse warning-8 diagnostics from a constructor-probe build log, attribute each
 ; deduplicated site to its enclosing OCaml definition via ppxlib, and diff base vs head TSVs.
