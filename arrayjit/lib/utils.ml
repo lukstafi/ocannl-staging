@@ -3355,6 +3355,8 @@ let device_init_test_stall : (unit -> unit) option ref = ref None
     (gh-ocannl-1446). *)
 let driver_init_test_stall : (unit -> unit) option ref = ref None
 
+let default_device_init_deadline = 120.0
+
 (** The pieces of {!with_device_init_deadline}: its C stubs ([utils_stubs.c]) and its setting. *)
 module Device_init_deadline_internals = struct
   external arm : float -> string -> int = "ocannl_device_init_deadline_arm"
@@ -3363,7 +3365,7 @@ module Device_init_deadline_internals = struct
   external disarm : int -> unit = "ocannl_device_init_deadline_disarm"
   (** Takes back the deadline of the arm that returned this generation, and no other. *)
 
-  let default = 120.0
+  let default = default_device_init_deadline
 
   (* Read once, at module initialization, while the process has one domain: the configuration reader
      records every access in a table no two domains may touch at once, and a guarded call can come

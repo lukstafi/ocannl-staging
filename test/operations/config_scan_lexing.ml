@@ -679,6 +679,33 @@ let scanner_refusal_controls ~digest_exe ~consistency_exe =
            ~claim:"test_config_consistency refuses the malformed tree, exiting 1"
            ~exe:consistency_exe (in_tree "reference" :: sources)))
 
+(* Check 10 of test_config_consistency, against a wrong value: a reference showing a default its
+   key's one read does not pass. Exiting 1 is not enough -- a synthetic tree trips other checks too
+   -- so the child's output must name the drifted key beside both values. *)
+let drifted_default_tree =
+  [
+    ("a/x.ml", {ocaml|let v = get ~arg_name:"refusal_control_drifted_default" ~default:"2"|ocaml});
+    ("reference", "#refusal_control_drifted_default=1\n");
+  ]
+
+let drifted_default_control ~consistency_exe =
+  Test_scan.Refusal_control_manifest.with_tree drifted_default_tree (fun root ->
+      let in_tree = Stdlib.Filename.concat root in
+      let ((status, _, _) as run) =
+        Fresh_process.run ~exe:consistency_exe [ in_tree "reference"; in_tree "a/x.ml" ]
+      in
+      let named =
+        String.is_substring (Fresh_process.output run)
+          ~substring:
+            "shows refusal_control_drifted_default=1, but the code reads \
+             refusal_control_drifted_default under the default \"2\""
+      in
+      if not named then Fresh_process.report ~label:"drifted default" run;
+      Verdict.p
+        "test_config_consistency refuses a reference default that drifted from the code's, naming \
+         the key"
+        (Poly.equal status (Unix.WEXITED 1) && named))
+
 let () =
   List.iter cases ~f:(fun (name, source, expected) ->
       let found =
@@ -787,7 +814,9 @@ let () =
           (String.concat ~sep:"; " expected)
           (String.concat ~sep:"; " found));
   (match Stdlib.Sys.argv with
-  | [| _; digest_exe; consistency_exe |] -> scanner_refusal_controls ~digest_exe ~consistency_exe
+  | [| _; digest_exe; consistency_exe |] ->
+      scanner_refusal_controls ~digest_exe ~consistency_exe;
+      drifted_default_control ~consistency_exe
   | _ ->
       Verdict.fail
         "usage: config_scan_lexing <digest_completeness.exe> <test_config_consistency.exe>");

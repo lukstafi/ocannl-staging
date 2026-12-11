@@ -635,6 +635,9 @@ val styled_ident :
 
 val update_code_name : t -> string -> unit
 
+val default_ident_style : string
+(** The default of [ll_ident_style] and [cd_ident_style], the keys {!get_style} reads. *)
+
 val get_style :
   ?arg_name:string ->
   ?no_dots:bool ->

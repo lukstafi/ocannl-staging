@@ -955,8 +955,10 @@ let update_code_name tn ident =
         || String.is_prefix ~prefix:(id tn) ident
       then tn.code_name <- Some ident
 
+let default_ident_style = "heuristic"
+
 let get_style ?(arg_name = "ll_ident_style") ?(no_dots = false) () =
-  match Utils.get_global_arg ~arg_name ~default:"heuristic" with
+  match Utils.get_global_arg ~arg_name ~default:default_ident_style with
   | "heuristic" -> `Heuristic_ocannl (if no_dots then `Under_grad else `Dot_grad)
   | "name_and_label" -> `Name_and_label
   | "name_only" -> `Name_only

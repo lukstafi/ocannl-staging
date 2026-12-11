@@ -551,6 +551,10 @@ type exit_teardown_outcome =
 val default_exit_stream_teardown_timeout : float
 (** The [exit_stream_teardown_timeout] used when the setting is absent or not a finite number. *)
 
+val default_device_init_deadline : float
+(** The [device_init_deadline], in seconds, used when the setting is absent or not a finite number.
+*)
+
 type exit_teardown_resource = { what : string; is_idle : unit -> bool; teardown : unit -> unit }
 (** One resource for {!bounded_exit_teardown}; [what] names it in diagnostics. *)
 

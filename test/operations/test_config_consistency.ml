@@ -379,43 +379,82 @@ let () =
         List.iter reads ~f:(fun (default, site) ->
             eprintf "%s is read under the default %S at %s\n" key default site);
       one);
-  (* 10. A value the reference file shows for a key is the default the code reads the key under: the
-     key's [Utils.config_key_defaults] row, compared through its kind as the typed getters
-     canonicalize a value, or else the one literal default its reads pass (check 9 refuses a
-     second). The reference is the only owner of a default no program reads, so nothing else would
-     notice it drift. A key read under no literal default, or under several, is not compared. The
-     empty default means unset, which the reference shows as [#key=], except for the keys whose read
-     site resolves an unset value itself and the reference shows that resolution:
-     [Backends.get_backend] resolves [backend] to [cc]. *)
-  let resolved_at_read_site = [ "backend" ] in
-  let shown_defaults =
-    List.filter_map (reference_settings reference_file) ~f:(fun (key, shown) ->
-        match Utils.registered_config_default key with
-        | Some (kind, default) -> Some (key, shown, default, Utils.canonical_config_value kind)
-        | None -> (
-            match
-              Option.map (Map.find literal_defaults key) ~f:(fun reads ->
-                  List.dedup_and_sort ~compare:String.compare (List.map reads ~f:fst))
-            with
-            | Some [ default ]
-              when not
-                     (String.is_empty default
-                     && List.mem resolved_at_read_site key ~equal:String.equal) ->
-                Some (key, shown, default, Option.some)
-            | _ -> None))
+  (* 10. Every value the reference file shows for a key is the default the code reads the key under.
+     The reference is the only owner of a default no program reads, so nothing else would notice it
+     drift; hence every row is compared or fails naming its key. The code's default is the key's
+     [Utils.config_key_defaults] row, compared through its kind as the typed getters canonicalize a
+     value; else the one literal default its reads pass (check 9 refuses a second), the empty one --
+     unset, shown as [#key=] -- included; else, for a default the scan cannot read at the read site,
+     the constant that owns it, named below. *)
+  let code_owned_defaults =
+    [
+      (* [C_syntax] passes these to the getter through [Int.to_string]. *)
+      ("cc_grid_min_updates", (Utils.Integer, Int.to_string Ir.C_syntax.default_grid_min_updates));
+      ( "cc_grid_private_bytes_cap",
+        (Utils.Integer, Int.to_string Ir.C_syntax.chunk_stack_locals_bytes) );
+      (* [Utils] passes these through [Float.to_string]. *)
+      ( "device_init_deadline",
+        (Utils.Float_number, Float.to_string Utils.default_device_init_deadline) );
+      ( "exit_stream_teardown_timeout",
+        (Utils.Float_number, Float.to_string Utils.default_exit_stream_teardown_timeout) );
+      (* [Tnode.get_style] reads the key its caller forwards. *)
+      ("cd_ident_style", (Utils.Keyword, Ir.Tnode.default_ident_style));
+      ("ll_ident_style", (Utils.Keyword, Ir.Tnode.default_ident_style));
+    ]
+  in
+  let reference_rows = reference_settings reference_file in
+  let code_default key =
+    let literal =
+      Option.map (Map.find literal_defaults key) ~f:(fun reads ->
+          List.dedup_and_sort ~compare:String.compare (List.map reads ~f:fst))
+    in
+    let owned = List.Assoc.find code_owned_defaults key ~equal:String.equal in
+    match (Utils.registered_config_default key, literal, owned) with
+    | Some (kind, default), None, None -> Ok (default, Utils.canonical_config_value kind)
+    | None, Some [ default ], None -> Ok (default, Option.some)
+    | None, None, Some (kind, default) -> Ok (default, Utils.canonical_config_value kind)
+    | None, Some (_ :: _ :: _), _ -> Error "is read under several literal defaults (check 9)"
+    | None, None, None ->
+        Error
+          "has no default this check can read: no registered row, no literal default, no owning \
+           constant listed in check 10"
+    | _ ->
+        Error
+          "has its default stated twice to this check: a registered row or a literal default, and \
+           an owning constant listed in check 10; drop the listing"
+  in
+  let reference_keys = Set.of_list (module String) (List.map reference_rows ~f:fst) in
+  let rows =
+    List.map reference_rows ~f:(fun (key, shown) -> (key, Some shown))
+    @ List.filter_map code_owned_defaults ~f:(fun (key, _) ->
+        Option.some_if (not (Set.mem reference_keys key)) (key, None))
+  in
+  (* Each row is judged, and a disagreement named, before the claim counts them: below its floor the
+     claim reports the shortfall without asking about the rows. *)
+  let judged =
+    List.map rows ~f:(fun (key, shown) ->
+        match (shown, code_default key) with
+        | None, _ ->
+            eprintf "check 10 lists an owning constant for %s, which %s shows no row of\n" key
+              reference_file;
+            false
+        | Some shown, Error why ->
+            eprintf "%s shows %s=%s, but %s %s\n" reference_file key shown key why;
+            false
+        | Some shown, Ok (default, canonical) ->
+            let agree =
+              match (canonical shown, canonical default) with
+              | Some shown, Some default -> String.equal shown default
+              | _ -> false
+            in
+            if not agree then
+              eprintf "%s shows %s=%s, but the code reads %s under the default %S\n" reference_file
+                key shown key default;
+            agree)
   in
   p_all ~min:100
-    "every default the reference file shows is the default the code reads its key under"
-    shown_defaults ~f:(fun (key, shown, default, canonical) ->
-      let agree =
-        match (canonical shown, canonical default) with
-        | Some shown, Some default -> String.equal shown default
-        | _ -> false
-      in
-      if not agree then
-        eprintf "%s shows %s=%s, but the code reads %s under the default %S\n" reference_file key
-          shown key default;
-      agree);
+    "every default the reference file shows is the default the code reads its key under" judged
+    ~f:Fn.id;
   (* 8. gh-ocannl-1535: the settings a process keeps from their first read. A lazy created at module
      initialization is forced once, and its value -- or the exception a refused value raised, which
      every later force re-raises -- answers for the rest of the process, so a test that states one

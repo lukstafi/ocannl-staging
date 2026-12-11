@@ -6048,7 +6048,7 @@
    %{test}
    %{dep:digest_completeness.exe}
    %{dep:test_config_consistency.exe}))
- (libraries base stdio test_scan arrayjit.verdict))
+ (libraries base stdio unix fresh_process test_scan arrayjit.verdict))
 
 ; gh-ocannl-2354: a key a test states in process (Utils.state_config) is the value it reads,
 ; whatever the caller exported. The commandline below picks a profile and states the key the
@@ -18564,7 +18564,7 @@
 (executable
  (name test_config_consistency)
  (modules test_config_consistency)
- (libraries base arrayjit.utils stdio test_scan arrayjit.verdict))
+ (libraries base arrayjit.utils arrayjit.ir stdio test_scan arrayjit.verdict))
 
 ; The sources are globbed, not enumerated (gh-ocannl-592): a hand-written list cannot report the
 ; file that falls off it, and three did -- each staying green because the same keys were read from
