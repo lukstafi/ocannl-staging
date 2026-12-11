@@ -891,6 +891,55 @@ let coalesce_body ~outer ~inner ~merged ~p ~q (body : Low_level.t) : Low_level.t
 let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
   let program_ranges = lazy (Low_level.loop_ranges llc) in
   let open Low_level in
+  (* gh-ocannl-639's scope-local form, shared by materializing [Unroll] and [Partition]: when [fc]'s
+     body is (a nest ending in) a single accumulation statement, one [Local_scope] holds the running
+     value across the copies [replicate] lays out, each copy one update, and one store closes it;
+     otherwise the copies are plain copies of the body. [replicate] receives a thunk building one
+     copy's body and calls it per copy, so the copies mint their scopes in [replicate]'s order. *)
+  let accumulate_in_scope ~guards ~axis (fc : floop) ~replicate =
+    let mint =
+      (* Under routine logging the per-iteration [Set] copies ARE the trace: each logs the source
+         assignment and the node's cell it writes. A minted scope's updates log too
+         (gh-ocannl-2111), but against a codegen-minted local, naming the cell only at the closing
+         store. The serial baseline's widening declines under logging for the same reason
+         (C_syntax.try_localize_serial_reduce), so within a logged regime the unrolled and serial
+         candidates still agree — both per-step. *)
+      if Utils.debug_log_from_routines () then None
+      else
+        Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges) ~dominating_guards:guards
+          ~free_of:[ axis ] fc.body
+    in
+    match mint with
+    | Some (tn, idcs, base, debug, rebuild) ->
+        let id, update_code =
+          match base with
+          | `Update llsc ->
+              let id = Low_level.get_scope tn in
+              (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
+          | `Scope (id, rest) ->
+              (* A previous materializing unroll (of a deeper reduction axis) already minted the
+                 scope form: reuse its accumulator across this axis's copies too, or the whole-nest
+                 residency is lost — the enclosing loop is about to disappear, so codegen's
+                 scope-base hoist could not recover it. *)
+              (id, unflat_lines rest)
+        in
+        let copies = replicate (fun () -> rebuild update_code) in
+        Low_level.Set
+          {
+            tn;
+            idcs;
+            llsc =
+              Local_scope
+                {
+                  id;
+                  body = unflat_lines (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: copies);
+                  orig_indices = idcs;
+                  mint = Low_level.Schedule_minted;
+                };
+            debug;
+          }
+    | None -> unflat_lines (replicate (fun () -> fc.body))
+  in
   match op with
   | Stage _ | Privatize _ | Fuse_epilogue _ | Tensorize _ | Split_reduce _ | Fold_mma _ ->
       assert false (* Handled by [apply_opt_op]: they need the whole [optimized]. *)
@@ -986,50 +1035,8 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
                unrolled candidate computes exactly what the serial baseline computes — which is the
                invariant autotune's menu depends on (candidates compete on speed, never
                numerics). *)
-            let mint =
-              (* Under routine logging the per-iteration [Set] copies ARE the trace: each logs the
-                 source assignment and the node's cell it writes. A minted scope's updates log too
-                 (gh-ocannl-2111), but against a codegen-minted local, naming the cell only at the
-                 closing store. The serial baseline's widening declines under logging for the same
-                 reason (C_syntax.try_localize_serial_reduce), so within a logged regime the
-                 unrolled and serial candidates still agree — both per-step. *)
-              if Utils.debug_log_from_routines () then None
-              else
-                Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges)
-                  ~dominating_guards:guards ~free_of:[ axis ] fc.body
-            in
-            match mint with
-            | Some (tn, idcs, base, debug, rebuild) ->
-                let id, update_code =
-                  match base with
-                  | `Update llsc ->
-                      let id = Low_level.get_scope tn in
-                      (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
-                  | `Scope (id, rest) ->
-                      (* A previous materializing unroll (of a deeper reduction axis) already minted
-                         the scope form: reuse its accumulator across this axis's copies too, or the
-                         whole-nest residency is lost — the enclosing loop is about to disappear, so
-                         codegen's scope-base hoist could not recover it. *)
-                      (id, unflat_lines rest)
-                in
-                let copies = init_last_first count ~f:(fun k -> copy k (rebuild update_code)) in
-                Set
-                  {
-                    tn;
-                    idcs;
-                    llsc =
-                      Local_scope
-                        {
-                          id;
-                          body =
-                            unflat_lines
-                              (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: copies);
-                          orig_indices = idcs;
-                          mint = Low_level.Schedule_minted;
-                        };
-                    debug;
-                  }
-            | None -> unflat_lines (init_last_first count ~f:(fun k -> copy k fc.body)))
+            accumulate_in_scope ~guards ~axis fc ~replicate:(fun body ->
+                init_last_first count ~f:(fun k -> copy k (body ()))))
   | Pad { axis; to_multiple_of } ->
       (* gh-ocannl-485 (PADTO): extend the loop extent to the next multiple of [to_multiple_of] and
          guard each effectful leaf statement of the body with [If (axis < N)] — the pad iterations
@@ -1142,47 +1149,10 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
           (* gh-ocannl-639: partitioning a recognized accumulation nest carries ONE accumulator
              scope across all the segments — Partition is an index-set specialization, not a
              partial-reduction boundary, so the segment seams must not become narrowing points
-             (unlike a Split, whose halves stay one nest the widening covers whole). Same recognizer
-             and same declines as [Unroll ~materialize:true] above. *)
-          let mint =
-            if Utils.debug_log_from_routines () then None
-            else
-              Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges)
-                ~dominating_guards:guards ~free_of:[ axis ] fc.body
-          in
-          match mint with
-          | Some (tn, idcs, base, debug, rebuild) ->
-              let id, update_code =
-                match base with
-                | `Update llsc ->
-                    let id = Low_level.get_scope tn in
-                    (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
-                | `Scope (id, rest) -> (id, unflat_lines rest)
-              in
-              let segments =
-                List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
-                    segment s lo hi (rebuild update_code))
-              in
-              Set
-                {
-                  tn;
-                  idcs;
-                  llsc =
-                    Local_scope
-                      {
-                        id;
-                        body =
-                          unflat_lines
-                            (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: segments);
-                        orig_indices = idcs;
-                        mint = Low_level.Schedule_minted;
-                      };
-                  debug;
-                }
-          | None ->
-              unflat_lines
-                (List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
-                     segment s lo hi fc.body)))
+             (unlike a Split, whose halves stay one nest the widening covers whole). *)
+          accumulate_in_scope ~guards ~axis fc ~replicate:(fun body ->
+              List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
+                  segment s lo hi (body ()))))
   | Expand_zero { tn; indices } ->
       (* Whole-node [Zero_out] is never distributed across hardware threads ([validate_parallel]
          rejects it in multi-threaded kernels); expand it into an ordinary loop nest — over the
