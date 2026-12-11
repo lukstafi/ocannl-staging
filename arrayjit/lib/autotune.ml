@@ -6814,6 +6814,40 @@ let model_seeding ~facts ~limits =
    family tree still judges the backend formats and numerics policy. Convolution reorders the
    reduction and stays outside this admission. A coalesced layout competes only where the score
    prices what distinguishes its geometry (gh-ocannl-1600). *)
+(* [model_default]'s incumbent, scored on a hermetic copy of [opt]: the seeded plan where [untuned]
+   is one and {!uses_seeded_incumbent} holds, else the untuned default pipeline (gh-ocannl-1253,
+   gh-ocannl-2506). Its label, the action reproducing it, its segments, and the seeded plan's choice
+   -- the anchors' source (gh-ocannl-1477). {!Make.model_explain} reads the incumbent through this
+   too, so the explained incumbent is the selected one. *)
+let model_incumbent ~capabilities ~facts ~limits ~static_indices ~untuned opt =
+  match untuned with
+  | Some ((gate, min_serial, sink_enabled, admit_narrow) as seeding) ->
+      let choice = ref no_seeded_choice in
+      let segs =
+        seeded_apply
+          ~on_choice:(fun c -> choice := c)
+          ~capabilities ~facts ~limits ~accum_prec:capabilities.Ir.Backend_intf.accum_prec
+          ~static_indices ~gate ~min_serial ~sink_enabled ~admit_narrow (LL.hermetic_copy opt)
+      in
+      if uses_seeded_incumbent ~facts !choice then ("seeded", `Seeded seeding, segs, !choice)
+      else ("default", `Default, segs, !choice)
+  | None ->
+      ( "default",
+        `Default,
+        Sched.maybe_default_schedules ~facts ~limits ~static_indices (LL.hermetic_copy opt),
+        no_seeded_choice )
+
+(* The program [model_default]'s candidates compete on: [untuned]'s split prelude applied (gated by
+   [splits_untuned_reductions], gh-ocannl-1325, gh-ocannl-2506), or [opt] itself where there is no
+   untuned plan. On a hermetic copy unless [~hermetic:false]. *)
+let model_split_prelude ?(hermetic = true) ~facts ~static_indices ~untuned (opt : LL.optimized) =
+  match untuned with
+  | Some (_, min_serial, _, _) ->
+      fst
+        (seeded_split ~facts ~min_serial ~static_indices
+           (if hermetic then LL.hermetic_copy opt else opt))
+  | None -> opt
+
 let model_admits ?(coalesced = false) ~seeding p =
   Option.is_none seeding || scalar_blocktile p
   || (coalesced && Option.is_some p.sk_coalesce && scalar_blocktile { p with sk_coalesce = None })
@@ -7545,28 +7579,19 @@ module Make (D : Driver) = struct
             (* The split-reduce prelude (gh-ocannl-484 task 3) applies whole-routine BEFORE fission:
                the partials edge it mints is what fission cuts at, giving the two passes separate
                kernels and the event-chain synchronization the combine needs. *)
+            let split_prelude = function
+              | [] -> ([], [])
+              | sites ->
+                  let sched = split_reduce_prelude sites in
+                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
+                  (sched, saved)
+            in
             let prelude, prelude_saved =
               match flavor with
               | F_preset _ | F_saved _ | F_sketch _ -> ([], [])
-              | F_split { sites; staff } ->
-                  let sched = split_reduce_prelude (sites @ staff) in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_seeded { sp_split = _ :: _ as sites; _ } ->
-                  let sched = split_reduce_prelude sites in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_seeded { sp_split = []; _ } -> ([], [])
-              | F_swap { plan = { sp_split = _ :: _ as sites; _ }; _ } ->
-                  let sched = split_reduce_prelude sites in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_swap { plan = { sp_split = []; _ }; _ } -> ([], [])
-              | F_resplit { plan = { sp_split = _ :: _ as sites; _ }; _ } ->
-                  let sched = split_reduce_prelude sites in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_resplit { plan = { sp_split = []; _ }; _ } -> ([], [])
+              | F_split { sites; staff } -> split_prelude (sites @ staff)
+              | F_seeded plan | F_swap { plan; _ } | F_resplit { plan; _ } ->
+                  split_prelude plan.sp_split
               | F_split_saved (psaved, _, _) ->
                   let sched, _ = SC.of_saved canon psaved in
                   (sched, psaved)
@@ -7898,19 +7923,23 @@ module Make (D : Driver) = struct
               validate_segments_for_model ~limits
                 [ Sched.apply_classified ~static_indices (sketch_schedule ~accum_prec ~p opt) opt ])
 
-  (* gh-ocannl-1859: giving back what a caller will never receive. Best-effort, like the search's
-     own: a failure to release must not replace the failure the caller has to act on. *)
+  (* The one way the tuner releases a context (gh-ocannl-550, gh-ocannl-1859). Best-effort: it runs
+     on failure paths where the device may already be refusing work, and a failure to give memory
+     back must never replace the outcome the caller has to act on. Process-fatal conditions still
+     propagate. *)
   let release_quietly ~what ctx =
     try D.release ctx
     with exn when not (process_fatal_exn exn) ->
       logf "release of %s failed: %s" what (Exn.to_string exn)
 
-  (* [report]'s exception propagates by design, so the caller never receives [result]. *)
-  let report_or_release ~report result =
+  (* [report]'s exception propagates by design, so the caller never receives [result] and its
+     buffers would become unreachable while the pool table goes on rooting them. Every site that
+     reports a compiled routine it then hands back reports through this. *)
+  let report_or_release ?(what = "a compile its report failed on") ~report result =
     (try report ()
      with exn ->
        let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-       release_quietly ~what:"a compile its report failed on" (fst result);
+       release_quietly ~what (fst result);
        Stdlib.Printexc.raise_with_backtrace exn backtrace);
     result
 
@@ -8106,39 +8135,18 @@ module Make (D : Driver) = struct
          copy registers the nodes its transforms create (a fissioned segment's promoted locals) in
          the copy's placements, not the compiling context's, and the compile then fails on an
          undecided node (gh-ocannl-1477's fissioned chain, on HIP). *)
-      let prelude ?(hermetic = true) (opt : LL.optimized) =
-        match Lazy.force untuned_here with
-        | Some (_, min_serial, _, _) ->
-            fst
-              (seeded_split ~facts ~min_serial ~static_indices
-                 (if hermetic then LL.hermetic_copy opt else opt))
-        | None -> opt
+      let prelude ?hermetic opt =
+        model_split_prelude ?hermetic ~facts ~static_indices ~untuned:(Lazy.force untuned_here) opt
       in
       let select (opt : LL.optimized) =
-        let incumbent_choice = ref no_seeded_choice in
         try
-          (* The incumbent -- the seeded plan where there is one, else the untuned default pipeline
-             -- scored on a hermetic copy: both the anchor candidate and the fallback. *)
-          let incumbent_label, incumbent_action, incumbent_scratch =
-            match Lazy.force untuned_here with
-            | Some seeding ->
-                let segs =
-                  seeded_segs
-                    ~on_choice:(fun c -> incumbent_choice := c)
-                    seeding (LL.hermetic_copy opt)
-                in
-                if uses_seeded_incumbent ~facts !incumbent_choice then
-                  ("seeded", `Seeded seeding, segs)
-                else ("default", `Default, segs)
-            | None ->
-                ( "default",
-                  `Default,
-                  Sched.maybe_default_schedules ~facts ~limits ~static_indices
-                    (LL.hermetic_copy opt) )
+          (* The incumbent: both the anchor candidate and the fallback. *)
+          let incumbent_label, incumbent_action, incumbent_scratch, incumbent_choice =
+            model_incumbent ~capabilities ~facts ~limits ~static_indices
+              ~untuned:(Lazy.force untuned_here) opt
           in
-          (* gh-ocannl-1477: what the incumbent plan seeded, by first unit -- the anchors'
-             source. *)
-          let seeded_record = !incumbent_choice.sd_seeded in
+          (* gh-ocannl-1477: what the incumbent plan seeded, by first unit. *)
+          let seeded_record = incumbent_choice.sd_seeded in
           let default_score = score incumbent_scratch in
           (* The candidates compete on the program the seeded plan starts from, its split prelude
              included, so a winner keeps the reductions the untuned compile splits. *)
@@ -8666,28 +8674,10 @@ module Make (D : Driver) = struct
       (* [model_default]'s incumbent and searched program, as it derives them. *)
       let seeding = model_seeding ~facts ~limits in
       let untuned = model_untuned_plan ~facts ~limits in
-      let record = ref no_seeded_choice in
-      let incumbent_label, incumbent =
-        match untuned with
-        | Some (gate, min_serial, sink_enabled, admit_narrow) ->
-            let segs =
-              seeded_apply
-                ~on_choice:(fun c -> record := c)
-                ~capabilities:caps ~facts ~limits ~accum_prec ~static_indices ~gate ~min_serial
-                ~sink_enabled ~admit_narrow (LL.hermetic_copy opt)
-            in
-            let label = if uses_seeded_incumbent ~facts !record then "seeded" else "default" in
-            (label, segs)
-        | None ->
-            ( "default",
-              Sched.maybe_default_schedules ~facts ~limits ~static_indices (LL.hermetic_copy opt) )
+      let incumbent_label, _, incumbent, record =
+        model_incumbent ~capabilities:caps ~facts ~limits ~static_indices ~untuned opt
       in
-      let base =
-        match untuned with
-        | Some (_, min_serial, _, _) ->
-            fst (seeded_split ~facts ~min_serial ~static_indices (LL.hermetic_copy opt))
-        | None -> opt
-      in
+      let base = model_split_prelude ~facts ~static_indices ~untuned opt in
       (* The sketch leaves [model_default]'s family search visits on [prog] (a whole routine or one
          segment), in its visiting order. Exactly the leaves it can score: a schedule that fails to
          apply, or whose scheduled form fails validation, is excluded from its ranking too. *)
@@ -8704,7 +8694,7 @@ module Make (D : Driver) = struct
             | exception Outcome.Cause_at _ -> None
             | segs -> Some (label p, explain ~ex_admitted:(admits p) segs))
       in
-      let record = !record.sd_seeded in
+      let record = record.sd_seeded in
       (* gh-ocannl-1278: the coalesced tuner branch's whole-routine leaves, listed on request to
          check the score's ranking of them against timings, and always where [model_default] ranks
          them (gh-ocannl-1600, {!model_ranks_coalesced}), so its pick is among the listed rows.
@@ -9168,27 +9158,10 @@ module Make (D : Driver) = struct
         Stdio.eprintf "autotune: pre-search failure report callback failed: %s\n%!"
           (Exn.to_string report_exn)
     in
-    (* The ONE way this function releases anything (gh-ocannl-550). Releasing is best-effort
-       everywhere: it runs on failure paths where the device may already be refusing work, and a
-       failure to give memory back must never replace the outcome the caller has to act on.
-       Process-fatal conditions still propagate. A helper rather than the ad-hoc guard this started
-       as, because "is this call wrapped?" produced its own review finding once already. *)
-    let release_quietly ~what ctx =
-      try D.release ctx
-      with exn when not (process_fatal_exn exn) ->
-        logf "release of %s failed: %s" what (Exn.to_string exn)
-    in
-    (* [emit_report] on a path that then hands a routine back: the callback's exception propagates
-       by design, so the caller never receives [result] and its buffers become unreachable while the
-       pool table goes on rooting them. Every site that reports a compiled routine reports through
-       this. *)
-    let report_or_release r ~result =
-      match emit_report r with
-      | () -> ()
-      | exception exn ->
-          let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-          release_quietly ~what:"the routine of a failed completion report" (fst result);
-          Stdlib.Printexc.raise_with_backtrace exn backtrace
+    let report_or_release r result =
+      report_or_release ~what:"the routine of a failed completion report"
+        ~report:(fun () -> emit_report r)
+        result
     in
     (* gh-ocannl-1408: the deferred compile of a {!tune_deferred} call. The report has been
        delivered and sealed, so the compile's own failure paths raise without a second one; the
@@ -9234,10 +9207,7 @@ module Make (D : Driver) = struct
       if defer then (
         emit_report r;
         deferred_compile compile)
-      else
-        let result = compile () in
-        report_or_release r ~result;
-        Fn.const result
+      else Fn.const (report_or_release r (compile ()))
     in
     let raise_pre_search ?base (failure : Outcome.failure) =
       (match failure with
@@ -13297,7 +13267,7 @@ module Make (D : Driver) = struct
             emit_report completed_report;
             deferred_compile result)
           else (
-            report_or_release completed_report ~result:(result ());
+            ignore (report_or_release completed_report (result ()) : _ * _);
             result)
 
   (* [?log] and [?progress] scope [autotune_log] and [autotune_progress] to this call: every
