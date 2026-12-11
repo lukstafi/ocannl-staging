@@ -5230,8 +5230,23 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
   let iter s = { terms = [ (1, s) ]; offset = 0 } in
   let row_of s = { terms = [ (width, block); (1, s) ]; offset = 0 } in
   (* One [Tile_mma] over the block, built by [tensorize_llc] from its scalar micro-kernel, whose
-     lane is the enclosing row loop. *)
-  let tile_mma ~i ~j ~k micro =
+     lane is the enclosing row loop: [acc[i, j] += a * b] over a serial nest of [i] below [width],
+     [j] through [j_to] and [k] through [k_to]. *)
+  let tile_mma ~i ~j ~j_to ~k ~k_to ~acc a b =
+    let at = [| Indexing.Iterator i; Indexing.Iterator j |] in
+    let loop index to_ body = for_loop { index; from_ = 0; to_; axis = Serial; body } in
+    let micro =
+      loop i (width - 1)
+        (loop j j_to
+           (loop k k_to
+              (Set
+                 {
+                   tn = acc;
+                   idcs = at;
+                   llsc = apply_op (Ops.Ternop Ops.FMA) [| a; b; Get (acc, at) |];
+                   debug = "";
+                 })))
+    in
     match
       tensorize_llc ~zero_fringe:(fun _ -> false) ~i ~j ~k ~lane ~simd_width:width ~tile:None micro
     with
@@ -5248,46 +5263,6 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
         let j' = Indexing.get_symbol () in
         let k' = Indexing.get_symbol () in
         let subs = [ (query, row_of i'); (j, iter j'); (d, iter k') ] in
-        let at = [| Indexing.Iterator i'; Indexing.Iterator j' |] in
-        let micro =
-          for_loop
-            {
-              index = i';
-              from_ = 0;
-              to_ = width - 1;
-              axis = Serial;
-              body =
-                for_loop
-                  {
-                    index = j';
-                    from_ = 0;
-                    to_ = j_to;
-                    axis = Serial;
-                    body =
-                      for_loop
-                        {
-                          index = k';
-                          from_ = 0;
-                          to_ = d_to;
-                          axis = Serial;
-                          body =
-                            Set
-                              {
-                                tn = s2;
-                                idcs = at;
-                                llsc =
-                                  apply_op (Ops.Ternop Ops.FMA)
-                                    [|
-                                      Get (x_tn, Array.map x_idcs ~f:(sub_syms subs));
-                                      Get (y_tn, Array.map y_idcs ~f:(sub_syms subs));
-                                      Get (s2, at);
-                                    |];
-                                debug = "";
-                              };
-                        };
-                  };
-            }
-        in
         let jz = Indexing.get_symbol () in
         let jc = Indexing.get_symbol () in
         let zero =
@@ -5327,53 +5302,27 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
                         });
                })
         in
-        [ zero; Workgroup_barrier; tile_mma ~i:i' ~j:j' ~k:k' micro; Workgroup_barrier; chained ]
+        [
+          zero;
+          Workgroup_barrier;
+          tile_mma ~i:i' ~j:j' ~j_to ~k:k' ~k_to:d_to ~acc:s2
+            (Get (x_tn, Array.map x_idcs ~f:(sub_syms subs)))
+            (Get (y_tn, Array.map y_idcs ~f:(sub_syms subs)));
+          Workgroup_barrier;
+          chained;
+        ]
     | None, Some (e, e_to, j, j_to, (v_tn, v_idcs)) ->
         let i' = Indexing.get_symbol () in
         let e' = Indexing.get_symbol () in
         let k' = Indexing.get_symbol () in
         let subs = [ (query, row_of i'); (e, iter e'); (j, iter k') ] in
-        let at = [| Indexing.Iterator i'; Indexing.Iterator e' |] in
-        let micro =
-          for_loop
-            {
-              index = i';
-              from_ = 0;
-              to_ = width - 1;
-              axis = Serial;
-              body =
-                for_loop
-                  {
-                    index = e';
-                    from_ = 0;
-                    to_ = e_to;
-                    axis = Serial;
-                    body =
-                      for_loop
-                        {
-                          index = k';
-                          from_ = 0;
-                          to_ = j_to;
-                          axis = Serial;
-                          body =
-                            Set
-                              {
-                                tn = u2;
-                                idcs = at;
-                                llsc =
-                                  apply_op (Ops.Ternop Ops.FMA)
-                                    [|
-                                      Get (s2, [| Indexing.Iterator i'; Indexing.Iterator k' |]);
-                                      Get (v_tn, Array.map v_idcs ~f:(sub_syms subs));
-                                      Get (u2, at);
-                                    |];
-                                debug = "";
-                              };
-                        };
-                  };
-            }
-        in
-        [ Workgroup_barrier; tile_mma ~i:i' ~j:e' ~k:k' micro; Workgroup_barrier ]
+        [
+          Workgroup_barrier;
+          tile_mma ~i:i' ~j:e' ~j_to:e_to ~k:k' ~k_to:j_to ~acc:u2
+            (Get (s2, [| Indexing.Iterator i'; Indexing.Iterator k' |]))
+            (Get (v_tn, Array.map v_idcs ~f:(sub_syms subs)));
+          Workgroup_barrier;
+        ]
     | None, None -> [ per_row stmt ]
   in
   let row_body =
@@ -5455,22 +5404,6 @@ let apply_opt_op_unchecked ~app (opt : Low_level.optimized) (op : optop) : Low_l
   | (Swap _ | Retype _ | Unroll _ | Pad _ | Expand_zero _) as op ->
       { opt with llc = apply_op opt.Low_level.llc op }
 
-let optop_label = function
-  | Stage _ -> "Stage"
-  | Privatize _ -> "Privatize"
-  | Tensorize _ -> "Tensorize"
-  | Fold_mma _ -> "Fold_mma"
-  | Fuse_epilogue _ -> "Fuse_epilogue"
-  | Split_reduce _ -> "Split_reduce"
-  | Split _ -> "Split"
-  | Coalesce _ -> "Coalesce"
-  | Partition _ -> "Partition"
-  | Swap _ -> "Swap"
-  | Retype _ -> "Retype"
-  | Unroll _ -> "Unroll"
-  | Pad _ -> "Pad"
-  | Expand_zero _ -> "Expand_zero"
-
 (* gh-ocannl-1467: the scope grammar. A [Local_scope] body is hoisted out of the position it is
    written in, so it may hold neither a hardware-annotated loop (no kernel's hardware-axis table
    holds one: the renderer and {!Low_level.validate_parallel} refuse it) nor an effect beyond the
@@ -5518,7 +5451,7 @@ let scope_grammar_added ~(before : Low_level.t) ~(after : Low_level.t) =
 
 let scope_grammar_message ~op = function
   | Hardware_loop_in_scope { loop; axis; scope } ->
-      "Schedule." ^ optop_label op ^ ": leaves the hardware-annotated loop "
+      "Schedule." ^ optop_name op ^ ": leaves the hardware-annotated loop "
       ^ Indexing.symbol_ident loop ^ " ("
       ^ Sexp.to_string (Low_level.sexp_of_axis_type axis)
       ^ ") inside the body of local scope "
@@ -5526,7 +5459,7 @@ let scope_grammar_message ~op = function
       ^ Tn.debug_name scope.Low_level.tn
       ^ " -- a scope body is hoisted out of its position and is in no kernel's hardware-axis table \
          (gh-ocannl-1467)"
-  | Impure_scope_body msg -> "Schedule." ^ optop_label op ^ ": leaves an impure scope body: " ^ msg
+  | Impure_scope_body msg -> "Schedule." ^ optop_name op ^ ": leaves an impure scope body: " ^ msg
 
 (* gh-ocannl-2314: a schedule's entry program must have pure scope bodies. Several ops read writes
    at statement level only and never look inside a scalar ([privatized_tile_split]'s [writes], the
@@ -5612,8 +5545,8 @@ let apply_opt_op ~app (opt : Low_level.optimized) (op : optop) : Low_level.optim
   List.iter !(app.privatized) ~f:(fun (target, tile) ->
       Option.iter (privatized_tile_split ~tile llc) ~f:(fun (loop, axis) ->
           refuse ~check:"privatize_tile_lifetime"
-            ("Schedule." ^ optop_label op ^ ": the hardware-typed loop "
-           ^ Indexing.symbol_ident loop ^ " ("
+            ("Schedule." ^ optop_name op ^ ": the hardware-typed loop " ^ Indexing.symbol_ident loop
+           ^ " ("
             ^ Sexp.to_string (Low_level.sexp_of_axis_type axis)
             ^ ") lies inside the per-thread lifetime of the Privatize tile of "
             ^ Tn.debug_name target
@@ -6787,12 +6720,17 @@ type nest_info = {
   n_accesses : access list;
 }
 
+(* A loop nest: a [For_loop], possibly under [If]s. *)
+let rec is_nest : Low_level.t -> bool = function
+  | For_loop _ -> true
+  | If { body; _ } -> is_nest body
+  | _ -> false
+
 (* Top-level statements of the kernel: [For_loop] (possibly [If]-wrapped) statements become nests;
    everything else contributes to the "bare" pseudo-nest (executed unconditionally by every thread
    of the launch). *)
 let split_nests plc (llc : Low_level.t) : nest_info list * access list =
   let open Low_level in
-  let rec is_nest = function For_loop _ -> true | If { body; _ } -> is_nest body | _ -> false in
   let stmts = flat_lines [ llc ] in
   let local_syms = Low_level.scope_value_syms llc in
   let nests, bare =
@@ -6802,8 +6740,6 @@ let split_nests plc (llc : Low_level.t) : nest_info list * access list =
         else Second (scan_accesses plc ~local_syms stmt))
   in
   (nests, List.concat bare)
-
-let mentions_sym = Indexing.axis_index_mentions_any
 
 (* The affine-query view of an access (gh-ocannl-1162): a vectorized write is the base of a run of
    flat cells, and a dynamic access's [dyn_axis] component is a data-dependent row (the vector holds
@@ -6965,7 +6901,7 @@ let nest_hazards ~plc (n : nest_info) (syms : Indexing.symbol list) : unit =
         List.map accs ~f:(fun a ->
             if p < Array.length a.a_idcs then a.a_idcs.(p) else Indexing.Fixed_idx 0)
       in
-      if List.exists comps ~f:(mentions_sym syms) then
+      if List.exists comps ~f:(Indexing.axis_index_mentions_any syms) then
         match comps with
         | [] -> ()
         | c0 :: rest ->
@@ -6981,7 +6917,8 @@ let nest_hazards ~plc (n : nest_info) (syms : Indexing.symbol list) : unit =
       if written then
         let is_mat = Tn.Placements.is_materialized_peek plc (List.hd_exn accs).a_tn in
         let chain_relevant =
-          List.exists accs ~f:(fun a -> Array.exists a.a_idcs ~f:(mentions_sym syms))
+          List.exists accs ~f:(fun a ->
+              Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any syms))
         in
         if is_mat || chain_relevant then (
           let has_dynamic = List.exists accs ~f:(fun a -> Option.is_some a.a_dyn_axis) in
@@ -7108,10 +7045,12 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
                    exempt from the cross-nest edge either. *)
                 List.exists accs ~f:(fun a ->
                     a.a_write
-                    && (Array.exists a.a_idcs ~f:(mentions_sym syms)
+                    && (Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any syms)
                        || List.exists a.a_val_syms ~f:(fun s ->
                            List.mem syms s ~equal:Indexing.equal_symbol
-                           && not (Array.exists a.a_idcs ~f:(mentions_sym [ s ])))))
+                           && not
+                                (Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any [ s ])))
+                       ))
               in
               if
                 (List.exists accs_i ~f:(fun a -> a.a_write)
@@ -7155,7 +7094,9 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
       let rank = max (Array.length a.a_idcs) (Array.length b.a_idcs) in
       let aligned_at p =
         let ci = comp a.a_idcs p and cj = comp b.a_idcs p in
-        match (mentions_sym syms_i ci, mentions_sym syms_j cj) with
+        match
+          (Indexing.axis_index_mentions_any syms_i ci, Indexing.axis_index_mentions_any syms_j cj)
+        with
         | false, false -> true
         | true, true -> (
             match (ci, cj) with
@@ -7214,7 +7155,7 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
                    (not a.a_write)
                    || List.for_all a.a_val_syms ~f:(fun s ->
                        (not (List.mem syms s ~equal:Indexing.equal_symbol))
-                       || Array.exists a.a_idcs ~f:(mentions_sym [ s ]))))
+                       || Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any [ s ]))))
       in
       value_invariant_ok
       && List.for_all accs_i ~f:(fun a ->
@@ -7534,6 +7475,12 @@ let checked_mul a b =
 
 let checked_product = List.fold ~init:(Some 1) ~f:(fun acc n -> Option.bind acc ~f:(checked_mul n))
 
+(* One launch slot's size across nests: the maximum of the [k]-th innermost entry of each extent
+   list, 1 where none has one. *)
+let slot_max (extents : int list list) k =
+  List.fold extents ~init:1 ~f:(fun m l ->
+      match List.nth (List.rev l) k with Some n -> max m n | None -> m)
+
 (* The ONE encoding of the positional slot rule for a kernel whose nests' hardware loops have these
    extents (gh-ocannl-1133): per nest, its [Grid] and its [Workgroup] loop extents in NEST order,
    outermost first. Among a kernel's loops of one kind the innermost binds [.x], the next [.y], the
@@ -7545,10 +7492,7 @@ let checked_product = List.fold ~init:(Some 1) ~f:(fun acc n -> Option.bind acc 
    predictions ([Autotune.matmul_launch_geometry] and [Autotune.conv_launch_geometry]) both read
    it. *)
 let launch_geometry_of_nests (nests : (int list * int list) list) : launch_geometry option =
-  let slot_max sel k =
-    List.fold nests ~init:1 ~f:(fun m nest ->
-        match List.nth (List.rev (sel nest)) k with Some n -> max m n | None -> m)
-  in
+  let slot_max sel k = slot_max (List.map nests ~f:sel) k in
   let grid_slots = List.fold nests ~init:0 ~f:(fun m (grid, _) -> max m (List.length grid)) in
   Option.map
     (checked_product (List.map (List.range 2 grid_slots) ~f:(slot_max fst)))
@@ -7742,10 +7686,9 @@ let lane_plans_gain ~block_size ~(preset : int list list) (plans : lane_plan opt
    kernel's launch allocates, before the [.z] fold. *)
 let slot_maxima plans =
   let slots sel =
-    let n = List.fold plans ~init:0 ~f:(fun m p -> max m (List.length (sel p))) in
-    List.init n ~f:(fun k ->
-        List.fold plans ~init:1 ~f:(fun m p ->
-            match List.nth (List.rev (sel p)) k with Some e -> max m e | None -> m))
+    let extents = List.map plans ~f:sel in
+    let n = List.fold extents ~init:0 ~f:(fun m l -> max m (List.length l)) in
+    List.init n ~f:(slot_max extents)
   in
   (slots plan_grid_extents, slots plan_block_extents)
 
@@ -8270,7 +8213,6 @@ let default_gpu ?block_size ?min_parallel ?workgroup_fill ?preamble_reduction ?a
 let cpu_fork_join_loops (opt : Low_level.optimized) : Low_level.t list =
   let open Low_level in
   let plc = opt.optimize_ctx.placements in
-  let rec is_nest = function For_loop _ -> true | If { body; _ } -> is_nest body | _ -> false in
   (* Scope-local value symbols are a whole-kernel fact: a local may be assigned in another top-level
      statement. *)
   let local_syms = Low_level.scope_value_syms opt.llc in
@@ -10284,6 +10226,12 @@ let with_gate_capabilities adjust ~f =
 let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limits) ~capabilities
     (opt : Low_level.optimized) : unit =
   let capabilities = (Stdlib.Domain.DLS.get gate_capabilities_seam) capabilities in
+  let exceeded resource ~requested ~limit detail =
+    raise
+      (Schedule_outcome.Cause_at
+         ( Schedule_outcome.Hardware_limits,
+           Schedule_outcome.Resource_exceeded { resource; requested; limit = Some limit; detail } ))
+  in
   Option.iter limits.max_threads_per_workgroup ~f:(fun max_threads ->
       let block_product = Low_level.launch_block_threads (Low_level.launch_dims opt.llc) in
       if block_product > max_threads then
@@ -10292,16 +10240,8 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
             "Schedule: kernel %{name} requests a workgroup of %{block_product#Int} threads, \
              exceeding the device limit of %{max_threads#Int} threads per workgroup"]
         in
-        raise
-          (Schedule_outcome.Cause_at
-             ( Schedule_outcome.Hardware_limits,
-               Schedule_outcome.Resource_exceeded
-                 {
-                   resource = Schedule_outcome.Workgroup_threads;
-                   requested = block_product;
-                   limit = Some max_threads;
-                   detail;
-                 } )));
+        exceeded Schedule_outcome.Workgroup_threads ~requested:block_product ~limit:max_threads
+          detail);
   Option.iter limits.max_workgroup_memory_bytes ~f:(fun max_bytes ->
       let shared_bytes = workgroup_memory_bytes ~capabilities opt in
       if shared_bytes > max_bytes then
@@ -10311,16 +10251,7 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
              tile-MMA scope scratch, lane all-reduce and warp-reduce partials, exceeding the \
              device limit of %{max_bytes#Int} bytes"]
         in
-        raise
-          (Schedule_outcome.Cause_at
-             ( Schedule_outcome.Hardware_limits,
-               Schedule_outcome.Resource_exceeded
-                 {
-                   resource = Schedule_outcome.Workgroup_memory;
-                   requested = shared_bytes;
-                   limit = Some max_bytes;
-                   detail;
-                 } )));
+        exceeded Schedule_outcome.Workgroup_memory ~requested:shared_bytes ~limit:max_bytes detail);
   (* gh-ocannl-1313: past this the device compiler refuses the kernel, untyped and only after
      compiling all of it — 52 s for hiprtc on a GPT-2 training step's serial base form. *)
   Option.iter limits.max_thread_private_bytes ~f:(fun max_bytes ->
@@ -10332,16 +10263,7 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
              (its Local arrays), exceeding the %{max_bytes#Int} bytes the device compiler's frame \
              limit leaves for them"]
         in
-        raise
-          (Schedule_outcome.Cause_at
-             ( Schedule_outcome.Hardware_limits,
-               Schedule_outcome.Resource_exceeded
-                 {
-                   resource = Schedule_outcome.Thread_scratch;
-                   requested = private_bytes;
-                   limit = Some max_bytes;
-                   detail;
-                 } )));
+        exceeded Schedule_outcome.Thread_scratch ~requested:private_bytes ~limit:max_bytes detail);
   (* {3 The launch geometry}
 
      Delegated to {!launch_geometry_excess} — the one static reading of the device's per-dimension
@@ -10357,16 +10279,8 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
   Option.iter
     (launch_geometry_excess ~limits (launch_geometry_of_dims (Low_level.launch_dims opt.llc)))
     ~f:(fun { lx_resource; lx_requested; lx_limit; lx_phrase } ->
-      raise
-        (Schedule_outcome.Cause_at
-           ( Schedule_outcome.Hardware_limits,
-             Schedule_outcome.Resource_exceeded
-               {
-                 resource = lx_resource;
-                 requested = lx_requested;
-                 limit = Some lx_limit;
-                 detail = [%string "Schedule: kernel %{name} %{lx_phrase}"];
-               } )))
+      exceeded lx_resource ~requested:lx_requested ~limit:lx_limit
+        [%string "Schedule: kernel %{name} %{lx_phrase}"])
 
 let check_hardware_limits ~name ~limits ~capabilities opt =
   match check_hardware_limits_classified ~name ~limits ~capabilities opt with
