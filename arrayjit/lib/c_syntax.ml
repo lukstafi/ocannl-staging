@@ -16,6 +16,14 @@ module Tn = Tnode
     generated source starts there ([Test_utils.Generated.main_logic]). *)
 let main_logic_marker = "/* Main logic. */"
 
+(* The C compound statement every emitted block takes: [{], then [doc] indented by two on the
+   following lines, then [}] on a line of its own. *)
+let brace_block doc = PPrint.(lbrace ^^ nest 2 (hardline ^^ doc) ^^ hardline ^^ rbrace)
+
+(* [doc] preceded by the local definitions it reads, when there are any. *)
+let after_local_defs local_defs doc =
+  if PPrint.is_empty local_defs then doc else PPrint.(local_defs ^^ hardline ^^ doc)
+
 (** Ordered XOR lane masks for one warp-shuffle reduction phase. The renderer and numeric reference
     models consume the same association (gh-ocannl-875). [width] is the active power-of-two prefix,
     either the warp width or the number of staged warp partials; a singleton needs no shuffle. Each
@@ -5228,7 +5236,6 @@ module C_syntax (B : C_syntax_config) = struct
           publish_def def;
           def.decl ^^ hardline ^^ def.body)
     in
-    let block doc = lbrace ^^ nest 2 (hardline ^^ doc) ^^ hardline ^^ rbrace in
     let literal ~alone (l : guard_lit) =
       charge_reads l.payload.reads;
       if not l.holds then string "!" ^^ parens l.payload.doc
@@ -5249,7 +5256,7 @@ module C_syntax (B : C_syntax_config) = struct
         List.map plan.conditional ~f:(fun (_, def) -> def.zeroed_decl)
         @ List.map plan.groups ~f:(fun (paths, defs) ->
             string "if (" ^^ test paths ^^ string ") "
-            ^^ block
+            ^^ brace_block
                  (separate hardline
                     (List.map defs ~f:(fun (_, def) ->
                          publish_def def;
@@ -5471,9 +5478,7 @@ module C_syntax (B : C_syntax_config) = struct
         parens (string (Printf.sprintf "(%socannl_u16_alias *)" qual) ^^ base mem)
         ^^ string (Printf.sprintf "[%d]" l)
       in
-      let block stmts =
-        lbrace ^^ nest 2 (hardline ^^ separate hardline stmts) ^^ hardline ^^ rbrace
-      in
+      let block stmts = brace_block (separate hardline stmts) in
       let bridge ?conv ~widen ~narrow () =
         let bridged ~qual =
           string (Printf.sprintf "(%s%s *)&%s" qual elt (if Option.is_some conv then pc else pv))
@@ -7134,10 +7139,7 @@ module C_syntax (B : C_syntax_config) = struct
                             ^^ pp_symbol i
                             ^^ string (" = " ^ Int.to_string (from_ + k) ^ ";")
                           in
-                          group
-                            (lbrace
-                            ^^ nest 2 (hardline ^^ binding ^^ hardline ^^ (body_doc ctx loop) ())
-                            ^^ hardline ^^ rbrace))))
+                          group (brace_block (binding ^^ hardline ^^ (body_doc ctx loop) ())))))
         in
         doc
     | Scan_loop { index = i; from_; to_; direction; carried; body } ->
@@ -7199,13 +7201,8 @@ module C_syntax (B : C_syntax_config) = struct
               string pragma ^^ hardline
           | _ -> empty
         in
-        let loop_doc =
-          pragma_doc
-          ^^ group (header ^^ space ^^ lbrace ^^ nest 2 (hardline ^^ body_doc) ^^ hardline ^^ rbrace)
-        in
-        lbrace
-        ^^ nest 2 (hardline ^^ separate hardline decls ^^ hardline ^^ loop_doc)
-        ^^ hardline ^^ rbrace
+        let loop_doc = pragma_doc ^^ group (header ^^ space ^^ brace_block body_doc) in
+        brace_block (separate hardline decls ^^ hardline ^^ loop_doc)
     | Zero_out tn ->
         let first_touch = not (Hash_set.mem ctx.zero_out_seen tn.Tn.uid) in
         Hash_set.add ctx.zero_out_seen tn.Tn.uid;
@@ -7304,11 +7301,7 @@ module C_syntax (B : C_syntax_config) = struct
             let guard_store doc =
               match touched_flag with
               | None -> doc
-              | Some (_, flag) ->
-                  string ("if (" ^ flag ^ ") ")
-                  ^^ lbrace
-                  ^^ nest 2 (hardline ^^ doc)
-                  ^^ hardline ^^ rbrace
+              | Some (_, flag) -> string ("if (" ^ flag ^ ") ") ^^ brace_block doc
             in
             let prepend_flag_decl doc =
               match touched_flag with
@@ -7358,21 +7351,11 @@ module C_syntax (B : C_syntax_config) = struct
               let store_doc =
                 guard_store (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment')
               in
-              let block_content =
-                prepend_flag_decl
-                  (if PPrint.is_empty local_defs then store_doc
-                   else local_defs ^^ hardline ^^ store_doc)
-              in
-              lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+              brace_block (prepend_flag_decl (after_local_defs local_defs store_doc))
             else if PPrint.is_empty local_defs && Option.is_none touched_flag then assignment
             else
               let store_doc = guard_store assignment in
-              let block_content =
-                prepend_flag_decl
-                  (if PPrint.is_empty local_defs then store_doc
-                   else local_defs ^^ hardline ^^ store_doc)
-              in
-              lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace)
+              brace_block (prepend_flag_decl (after_local_defs local_defs store_doc)))
     | Set_dynamic { tn; idcs; dyn_axis; dyn_value = iv, iprec; llsc; debug } ->
         (* gh-466: the scatter counterpart of the [Get_dynamic] gather — the write offset splices
            the runtime index (cast to [Ops.index_prec ()], mirroring the gather) at [dyn_axis]. The
@@ -7454,16 +7437,10 @@ module C_syntax (B : C_syntax_config) = struct
           let assignment' =
             ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var ^^ semi
           in
-          let block_content =
-            if PPrint.is_empty local_defs then
-              decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-            else local_defs ^^ hardline ^^ decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block
+            (after_local_defs local_defs (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'))
         else if PPrint.is_empty local_defs then assignment
-        else
-          let block_content = local_defs ^^ hardline ^^ assignment in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+        else brace_block (local_defs ^^ hardline ^^ assignment)
     | Comment message ->
         if Utils.debug_log_from_routines () then
           let base_message = "COMMENT: " ^ log_literal message ^ "\n" in
@@ -7566,23 +7543,15 @@ module C_syntax (B : C_syntax_config) = struct
           let log_docs =
             comment_log ^^ hardline ^^ separate hardline value_logs ^^ hardline ^^ flush_log
           in
-          let block_content =
-            if PPrint.is_empty local_defs then
-              vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments
-            else
-              local_defs ^^ hardline ^^ vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block
+            (after_local_defs local_defs
+               (vec_decl ^^ hardline ^^ log_docs ^^ hardline ^^ assignments))
         else
           (* Always a block of its own: every [Set_from_vec] names its temporary [vec_result], so
              two in one C scope would redeclare it -- and an argument with no local definitions (key
              and counter collapsed into the threefry, gh-ocannl-1498, or read from materialized
              nodes) leaves nothing else to open one. *)
-          let block_content =
-            if PPrint.is_empty local_defs then vec_decl ^^ hardline ^^ assignments
-            else local_defs ^^ hardline ^^ vec_decl ^^ hardline ^^ assignments
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block (after_local_defs local_defs (vec_decl ^^ hardline ^^ assignments))
     | Set_local (({ tn = { storage_prec = _; _ }; _ } as id), value) ->
         (* A scope-local scalar is declared at [scope_prec_of] its node (see [Declare_local] and
            [pp_scalar]'s [Local_scope]), so a self-referential update renders there too: an inlined
@@ -7677,16 +7646,10 @@ module C_syntax (B : C_syntax_config) = struct
             comment_log ^^ hardline ^^ value_log ^^ hardline ^^ flush_log
           in
           let assignment' = with_touched (pp_scope_id id ^^ string " = " ^^ new_var ^^ semi) in
-          let block_content =
-            if PPrint.is_empty local_defs then
-              decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-            else local_defs ^^ hardline ^^ decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'
-          in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+          brace_block
+            (after_local_defs local_defs (decl ^^ hardline ^^ log_doc ^^ hardline ^^ assignment'))
         else if PPrint.is_empty local_defs then with_touched assignment
-        else
-          let block_content = local_defs ^^ hardline ^^ with_touched assignment in
-          lbrace ^^ nest 2 (hardline ^^ block_content) ^^ hardline ^^ rbrace
+        else brace_block (local_defs ^^ hardline ^^ with_touched assignment)
     | Declare_local { id = { tn = { storage_prec = _; _ }; _ } as id; needs_init } ->
         (record_accumulation_scope ctx) id;
         let scope_prec = (scope_prec_of ctx) id in
@@ -7783,10 +7746,7 @@ module C_syntax (B : C_syntax_config) = struct
         in
         let lane0_guarded body_doc =
           let guarded =
-            group
-              (string "if (" ^^ pp_symbol lane ^^ string " == 0) " ^^ lbrace
-              ^^ nest 2 (hardline ^^ body_doc)
-              ^^ hardline ^^ rbrace)
+            group (string "if (" ^^ pp_symbol lane ^^ string " == 0) " ^^ brace_block body_doc)
           in
           (* On backends that bind the lane loop in hardware, sibling statements (e.g. the zeroing
              of [d]) execute lane-partitioned: bracket the single-lane fallback in barriers so lane
@@ -8156,26 +8116,25 @@ module C_syntax (B : C_syntax_config) = struct
                       in
                       fence ^^ d_store ~width ~src:grid.(r).(c) ~mem:(d_mem r off)))
           in
-          let block doc = lbrace ^^ nest 2 (hardline ^^ doc) ^^ hardline ^^ rbrace in
           (* A band of [rows] rows: the full-width passes, then the column tail from [n_full]. *)
           let band ~rows ~i =
             (string
                (Printf.sprintf "for (%stmma_j__ = 0; tmma_j__ + %d <= %d; tmma_j__ += %d) " it bw n
                   bw)
-            ^^ block (pass ~rows ~i ~cols:full_cols ~j:"tmma_j__"))
+            ^^ brace_block (pass ~rows ~i ~cols:full_cols ~j:"tmma_j__"))
             ::
             (if n_tail = 0 then []
-             else [ block (pass ~rows ~i ~cols:tail_cols ~j:(Int.to_string n_full)) ])
+             else [ brace_block (pass ~rows ~i ~cols:tail_cols ~j:(Int.to_string n_full)) ])
           in
           (* The full-height bands, then the row band from [m_full]. *)
           let bands =
             (string
                (Printf.sprintf "for (%stmma_i__ = 0; tmma_i__ + %d <= %d; tmma_i__ += %d) " it rm m
                   rm)
-            ^^ block (stmts (band ~rows:rm ~i:"tmma_i__")))
+            ^^ brace_block (stmts (band ~rows:rm ~i:"tmma_i__")))
             ::
             (if m_tail = 0 then []
-             else [ block (stmts (band ~rows:m_tail ~i:(Int.to_string m_full))) ])
+             else [ brace_block (stmts (band ~rows:m_tail ~i:(Int.to_string m_full))) ])
           in
           let body =
             (typedef_doc :: registered_typedefs extra_typedefs)
@@ -8361,14 +8320,8 @@ module C_syntax (B : C_syntax_config) = struct
                 ~finally:(fun () -> ctx.current_localized_zero_seed := saved)
           | None | Some _ -> (pp_ll ctx) ~in_loop:true body
         in
-        let if_doc =
-          group
-            (string "if (" ^^ cond_doc ^^ string ") " ^^ lbrace
-            ^^ nest 2 (hardline ^^ body_doc)
-            ^^ hardline ^^ rbrace)
-        in
-        if PPrint.is_empty local_defs then if_doc
-        else lbrace ^^ nest 2 (hardline ^^ local_defs ^^ hardline ^^ if_doc) ^^ hardline ^^ rbrace
+        let if_doc = group (string "if (" ^^ cond_doc ^^ string ") " ^^ brace_block body_doc) in
+        if PPrint.is_empty local_defs then if_doc else brace_block (local_defs ^^ hardline ^^ if_doc)
 
   and body_doc ctx ({ i; body; _ } : loop_ctx) ?(body = body) () =
     let open PPrint in
@@ -8470,11 +8423,7 @@ module C_syntax (B : C_syntax_config) = struct
                 string pragma ^^ hardline
             | _ -> empty
         in
-        pragma_doc
-        ^^ group
-             (header ^^ space ^^ lbrace
-             ^^ nest 2 (hardline ^^ async_prefix ^^ body)
-             ^^ hardline ^^ rbrace))
+        pragma_doc ^^ group (header ^^ space ^^ brace_block (async_prefix ^^ body)))
   (* [fallback] renders the loop when the backend binds no hardware register for it — the dispatch
      passes the gh-ocannl-639 widening-then-serial fallback, so a hardware-annotated reduction
      serialized for lack of a hardware index (cc's [Workgroup_reduce] among others) keeps the same
@@ -8520,10 +8469,7 @@ module C_syntax (B : C_syntax_config) = struct
             let binding =
               string ("const " ^ B.loop_index_type) ^^ pp_symbol i ^^ string (" = " ^ expr ^ ";")
             in
-            group
-              (lbrace
-              ^^ nest 2 (hardline ^^ binding ^^ hardline ^^ (body_doc ctx loop) ())
-              ^^ hardline ^^ rbrace))
+            group (brace_block (binding ^^ hardline ^^ (body_doc ctx loop) ())))
 
   and parallel_grid_loop ctx ({ i; to_; _ } as loop) () : rendered_loop =
     let open PPrint in
@@ -8581,9 +8527,8 @@ module C_syntax (B : C_syntax_config) = struct
         in
         let inner =
           string (Printf.sprintf "for (%s%s = %s; %s < %s; ++%s)" it ident lo ident hi ident)
-          ^^ space ^^ lbrace
-          ^^ nest 2 (hardline ^^ (body_doc ctx loop) ())
-          ^^ hardline ^^ rbrace
+          ^^ space
+          ^^ brace_block ((body_doc ctx loop) ())
           ^^ concat_map
                (fun tn -> hardline ^^ heap_local_free tn)
                (List.filter privatized ~f:(Set.mem heap))
@@ -8605,9 +8550,8 @@ module C_syntax (B : C_syntax_config) = struct
             ^^ string "#pragma omp parallel for schedule(static)"
             ^^ hardline
             ^^ string (Printf.sprintf "for (%s%s = 0; %s < %d; ++%s)" it chunk chunk nchunks chunk)
-            ^^ space ^^ lbrace
-            ^^ nest 2 (hardline ^^ decls ^^ hardline ^^ inner)
-            ^^ hardline ^^ rbrace
+            ^^ space
+            ^^ brace_block (decls ^^ hardline ^^ inner)
         | `None -> assert false)
   (* --- Shared analysis for the explicit-SIMD ([Vectorized]) and warp-shuffle ([Workgroup_reduce])
      renderings below. --- *)
@@ -9819,9 +9763,8 @@ module C_syntax (B : C_syntax_config) = struct
             let previous = wrap_conversion widen (load_cell ctx tn acc_doc) in
             let updated = wrap_conversion narrow (combine previous (string vname)) in
             group
-              (string "if (" ^^ pp_symbol i ^^ string " == 0) " ^^ lbrace
-              ^^ nest 2 (hardline ^^ acc_doc ^^ string " = " ^^ store_cell ctx tn updated ^^ semi)
-              ^^ hardline ^^ rbrace)
+              (string "if (" ^^ pp_symbol i ^^ string " == 0) "
+              ^^ brace_block (acc_doc ^^ string " = " ^^ store_cell ctx tn updated ^^ semi))
           in
           let tail =
             if num_warps = 1 then fold_total
@@ -9851,17 +9794,14 @@ module C_syntax (B : C_syntax_config) = struct
               ^^ hardline ^^ barrier ^^ hardline
               ^^ group
                    (string (Printf.sprintf "if (%s < %d) " ident warp)
-                   ^^ lbrace
-                   ^^ nest 2
-                        (hardline
-                        ^^ string
-                             (Printf.sprintf "if (%s < %d) { %s = %s[%s]; }" ident num_warps vname
-                                pname ident)
+                   ^^ brace_block
+                        (string
+                           (Printf.sprintf "if (%s < %d) { %s = %s[%s]; }" ident num_warps vname
+                              pname ident)
                         ^^ hardline
                         ^^ separate hardline
                              (List.map (warp_shuffle_stages ~width:num_warps) ~f:shuffle_stage)
-                        ^^ hardline ^^ fold_total)
-                   ^^ hardline ^^ rbrace)
+                        ^^ hardline ^^ fold_total))
               ^^ hardline ^^ barrier
           in
           let binding =
@@ -10833,9 +10773,8 @@ module C_syntax (B : C_syntax_config) = struct
       body :=
         !body ^^ string "FILE* log_file = NULL;" ^^ hardline
         ^^ string ("if (" ^ log_file_var_name ^ ") ")
-        ^^ lbrace
-        ^^ nest 2 (hardline ^^ string ("log_file = fopen(" ^ log_file_var_name ^ ", \"w\");"))
-        ^^ hardline ^^ rbrace ^^ hardline
+        ^^ brace_block (string ("log_file = fopen(" ^ log_file_var_name ^ ", \"w\");"))
+        ^^ hardline
     else body := !body ^^ hardline;
 
     (if Utils.debug_log_from_routines () then
@@ -11013,9 +10952,7 @@ module C_syntax (B : C_syntax_config) = struct
               (string ("for (" ^ B.loop_index_type)
               ^^ pp_symbol sym ^^ string " = 0; " ^^ pp_symbol sym ^^ string " <= "
               ^^ PPrint.OCaml.int (ext - 1)
-              ^^ string "; ++" ^^ pp_symbol sym ^^ string ") " ^^ lbrace
-              ^^ nest 2 (hardline ^^ body)
-              ^^ hardline ^^ rbrace))
+              ^^ string "; ++" ^^ pp_symbol sym ^^ string ") " ^^ brace_block body))
       else raw_main_doc
     in
     let private_arrays =
@@ -11245,9 +11182,7 @@ module C_syntax (B : C_syntax_config) = struct
         ^^ string "if (log_file) { fclose(log_file); log_file = NULL; }"
         ^^ hardline;
 
-    let func_doc =
-      func_header () ^^ space ^^ lbrace ^^ nest 2 (hardline ^^ !body) ^^ hardline ^^ rbrace
-    in
+    let func_doc = func_header () ^^ space ^^ brace_block !body in
     let units =
       if List.is_empty part_docs then [ func_doc ]
       else
@@ -11258,9 +11193,7 @@ module C_syntax (B : C_syntax_config) = struct
           ^^ hardline
         in
         List.mapi part_docs ~f:(fun k part_doc ->
-            guard ^^ part_header k ^^ space ^^ lbrace
-            ^^ nest 2 (hardline ^^ part_doc)
-            ^^ hardline ^^ rbrace)
+            guard ^^ part_header k ^^ space ^^ brace_block part_doc)
         @ [
             guard
             ^^ separate_map hardline
