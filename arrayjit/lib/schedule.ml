@@ -175,6 +175,31 @@ type floop = {
 let for_loop { index; from_; to_; body; axis } =
   Low_level.For_loop { index; from_; to_; body; axis }
 
+(* The range guard [idx < bound] at index precision [iprec]: the form of every constant upper-bound
+   check this module builds, and the one {!range_guard_view} recognizes, where Tensorize reads pad
+   masks and Privatize and Fuse_epilogue judge output masks per axis. *)
+let range_guard ~iprec idx bound : Low_level.scalar_t =
+  Binop (Ops.Cmplt, (Embed_index idx, iprec), (Constant (Float.of_int bound), iprec))
+
+let range_guard_view : Low_level.scalar_t -> (Indexing.axis_index * float) option = function
+  | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) -> Some (idx, bound)
+  | _ -> None
+
+(* [for lane < width (Workgroup) { if lane == 0 { body } }]: [body] run by the workgroup's first
+   lane only. *)
+let lane0_loop ~iprec ~lane ~width body : Low_level.t =
+  let cond =
+    Low_level.Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator lane), iprec), (Constant 0., iprec))
+  in
+  For_loop
+    {
+      index = lane;
+      from_ = 0;
+      to_ = width - 1;
+      body = If { cond = (cond, iprec); body };
+      axis = Workgroup;
+    }
+
 (* EVERY [For_loop] binding [axis] (in preorder), each paired with an environment [~f] threaded over
    its enclosing loops (outermost first) — e.g. the loop ranges {!partition_breakpoints} needs to
    bound the non-axis symbols of a guard. Like [rewrite_loop] this does not descend into a match's
@@ -685,9 +710,8 @@ let tensorize_llc ~(zero_fringe : Tn.t -> bool) ~i ~j ~k ~lane ~simd_width ~tile
               "Schedule.Tensorize: unrecognized guard around the micro-kernel (expected a pad or \
                remainder guard [affine(one micro symbol, unit coefficient) < constant])"
           in
-          match c with
-          | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) when Float.is_integer bound
-            -> (
+          match range_guard_view c with
+          | Some (idx, bound) when Float.is_integer bound -> (
               (* A [Fixed_idx] has no micro term, so the match below rejects it too. *)
               let terms, offset =
                 match Indexing.affine_terms idx with Some form -> form | None -> reject ()
@@ -867,6 +891,55 @@ let coalesce_body ~outer ~inner ~merged ~p ~q (body : Low_level.t) : Low_level.t
 let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
   let program_ranges = lazy (Low_level.loop_ranges llc) in
   let open Low_level in
+  (* gh-ocannl-639's scope-local form, shared by materializing [Unroll] and [Partition]: when [fc]'s
+     body is (a nest ending in) a single accumulation statement, one [Local_scope] holds the running
+     value across the copies [replicate] lays out, each copy one update, and one store closes it;
+     otherwise the copies are plain copies of the body. [replicate] receives a thunk building one
+     copy's body and calls it per copy, so the copies mint their scopes in [replicate]'s order. *)
+  let accumulate_in_scope ~guards ~axis (fc : floop) ~replicate =
+    let mint =
+      (* Under routine logging the per-iteration [Set] copies ARE the trace: each logs the source
+         assignment and the node's cell it writes. A minted scope's updates log too
+         (gh-ocannl-2111), but against a codegen-minted local, naming the cell only at the closing
+         store. The serial baseline's widening declines under logging for the same reason
+         (C_syntax.try_localize_serial_reduce), so within a logged regime the unrolled and serial
+         candidates still agree — both per-step. *)
+      if Utils.debug_log_from_routines () then None
+      else
+        Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges) ~dominating_guards:guards
+          ~free_of:[ axis ] fc.body
+    in
+    match mint with
+    | Some (tn, idcs, base, debug, rebuild) ->
+        let id, update_code =
+          match base with
+          | `Update llsc ->
+              let id = Low_level.get_scope tn in
+              (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
+          | `Scope (id, rest) ->
+              (* A previous materializing unroll (of a deeper reduction axis) already minted the
+                 scope form: reuse its accumulator across this axis's copies too, or the whole-nest
+                 residency is lost — the enclosing loop is about to disappear, so codegen's
+                 scope-base hoist could not recover it. *)
+              (id, unflat_lines rest)
+        in
+        let copies = replicate (fun () -> rebuild update_code) in
+        Low_level.Set
+          {
+            tn;
+            idcs;
+            llsc =
+              Local_scope
+                {
+                  id;
+                  body = unflat_lines (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: copies);
+                  orig_indices = idcs;
+                  mint = Low_level.Schedule_minted;
+                };
+            debug;
+          }
+    | None -> unflat_lines (replicate (fun () -> fc.body))
+  in
   match op with
   | Stage _ | Privatize _ | Fuse_epilogue _ | Tensorize _ | Split_reduce _ | Fold_mma _ ->
       assert false (* Handled by [apply_opt_op]: they need the whole [optimized]. *)
@@ -890,12 +963,7 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
                  enclosing loop can still change the environment, so we keep the uniform discipline
                  of always folding rather than special-casing). *)
               let iprec = Ops.index_prec () in
-              let cond =
-                Binop
-                  ( Ops.Cmplt,
-                    (Embed_index (Indexing.affine ~symbols:terms ~offset:0), iprec),
-                    (Constant (Float.of_int n), iprec) )
-              in
+              let cond = range_guard ~iprec (Indexing.affine ~symbols:terms ~offset:0) n in
               If { cond = (cond, iprec); body }
           in
           For_loop
@@ -967,50 +1035,8 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
                unrolled candidate computes exactly what the serial baseline computes — which is the
                invariant autotune's menu depends on (candidates compete on speed, never
                numerics). *)
-            let mint =
-              (* Under routine logging the per-iteration [Set] copies ARE the trace: each logs the
-                 source assignment and the node's cell it writes. A minted scope's updates log too
-                 (gh-ocannl-2111), but against a codegen-minted local, naming the cell only at the
-                 closing store. The serial baseline's widening declines under logging for the same
-                 reason (C_syntax.try_localize_serial_reduce), so within a logged regime the
-                 unrolled and serial candidates still agree — both per-step. *)
-              if Utils.debug_log_from_routines () then None
-              else
-                Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges)
-                  ~dominating_guards:guards ~free_of:[ axis ] fc.body
-            in
-            match mint with
-            | Some (tn, idcs, base, debug, rebuild) ->
-                let id, update_code =
-                  match base with
-                  | `Update llsc ->
-                      let id = Low_level.get_scope tn in
-                      (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
-                  | `Scope (id, rest) ->
-                      (* A previous materializing unroll (of a deeper reduction axis) already minted
-                         the scope form: reuse its accumulator across this axis's copies too, or the
-                         whole-nest residency is lost — the enclosing loop is about to disappear, so
-                         codegen's scope-base hoist could not recover it. *)
-                      (id, unflat_lines rest)
-                in
-                let copies = init_last_first count ~f:(fun k -> copy k (rebuild update_code)) in
-                Set
-                  {
-                    tn;
-                    idcs;
-                    llsc =
-                      Local_scope
-                        {
-                          id;
-                          body =
-                            unflat_lines
-                              (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: copies);
-                          orig_indices = idcs;
-                          mint = Low_level.Schedule_minted;
-                        };
-                    debug;
-                  }
-            | None -> unflat_lines (init_last_first count ~f:(fun k -> copy k fc.body)))
+            accumulate_in_scope ~guards ~axis fc ~replicate:(fun body ->
+                init_last_first count ~f:(fun k -> copy k (body ()))))
   | Pad { axis; to_multiple_of } ->
       (* gh-ocannl-485 (PADTO): extend the loop extent to the next multiple of [to_multiple_of] and
          guard each effectful leaf statement of the body with [If (axis < N)] — the pad iterations
@@ -1033,12 +1059,7 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
           if m = n then for_loop fc
           else
             let iprec = Ops.index_prec () in
-            let cond =
-              Binop
-                ( Ops.Cmplt,
-                  (Embed_index (Indexing.Iterator axis), iprec),
-                  (Constant (Float.of_int n), iprec) )
-            in
+            let cond = range_guard ~iprec (Indexing.Iterator axis) n in
             let guard body = If { cond = (cond, iprec); body } in
             let rec mask stmt =
               match stmt with
@@ -1128,47 +1149,10 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
           (* gh-ocannl-639: partitioning a recognized accumulation nest carries ONE accumulator
              scope across all the segments — Partition is an index-set specialization, not a
              partial-reduction boundary, so the segment seams must not become narrowing points
-             (unlike a Split, whose halves stay one nest the widening covers whole). Same recognizer
-             and same declines as [Unroll ~materialize:true] above. *)
-          let mint =
-            if Utils.debug_log_from_routines () then None
-            else
-              Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges)
-                ~dominating_guards:guards ~free_of:[ axis ] fc.body
-          in
-          match mint with
-          | Some (tn, idcs, base, debug, rebuild) ->
-              let id, update_code =
-                match base with
-                | `Update llsc ->
-                    let id = Low_level.get_scope tn in
-                    (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
-                | `Scope (id, rest) -> (id, unflat_lines rest)
-              in
-              let segments =
-                List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
-                    segment s lo hi (rebuild update_code))
-              in
-              Set
-                {
-                  tn;
-                  idcs;
-                  llsc =
-                    Local_scope
-                      {
-                        id;
-                        body =
-                          unflat_lines
-                            (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: segments);
-                        orig_indices = idcs;
-                        mint = Low_level.Schedule_minted;
-                      };
-                  debug;
-                }
-          | None ->
-              unflat_lines
-                (List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
-                     segment s lo hi fc.body)))
+             (unlike a Split, whose halves stay one nest the widening covers whole). *)
+          accumulate_in_scope ~guards ~axis fc ~replicate:(fun body ->
+              List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
+                  segment s lo hi (body ()))))
   | Expand_zero { tn; indices } ->
       (* Whole-node [Zero_out] is never distributed across hardware threads ([validate_parallel]
          rejects it in multi-threaded kernels); expand it into an ordinary loop nest — over the
@@ -1246,6 +1230,21 @@ let fresh_tile_id =
   fun () ->
     Int.incr c;
     !c
+
+(* A fresh schedule-minted node of precision [prec] with unpadded [dims], labelled [label] ahead of
+   [owner]'s label. *)
+let new_tile prec ~label ~owner dims =
+  Tn.create ~namespace:tile_namespace prec ~id:(fresh_tile_id ()) ~label:(label :: owner.Tn.label)
+    ~unpadded_dims:(lazy dims)
+    ~padding:(lazy None)
+    ()
+
+(* Place a minted [tile] [Local] in [opt]'s placement table at [site], and give it its traced-store
+   entry. The caller spells [site]: a provenance tag's minter is the binding the tag is written
+   in. *)
+let place_local_tile (opt : Low_level.optimized) tile site =
+  Tn.Placements.update opt.optimize_ctx.placements tile Tn.Local site;
+  ignore (Low_level.get_node opt.traced_store tile : Low_level.traced_array)
 
 (* The factor a [Stage] tile axis is compacted by (gh-ocannl-502, generalized by gh-ocannl-1148):
    the gcd of its tile part's coefficients, so [1] when the part is empty or any term is
@@ -1755,13 +1754,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
              normalize_affine ~terms:tp ~offset:0))
     in
     let prec = stage_prec in
-    let tile =
-      Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-        ~label:("packed" :: source.Tn.label)
-        ~unpadded_dims:(lazy packed_dims)
-        ~padding:(lazy None)
-        ()
-    in
+    let tile = new_tile (Tn.Specified prec) ~label:"packed" ~owner:source packed_dims in
     (* A host-initialized constant: [Effectively_constant] intent, materialized in this lineage —
        [allocate_delta] routes it (read-only, host-init-backed) into the per-device constant pool,
        and [Host_inits.mem] keeps it out of the routine's required inputs. *)
@@ -1965,16 +1958,8 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
                      "Schedule.Stage: Swizzle_b128 requires a power-of-two count > 1 of 16-byte \
                       units per row, got %d"
                      units));
-    let tile =
-      Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-        ~label:("tile" :: source.Tn.label)
-        ~unpadded_dims:(lazy tile_dims)
-        ~padding:(lazy None)
-        ()
-    in
-    Tn.Placements.update opt.Low_level.optimize_ctx.placements tile Tn.Local
-      (Site "175:stage-shared-tile");
-    ignore (get_node opt.traced_store tile : traced_array);
+    let tile = new_tile (Tn.Specified prec) ~label:"tile" ~owner:source tile_dims in
+    place_local_tile opt tile (Site "175:stage-shared-tile");
     (* The load nest. *)
     let stage_axes = if shared then hardware_axes opt.llc else [] in
     (* Pick a copy loop for a workgroup axis of [width] at hardware [slot]. Always prefer an
@@ -2123,12 +2108,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
     in
     let guarded_get =
       Array.fold tile_axes ~init:load ~f:(fun rhs (a, _) ->
-          let cond =
-            Binop
-              ( Ops.Cmplt,
-                (Embed_index load_src_idcs.(a), iprec),
-                (Constant (Float.of_int src_dims.(a)), iprec) )
-          in
+          let cond = range_guard ~iprec load_src_idcs.(a) src_dims.(a) in
           Ternop (Ops.Where, (cond, iprec), (rhs, prec), (Constant 0., prec)))
     in
     let load_stmt = Set { tn = tile; idcs = tile_store_idcs; llsc = guarded_get; debug = "" } in
@@ -2161,12 +2141,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
               ~fidx:(subst_axis_index ~sym:s_inner ~by:{ terms = [ (1, w_sym) ]; offset = 0 })
               load_stmt
           in
-          let cond =
-            Binop
-              ( Ops.Cmplt,
-                (Embed_index (Indexing.Iterator w_sym), iprec),
-                (Constant (Float.of_int e), iprec) )
-          in
+          let cond = range_guard ~iprec (Indexing.Iterator w_sym) e in
           If { cond = (cond, iprec); body = stmt }
       | `Divide_inner (s_inner, _, w_sym, w) ->
           (* [s_inner := w * s_inner + w_sym]: per copy step, the [w] lanes cover a contiguous chunk
@@ -2346,12 +2321,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
                       ~f:(fun cbody ->
                         If
                           {
-                            cond =
-                              ( Binop
-                                  ( Ops.Cmplt,
-                                    (Embed_index (Indexing.Iterator t), iprec),
-                                    (Constant (Float.of_int e), iprec) ),
-                                iprec );
+                            cond = (range_guard ~iprec (Indexing.Iterator t) e, iprec);
                             body =
                               map_code
                                 ~fidx:
@@ -2495,12 +2465,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
       let subst by = map_code ~fidx:(subst_axis_index ~sym:rotor ~by) load_nest in
       let prologue = subst { terms = []; offset = fc.from_ } in
       let prefetch = subst { terms = [ (1, rotor) ]; offset = 1 } in
-      let guard =
-        Binop
-          ( Ops.Cmplt,
-            (Embed_index (Indexing.Iterator rotor), iprec),
-            (Constant (Float.of_int fc.to_), iprec) )
-      in
+      let guard = range_guard ~iprec (Indexing.Iterator rotor) fc.to_ in
       let guarded_prefetch = If { cond = (guard, iprec); body = prefetch } in
       (* Same-anchor composition (Codex P2 on PR #303): a previous pipelined stage at this rotor
          already restructured the body to [barrier; prefetches...; compute] and appended the
@@ -2933,11 +2898,11 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
             | Some (Grid | Workgroup | Workgroup_reduce | Vectorized) -> false)
       in
       let output_mask (c : scalar_t) =
-        match c with
-        | Binop (Ops.Cmplt, (Embed_index e, _), (Constant n, _)) ->
+        match range_guard_view c with
+        | Some (e, n) ->
             Array.existsi idcs0 ~f:(fun a idx ->
                 Indexing.equal_axis_index idx e && Float.(n <= of_int tgt_dims.(a)))
-        | _ -> false
+        | None -> false
       in
       (* Only the invariant conditions gate the transfers; the masks stay on the update, and
          [dropped_conds] records them so we can decide whether untouched cells need a per-cell
@@ -3173,12 +3138,12 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
                 let exact_output_mask (c, cprec) =
                   Ops.equal_prec cprec iprec
                   &&
-                  match c with
-                  | Binop (Ops.Cmplt, (Embed_index e, _), (Constant n, _)) ->
+                  match range_guard_view c with
+                  | Some (e, n) ->
                       Array.exists tile_axes ~f:(fun (a, _) ->
                           Indexing.equal_axis_index idcs0.(a) e
                           && Float.equal n (Float.of_int tgt_dims.(a)))
-                  | _ -> false
+                  | None -> false
                 in
                 let remaining_conds =
                   List.filter dropped_conds ~f:(fun cond -> not (exact_output_mask cond))
@@ -3202,31 +3167,20 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
                 List.exists !write_sites ~f:write_site_guaranteed)
       in
       let tile =
-        Tn.create ~namespace:tile_namespace
+        new_tile
           (if wide then Tn.Default tile_prec else Tn.Specified tile_prec)
-          ~id:(fresh_tile_id ()) ~label:("acc" :: target.Tn.label)
-          ~unpadded_dims:(lazy tile_dims)
-          ~padding:(lazy None)
-          ()
+          ~label:"acc" ~owner:target tile_dims
       in
-      Tn.Placements.update opt.Low_level.optimize_ctx.placements tile Tn.Local
-        (Site "176:tensorize-acc-tile");
-      ignore (get_node opt.traced_store tile : traced_array);
+      place_local_tile opt tile (Site "176:tensorize-acc-tile");
       if wide then app.wide_tiles := (target, tile) :: !(app.wide_tiles);
       app.privatized := (target, tile) :: !(app.privatized);
       let touched =
         if not needs_touched_flag then None
         else
           let flag =
-            Tn.create ~namespace:tile_namespace (Tn.Specified Ops.byte) ~id:(fresh_tile_id ())
-              ~label:("acc_touched" :: target.Tn.label)
-              ~unpadded_dims:(lazy tile_dims)
-              ~padding:(lazy None)
-              ()
+            new_tile (Tn.Specified Ops.byte) ~label:"acc_touched" ~owner:target tile_dims
           in
-          Tn.Placements.update opt.Low_level.optimize_ctx.placements flag Tn.Local
-            (Site "2546:privatize-acc-touched");
-          ignore (get_node opt.traced_store flag : traced_array);
+          place_local_tile opt flag (Site "2546:privatize-acc-touched");
           Some flag
       in
       let tile_read_idcs =
@@ -3291,24 +3245,14 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
         let stmt =
           if List.is_empty dropped_conds then
             Array.fold tile_axes ~init:stmt ~f:(fun stmt (a, _) ->
-                let cond =
-                  Binop
-                    ( Ops.Cmplt,
-                      (Embed_index src_idcs.(a), iprec),
-                      (Constant (Float.of_int tgt_dims.(a)), iprec) )
-                in
+                let cond = range_guard ~iprec src_idcs.(a) tgt_dims.(a) in
                 If { cond = (cond, iprec); body = stmt })
           else
             Array.foldi src_idcs ~init:stmt ~f:(fun a stmt idx ->
                 match idx with
                 | Indexing.Sub_axis -> stmt
                 | _ ->
-                    let upper =
-                      Binop
-                        ( Ops.Cmplt,
-                          (Embed_index idx, iprec),
-                          (Constant (Float.of_int tgt_dims.(a)), iprec) )
-                    in
+                    let upper = range_guard ~iprec idx tgt_dims.(a) in
                     let lower = Binop (Ops.Cmple, (Constant 0., iprec), (Embed_index idx, iprec)) in
                     If { cond = (lower, iprec); body = If { cond = (upper, iprec); body = stmt } })
         in
@@ -3453,11 +3397,8 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
   let block_it = Indexing.Iterator block_index in
   let mint_partials () =
     let partials =
-      Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-        ~label:("partials" :: target.Tn.label)
-        ~unpadded_dims:(lazy (Array.append [| num_blocks |] tgt_dims))
-        ~padding:(lazy None)
-        ()
+      new_tile (Tn.Specified prec) ~label:"partials" ~owner:target
+        (Array.append [| num_blocks |] tgt_dims)
     in
     Tn.Placements.update opt.Low_level.optimize_ctx.placements partials Tn.On_device
       (Site "184:split-reduce-partials");
@@ -3552,14 +3493,9 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
           if chunk * num_blocks = n then body
           else
             let cond =
-              Binop
-                ( Ops.Cmplt,
-                  ( Embed_index
-                      (Indexing.affine
-                         ~symbols:[ (chunk, block_index); (1, inner_index) ]
-                         ~offset:0),
-                    iprec ),
-                  (Constant (Float.of_int n), iprec) )
+              range_guard ~iprec
+                (Indexing.affine ~symbols:[ (chunk, block_index); (1, inner_index) ] ~offset:0)
+                n
             in
             If { cond = (cond, iprec); body }
         in
@@ -3871,19 +3807,7 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
         refuse
           "Schedule.Tensorize: Concat and flattened (Sub_axis) accumulator indices are unsupported"
   in
-  let lane0 p body =
-    let cond =
-      Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator lane), iprec), (Constant 0., iprec))
-    in
-    For_loop
-      {
-        index = lane;
-        from_ = 0;
-        to_ = p - 1;
-        body = If { cond = (cond, iprec); body };
-        axis = Workgroup;
-      }
-  in
+  let lane0 width body = lane0_loop ~iprec ~lane ~width body in
   (* The shared core of the two contraction sites: mint the fragment, retarget the [Tile_mma] (and
      its fallback's writes) inside [body] via [replace], and assemble [init-load; (barrier;) reloop
      body'; (barrier;) store-back] — the transfers guarded by the pad masks over the fresh fragment
@@ -3895,15 +3819,8 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
     | Some original_d_idcs, Some (i, j) ->
         let prec = Lazy.force target.Tn.storage_prec in
         let mint ~label ~site =
-          let tn =
-            Tn.create ~namespace:tile_namespace (Tn.Specified prec) ~id:(fresh_tile_id ())
-              ~label:(label :: target.Tn.label)
-              ~unpadded_dims:(lazy [| m; n |])
-              ~padding:(lazy None)
-              ()
-          in
-          Tn.Placements.update opt.optimize_ctx.placements tn Tn.Local site;
-          ignore (get_node opt.traced_store tn : traced_array);
+          let tn = new_tile (Tn.Specified prec) ~label ~owner:target [| m; n |] in
+          place_local_tile opt tn site;
           tn
         in
         let fragment = mint ~label:"fragment" ~site:(Site "178:mma-fragment") in
@@ -3956,7 +3873,7 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
         let mask_cond pm =
           let role = if pm.pm_row then fi else fj in
           let idx = normalize_affine ~terms:((1, role) :: pm.pm_terms) ~offset:pm.pm_offset in
-          Binop (Ops.Cmplt, (Embed_index idx, iprec), (Constant (Float.of_int pm.pm_bound), iprec))
+          range_guard ~iprec idx pm.pm_bound
         in
         (* The masked transfers between [target] and [tile]: the padded block's valid region
            round-trips, its out-of-range slots load as 0 and are never stored. [tile] is the
@@ -4510,19 +4427,6 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
                 radix 1 sorted))
   in
   let iprec = Ops.index_prec () in
-  let lane0 ~lane ~width body =
-    let cond =
-      Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator lane), iprec), (Constant 0., iprec))
-    in
-    For_loop
-      {
-        index = lane;
-        from_ = 0;
-        to_ = width - 1;
-        body = If { cond = (cond, iprec); body };
-        axis = Workgroup;
-      }
-  in
   let is_lane0_guard lane = function
     | Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator s), _), (Constant z, _))
     | Binop (Ops.Cmpeq, (Constant z, _), (Embed_index (Indexing.Iterator s), _)) ->
@@ -4572,12 +4476,10 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
      [contract_tensorized_accumulator] builds exactly this form). Guards in any other shape are not
      understood and keep the fusion rejected. *)
   let guard_axis ~(st_idcs : Indexing.axis_index array) cond : int option =
-    match cond with
-    | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) ->
+    Option.bind (range_guard_view cond) ~f:(fun (idx, bound) ->
         Array.findi st_idcs ~f:(fun ax site_idx ->
             Indexing.equal_axis_index idx site_idx && Float.equal bound (Float.of_int dims.(ax)))
-        |> Option.map ~f:fst
-    | _ -> None
+        |> Option.map ~f:fst)
   in
   (* --- Site 1b: the whole-K [Tile_mma] writing [target] directly (the unstaged tensorized
      pipelines, gh-ocannl-521): there is no store-back statement — the intrinsic block itself
@@ -4764,7 +4666,7 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
                 List.fold_right loops ~init:tail_leaf ~f:(fun (s, e) body ->
                     For_loop { index = s; from_ = 0; to_ = e - 1; body; axis = Serial })
               in
-              Seq (For_loop fc, lane0 ~lane ~width body)
+              Seq (For_loop fc, lane0_loop ~iprec ~lane ~width body)
           | None -> (
               match match_wholek (For_loop fc) with
               | Some (lane, width, d_base, m, n) ->
@@ -4808,7 +4710,7 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
                             };
                       }
                   in
-                  Seq (For_loop fc, lane0 ~lane ~width body)
+                  Seq (For_loop fc, lane0_loop ~iprec ~lane ~width body)
               | None -> (
                   match fc.axis with
                   | Workgroup | Workgroup_reduce -> For_loop fc
@@ -4868,13 +4770,12 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
         | If { cond = cond, _; body } -> (
             if not (writes_tn target body) then None
             else
-              match cond with
+              match range_guard_view cond with
               (* A pad mask (gh-ocannl-485, gh-ocannl-730: the padded GPU block-tiling pipeline's
                  [Privatize] store-back, gh-ocannl-1325) is a range guard judged per axis below, in
                  [guard_axis]'s form. *)
-              | Binop (Ops.Cmplt, (Embed_index _, _), (Constant _, _)) ->
-                  find_write path (cond :: guards) body
-              | _ -> fail "guarded writes of the reduction output are unsupported")
+              | Some _ -> find_write path (cond :: guards) body
+              | None -> fail "guarded writes of the reduction output are unsupported")
         | _ -> None
       in
       match find_write [] [] red_stmt with
@@ -5204,17 +5105,8 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
   let dims tn = Lazy.force tn.Tn.dims in
   let bk = (dims site.fs_s).(0) and dv = (dims site.fs_u).(0) in
   let mint ~label ~like d =
-    let tile =
-      Tn.create ~namespace:tile_namespace
-        (Tn.Specified (Lazy.force like.Tn.storage_prec))
-        ~id:(fresh_tile_id ()) ~label:(label :: like.Tn.label)
-        ~unpadded_dims:(lazy d)
-        ~padding:(lazy None)
-        ()
-    in
-    Tn.Placements.update opt.optimize_ctx.placements tile Tn.Local
-      (Site "1003:fold-mma-shared-tile");
-    ignore (get_node opt.traced_store tile : traced_array);
+    let tile = new_tile (Tn.Specified (Lazy.force like.Tn.storage_prec)) ~label ~owner:like d in
+    place_local_tile opt tile (Site "1003:fold-mma-shared-tile");
     tile
   in
   let s2 = mint ~label:"shared" ~like:site.fs_s [| width; bk |] in
@@ -5230,8 +5122,23 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
   let iter s = { terms = [ (1, s) ]; offset = 0 } in
   let row_of s = { terms = [ (width, block); (1, s) ]; offset = 0 } in
   (* One [Tile_mma] over the block, built by [tensorize_llc] from its scalar micro-kernel, whose
-     lane is the enclosing row loop. *)
-  let tile_mma ~i ~j ~k micro =
+     lane is the enclosing row loop: [acc[i, j] += a * b] over a serial nest of [i] below [width],
+     [j] through [j_to] and [k] through [k_to]. *)
+  let tile_mma ~i ~j ~j_to ~k ~k_to ~acc a b =
+    let at = [| Indexing.Iterator i; Indexing.Iterator j |] in
+    let loop index to_ body = for_loop { index; from_ = 0; to_; axis = Serial; body } in
+    let micro =
+      loop i (width - 1)
+        (loop j j_to
+           (loop k k_to
+              (Set
+                 {
+                   tn = acc;
+                   idcs = at;
+                   llsc = apply_op (Ops.Ternop Ops.FMA) [| a; b; Get (acc, at) |];
+                   debug = "";
+                 })))
+    in
     match
       tensorize_llc ~zero_fringe:(fun _ -> false) ~i ~j ~k ~lane ~simd_width:width ~tile:None micro
     with
@@ -5248,46 +5155,6 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
         let j' = Indexing.get_symbol () in
         let k' = Indexing.get_symbol () in
         let subs = [ (query, row_of i'); (j, iter j'); (d, iter k') ] in
-        let at = [| Indexing.Iterator i'; Indexing.Iterator j' |] in
-        let micro =
-          for_loop
-            {
-              index = i';
-              from_ = 0;
-              to_ = width - 1;
-              axis = Serial;
-              body =
-                for_loop
-                  {
-                    index = j';
-                    from_ = 0;
-                    to_ = j_to;
-                    axis = Serial;
-                    body =
-                      for_loop
-                        {
-                          index = k';
-                          from_ = 0;
-                          to_ = d_to;
-                          axis = Serial;
-                          body =
-                            Set
-                              {
-                                tn = s2;
-                                idcs = at;
-                                llsc =
-                                  apply_op (Ops.Ternop Ops.FMA)
-                                    [|
-                                      Get (x_tn, Array.map x_idcs ~f:(sub_syms subs));
-                                      Get (y_tn, Array.map y_idcs ~f:(sub_syms subs));
-                                      Get (s2, at);
-                                    |];
-                                debug = "";
-                              };
-                        };
-                  };
-            }
-        in
         let jz = Indexing.get_symbol () in
         let jc = Indexing.get_symbol () in
         let zero =
@@ -5327,53 +5194,27 @@ let apply_fold_mma ~query ~lane ~block ~width (opt : Low_level.optimized) : Low_
                         });
                })
         in
-        [ zero; Workgroup_barrier; tile_mma ~i:i' ~j:j' ~k:k' micro; Workgroup_barrier; chained ]
+        [
+          zero;
+          Workgroup_barrier;
+          tile_mma ~i:i' ~j:j' ~j_to ~k:k' ~k_to:d_to ~acc:s2
+            (Get (x_tn, Array.map x_idcs ~f:(sub_syms subs)))
+            (Get (y_tn, Array.map y_idcs ~f:(sub_syms subs)));
+          Workgroup_barrier;
+          chained;
+        ]
     | None, Some (e, e_to, j, j_to, (v_tn, v_idcs)) ->
         let i' = Indexing.get_symbol () in
         let e' = Indexing.get_symbol () in
         let k' = Indexing.get_symbol () in
         let subs = [ (query, row_of i'); (e, iter e'); (j, iter k') ] in
-        let at = [| Indexing.Iterator i'; Indexing.Iterator e' |] in
-        let micro =
-          for_loop
-            {
-              index = i';
-              from_ = 0;
-              to_ = width - 1;
-              axis = Serial;
-              body =
-                for_loop
-                  {
-                    index = e';
-                    from_ = 0;
-                    to_ = e_to;
-                    axis = Serial;
-                    body =
-                      for_loop
-                        {
-                          index = k';
-                          from_ = 0;
-                          to_ = j_to;
-                          axis = Serial;
-                          body =
-                            Set
-                              {
-                                tn = u2;
-                                idcs = at;
-                                llsc =
-                                  apply_op (Ops.Ternop Ops.FMA)
-                                    [|
-                                      Get (s2, [| Indexing.Iterator i'; Indexing.Iterator k' |]);
-                                      Get (v_tn, Array.map v_idcs ~f:(sub_syms subs));
-                                      Get (u2, at);
-                                    |];
-                                debug = "";
-                              };
-                        };
-                  };
-            }
-        in
-        [ Workgroup_barrier; tile_mma ~i:i' ~j:e' ~k:k' micro; Workgroup_barrier ]
+        [
+          Workgroup_barrier;
+          tile_mma ~i:i' ~j:e' ~j_to:e_to ~k:k' ~k_to:j_to ~acc:u2
+            (Get (s2, [| Indexing.Iterator i'; Indexing.Iterator k' |]))
+            (Get (v_tn, Array.map v_idcs ~f:(sub_syms subs)));
+          Workgroup_barrier;
+        ]
     | None, None -> [ per_row stmt ]
   in
   let row_body =
@@ -5455,22 +5296,6 @@ let apply_opt_op_unchecked ~app (opt : Low_level.optimized) (op : optop) : Low_l
   | (Swap _ | Retype _ | Unroll _ | Pad _ | Expand_zero _) as op ->
       { opt with llc = apply_op opt.Low_level.llc op }
 
-let optop_label = function
-  | Stage _ -> "Stage"
-  | Privatize _ -> "Privatize"
-  | Tensorize _ -> "Tensorize"
-  | Fold_mma _ -> "Fold_mma"
-  | Fuse_epilogue _ -> "Fuse_epilogue"
-  | Split_reduce _ -> "Split_reduce"
-  | Split _ -> "Split"
-  | Coalesce _ -> "Coalesce"
-  | Partition _ -> "Partition"
-  | Swap _ -> "Swap"
-  | Retype _ -> "Retype"
-  | Unroll _ -> "Unroll"
-  | Pad _ -> "Pad"
-  | Expand_zero _ -> "Expand_zero"
-
 (* gh-ocannl-1467: the scope grammar. A [Local_scope] body is hoisted out of the position it is
    written in, so it may hold neither a hardware-annotated loop (no kernel's hardware-axis table
    holds one: the renderer and {!Low_level.validate_parallel} refuse it) nor an effect beyond the
@@ -5518,7 +5343,7 @@ let scope_grammar_added ~(before : Low_level.t) ~(after : Low_level.t) =
 
 let scope_grammar_message ~op = function
   | Hardware_loop_in_scope { loop; axis; scope } ->
-      "Schedule." ^ optop_label op ^ ": leaves the hardware-annotated loop "
+      "Schedule." ^ optop_name op ^ ": leaves the hardware-annotated loop "
       ^ Indexing.symbol_ident loop ^ " ("
       ^ Sexp.to_string (Low_level.sexp_of_axis_type axis)
       ^ ") inside the body of local scope "
@@ -5526,7 +5351,7 @@ let scope_grammar_message ~op = function
       ^ Tn.debug_name scope.Low_level.tn
       ^ " -- a scope body is hoisted out of its position and is in no kernel's hardware-axis table \
          (gh-ocannl-1467)"
-  | Impure_scope_body msg -> "Schedule." ^ optop_label op ^ ": leaves an impure scope body: " ^ msg
+  | Impure_scope_body msg -> "Schedule." ^ optop_name op ^ ": leaves an impure scope body: " ^ msg
 
 (* gh-ocannl-2314: a schedule's entry program must have pure scope bodies. Several ops read writes
    at statement level only and never look inside a scalar ([privatized_tile_split]'s [writes], the
@@ -5612,8 +5437,8 @@ let apply_opt_op ~app (opt : Low_level.optimized) (op : optop) : Low_level.optim
   List.iter !(app.privatized) ~f:(fun (target, tile) ->
       Option.iter (privatized_tile_split ~tile llc) ~f:(fun (loop, axis) ->
           refuse ~check:"privatize_tile_lifetime"
-            ("Schedule." ^ optop_label op ^ ": the hardware-typed loop "
-           ^ Indexing.symbol_ident loop ^ " ("
+            ("Schedule." ^ optop_name op ^ ": the hardware-typed loop " ^ Indexing.symbol_ident loop
+           ^ " ("
             ^ Sexp.to_string (Low_level.sexp_of_axis_type axis)
             ^ ") lies inside the per-thread lifetime of the Privatize tile of "
             ^ Tn.debug_name target
@@ -6787,12 +6612,17 @@ type nest_info = {
   n_accesses : access list;
 }
 
+(* A loop nest: a [For_loop], possibly under [If]s. *)
+let rec is_nest : Low_level.t -> bool = function
+  | For_loop _ -> true
+  | If { body; _ } -> is_nest body
+  | _ -> false
+
 (* Top-level statements of the kernel: [For_loop] (possibly [If]-wrapped) statements become nests;
    everything else contributes to the "bare" pseudo-nest (executed unconditionally by every thread
    of the launch). *)
 let split_nests plc (llc : Low_level.t) : nest_info list * access list =
   let open Low_level in
-  let rec is_nest = function For_loop _ -> true | If { body; _ } -> is_nest body | _ -> false in
   let stmts = flat_lines [ llc ] in
   let local_syms = Low_level.scope_value_syms llc in
   let nests, bare =
@@ -6802,8 +6632,6 @@ let split_nests plc (llc : Low_level.t) : nest_info list * access list =
         else Second (scan_accesses plc ~local_syms stmt))
   in
   (nests, List.concat bare)
-
-let mentions_sym = Indexing.axis_index_mentions_any
 
 (* The affine-query view of an access (gh-ocannl-1162): a vectorized write is the base of a run of
    flat cells, and a dynamic access's [dyn_axis] component is a data-dependent row (the vector holds
@@ -6907,6 +6735,14 @@ let lane_preamble_reductions ~lane (nest : Low_level.t) : (Indexing.symbol * int
         | _ -> [])
     | _ -> [])
 
+(* A loop of a nest's parallel chain ({!nest_chain}): its symbol and extent, and the [For_loop]
+   statement itself, which the CPU preset's work gate reads ({!cpu_fork_join_loops}). *)
+type chain_loop = { cl_index : Indexing.symbol; cl_extent : int; cl_stmt : Low_level.t }
+
+(* A chain as its loops' symbols and extents, outermost first: what the lane planner and
+   {!aligned_chains}' callers consume. *)
+let chain_loops chain = List.map chain ~f:(fun l -> (l.cl_index, l.cl_extent))
+
 (* One nest's parallelizable chain, before any cross-nest alignment: the outermost (up to
    [max_chain]) Serial path loops whose index occurs as a plain [Iterator] component in every
    materialized write vector of the nest -- or, under [shared_locals], of every write vector of a
@@ -6920,7 +6756,7 @@ let lane_preamble_reductions ~lane (nest : Low_level.t) : (Indexing.symbol * int
    The C renderer's shared/privatization rule for locals under a pool-parallel [Grid] loop
    ([C_syntax.parallel_grid_safe]) stays the final word on whether the loop renders in parallel. *)
 let nest_chain ~plc ~lanes ~preamble_reductions ~shared_locals ~select_chain ~max_chain
-    (n : nest_info) : Low_level.t list * bool =
+    (n : nest_info) : chain_loop list * bool =
   let open Low_level in
   let mat_writes =
     List.filter n.n_accesses ~f:(fun a ->
@@ -6937,9 +6773,10 @@ let nest_chain ~plc ~lanes ~preamble_reductions ~shared_locals ~select_chain ~ma
         Array.exists a.a_idcs ~f:(fun idx -> Indexing.equal_axis_index idx (Indexing.Iterator s)))
   in
   let chain =
-    List.filter (path_loops ~lanes ~preamble_reductions n.n_loops) ~f:(function
-      | For_loop fc -> fc.from_ = 0 && qualifies fc.index
-      | _ -> false)
+    List.filter_map (path_loops ~lanes ~preamble_reductions n.n_loops) ~f:(function
+      | For_loop fc as stmt when fc.from_ = 0 && qualifies fc.index ->
+          Some { cl_index = fc.index; cl_extent = fc.to_ + 1; cl_stmt = stmt }
+      | _ -> None)
     |> select_chain
     |> fun l -> List.take l max_chain
   in
@@ -6965,7 +6802,7 @@ let nest_hazards ~plc (n : nest_info) (syms : Indexing.symbol list) : unit =
         List.map accs ~f:(fun a ->
             if p < Array.length a.a_idcs then a.a_idcs.(p) else Indexing.Fixed_idx 0)
       in
-      if List.exists comps ~f:(mentions_sym syms) then
+      if List.exists comps ~f:(Indexing.axis_index_mentions_any syms) then
         match comps with
         | [] -> ()
         | c0 :: rest ->
@@ -6981,7 +6818,8 @@ let nest_hazards ~plc (n : nest_info) (syms : Indexing.symbol list) : unit =
       if written then
         let is_mat = Tn.Placements.is_materialized_peek plc (List.hd_exn accs).a_tn in
         let chain_relevant =
-          List.exists accs ~f:(fun a -> Array.exists a.a_idcs ~f:(mentions_sym syms))
+          List.exists accs ~f:(fun a ->
+              Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any syms))
         in
         if is_mat || chain_relevant then (
           let has_dynamic = List.exists accs ~f:(fun a -> Option.is_some a.a_dyn_axis) in
@@ -7044,7 +6882,7 @@ let nest_hazards ~plc (n : nest_info) (syms : Indexing.symbol list) : unit =
    extension (the GPU preset's lane geometry, see {!lane_geometry}). The CPU preset does not use
    this analysis ({!cpu_fork_join_loops}). *)
 let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = false)
-    ?(preamble_reductions = false) (opt : Low_level.optimized) : Low_level.t list list =
+    ?(preamble_reductions = false) (opt : Low_level.optimized) : chain_loop list list =
   let open Low_level in
   let plc = opt.optimize_ctx.placements in
   let nests, bare = split_nests plc opt.llc in
@@ -7062,9 +6900,7 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
         if List.is_empty chain && has_mat_writes then raise Bail;
         chain)
   in
-  let chain_syms chain =
-    List.filter_map chain ~f:(function For_loop fc -> Some fc.index | _ -> None)
-  in
+  let chain_syms chain = List.map chain ~f:(fun l -> l.cl_index) in
   (* Access groups: the nests plus the bare pseudo-group (executed unconditionally, no chain). *)
   let groups =
     Array.of_list (List.map2_exn nests chains ~f:(fun n c -> (n.n_accesses, c)) @ [ (bare, []) ])
@@ -7079,9 +6915,7 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
   let full_syms = Array.map groups ~f:(fun (_, c) -> chain_syms c) in
   let sym_arr = Array.map full_syms ~f:Array.of_list in
   let extent_arr =
-    Array.map groups ~f:(fun (_, c) ->
-        Array.of_list
-          (List.filter_map c ~f:(function For_loop fc -> Some (fc.to_ + 1) | _ -> None)))
+    Array.map groups ~f:(fun (_, c) -> Array.of_list_map c ~f:(fun l -> l.cl_extent))
   in
   (* Per-group loop-bound environments (the bare pseudo-group binds no loops): the box domains for
      the affine conflict queries below. *)
@@ -7108,10 +6942,12 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
                    exempt from the cross-nest edge either. *)
                 List.exists accs ~f:(fun a ->
                     a.a_write
-                    && (Array.exists a.a_idcs ~f:(mentions_sym syms)
+                    && (Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any syms)
                        || List.exists a.a_val_syms ~f:(fun s ->
                            List.mem syms s ~equal:Indexing.equal_symbol
-                           && not (Array.exists a.a_idcs ~f:(mentions_sym [ s ])))))
+                           && not
+                                (Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any [ s ])))
+                       ))
               in
               if
                 (List.exists accs_i ~f:(fun a -> a.a_write)
@@ -7155,7 +6991,9 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
       let rank = max (Array.length a.a_idcs) (Array.length b.a_idcs) in
       let aligned_at p =
         let ci = comp a.a_idcs p and cj = comp b.a_idcs p in
-        match (mentions_sym syms_i ci, mentions_sym syms_j cj) with
+        match
+          (Indexing.axis_index_mentions_any syms_i ci, Indexing.axis_index_mentions_any syms_j cj)
+        with
         | false, false -> true
         | true, true -> (
             match (ci, cj) with
@@ -7214,7 +7052,7 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
                    (not a.a_write)
                    || List.for_all a.a_val_syms ~f:(fun s ->
                        (not (List.mem syms s ~equal:Indexing.equal_symbol))
-                       || Array.exists a.a_idcs ~f:(mentions_sym [ s ]))))
+                       || Array.exists a.a_idcs ~f:(Indexing.axis_index_mentions_any [ s ]))))
       in
       value_invariant_ok
       && List.for_all accs_i ~f:(fun a ->
@@ -7265,16 +7103,14 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
    constant accept: a raise means an accepted schedule contains a read of per-thread scratch not
    provably covered by the same thread's earlier writes. Nodes with dynamic accesses are skipped
    (scatter into scratch: statically unknown cells). *)
-let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : Low_level.t list list) :
+let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : chain_loop list list) :
     unit =
   if Lazy.force Affine.crosscheck_enabled then (
     let open Low_level in
     let plc = opt.optimize_ctx.placements in
     let nests, _bare = split_nests plc opt.llc in
     let stmts = flat_lines [ opt.llc ] in
-    let chain_syms chain =
-      List.filter_map chain ~f:(function For_loop fc -> Some fc.index | _ -> None)
-    in
+    let chain_syms chain = List.map chain ~f:(fun l -> l.cl_index) in
     (* Canonical thread symbols: per chain position, the first nest's symbol (no fresh symbols —
        allocating here would drift symbol numbering when the crosscheck is enabled). Symbols are
        unique per loop construct, so a canonical symbol cannot occur in another nest already. *)
@@ -7373,10 +7209,7 @@ let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : Low_lev
             ~query_safe ~witness:!witness))
 
 (* Parallel iterations a chain covers. *)
-let chain_size chain =
-  List.fold chain ~init:1 ~f:(fun sz -> function
-    | Low_level.For_loop fc -> sz * (fc.to_ + 1)
-    | _ -> sz)
+let chain_size chain = List.fold chain ~init:1 ~f:(fun sz l -> sz * l.cl_extent)
 
 (* Threshold helper: skip kernels whose largest parallelizable nest is too small to pay for a launch
    (GPU; the CPU preset gates per dispatch on work instead, gh-ocannl-1458). *)
@@ -7417,12 +7250,7 @@ let aligned_chains ?max_chain ?(expanded_zeros = []) (opt : Low_level.optimized)
   | exception Bail -> None
   | chains ->
       let nests, _bare = split_nests opt.optimize_ctx.placements opt.llc in
-      Some
-        (List.map2_exn nests chains ~f:(fun n chain ->
-             ( n.n_loops,
-               List.filter_map chain ~f:(function
-                 | Low_level.For_loop fc -> Some (fc.index, fc.to_ + 1)
-                 | _ -> None) )))
+      Some (List.map2_exn nests chains ~f:(fun n chain -> (n.n_loops, chain_loops chain)))
 
 (** {2 The launch-geometry predicate (gh-ocannl-709)}
 
@@ -7534,6 +7362,12 @@ let checked_mul a b =
 
 let checked_product = List.fold ~init:(Some 1) ~f:(fun acc n -> Option.bind acc ~f:(checked_mul n))
 
+(* One launch slot's size across nests: the maximum of the [k]-th innermost entry of each extent
+   list, 1 where none has one. *)
+let slot_max (extents : int list list) k =
+  List.fold extents ~init:1 ~f:(fun m l ->
+      match List.nth (List.rev l) k with Some n -> max m n | None -> m)
+
 (* The ONE encoding of the positional slot rule for a kernel whose nests' hardware loops have these
    extents (gh-ocannl-1133): per nest, its [Grid] and its [Workgroup] loop extents in NEST order,
    outermost first. Among a kernel's loops of one kind the innermost binds [.x], the next [.y], the
@@ -7545,10 +7379,7 @@ let checked_product = List.fold ~init:(Some 1) ~f:(fun acc n -> Option.bind acc 
    predictions ([Autotune.matmul_launch_geometry] and [Autotune.conv_launch_geometry]) both read
    it. *)
 let launch_geometry_of_nests (nests : (int list * int list) list) : launch_geometry option =
-  let slot_max sel k =
-    List.fold nests ~init:1 ~f:(fun m nest ->
-        match List.nth (List.rev (sel nest)) k with Some n -> max m n | None -> m)
-  in
+  let slot_max sel k = slot_max (List.map nests ~f:sel) k in
   let grid_slots = List.fold nests ~init:0 ~f:(fun m (grid, _) -> max m (List.length grid)) in
   Option.map
     (checked_product (List.map (List.range 2 grid_slots) ~f:(slot_max fst)))
@@ -7706,6 +7537,50 @@ let unify_candidates ~block_size ~fill ~limits (chains : (Indexing.symbol * int)
   in
   List.filter ~f:uniform [ own; at narrowest; one; split_short ]
 
+(* The presets' block size (config [gpu_schedule_block_size] unless given, clamped to the device's
+   caps) and parallelism threshold (config [gpu_schedule_min_parallel] unless given), shared by
+   {!default_gpu} and {!zero_expansion}.
+
+   The threshold's default is 64 (was 1024): a kernel launches either way, so on GPU any real
+   parallelism beats the serial 1x1 fallback — a single GPU thread is 1-2 orders of magnitude slower
+   than a CPU core, and the "too small to pay for a launch" reasoning of the CPU preset's fan-out
+   threshold does not transfer (there is no cheaper non-launching alternative). The remaining small
+   threshold keeps sub-simdgroup-scale programs (tutorials, scalar tails) fully serial: their
+   segments then coalesce back to a single kernel and fission's placement promotions are undone, so
+   tiny programs keep byte-identical artifacts and context contents. *)
+let preset_sizes ~limits ?block_size ?min_parallel () =
+  let block_size =
+    Option.value_or_thunk block_size ~default:(fun () ->
+        Utils.registered_int ~arg_name:"gpu_schedule_block_size")
+  in
+  let block_size = clamp_block_size ~limits block_size in
+  let min_parallel =
+    Option.value_or_thunk min_parallel ~default:(fun () ->
+        Utils.registered_int ~arg_name:"gpu_schedule_min_parallel")
+  in
+  (block_size, min_parallel)
+
+(* The presets' two-loop mapping of a (possibly suffix-selected) chain of loop extents, as [(groups,
+   lanes)] per launch: a lone loop is split into [Grid] blocks of at most [block_size] [Workgroup]
+   lanes; a pair maps its first loop to groups and at most [block_size] of its second to lanes, a
+   longer second loop's outer part staying [Serial]. {!two_loop_ops} states the mapping as ops. *)
+let two_loop_geometry ~block_size = function
+  | [] -> (0, 0)
+  | [ n ] -> ((n + block_size - 1) / block_size, min block_size n)
+  | n0 :: n1 :: _ -> (n0, min block_size n1)
+
+let two_loop_ops ~block_size : (Indexing.symbol * int) list -> optop list = function
+  | [] -> []
+  | [ (s0, n0) ] ->
+      let op, _, _ = split ~axis:s0 ~factor:(min block_size n0) ~outer:Grid ~inner:Workgroup in
+      [ op ]
+  | (s0, _) :: (s1, n1) :: _ ->
+      if n1 <= block_size then
+        [ Retype { axis = s0; ty = Grid }; Retype { axis = s1; ty = Workgroup } ]
+      else
+        let op, _, _ = split ~axis:s1 ~factor:block_size ~outer:Serial ~inner:Workgroup in
+        [ Retype { axis = s0; ty = Grid }; op ]
+
 (* The useful work a nest's mapping exposes: [(groups, active)] — [Grid] groups launched, and
    iterations executed by distinct threads (padding threads of a split tail are not work). *)
 let plan_work p =
@@ -7713,13 +7588,12 @@ let plan_work p =
     Option.value ~default:Int.max_value (checked_product (List.map (p.lp_grid @ p.lp_block) ~f:snd))
   )
 
-(* The same pair for the presets' two-loop mapping of a (possibly suffix-selected) chain: a lone
-   loop is split into blocks, a pair maps its first loop to groups and at most [block_size] of its
-   second to lanes; a longer second loop's outer part is [Serial] and does not count. *)
-let preset_work ~block_size = function
-  | [] -> (0, 0)
-  | [ n ] -> ((n + block_size - 1) / block_size, n)
-  | n0 :: n1 :: _ -> (n0, n0 * min block_size n1)
+(* The same pair for the presets' two-loop mapping ({!two_loop_geometry}) of a chain: a lone loop's
+   split tail pads lanes that are not work, and a longer second loop's outer [Serial] part does not
+   count. *)
+let preset_work ~block_size extents =
+  let groups, lanes = two_loop_geometry ~block_size extents in
+  match extents with [ n ] -> (groups, n) | _ -> (groups, groups * lanes)
 
 (* Whether the lane plans are worth taking over the presets' proved plan: per participating nest no
    fewer groups and no fewer active threads, and more active threads somewhere. A construction
@@ -7742,10 +7616,9 @@ let lane_plans_gain ~block_size ~(preset : int list list) (plans : lane_plan opt
    kernel's launch allocates, before the [.z] fold. *)
 let slot_maxima plans =
   let slots sel =
-    let n = List.fold plans ~init:0 ~f:(fun m p -> max m (List.length (sel p))) in
-    List.init n ~f:(fun k ->
-        List.fold plans ~init:1 ~f:(fun m p ->
-            match List.nth (List.rev (sel p)) k with Some e -> max m e | None -> m))
+    let extents = List.map plans ~f:sel in
+    let n = List.fold extents ~init:0 ~f:(fun m l -> max m (List.length l)) in
+    List.init n ~f:(slot_max extents)
   in
   (slots plan_grid_extents, slots plan_block_extents)
 
@@ -7785,25 +7658,32 @@ let plan_chains ~block_size ~fill ~limits (chains : (Indexing.symbol * int) list
   in
   Some (zip chains plans)
 
-let chain_loops chain =
-  List.filter_map chain ~f:(function
-    | Low_level.For_loop fc -> Some (fc.index, fc.to_ + 1)
-    | _ -> None)
-
 (* How the lane geometry treats a preamble reduction ({!preamble_reduction}) -- config
    [gpu_lane_preamble_reduction] (gh-ocannl-1124): refused, the nest keeps its plain plan (the
    stage-1 rule); duplicated, every lane recomputes it serially (summation order unchanged);
    cooperative, the lanes compute it together where it spans their workgroup. *)
 type lane_preamble_reduction = Preamble_refused | Preamble_duplicated | Preamble_cooperative
-[@@deriving sexp_of, equal]
+[@@deriving sexp_of, equal, enumerate]
 
-(* [Some None] is [auto]; [None] is no mode. The value is canonical: stripped and lowercased. *)
-let lane_preamble_reduction_of_string = function
+(* A lane mode's config keyword, read by its parse, the cache key's resolution
+   ({!resolve_search_shaping_value}) and {!default_schedule_fingerprint}. *)
+let lane_preamble_reduction_name = function
+  | Preamble_refused -> "refused"
+  | Preamble_duplicated -> "duplicated"
+  | Preamble_cooperative -> "cooperative"
+
+(* A lane-mode keyword's parse over the modes [all] and their keywords [name]: [Some None] is
+   [auto]; [None] is no mode. The value is canonical: stripped and lowercased. *)
+let lane_mode_of_string all name = function
   | "auto" -> Some None
-  | "refused" -> Some (Some Preamble_refused)
-  | "duplicated" -> Some (Some Preamble_duplicated)
-  | "cooperative" -> Some (Some Preamble_cooperative)
-  | _ -> None
+  | value ->
+      Option.map (List.find all ~f:(fun mode -> String.equal (name mode) value)) ~f:Option.some
+
+(* The keyword of a lane-mode setting, [auto] being [None]. *)
+let lane_mode_keyword name = function None -> "auto" | Some mode -> name mode
+
+let lane_preamble_reduction_of_string =
+  lane_mode_of_string all_of_lane_preamble_reduction lane_preamble_reduction_name
 
 let gpu_lane_preamble_reduction () =
   Utils.registered_keyword ~arg_name:"gpu_lane_preamble_reduction"
@@ -7847,14 +7727,14 @@ let lane_all_reduce_simdgroups_for limits =
    (gh-ocannl-1167): taken where a kernel admits it, and a reason for fission to cut a kernel
    ([cut]); taken where a kernel admits it, but no reason to cut ([admitted]); never taken
    ([off]). *)
-type serial_lanes = Lanes_cut | Lanes_admitted | Lanes_off [@@deriving sexp_of, equal]
+type serial_lanes = Lanes_cut | Lanes_admitted | Lanes_off [@@deriving sexp_of, equal, enumerate]
 
-let serial_lanes_of_string = function
-  | "auto" -> Some None
-  | "cut" -> Some (Some Lanes_cut)
-  | "admitted" -> Some (Some Lanes_admitted)
-  | "off" -> Some (Some Lanes_off)
-  | _ -> None
+let serial_lanes_name = function
+  | Lanes_cut -> "cut"
+  | Lanes_admitted -> "admitted"
+  | Lanes_off -> "off"
+
+let serial_lanes_of_string = lane_mode_of_string all_of_serial_lanes serial_lanes_name
 
 let gpu_serial_lanes () =
   Utils.registered_keyword ~arg_name:"gpu_serial_lanes" ~expected:"auto, cut, admitted or off"
@@ -7880,21 +7760,16 @@ let serial_lanes_for limits = resolve_serial_lanes limits (gpu_serial_lanes ())
    keys are matched by name because the fingerprint walks the class's keys by name; any other key,
    and a value its parser rejects, passes through unchanged, which renders it (never under-keys). *)
 let resolve_search_shaping_value (limits : Backend_intf.hardware_limits) ~key value =
-  let preamble = function
-    | Preamble_refused -> "refused"
-    | Preamble_duplicated -> "duplicated"
-    | Preamble_cooperative -> "cooperative"
-  in
-  let lanes = function Lanes_cut -> "cut" | Lanes_admitted -> "admitted" | Lanes_off -> "off" in
   let resolved parse resolve render =
     Option.value_map (parse value) ~default:value ~f:(fun mode -> render (resolve limits mode))
   in
   match key with
   | "gpu_lane_preamble_reduction" ->
-      resolved lane_preamble_reduction_of_string resolve_lane_preamble_reduction preamble
+      resolved lane_preamble_reduction_of_string resolve_lane_preamble_reduction
+        lane_preamble_reduction_name
   | "gpu_lane_all_reduce_simdgroups" ->
       resolved lane_all_reduce_simdgroups_of_string resolve_lane_all_reduce_simdgroups Int.to_string
-  | "gpu_serial_lanes" -> resolved serial_lanes_of_string resolve_serial_lanes lanes
+  | "gpu_serial_lanes" -> resolved serial_lanes_of_string resolve_serial_lanes serial_lanes_name
   | "gpu_schedule_block_size" ->
       resolved Int.of_string_opt (fun limits n -> clamp_block_size ~limits n) Int.to_string
   | _ -> value
@@ -7950,7 +7825,7 @@ let lane_geometry ~block_size ~min_parallel ~(limits : Backend_intf.hardware_lim
     | Preamble_refused -> false
     | Preamble_duplicated | Preamble_cooperative -> true
   in
-  (* A chain loop as its symbol and extent. *)
+  (* A path loop as its symbol and extent. *)
   let loop = function For_loop fc -> Some (fc.index, fc.to_ + 1) | _ -> None in
   if
     not
@@ -7970,7 +7845,7 @@ let lane_geometry ~block_size ~min_parallel ~(limits : Backend_intf.hardware_lim
     | nests, chains -> (
         (* A lane chain ends in a loop the plain path does not reach, with a grid loop above it. *)
         let lane_of nest chain =
-          match List.rev_filter_map chain ~f:loop with
+          match List.rev (chain_loops chain) with
           | ((lane, _) as lane_loop) :: (_ :: _ as rev_grid)
             when not
                    (List.exists (path_loops nest) ~f:(fun l ->
@@ -8105,23 +7980,7 @@ let fold_mma_schedule ~(limits : Backend_intf.hardware_limits) (opt : Low_level.
 let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_reduction
     ?all_reduce_simdgroups ?lanes ?(limits = Backend_intf.no_hardware_limits)
     (opt : Low_level.optimized) : schedule =
-  let open Low_level in
-  let block_size =
-    Option.value_or_thunk block_size ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_block_size")
-  in
-  let block_size = clamp_block_size ~limits block_size in
-  (* Default 64 (was 1024): a kernel launches either way, so on GPU any real parallelism beats the
-     serial 1x1 fallback — a single GPU thread is 1-2 orders of magnitude slower than a CPU core,
-     and the "too small to pay for a launch" reasoning of the CPU preset's fan-out threshold does
-     not transfer (there is no cheaper non-launching alternative). The remaining small threshold
-     keeps sub-simdgroup-scale programs (tutorials, scalar tails) fully serial: their segments then
-     coalesce back to a single kernel and fission's placement promotions are undone, so tiny
-     programs keep byte-identical artifacts and context contents. *)
-  let min_parallel =
-    Option.value_or_thunk min_parallel ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_min_parallel")
-  in
+  let block_size, min_parallel = preset_sizes ~limits ?block_size ?min_parallel () in
   let fill = Option.value workgroup_fill ~default:(gpu_schedule_workgroup_fill ()) in
   (* The presets' proved two-loop schedule, the thread count of its launch (1 when it stays serial)
      and its per-nest chains ([None] when it stays serial): the fallback of the lane plans below. *)
@@ -8130,9 +7989,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
       let selection_changed = ref false in
       let select_chain chain =
         let selected =
-          gpu_parallel_suffix ~block_size ~min_parallel
-            ~extent:(function For_loop fc -> fc.to_ + 1 | _ -> assert false)
-            chain
+          gpu_parallel_suffix ~block_size ~min_parallel ~extent:(fun l -> l.cl_extent) chain
         in
         (* The selector returns the original list or one of its tails. Preserve that fact so
            ordinary rank-two/large-leading nests do not pay for the same affine proof twice. *)
@@ -8147,13 +8004,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
       (* Alignment can remove the axis which made a suffix attractive. Compare the proved geometry,
          not the proposal: retaining a short singleton can otherwise turn a parallel original into a
          serial kernel, or reduce its group count even above the threshold. *)
-      let geometry = function
-        | [ For_loop fc ] ->
-            let n = fc.to_ + 1 in
-            ((n + block_size - 1) / block_size, min block_size n)
-        | For_loop fc0 :: For_loop fc1 :: _ -> (fc0.to_ + 1, min block_size (fc1.to_ + 1))
-        | _ -> (0, 0)
-      in
+      let geometry chain = two_loop_geometry ~block_size (List.map (chain_loops chain) ~f:snd) in
       let chains =
         if not !selection_changed then selected
         else
@@ -8175,28 +8026,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
         (* Emit per-nest ops. Every annotated nest contributes exactly one Grid and one Workgroup
            loop, so hardware slots are uniform ([.x] of each kind) across nests and every
            materialized write covers all active dimensions ([validate_parallel]'s requirement). *)
-        ( List.concat_map chains ~f:(fun chain ->
-              match chain with
-              | [] -> []
-              | [ For_loop fc ] ->
-                  let n0 = fc.to_ + 1 in
-                  let op, _, _ =
-                    split ~axis:fc.index ~factor:(min block_size n0) ~outer:Grid ~inner:Workgroup
-                  in
-                  [ op ]
-              | For_loop fc0 :: For_loop fc1 :: _ ->
-                  let n1 = fc1.to_ + 1 in
-                  if n1 <= block_size then
-                    [
-                      Retype { axis = fc0.index; ty = Grid };
-                      Retype { axis = fc1.index; ty = Workgroup };
-                    ]
-                  else
-                    let op, _, _ =
-                      split ~axis:fc1.index ~factor:block_size ~outer:Serial ~inner:Workgroup
-                    in
-                    [ Retype { axis = fc0.index; ty = Grid }; op ]
-              | _ -> []),
+        ( List.concat_map chains ~f:(fun chain -> two_loop_ops ~block_size (chain_loops chain)),
           List.fold chains ~init:1 ~f:(fun m chain ->
               let g, b = geometry chain in
               max m (g * b)),
@@ -8270,7 +8100,6 @@ let default_gpu ?block_size ?min_parallel ?workgroup_fill ?preamble_reduction ?a
 let cpu_fork_join_loops (opt : Low_level.optimized) : Low_level.t list =
   let open Low_level in
   let plc = opt.optimize_ctx.placements in
-  let rec is_nest = function For_loop _ -> true | If { body; _ } -> is_nest body | _ -> false in
   (* Scope-local value symbols are a whole-kernel fact: a local may be assigned in another top-level
      statement. *)
   let local_syms = Low_level.scope_value_syms opt.llc in
@@ -8285,7 +8114,8 @@ let cpu_fork_join_loops (opt : Low_level.optimized) : Low_level.t list =
               nest_chain ~plc ~lanes:false ~preamble_reductions:false ~shared_locals:true
                 ~select_chain:Fn.id ~max_chain:1 n
             with
-            | [ (For_loop fc as loop) ], _ when fc.to_ >= 1 -> (
+            (* The inclusive bound, not [cl_extent]: [to_ + 1] wraps at [max_int]. *)
+            | [ { cl_stmt = For_loop fc as loop; _ } ], _ when fc.to_ >= 1 -> (
                 match nest_hazards ~plc n [ fc.index ] with
                 | exception Bail -> None
                 | () -> Some loop)
@@ -8642,7 +8472,7 @@ type funit = {
   f_index : int;  (** Position among units, for scope-replication validity ranges. *)
   f_sum : stmt_summary option;
   f_kind : [ `Normal | `Zeros | `Solo ];
-  f_chains : Low_level.t list list;
+  f_chains : chain_loop list list;
       (** The statement's chains analyzed standalone ([[]] for non-[`Normal] units): the
           no-parallelism-loss baseline for aligned segment merging (see {!aligned_merge}). *)
   f_fold : (unit -> funit) option;
@@ -8757,7 +8587,7 @@ type segment = {
   g_kind : [ `Normal | `Zeros | `Solo ];
   g_reads : Set.M(Tn).t;
   g_writes : Set.M(Tn).t;
-  g_chains : Low_level.t list list;
+  g_chains : chain_loop list list;
       (** Concatenation of the units' standalone chains, in statement order (the merged code's nest
           order): the baseline for {!aligned_merge}'s no-parallelism-loss guard. *)
 }
@@ -8834,11 +8664,7 @@ let aligned_merge ?max_chain ?(uniform_shapes = false) (opt : Low_level.optimize
       match uniform_shapes with
       | false -> true
       | true -> (
-          let extents chain =
-            List.filter_map chain ~f:(function
-              | Low_level.For_loop fc -> Some (fc.to_ + 1)
-              | _ -> None)
-          in
+          let extents chain = List.map chain ~f:(fun l -> l.cl_extent) in
           let nonempty c = if List.is_empty c then None else Some (extents c) in
           match List.filter_map merged ~f:nonempty with
           | [] -> true
@@ -9380,15 +9206,7 @@ let promote_crossing plc (segs_with_replicas : (segment * funit list) list) :
    (largest node) the zeros stay whole-node — a serial kernel renders them as [memset]. *)
 let zero_expansion ?block_size ?min_parallel ?workgroup_fill
     ~(limits : Backend_intf.hardware_limits) (tns : Tn.t list) : schedule =
-  let block_size =
-    Option.value_or_thunk block_size ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_block_size")
-  in
-  let block_size = clamp_block_size ~limits block_size in
-  let min_parallel =
-    Option.value_or_thunk min_parallel ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_min_parallel")
-  in
+  let block_size, min_parallel = preset_sizes ~limits ?block_size ?min_parallel () in
   let dims tn = Lazy.force tn.Tn.dims in
   let numel tn = Array.fold (dims tn) ~init:1 ~f:( * ) in
   if
@@ -9426,29 +9244,8 @@ let zero_expansion ?block_size ?min_parallel ?workgroup_fill
         List.concat (List.map2_exn expanded plans ~f:(fun (op, _, _) p -> op :: plan_ops p))
     | None ->
         List.concat_map expanded ~f:(fun (op, _, selected) ->
-            let annots =
-              match selected with
-              | [] -> assert false
-              | [ (s0, n0) ] ->
-                  let sp, _, _ =
-                    split ~axis:s0 ~factor:(min block_size n0) ~outer:Low_level.Grid
-                      ~inner:Low_level.Workgroup
-                  in
-                  [ sp ]
-              | (s0, _) :: (s1, n1) :: _ ->
-                  if n1 <= block_size then
-                    [
-                      Retype { axis = s0; ty = Low_level.Grid };
-                      Retype { axis = s1; ty = Low_level.Workgroup };
-                    ]
-                  else
-                    let sp, _, _ =
-                      split ~axis:s1 ~factor:block_size ~outer:Low_level.Serial
-                        ~inner:Low_level.Workgroup
-                    in
-                    [ Retype { axis = s0; ty = Low_level.Grid }; sp ]
-            in
-            op :: annots)
+            if List.is_empty selected then assert false;
+            op :: two_loop_ops ~block_size selected)
 
 let seg_llc replicas seg =
   Low_level.unflat_lines (List.concat_map (replicas @ seg.g_units) ~f:(fun u -> u.f_stmts))
@@ -9680,13 +9477,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
         let dims = Array.of_list (List.map outer ~f:snd @ [ packets; rows ]) in
         if Int.min (Array.fold dims ~init:1 ~f:( * )) (rows * channels) < min_parallel then
           raise Decline;
-        let masks =
-          Tn.create ~namespace:tile_namespace (Tn.Specified Ops.uint32) ~id:(fresh_tile_id ())
-            ~label:("scatter_mask" :: tn.Tn.label)
-            ~unpadded_dims:(lazy dims)
-            ~padding:(lazy None)
-            ()
-        in
+        let masks = new_tile (Tn.Specified Ops.uint32) ~label:"scatter_mask" ~owner:tn dims in
         (* Scratch placement belongs to this fresh node. If fission or replay declines, nothing in
            the caller's placement table keeps the discarded node alive. *)
         Tn.update_memory_mode masks On_device (Site "2443:scatter-mask");
@@ -9738,10 +9529,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
         let set_bit = Set_local (mask, bin Ops.Add (bin Ops.Mul (read_word mask) two) hit) in
         let set_bit =
           if positions % packet_size = 0 then set_bit
-          else
-            when_
-              (bin Ops.Cmplt (Embed_index (back_index (it position))) (fst (uint positions)))
-              set_bit
+          else when_ (range_guard ~iprec:word (back_index (it position)) positions) set_bit
         in
         let idcs_mask = mask_idcs build_loops packet row in
         let build =
@@ -9772,9 +9560,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
           else
             (* The mask excludes tail positions, but the access proof needs the affine bound at the
                read site. *)
-            when_
-              (bin Ops.Cmplt (Embed_index (forward_index (it position))) (fst (uint positions)))
-              hit
+            when_ (range_guard ~iprec:word (forward_index (it position)) positions) hit
         in
         let decode =
           loop (position, packet_size)
@@ -10086,27 +9872,15 @@ let default_schedule_fingerprint ~facts =
       (* [lane-reductions-v1] (gh-ocannl-1124): lanes over a preamble reduction, per [preamble];
          [auto] resolves per device from the limits, which the cache key hashes whole. *)
       let preamble =
-        match gpu_lane_preamble_reduction () with
-        | None -> "auto"
-        | Some Preamble_refused -> "refused"
-        | Some Preamble_duplicated -> "duplicated"
-        | Some Preamble_cooperative -> "cooperative"
+        lane_mode_keyword lane_preamble_reduction_name (gpu_lane_preamble_reduction ())
       in
       (* [lane-economics-v1] (gh-ocannl-1167): whether the lane geometry is taken and whether
          fission cuts for it, per [lanes]; [auto] resolves per device from the limits, as [preamble]
          does. *)
-      let lanes =
-        match gpu_serial_lanes () with
-        | None -> "auto"
-        | Some Lanes_cut -> "cut"
-        | Some Lanes_admitted -> "admitted"
-        | Some Lanes_off -> "off"
-      in
+      let lanes = lane_mode_keyword serial_lanes_name (gpu_serial_lanes ()) in
       (* [lane-all-reduce-v1] (gh-ocannl-1168): how many simdgroups a cooperative reduction may
          span, per [all_reduce]; [auto] resolves per device from the limits, as [preamble] does. *)
-      let all_reduce =
-        match gpu_lane_all_reduce_simdgroups () with None -> "auto" | Some k -> Int.to_string k
-      in
+      let all_reduce = lane_mode_keyword Int.to_string (gpu_lane_all_reduce_simdgroups ()) in
       let scatter = if scatter_packets_enabled ~facts then "+scatter-packets-v1" else "" in
       (* [zero-topology-v1] (gh-ocannl-1169): under [keep_mapping], zero segments cut where a node
          would lose its lane plan, over shape-sorted zero runs. *)
@@ -10284,6 +10058,12 @@ let with_gate_capabilities adjust ~f =
 let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limits) ~capabilities
     (opt : Low_level.optimized) : unit =
   let capabilities = (Stdlib.Domain.DLS.get gate_capabilities_seam) capabilities in
+  let exceeded resource ~requested ~limit detail =
+    raise
+      (Schedule_outcome.Cause_at
+         ( Schedule_outcome.Hardware_limits,
+           Schedule_outcome.Resource_exceeded { resource; requested; limit = Some limit; detail } ))
+  in
   Option.iter limits.max_threads_per_workgroup ~f:(fun max_threads ->
       let block_product = Low_level.launch_block_threads (Low_level.launch_dims opt.llc) in
       if block_product > max_threads then
@@ -10292,16 +10072,8 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
             "Schedule: kernel %{name} requests a workgroup of %{block_product#Int} threads, \
              exceeding the device limit of %{max_threads#Int} threads per workgroup"]
         in
-        raise
-          (Schedule_outcome.Cause_at
-             ( Schedule_outcome.Hardware_limits,
-               Schedule_outcome.Resource_exceeded
-                 {
-                   resource = Schedule_outcome.Workgroup_threads;
-                   requested = block_product;
-                   limit = Some max_threads;
-                   detail;
-                 } )));
+        exceeded Schedule_outcome.Workgroup_threads ~requested:block_product ~limit:max_threads
+          detail);
   Option.iter limits.max_workgroup_memory_bytes ~f:(fun max_bytes ->
       let shared_bytes = workgroup_memory_bytes ~capabilities opt in
       if shared_bytes > max_bytes then
@@ -10311,16 +10083,7 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
              tile-MMA scope scratch, lane all-reduce and warp-reduce partials, exceeding the \
              device limit of %{max_bytes#Int} bytes"]
         in
-        raise
-          (Schedule_outcome.Cause_at
-             ( Schedule_outcome.Hardware_limits,
-               Schedule_outcome.Resource_exceeded
-                 {
-                   resource = Schedule_outcome.Workgroup_memory;
-                   requested = shared_bytes;
-                   limit = Some max_bytes;
-                   detail;
-                 } )));
+        exceeded Schedule_outcome.Workgroup_memory ~requested:shared_bytes ~limit:max_bytes detail);
   (* gh-ocannl-1313: past this the device compiler refuses the kernel, untyped and only after
      compiling all of it — 52 s for hiprtc on a GPT-2 training step's serial base form. *)
   Option.iter limits.max_thread_private_bytes ~f:(fun max_bytes ->
@@ -10332,16 +10095,7 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
              (its Local arrays), exceeding the %{max_bytes#Int} bytes the device compiler's frame \
              limit leaves for them"]
         in
-        raise
-          (Schedule_outcome.Cause_at
-             ( Schedule_outcome.Hardware_limits,
-               Schedule_outcome.Resource_exceeded
-                 {
-                   resource = Schedule_outcome.Thread_scratch;
-                   requested = private_bytes;
-                   limit = Some max_bytes;
-                   detail;
-                 } )));
+        exceeded Schedule_outcome.Thread_scratch ~requested:private_bytes ~limit:max_bytes detail);
   (* {3 The launch geometry}
 
      Delegated to {!launch_geometry_excess} — the one static reading of the device's per-dimension
@@ -10357,16 +10111,8 @@ let check_hardware_limits_classified ~name ~(limits : Backend_intf.hardware_limi
   Option.iter
     (launch_geometry_excess ~limits (launch_geometry_of_dims (Low_level.launch_dims opt.llc)))
     ~f:(fun { lx_resource; lx_requested; lx_limit; lx_phrase } ->
-      raise
-        (Schedule_outcome.Cause_at
-           ( Schedule_outcome.Hardware_limits,
-             Schedule_outcome.Resource_exceeded
-               {
-                 resource = lx_resource;
-                 requested = lx_requested;
-                 limit = Some lx_limit;
-                 detail = [%string "Schedule: kernel %{name} %{lx_phrase}"];
-               } )))
+      exceeded lx_resource ~requested:lx_requested ~limit:lx_limit
+        [%string "Schedule: kernel %{name} %{lx_phrase}"])
 
 let check_hardware_limits ~name ~limits ~capabilities opt =
   match check_hardware_limits_classified ~name ~limits ~capabilities opt with
