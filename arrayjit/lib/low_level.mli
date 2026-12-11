@@ -2158,7 +2158,12 @@ val optimize :
     ({!Backend_intf.codegen_capabilities.accum_prec}; [Backends.lower_assignments] passes it):
     consumed by {!widen_narrow_scatters} (gh-ocannl-2444) to bracket narrow-float [Set_dynamic]
     add-scatters in an [accum_prec] accumulator buffer when it strictly widens the destination's
-    storage. Default [Fn.id] (no widening). *)
+    storage. Default [Fn.id] (no widening).
+
+    Under [Utils.debug_log_from_routines ()], the predicate the renderer logs under, a last stage
+    fills every store's [debug] field in the optimized code with the line {!to_doc} prints for it:
+    the source line a routine log prints above the store's values, whether or not [.ll] dumps are
+    requested (gh-ocannl-2660). The [.ll] dumps leave [debug] alone. *)
 
 type analysis
 (** Decision-independent analysis of a lowered routine (gh-555 step 1): the structural per-node
@@ -2168,7 +2173,7 @@ type analysis
 
 val analyze_proc : Indexing.static_symbol list -> t -> analysis
 (** Compute the analysis once for a routine. [optimize] is [analyze_proc] followed by
-    [specialize_proc] (plus the pretty-printing callbacks). *)
+    [specialize_proc] (plus the pretty-printing callbacks and the routine-log annotation). *)
 
 val specialize_proc :
   ?blends_value_selects:bool ->
@@ -2677,11 +2682,14 @@ val get_ident_within_code :
 
 val to_doc_cstyle :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
-(** Adheres more to the C syntax, outputs implicit type casts. *)
+(** Adheres more to the C syntax, outputs implicit type casts. Like {!to_doc}, leaves the code's
+    [debug] fields as it found them. *)
 
 val to_doc :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
-(** Adheres to the %cd syntax. *)
+(** Adheres to the %cd syntax. Printing writes nothing to the code: the [debug] text a routine log
+    prints above each store is {!optimize}'s annotation, not a side effect of a dump. Like every
+    {!get_ident_within_code} caller it does register the code names it mints. *)
 
 val fragment_transfer :
   into_fragment:bool ->

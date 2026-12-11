@@ -1,0 +1,86 @@
+(* gh-ocannl-2660: a routine log's source line above each store names the store whether or not [.ll]
+   dumps are requested.
+
+   The log prints a store's [debug] text as its [# ...] source line. That text used to be written by
+   [Low_level.to_doc] as a side effect of printing, and [optimize] printed only for a requested
+   [.ll] dump, so a logged run without dumps printed a bare [# ] above every store. [optimize] now
+   annotates the stores in a stage of its own under the predicate the renderer logs under, and the
+   printers write nothing. The rule runs this with routine logging to stream files on and [.ll]
+   dumps off. The claims hold the same on every backend; the backend that ran is printed on
+   stderr. *)
+
+open Base
+open Verdict.Claims
+module LL = Ir.Low_level
+
+let backend_name = String.lowercase (Utils.get_global_arg ~arg_name:"backend" ~default:"")
+let n = 4
+
+let render doc =
+  let b = Buffer.create 256 in
+  PPrint.ToBuffer.pretty 0.9 100 b doc;
+  Buffer.contents b
+
+let debug_of = function
+  | LL.Set { debug; _ } | LL.Set_dynamic { debug; _ } | LL.Set_from_vec { debug; _ } -> Some debug
+  | _ -> None
+
+let () =
+  Stdio.eprintf "routine_log_source_lines: backend %s (not part of the golden)\n%!" backend_name;
+  p "the run logs its routines to stream files and requests no .ll dumps"
+    (Utils.debug_log_from_routines ()
+    && Utils.get_global_flag ~default:false ~arg_name:"debug_log_to_stream_files"
+    && not Utils.settings.output_debug_files_in_build_directory);
+  let mk = Ll_test.node_factory ~first_id:2660000 ~dims:[| n |] () in
+  let a = mk "rlsl_a" and x = mk "rlsl_x" in
+  List.iter [ a; x ] ~f:Ll_test.materialize;
+  let i = Ll_test.sym () in
+  let at = Ll_test.iter i in
+  let value = Ll_test.add (Ll_test.get a [| at |]) (Ll_test.c 1.) in
+  (* Both printers once overwrote a store's [debug] text: [to_doc] always, [to_doc_cstyle] where it
+     was non-empty. A seeded text survives neither unless printing writes nothing. *)
+  let seeded = Ll_test.set ~debug:"seeded" x [| at |] value in
+  let printed = Ll_test.loop_n i n seeded in
+  ignore (render (LL.to_doc () printed) : string);
+  ignore (render (LL.to_doc_cstyle () printed) : string);
+  p "printing a program leaves its stores' debug text as it was"
+    (Option.equal String.equal (debug_of seeded) (Some "seeded"));
+  let name = "rlsl_shift" in
+  let o =
+    Ll_test.optimize ~materialized:[ a; x ] ~name (Ll_test.loop_n i n (Ll_test.set_at x at value))
+  in
+  let av = [| 3.; -1.; 4.; 1. |] in
+  let ctx, values =
+    let ctx, _routine = Ll_test.run_routine ~name o ~seed:[ (a, av); (x, Ll_test.blank n) ] in
+    (ctx, Context.get_values ctx x)
+  in
+  p_all2 "the logged routine computes its values" values
+    (Array.map av ~f:(fun v -> v +. 1.))
+    ~f:Float.equal;
+  (* The stream files are named after the stream that ran the routine:
+     [<backend>-<ordinal>-<id>]. *)
+  let dir = Utils.log_files_dir () in
+  let stream_lines =
+    Stdlib.Sys.readdir dir |> Array.to_list
+    |> List.filter ~f:(fun file ->
+        String.is_prefix file ~prefix:(Context.backend_name ctx ^ "-")
+        && String.is_suffix file ~suffix:".log")
+    |> List.concat_map ~f:(fun file ->
+        Stdio.In_channel.read_lines (Stdlib.Filename.concat dir file))
+  in
+  (* A store's source line is [# <debug>]; a local's is [# local ...], which the stores' check
+     leaves out. *)
+  let sources =
+    List.filter_map stream_lines ~f:(fun line ->
+        Option.bind (String.chop_prefix line ~prefix:"#") ~f:(fun rest ->
+            let rest = String.strip rest in
+            if String.is_prefix rest ~prefix:"local " then None else Some rest))
+  in
+  p_exists "the log prints a source line for a store of the routine" sources
+    ~f:(String.is_substring ~substring:"rlsl_x");
+  (* The dump may lay a short loop out on one line, so a store's text is a part of it, not a
+     line. *)
+  let dump = render (LL.to_doc ~name () o.LL.llc) in
+  p_all "every store's source line is non-empty and is its text in the optimized code's dump"
+    sources ~f:(fun source ->
+      (not (String.is_empty source)) && String.is_substring dump ~substring:source)

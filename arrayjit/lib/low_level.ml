@@ -15420,8 +15420,10 @@ let function_header_doc ?name ?static_indices () =
   | Some name, None -> !^name ^^ colon ^^ space
   | _ -> empty
 
-let get_ident_within_code ?no_dots ?(blacklist = []) ?(reserved_prefixes = [])
-    ?(reserved = fun _ -> false) llcs =
+(* {!get_ident_within_code} without the code-name registration: the identifiers alone, for a reader
+   that must spell nodes as a dump does without recording names a dump was never asked for. *)
+let mint_idents ?no_dots ?(blacklist = []) ?(reserved_prefixes = []) ?(reserved = fun _ -> false)
+    llcs =
   let ident_style = Tn.get_style ~arg_name:"ll_ident_style" ?no_dots () in
   let nograd_idents = Hashtbl.create (module String) in
   let grad_idents = Hashtbl.create (module String) in
@@ -15494,8 +15496,12 @@ let get_ident_within_code ?no_dots ?(blacklist = []) ?(reserved_prefixes = [])
   let repeating_grad_idents =
     Hashtbl.filter grad_idents ~f:(fun ids -> List.length (Set.to_list ids) > 1)
   in
+  Tn.styled_ident ~repeating_nograd_idents ~repeating_grad_idents ident_style
+
+let get_ident_within_code ?no_dots ?blacklist ?reserved_prefixes ?reserved llcs =
+  let mint = mint_idents ?no_dots ?blacklist ?reserved_prefixes ?reserved llcs in
   fun tn ->
-    let ident = Tn.styled_ident ~repeating_nograd_idents ~repeating_grad_idents ident_style tn in
+    let ident = mint tn in
     Tn.update_code_name tn ident;
     ident
 
@@ -15563,33 +15569,19 @@ let to_doc_cstyle ?name ?static_indices () llc =
     | Zero_out tn -> string "zero_out " ^^ doc_ident tn ^^ string ";"
     | Set p ->
         let prec = Lazy.force p.tn.storage_prec in
-        let result =
-          group
-            (doc_ident p.tn
-            ^^ brackets (pp_indices p.idcs)
-            ^^ string " := " ^^ doc_of_float prec p.llsc ^^ string ";")
-        in
-        if not (String.is_empty p.debug) then (
-          let b = Buffer.create 100 in
-          PPrint.ToBuffer.pretty 0.7 100 b result;
-          p.debug <- Buffer.contents b);
-        result
+        group
+          (doc_ident p.tn
+          ^^ brackets (pp_indices p.idcs)
+          ^^ string " := " ^^ doc_of_float prec p.llsc ^^ string ";")
     | Set_dynamic p ->
         let prec = Lazy.force p.tn.storage_prec in
         let v, vprec = p.dyn_value in
-        let result =
-          group
-            (doc_ident p.tn
-            ^^ brackets (pp_indices p.idcs)
-            ^^ string (Printf.sprintf "@dyn[%d]=" p.dyn_axis)
-            ^^ parens (doc_of_float vprec v)
-            ^^ string " := " ^^ doc_of_float prec p.llsc ^^ string ";")
-        in
-        if not (String.is_empty p.debug) then (
-          let b = Buffer.create 100 in
-          PPrint.ToBuffer.pretty 0.7 100 b result;
-          p.debug <- Buffer.contents b);
-        result
+        group
+          (doc_ident p.tn
+          ^^ brackets (pp_indices p.idcs)
+          ^^ string (Printf.sprintf "@dyn[%d]=" p.dyn_axis)
+          ^^ parens (doc_of_float vprec v)
+          ^^ string " := " ^^ doc_of_float prec p.llsc ^^ string ";")
     | Set_from_vec p ->
         let prec = Lazy.force p.tn.storage_prec in
         let prefix, postfix = Ops.vec_unop_c_syntax prec p.vec_unop in
@@ -15598,17 +15590,10 @@ let to_doc_cstyle ?name ?static_indices () llc =
         let arg_scalar, _arg_prec = p.arg in
         let vec_result = string prefix ^^ doc_of_float Ops.Void_prec arg_scalar ^^ string postfix in
         let length_doc = string ("<" ^ Int.to_string p.length ^ ">") in
-        let result =
-          group
-            (doc_ident p.tn
-            ^^ brackets (pp_indices p.idcs)
-            ^^ length_doc ^^ string " := " ^^ vec_result ^^ string ";")
-        in
-        if not (String.is_empty p.debug) then (
-          let b = Buffer.create 100 in
-          PPrint.ToBuffer.pretty 0.7 100 b result;
-          p.debug <- Buffer.contents b);
-        result
+        group
+          (doc_ident p.tn
+          ^^ brackets (pp_indices p.idcs)
+          ^^ length_doc ^^ string " := " ^^ vec_result ^^ string ";")
     | Comment message -> string ("/* " ^ message ^ " */")
     | Staged_compilation callback -> callback ()
     | Set_local (id, llsc) ->
@@ -15658,8 +15643,11 @@ let to_doc_cstyle ?name ?static_indices () llc =
   in
   hardline ^^ nest 2 (function_header_doc ?name ?static_indices () ^^ doc_of_code llc)
 
-let to_doc ?name ?static_indices () llc =
-  let ident_label = get_ident_within_code [| llc |] in
+(* The [%cd]-syntax printer behind {!to_doc}, spelling nodes through [ident_label]. [on_store] sees
+   every store ([Set], [Set_dynamic], [Set_from_vec]) the printer reaches -- in loop, [If] and
+   [Tile_mma] fallback bodies and inside [Local_scope]s -- with the document printed for that store
+   alone, so {!annotate_store_sources} reads the dump's own text rather than a second rendering. *)
+let cd_doc_of_code ~(ident_label : Tn.t -> string) ~on_store =
   let open PPrint in
   let doc_ident la =
     let base = string (ident_label la) in
@@ -15726,9 +15714,7 @@ let to_doc ?name ?static_indices () llc =
             ^^ brackets (pp_indices p.idcs)
             ^^ string " := " ^^ doc_of_float p.llsc ^^ string ";")
         in
-        let b = Buffer.create 100 in
-        PPrint.ToBuffer.pretty 0.7 100 b result;
-        p.debug <- Buffer.contents b;
+        on_store c result;
         result
     | Set_dynamic p ->
         let result =
@@ -15739,9 +15725,7 @@ let to_doc ?name ?static_indices () llc =
             ^^ parens (doc_of_float (fst p.dyn_value))
             ^^ string " := " ^^ doc_of_float p.llsc ^^ string ";")
         in
-        let b = Buffer.create 100 in
-        PPrint.ToBuffer.pretty 0.7 100 b result;
-        p.debug <- Buffer.contents b;
+        on_store c result;
         result
     | Set_from_vec p ->
         let length_doc = string ("<" ^ Int.to_string p.length ^ ">") in
@@ -15755,9 +15739,7 @@ let to_doc ?name ?static_indices () llc =
             ^^ doc_of_float (fst p.arg)
             ^^ string ", " ^^ length_doc ^^ string ");")
         in
-        let b = Buffer.create 100 in
-        PPrint.ToBuffer.pretty 0.7 100 b result;
-        p.debug <- Buffer.contents b;
+        on_store c result;
         result
     | Comment message -> string ("/* " ^ message ^ " */")
     | Staged_compilation callback -> callback ()
@@ -15808,14 +15790,41 @@ let to_doc ?name ?static_indices () llc =
         let prefix = Ops.unop_cd_syntax op in
         string prefix ^^ parens (doc_of_float v)
   in
+  doc_of_code
 
-  hardline ^^ nest 2 (function_header_doc ?name ?static_indices () ^^ doc_of_code llc)
+let to_doc ?name ?static_indices () llc =
+  let doc_of_code =
+    cd_doc_of_code ~ident_label:(get_ident_within_code [| llc |]) ~on_store:(fun _ _ -> ())
+  in
+  PPrint.(hardline ^^ nest 2 (function_header_doc ?name ?static_indices () ^^ doc_of_code llc))
+
+(* The source text a routine log prints above each store ([C_syntax]'s [# <debug>] line): every
+   store [llc] holds gets the line {!to_doc} prints for it. Nodes are spelled by {!mint_idents},
+   which registers no code name, so annotating leaves [Tn.debug_name] as the unannotated compile
+   leaves it. *)
+let annotate_store_sources llc =
+  let text doc =
+    let b = Buffer.create 100 in
+    PPrint.ToBuffer.pretty 0.7 100 b doc;
+    Buffer.contents b
+  in
+  let on_store c doc =
+    match c with
+    | Set p -> p.debug <- text doc
+    | Set_dynamic p -> p.debug <- text doc
+    | Set_from_vec p -> p.debug <- text doc
+    | _ -> ()
+  in
+  ignore (cd_doc_of_code ~ident_label:(mint_idents [| llc |]) ~on_store llc : PPrint.document)
 
 let%diagn2_sexp optimize ?(blends_value_selects = false) ?(accum_prec = Fn.id)
     (input_ctx : optimize_ctx) ~unoptim_ll_source ~ll_source ~(name : string)
     (static_indices : Indexing.static_symbol list) (llc : t) : optimized =
   Option.iter unoptim_ll_source ~f:(fun callback -> callback (to_doc ~name ~static_indices () llc));
   let result = optimize_proc ~blends_value_selects ~accum_prec input_ctx static_indices llc in
+  (* The routine log is the [debug] text's only reader, and it prints the text under the predicate
+     the renderer reads (gh-ocannl-2660: the text used to come from the [.ll] dump alone). *)
+  if Utils.debug_log_from_routines () then annotate_store_sources result.llc;
   Option.iter ll_source ~f:(fun callback -> callback (to_doc ~name ~static_indices () result.llc));
   result
 

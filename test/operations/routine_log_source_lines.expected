@@ -1,0 +1,5 @@
+the run logs its routines to stream files and requests no .ll dumps: true
+printing a program leaves its stores' debug text as it was: true
+the logged routine computes its values: true
+the log prints a source line for a store of the routine: true
+every store's source line is non-empty and is its text in the optimized code's dump: true
