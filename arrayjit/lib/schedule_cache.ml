@@ -46,8 +46,6 @@ type saved_optop =
       swizzle : LL.swizzle_kind option; [@sexp.option]
       pad_stride : int option; [@sexp.option]
       pipeline_depth : int option; [@sexp.option]
-          (** [None] encodes depth 1, so pre-pipelining cache entries stay readable (the
-              [swizzle]/[pad_stride] precedent). *)
       tile_prec : Ops.prec option; [@sexp.option]
     }
   | Privatize of { target : int; over : sym_ref; acc_prec : Ops.prec }
@@ -58,8 +56,6 @@ type saved_optop =
       k : sym_ref;
       simd_width : int;
       tile : Register_tile.t option; [@sexp.option]
-          (** The requested C-tile geometry (gh-ocannl-619); omitted when the renderer chooses, so
-              pre-geometry entries stay readable without an [entry_version] bump. *)
     }
   | Fuse_epilogue of { target : int; shared : bool }
   | Split_reduce of { axis : sym_ref; target : int; num_blocks : int }
@@ -172,10 +168,10 @@ let canonical_of ~static_indices ~node_tag ~companions (llc : LL.t) : canonical 
         Hashtbl.set tn_refs ~key:tn ~data:i;
         rev_tns := tn :: !rev_tns;
         let dims = Lazy.force tn.Tn.dims in
-        (* Hoistability enters the digest alongside dims and precision (gh-ocannl-470, Codex P2 on
-           PR #123): a hoisted-[Stage] winner is only valid against constant operands, and a
-           non-hoisted winner cached for a same-shape non-constant program must not mask a constant
-           program's hoisted candidates — so such programs must not share cache keys. *)
+        (* Hoistability enters the digest alongside dims and precision (gh-ocannl-470): a
+           hoisted-[Stage] winner is only valid against constant operands, and a non-hoisted winner
+           cached for a same-shape non-constant program must not mask a constant program's hoisted
+           candidates — so such programs must not share cache keys. *)
         let hc =
           if not (Schedule.hoistable_constant tn) then ""
           else if
@@ -280,11 +276,11 @@ let companions (opt : LL.optimized) ~add ~emit_tn ~rank =
     ~f:(fun tn ->
       emit_tn tn;
       add ",");
-  (* Emitted only when non-empty so pre-swizzle canonical digests (and their caches) stay valid. The
-     layout kind is part of the entry (gh-ocannl-481 item 3: the two flavors are different physical
-     layouts consumed by different renderings, so a cached winner must never alias across them),
-     with the original element flavor keeping its bare rendering for the same reason the whole
-     section is gated on non-emptiness. *)
+  (* Emitted only when non-empty, so a program without swizzled tiles digests as it did before the
+     section existed. The layout kind is part of the entry (gh-ocannl-481 item 3: the two flavors
+     are different physical layouts consumed by different renderings, so a cached winner must never
+     alias across them), with the original element flavor keeping its bare rendering for the same
+     reason the whole section is gated on non-emptiness. *)
   if not (Map.is_empty opt.LL.swizzled) then begin
     add "];swizzled:[";
     List.iter
@@ -314,13 +310,13 @@ let companions (opt : LL.optimized) ~add ~emit_tn ~rank =
 
 let canonicalize ?(static_indices = []) ?(with_placements = true) (opt : LL.optimized) : canonical =
   let plc = opt.LL.optimize_ctx.LL.placements in
-  (* The effective placement class enters the digest too (Codex P1 on PR #140): the optimized code
-     can be identical while placements differ — [Local] scratch vs an [On_device] buffer — and the
-     generated backend code then differs in kind and performance, so such programs must not share
-     cache keys. In particular the placement-A/B arms of [Train.tune_placements] would otherwise
-     cache-hit each other's entries whenever their code diverges only in placements, skipping the
-     second arm's measurement. Placements of nodes reaching the optimized code are settled by the
-     end of the pipeline; render an undecided node defensively rather than assert.
+  (* The effective placement class enters the digest too: the optimized code can be identical while
+     placements differ — [Local] scratch vs an [On_device] buffer — and the generated backend code
+     then differs in kind and performance, so such programs must not share cache keys. In particular
+     the placement-A/B arms of [Train.tune_placements] would otherwise cache-hit each other's
+     entries whenever their code diverges only in placements, skipping the second arm's measurement.
+     Placements of nodes reaching the optimized code are settled by the end of the pipeline; render
+     an undecided node defensively rather than assert.
 
      [with_placements = false] gives the structural identity: placement classes can render
      differently across compilation lineages on byte-identical code (decided in one, undecided in
@@ -329,16 +325,6 @@ let canonicalize ?(static_indices = []) ?(with_placements = true) (opt : LL.opti
   let node_tag tn = if with_placements then placement_class plc tn else "" in
   canonical_of ~static_indices ~node_tag ~companions:(companions opt) opt.LL.llc
 
-(* The decision problem's identity (gh-ocannl-786): the raw program, and per node what the lineage
-   brings to the decision — its effective placement (a prior decision, or the declared intent the
-   lookup falls back to) and the inline / footprint preferences the lineage recorded. Nothing this
-   specialization decided enters: [lineage] is the placements table of the CONTEXT the lowering was
-   decided from ({!Context.placements}), not [opt]'s post-decision table, and the preferences are
-   inputs the optimizer reads and never writes. *)
-(* What one lineage brings to a node's placement decision: its effective placement, whether that
-   placement is a heuristic cap's (flippable back by [Context.decide_inline] -- the same mode imposed
-   by legality or intent is not, so two lineages agreeing on the mode can still pose different
-   refinement surfaces), and the inline / footprint preferences the lineage recorded. *)
 let lineage_tag (plc : Tn.Placements.t) (octx : LL.optimize_ctx) tn =
   (match Tn.Placements.get plc tn with
     | None -> ";u"
@@ -349,6 +335,9 @@ let lineage_tag (plc : Tn.Placements.t) (octx : LL.optimize_ctx) tn =
   ^ (if Hash_set.mem octx.LL.inline_preferences tn then ";i" else "")
   ^ if Hash_set.mem octx.LL.footprint_preferences tn then ";f" else ""
 
+(* Nothing this specialization decided enters the decision problem's identity (gh-ocannl-786):
+   [lineage] is the CONTEXT's placements table, not [opt]'s post-decision one, and the inline /
+   footprint preferences are inputs the optimizer reads and never writes. *)
 let canonicalize_source ?(static_indices = []) ?(node_tag = fun _ -> "")
     ~(lineage : Tn.Placements.t) (opt : LL.optimized) : canonical =
   let node_tag tn = lineage_tag lineage opt.LL.optimize_ctx tn ^ node_tag tn in
@@ -613,32 +602,31 @@ let numerics_tag () =
   String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string policy)) 8
 
 (* gh-ocannl-572: the same argument as the numerics tag, for the rest of the settings a backend
-   consults when it renders, compiles or dispatches a kernel. They come in two layers: the
-   backend-independent ones handled here, and the backend's own, which it reports through
-   [hardware_limits.codegen_tag] because only it knows which of its knobs reach its codegen. Neither
-   layer is a property of the lowered code, so neither can reach {!digest}. What the numerics policy
-   resolves to per backend is neither a knob nor the policy itself; it is derived from the backend's
-   [codegen_capabilities] below (gh-ocannl-1117). *)
+   consults when it renders, compiles or dispatches a kernel. This is the backend-independent layer;
+   the backend reports its own through [hardware_limits.codegen_tag], because only it knows which of
+   its knobs reach its codegen. Why each configuration key reaches the tag is its row of
+   [Utils.config_key_classification]; the comments below say only what the tag hashes and under
+   which regime. *)
 let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.hardware_limits)
     ~(capabilities : Backend_intf.codegen_capabilities) () =
   (* Every key is spelled out at its call site, as an explicit [arg_name] string literal, rather
      than passed through a helper: that literal IS how the consistency tests find a configuration
      read ([Test_scan.Config_key_scan]), so a wrapper taking the name as an argument would hide
-     these keys from both the registration check and the classification check -- which a negative
-     control on this very function confirmed while addressing Codex's scan-list finding on PR #337.
-     (For the same reason, prose here avoids spelling the marker the scanner looks for.) *)
+     these keys from both the registration check and the classification check, as a negative control
+     on this very function confirmed. (For the same reason, prose here avoids spelling the marker
+     the scanner looks for.) *)
   let gate name value = if value then name else "no-" ^ name in
   let parts =
     [
-      (* The whole limits record, not just the backend's [codegen_tag] field (Codex P1 on PR #337):
-         the key's [backend] component is the backend NAME, so without this two GPUs of one backend
-         -- differing in compute capability, mma formats, shared-memory capacity, thread limits --
-         share every key while generating, rendering and timing candidates differently. The record
-         is exactly the device description schedule construction already consults, so hashing it
-         keeps the key as discriminating as the decisions it stands for, and a device's own
-         [codegen_tag] rides along in it. Its [Key]-class projection (gh-ocannl-1253): the fields
-         only the untimed choosers read change neither how a stored winner compiles nor how fast it
-         runs, and the projection renders exactly as the whole record did before they existed. *)
+      (* The whole limits record, not just the backend's [codegen_tag] field: the key's [backend]
+         component is the backend NAME, so without this two GPUs of one backend -- differing in
+         compute capability, mma formats, shared-memory capacity, thread limits -- share every key
+         while generating, rendering and timing candidates differently. The record is exactly the
+         device description schedule construction already consults, so hashing it keeps the key as
+         discriminating as the decisions it stands for, and a device's own [codegen_tag] rides along
+         in it. Its [Key]-class projection (gh-ocannl-1253): the fields only the untimed choosers
+         read change neither how a stored winner compiles nor how fast it runs, and the projection
+         renders exactly as the whole record did before they existed. *)
       Sexp.to_string (Backend_intf.Limits_key.sexp_of_t (Backend_intf.limits_key limits));
       (* What the numerics policy RESOLVES to on this backend (gh-ocannl-1117): the backend's own
          compute and accumulator resolution functions, tabulated over every precision, and its mma
@@ -649,17 +637,13 @@ let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.ha
          identity now moves exactly when some backend's resolution does. *)
       Backend_intf.codegen_capabilities_fingerprint capabilities;
       (if Utils.settings.large_models then "wide-index" else "narrow-index");
-      (* The EFFECTIVE predicate, not the raw flag (Codex P1 on PR #337): the gate additionally
-         requires [log_level > 1], so hashing the flag alone would give the logged and the unlogged
-         regime one key — and hashing [log_level] itself would churn keys on an ordinary verbosity
-         bump that changes no kernel. Routine logging rewrites the kernel and disables the
-         parallel-grid, vectorized and mma renderings. Its sibling [Utils.with_runtime_debug] lives
-         in the CUDA and HIP tags instead: only their compilers read it ([--device-debug] / [-g]),
-         so hashing it here would re-tune cc and Metal for nothing (Codex P2). *)
+      (* The EFFECTIVE predicate ([log_level > 1] included), neither the raw flag -- which would
+         give the logged and the unlogged regime one key -- nor [log_level] itself. Its sibling
+         [Utils.with_runtime_debug] is hashed in the CUDA and HIP tags instead ([--device-debug] /
+         [-g]), since only their compilers read it. *)
       gate "routine-logs" (Utils.debug_log_from_routines ());
       (* Where routine logs go matters only when there are routine logs: with the gate off, nothing
-         generated or timed depends on it, and hashing it would re-tune for nothing (Codex P2 on PR
-         #337). *)
+         generated or timed depends on it, and hashing it would re-tune for nothing. *)
       gate "stream-logs"
         (Utils.debug_log_from_routines ()
         && Utils.get_global_flag ~default:false ~arg_name:"debug_log_to_stream_files");
@@ -669,35 +653,27 @@ let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.ha
       gate "uniform-logs"
         (Utils.debug_log_from_routines ()
         && Utils.get_global_flag ~default:false ~arg_name:"prefer_backend_uniformity");
-      (* An aliasing candidate's kernel parameter drops its [restrict] qualifier, since the
-         link-time liveness planner may overlap it with another parameter's bytes (gh-ocannl-489): a
-         real change to the emitted C, and to what the C compiler may then assume. Codex P1 on PR
-         #337. *)
       gate "buffer-aliasing" (Utils.get_global_flag ~default:false ~arg_name:"buffer_aliasing");
     ]
-    (* GPU zero elision rewrites every timed kernel list after its transform (gh-ocannl-1257), so a
-       winner crowned with it is the answer to a different question than one crowned without it. The
-       ON regime is the one hashed, on a GPU backend only: entries crowned before the elision
-       existed -- with every zero kernel intact -- are the off regime's and stop replaying under the
-       default, while the gate switched off finds them again; a CPU backend, where the gate does
-       nothing, keeps every key it had (Codex P1, P2 and P1 on staging#1113). *)
+    (* The ON regime is the one hashed, on a GPU backend only: entries crowned before the elision
+       existed (gh-ocannl-1257) -- with every zero kernel intact -- are the off regime's and stop
+       replaying under the default, while the gate switched off finds them again; a CPU backend,
+       where the gate does nothing, keeps every key it had. *)
     @ (if
          Backend_intf.binds_hardware_grid facts
          && Utils.get_global_flag ~default:true ~arg_name:"gpu_elide_covered_zeros"
        then [ "zero-elision" ]
        else [])
-    (* gh-ocannl-1405: the untuned plan's narrow-storage admission sinks narrow-storage reductions
-       whose accumulator then rounds to storage once, so a winner crowned from that plan computes
-       different numbers than the default regime's; AGENTS.md's numerics-gate rule keys it. As with
-       the zero elision, the ON regime is the one hashed, and only where the seeded plan runs (CUDA
-       and HIP), so every key that predates the gate, and every other backend's, is unchanged. *)
+    (* gh-ocannl-1405: as with the zero elision, the ON regime is the one hashed, and only where the
+       seeded plan runs (CUDA and HIP), so every key that predates the gate, and every other
+       backend's, is unchanged. *)
     @ (if
          facts.Backend_intf.seeds_untuned_default
          && Utils.get_global_flag ~default:false ~arg_name:"gpu_default_seed_narrow_storage"
        then [ "seed-narrow-storage" ]
        else [])
-    (* gh-ocannl-1663: distinguish the stricter seeded-model numerics policy on the backends that
-       seed. Hash the disabled setting to preserve existing keys at the built-in default. *)
+    (* gh-ocannl-1663: the stricter OFF regime is the one hashed, on the backends that seed, so
+       existing keys stay put at the built-in default. *)
     @ (if
          facts.Backend_intf.seeds_untuned_default
          && not (Utils.get_global_flag ~default:true ~arg_name:"model_default_tensorize")
@@ -710,30 +686,15 @@ let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.ha
   in
   String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string (String.concat ~sep:"\000" parts))) 8
 
-type trajectory = {
-  search_shape : string;
-      (** The storing search's candidate-shaping inputs the key does not carry, rendered by
-          [Autotune.tune]: every [Search_shaping] configuration key whose resolved value is not its
-          default ([Utils.config_class_fingerprint]) and the arguments overriding the ones it reads.
-          A trajectory is an equal-depth record only for a search that times the same candidates in
-          the same order, so a replay under another shape reads it as absent. *)
-  steps : (int * float) list;
-}
-[@@deriving sexp]
-(** A search's timed record (gh-ocannl-1110), as a cache entry keeps it. *)
+type trajectory = { search_shape : string; steps : (int * float) list } [@@deriving sexp]
 
 type saved_segment = {
   seg_kind : Schedule.segment_kind;
-  seg_units : int;  (** The segment's length in units ({!Schedule.segmentation}). *)
+  seg_units : int;
   seg_digest : string;
-      (** The {e pre-schedule} segment's structural canonical digest ([with_placements:false]): what
-          a replay checks the segment it cut against before applying [seg_saved]. *)
   seg_saved : saved_schedule;
-      (** The segment's schedule, resolved against that canonical form — [`Zeros] expansions and the
-          empty schedule of a [`Solo] segment included, so replay derives none of them. *)
 }
 [@@deriving sexp]
-(** One segment of a fissioned winner, in segment order (gh-ocannl-1164). *)
 
 let save_segments ?static_indices segmentation tuples =
   List.map2_exn segmentation tuples ~f:(fun (seg_kind, seg_units) (_, pre, sched, _) ->
@@ -763,87 +724,32 @@ type entry = {
   version : int;
   backend : string;
   numerics : string;
-      (** {!numerics_tag} of the policy the search ran under (gh-ocannl-568). Redundant with the
-          key, which carries the same tag — a self-description of the file, and a guard for a
-          hand-moved or hand-written entry. *)
   codegen : string;
-      (** {!codegen_tag} of the codegen configuration the search ran under (gh-ocannl-572), the same
-          self-description as [numerics] and with the same belt-and-braces role. An entry without it
-          predates the current [entry_version], which [lookup] alone admits. *)
   objective : string;
-      (** The autotuner's timing objective ([autotune_timing]) the search ran under (gh-ocannl-755),
-          the same self-description as [numerics] and [codegen] and with the same belt-and-braces
-          role beside the key's own [timing] component. *)
   source_digest : string;
   saved : saved_schedule;
   segments : saved_segment list option; [@sexp.option]
-      (** A fissioned winner: every segment of its fission, in order — the segmentation itself and
-          each segment's schedule (gh-ocannl-1164). Replay cuts the routine where these segments say
-          ({!Schedule.fission_segmented}'s [replay]) and applies each segment's own schedule, by
-          position, after checking the segment's digest, so nothing about the segmentation is
-          re-derived under the replaying process's policy and none of that policy's inputs needs to
-          be in the key. [None] for whole-routine schedules. With [segments] present, [saved] is
-          empty except for a split-reduce winner (gh-ocannl-484 task 3), where it holds the
-          whole-routine prelude — resolved against the {e base} canonical form and applied before
-          fission, the segments then describing the {e post-prelude} routine. *)
   best_ms : float;
   baseline_ms : float;
   default_ms : float option; [@sexp.option]
-      (** The untuned default pipeline's measured time from the search that wrote the entry, for
-          diagnostics (gh-ocannl-552). [None] when the default seed was not timed, or for entries
-          written before this field existed — optional so such entries stay readable without an
-          [entry_version] bump. *)
   mma_best_ms : float option; [@sexp.option]
-      (** The best TIMED tensorized candidate of the search that wrote the entry (gh-ocannl-579),
-          structural rather than label-keyed, and absent when it timed none — or for entries written
-          before this field existed, which therefore replay as "nothing is known". A measurement of
-          the PROGRAM, like [best_ms] and [baseline_ms] and under the same key regime, which is what
-          makes it replayable: the flip chain's profitability term reads it, so without it a warm
-          cache would rank the decision surface differently from the cold run that measured it. *)
   best_spread : float option; [@sexp.option]
-      (** The storing search's winning window's spread ([Autotune.report.best_spread],
-          gh-ocannl-1558): its median raw batch wall over its fastest, so a warm-cache report shows
-          how noisy the measurement behind [best_ms] was. Absent when unknown, and for entries
-          written before the field. *)
   default_fingerprint : string option; [@sexp.option]
-      (** {!Schedule.default_schedule_fingerprint} at store time, present iff [default_ms] is: the
-          cache key covers only the source digest and the backend, so a config change can redefine
-          what "the default pipeline" means without missing the cache. A replaying process compares
-          fingerprints and drops a stale [default_ms] (the schedule itself stays valid — only this
-          diagnostic is config-relative). *)
   best_steps : trajectory option; [@sexp.option]
-      (** The storing search's best-so-far as a step function of its admitted timings
-          ([Autotune.report.best_steps], gh-ocannl-1110): a measurement of the program like
-          [mma_best_ms], replayed for the same reason — the flip chain abandons a hopeless flip
-          against the incumbent's timed record, so without it an incumbent that replayed would leave
-          every flip to run its full search. Absent for entries written before the field, which
-          replay as "no record". *)
   budget_cut : bool; [@sexp.bool]
-      (** The storing search was cut by its wall-clock budget ([autotune_budget_seconds],
-          gh-ocannl-1409): [saved] is the best of the candidates it reached, not of its menu.
-          [Autotune.tune] replays such an entry only for a call that has a budget too; a call
-          without one searches in full and overwrites it. Serialized only when set ([@sexp.bool]),
-          so entries written before the field read as uncut, which they are. *)
   finals : finals_record option; [@sexp.option]
-      (** The storing search's beam finals ([Autotune.report.finals] and [finals_outcome],
-          gh-ocannl-1725), so a replay explains its own times as the searched report does. Absent
-          for entries written before the field, which read as "no finals record". See the interface.
-      *)
 }
 [@@deriving sexp]
 
-(* Bumped on a decode-incompatible payload change — and on a SEARCH-MENU change (gh-ocannl-728). A
-   stored crown is the best of the menu that searched it; once the menu offers a candidate the search
-   never timed, the entry is still a sound schedule but no longer the answer the key asks for, and a
-   warm cache would replay it forever. Non-current entries read as misses, so the next search
-   re-tunes and overwrites. An added optional field needs no bump -- older entries read it as
-   absent -- unless every replay must carry it to keep a contract the searched report keeps: the
-   finals record (gh-ocannl-1725), without which a replayed [best_ms] above another stored reading
-   would be unexplained. A bump appends its own line to the history below, which
-   [test/operations/cache_version_history] holds to the constant: two parallel bumps then conflict
-   in git rather than merging onto one number. A gap is a value claimed by a change that landed
-   under a later one; a retired value keeps its line, since entries stored under it may still be on
-   disk. *)
+(* Search-menu bumps date from gh-ocannl-728: an entry a grown menu outdates is still a sound
+   schedule, so without the bump a warm cache would replay it forever. An added optional field
+   needs no bump -- older entries read it as absent -- unless every replay must carry it to keep a
+   contract the searched report keeps: the finals record (gh-ocannl-1725), without which a replayed
+   [best_ms] above another stored reading would be unexplained. A bump appends its own line to the
+   history below, which [test/operations/cache_version_history] holds to the constant: two parallel
+   bumps then conflict in git rather than merging onto one number. A gap is a value claimed by a
+   change that landed under a later one; a retired value keeps its line, since entries stored under
+   it may still be on disk. *)
 (*= entry_version history -- one line per value, oldest first; a bump appends one:
    1: staging#103 -- the first payload: canonical schedule identities and the disk cache
    2: staging#104 -- a fissioned winner's per-segment schedules
@@ -948,18 +854,18 @@ let cache_key_components ?objective ~timing_identity ~(limits : Backend_intf.har
            pool change re-tunes instead of replaying. [None] (GPU backends) contributes nothing. *)
         | "pool" -> (
             match limits.worker_pool_tag with None -> "" | Some tag -> "p" ^ sanitize tag)
-        (* The autotuner's timing objective (gh-ocannl-755). Isolated timing -- one launch plus one
-           host sync -- and queued timing crown DIFFERENT candidates, measured, so an entry crowned
-           under one is not the answer to a search asking the other, and its stored times are
-           readings of a different quantity. Unlike the pool component this never contributes
-           nothing: a key that omitted the objective on some path would let the two regimes share a
-           file. *)
         | "device" ->
             "d"
             ^ Stdlib.Digest.to_hex
                 (Stdlib.Digest.string
                    (Sexp.to_string
                       (Backend_intf.sexp_of_timing_identity (keyed_timing_identity identity))))
+        (* The autotuner's timing objective (gh-ocannl-755). Isolated timing -- one launch plus one
+           host sync -- and queued timing crown DIFFERENT candidates, measured, so an entry crowned
+           under one is not the answer to a search asking the other, and its stored times are
+           readings of a different quantity. Unlike the pool component this never contributes
+           nothing: a key that omitted the objective on some path would let the two regimes share a
+           file. *)
         | "timing" -> "t" ^ objective
         | other -> invalid_arg ("Schedule_cache.cache_key: unhandled key component " ^ other)
       in
@@ -1158,13 +1064,7 @@ let open_cache ~mode ~dir f =
       | Ok result -> result
       | Error msg -> Error (Refused_open msg))
 
-(* {2 The cache-I/O record} (gh-ocannl-1040)
-
-   Every refusal the entry protocol absorbs is invisible by design -- the cache is an optimization
-   -- which is right for a tuning run and wrong for a test that claims a store happened: on Windows
-   a commit can outlive [Atomic_file]'s bounded retry, or the lock can refuse, and the claim then
-   fails for a reason its own predicates never observe. So each store and each lookup notes what it
-   came to, to whoever is recording; with nobody recording, nothing is kept. *)
+(* {2 The cache-I/O record} (gh-ocannl-1040) -- see the interface. *)
 type cache_op = Store | Lookup [@@deriving sexp_of]
 
 type cache_io = { op : cache_op; dir : string; key : string; refusal : string option }

@@ -235,13 +235,11 @@ val minted_roles_of_op : canonical -> saved_optop -> mint_role list
 
 val numerics_tag : unit -> string
 (** A filename-safe short digest of the current {!Ir.Numerics} policy ({!Ir.Numerics.get}, so it
-    tracks {!Ir.Numerics.set_policy}), including the development algebra selector for post-schedule
-    simplification. Its default [all] preserves existing tags. The policy is not a property of the
-    code — it is consulted at codegen and by the autotune tile-shape choice — so it cannot enter
-    {!digest}, yet a schedule tuned under one policy must never replay under another (gh-ocannl-568:
-    a default-flags run replaying a tf32-tuned tensorized winner measured 5.9x slower than not
-    tuning at all, its mma rendering degraded to the scalar fallback). Hence it enters {!cache_key}
-    and {!entry}. *)
+    tracks {!Ir.Numerics.set_policy}). The policy is not a property of the code — it is consulted at
+    codegen and by the autotune tile-shape choice — so it cannot enter {!digest}, yet a schedule
+    tuned under one policy must never replay under another (gh-ocannl-568: a default-flags run
+    replaying a tf32-tuned tensorized winner measured 5.9x slower than not tuning at all, its mma
+    rendering degraded to the scalar fallback). Hence it enters {!cache_key} and {!entry}. *)
 
 val codegen_tag :
   facts:Backend_intf.backend_facts ->
@@ -381,10 +379,10 @@ type entry = {
           written before the field. *)
   default_fingerprint : string option; [@sexp.option]
       (** {!Schedule.default_schedule_fingerprint} at store time, present iff [default_ms] is: the
-          cache key covers only the source digest and the backend, so a config change can redefine
-          what "the default pipeline" means without missing the cache. A replaying process compares
-          fingerprints and drops a stale [default_ms] (the schedule itself stays valid — only this
-          diagnostic is config-relative). *)
+          settings that define the untuned default pipeline are [Search_shaping], outside the key,
+          so a config change can redefine what "the default pipeline" means without missing the
+          cache. A replaying process compares fingerprints and drops a stale [default_ms] (the
+          schedule itself stays valid — only this diagnostic is config-relative). *)
   best_steps : trajectory option; [@sexp.option]
       (** The storing search's best-so-far as a step function of its admitted timings
           ([Autotune.report.best_steps], gh-ocannl-1110): a measurement of the program like
@@ -411,8 +409,10 @@ type entry = {
 [@@deriving sexp]
 
 val entry_version : int
-(** Bumped when the canonical rendering or the saved-schedule format changes; stale entries are
-    ignored by {!lookup}. *)
+(** Bumped on a decode-incompatible change to the stored payload, and on a search-menu change: a
+    stored crown is the best of the menu that searched it, so once the menu offers a candidate the
+    search never timed, the entry no longer answers its key. Non-current entries read as misses in
+    {!lookup} and are overwritten by the next search. *)
 
 val objective_tag : unit -> string
 (** The autotuner's configured timing objective ([autotune_timing]), normalized to the spelling a
