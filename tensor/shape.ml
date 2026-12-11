@@ -1317,7 +1317,7 @@ let product_tie ~origin row_var dim_var =
 let ref_dim_constraint ~origin var (delayed_ref : delayed_var_ref) size =
   match delayed_ref.solved_basis with
   | Some basis -> Row.Dim_eq { d1 = Row.Var var; d2 = Row.get_dim ~d:size ~basis (); origin }
-  | None -> Row.Dim_size { dim = Row.Var var; size; origin }
+  | None -> Row.Dim_size { dim = Row.Var var; size; fallback = Fallback_default; origin }
 
 (* The constraints binding [delayed_ref] to [binding] implies, given [previous_binding] and the
    reference's solution: equality with a value already solved for the reference, and a tie to the
@@ -5388,7 +5388,7 @@ let error_to_string_hum msg trace =
   let constraint_ (c : Row.constraint_) =
     match c with
     | Dim_eq { d1; d2; origin } -> relation dim d1 "=" d2 origin
-    | Dim_size { dim = d; size; origin } -> (dim d ^ " has size " ^ Int.to_string size, origin)
+    | Dim_size { dim = d; size; origin; _ } -> (dim d ^ " has size " ^ Int.to_string size, origin)
     | Row_eq { r1; r2; origin } -> relation row r1 "=" r2 origin
     | Dim_ineq { res; opnd; from_ = _; origin } -> relation dim res "⊑" opnd origin
     | Row_ineq { res; opnd; origin } -> relation row res "⊑" opnd origin

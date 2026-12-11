@@ -537,10 +537,39 @@ files.
   axes and defers open bases; at each solver fixpoint, ordinary constraints run first, then held
   sizes, then window settling. Keeping sizes in an outer pass let a Stage2 window pair settle
   before a held output size reached it (review of gh-ocannl-2131). An open size takes its matching
-  use-site basis or `default`. A size also accepts an axis whose numeric product already made it
-  `1_(bcast_if_1)`: it does not re-tag that arithmetic solution to `default`. Thus `set_dim n 1`
-  alone closes a free axis to `default`, but two open axes with total 1 can both take the broadcast
-  top before the size claim is checked (pinned in `solved_capture_basis.ml`). A dimension publication records the actual tag even
+  use-site basis or else `default`. A total's unit quotient (the arms that once bound a factor to
+  `1_(bcast_if_1)`, and a single remaining factor at 1, also when substitution left it alone) is a
+  `Dim_size` too, whose `fallback` is the broadcast top (`unit_quotient` in `tensor/row.ml`,
+  gh-ocannl-2677): an ordinary equation that solves the axis first, such as a data flank's strict
+  `1_default` or a concatenation's residual under its shared claim, supplies the basis in every
+  order, and otherwise the axis takes the top the quotient always gave. A use-site GLB does not name
+  it: the top admits every size-1 bound, and naming `r * o = 1`'s factors after `1_rgb` bounds
+  refused `r^o = 2_default`. The top claims resolve ahead of the `default` claims, each commitment
+  followed by the ordinary worklist: the top forces whatever it bounds (`top ⊑ o` only by `o` =
+  top), which a `default` spent in the same fold refuses, and a pending window, concatenation or
+  stored bound names what the top leaves, so a quotient's factors can need to part (`2*o<+k` over a
+  plain 1 needs one of `o`, `k` plain; `r^o = 2_rgb` with `2_default ⊑ o` needs `o` at the top and
+  `r` named). From Stage2 the first candidate replays the eager deductions: the oldest by `arrival`,
+  its factors still open bound as it bound them (`eager`: the top, or for a closed row's total
+  `default` when one factor is left open), then the ordinary worklist before the next, as
+  substitution sequenced them (`[x]` then `[x; k]` leaves `k` plain). Then each claim alone, in
+  order, then each deduction's claims together (its `group`). Each candidate is vetted against the
+  ordinary worklist, the held `default` claims and the other top claims as checked sizes
+  (`hold_tops`); a candidate whose own commitment refuses is skipped too. The first that fits
+  commits. With none fitting, the oldest deduction's eager answer commits unvetted and the ordinary
+  solver refuses as it did before. An ordinary equation that arrived with a later deduction now runs
+  before it, so bases can differ from the eager ones where both solve. Boundary: no proper subset of
+  one deduction and no longer chain is tried, so one total over `[r; o; k]` needing `r`, `o` at the
+  top and `k` named is refused, as the eager tops refused it (pinned in `solved_capture_basis.ml`);
+  a complete search, or keeping a unit size's basis open while strict equations decide it, would
+  lift this. Thus
+  `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1 both take the broadcast
+  top, and a bound `r ⊑ o` carries it to a setter-sized `o` (all pinned in
+  `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`. A held row total no
+  longer names a unit factor's tag ahead of a concatenation: `test_concat_dim_solver` pins `u = 1_a`
+  in three arrival orders, where the eager `1_default` won only when the total reached `u` before
+  `k` was sized. A dimension
+  publication records the actual tag even
   when the reference held its size already. `set_equal` between dimensions carries the solved
   tag in either argument order and checks two held tags; any row in the pair keeps only the
   product (the Row-Row arm still compares rows). Two live dimension bindings also retain their
@@ -797,8 +826,8 @@ files.
   solved to 2x7 (gh-ocannl-2633; `test/operations/row_exact_flank_equations`). The pairing is a
   strict `Dim_eq`, as in the closed-row and equal-rank arms: a data extent's `default` is an atom,
   and a size-only pairing would decide by whether substitution had run yet and turn an inherited 0
-  into a stated one. Known gap: a total's quotient deduction sizes a flank to `1_(bcast_if_1)`, and
-  the data's `1_default` then refuses in some orders only (ahrefs/ocannl#2677, pinned in the test).
+  into a stated one. A total's unit quotient over the same flank is a held size claim instead, so
+  the data's `1_default` wins in every order (gh-ocannl-2677, pinned in the test).
 - An open row's total over a `Concat` or valid (unpadded) window stays a `Rows_constr` until
   substitution makes the consumed axes factorable (gh-ocannl-2127). `reduce_row_constraint` raises
   `Given_up` there; application and elimination keep the whole row and its total, as the closed-row

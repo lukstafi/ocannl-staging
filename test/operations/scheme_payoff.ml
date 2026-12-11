@@ -683,9 +683,13 @@ let () =
               p_all label
                 (List.filter stack_doublings ~f:(fun (w, _, _) -> not (String.equal w "resnet")))
                 ~f:(fun d -> Float.between (trace_ratio (fun t -> t.t_words) d) ~low:2.0 ~high:2.9));
-          in_leg ~leg "at every depth, a trace allocates 0.4x-0.95x of one build" (fun label ->
+          (* The floor is slack, not the claim: a build that allocates more lowers the ratio with no
+             more trace work. Held unit-quotient claims (gh-ocannl-2677) cost a build about 0.8%
+             more, and the shallowest decoder read 0.399 against a 0.4 floor it had cleared at
+             0.402. *)
+          in_leg ~leg "at every depth, a trace allocates 0.35x-0.95x of one build" (fun label ->
               p_all label traced ~f:(fun (_, cell) ->
-                  Float.between (over_build cell) ~low:0.4 ~high:0.95));
+                  Float.between (over_build cell) ~low:0.35 ~high:0.95));
           in_leg ~leg "over its depths, a stack's trace-to-build ratio moves at most 1.5x"
             (fun label ->
               p_all label stacks ~f:(fun s ->

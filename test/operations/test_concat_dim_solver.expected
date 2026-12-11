@@ -96,5 +96,7 @@ Closure refuses an aliased concatenation component in both orientations
   a plain closing bound at residual one takes the broadcast top in either orientation: true
   held size equations still supply the components at the minimum: true
   matching plain bounds let competing held equations supply tags: true
-  held row totals supply the components at the minimum: true
+  held row totals size the components at the minimum, the residual takes the shared claim: true
+  the same with the totals after the equation: true
+  the same with k also sized ahead of the totals: true
 === Done ===

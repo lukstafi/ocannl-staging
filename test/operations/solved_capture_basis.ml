@@ -189,37 +189,476 @@ let () =
         (Poly.equal eager ([ 1 ], [ Row.default_basis ], [ 1 ], [ "h" ]));
       let held = build ~eager:false in
       p "set_dim closes both windows with the eager sizes and tags" (Poly.equal eager held));
-  case "a size claim preserves an arithmetically inferred broadcast top" (fun () ->
-      let n = Row.get_var () and m = Row.get_var () in
-      let row : Row.t =
-        {
-          beg_dims = [];
-          dims = [ Var n; Var m ];
-          bcast = Broadcastable;
-          prov = Row.empty_provenance;
-        }
-      in
+  (* A two-axis product of 1 proves each axis's size only, as held claims whose fallback is the
+     broadcast top (gh-ocannl-2677). A setter's claim on the same axis falls back to [default]. The
+     top satisfies the setter and not the reverse, so the product's claims resolve first, and what
+     they imply runs before the setter's default is spent. *)
+  let unit_product n m : Row.constraint_ =
+    Rows_constr
+      {
+        r =
+          One_row
+            {
+              beg_dims = [];
+              dims = [ Var n; Var m ];
+              bcast = Broadcastable;
+              prov = Row.empty_provenance;
+            };
+        constr = Total_elems { numerator = Num_elems 1; divided_by = []; keep_axis = false };
+        origin = [];
+      }
+  in
+  let setter v : Row.constraint_ =
+    Dim_size { dim = Var v; size = 1; fallback = Fallback_default; origin = [] }
+  in
+  let top env v =
+    match Row.get_dim_from_env env v with
+    | Some (Dim { d = 1; basis; _ }) -> String.equal basis Row.bcast_if_1
+    | _ -> false
+  in
+  List.iter [ true; false ] ~f:(fun setter_first ->
+      let order = if setter_first then "setter before" else "setter after" in
+      case
+        ("a size claim preserves an arithmetically inferred broadcast top, " ^ order
+       ^ " the product's held claims")
+        (fun () ->
+          let n = Row.get_var () and m = Row.get_var () in
+          let claims, env =
+            Row.solve_inequalities ~stage:Stage1 [ unit_product n m ] Row.empty_env
+          in
+          let stage2 = if setter_first then setter n :: claims else claims @ [ setter n ] in
+          let pending, env = Row.solve_inequalities ~stage:Stage2 stage2 env in
+          p_empty
+            (order ^ ": the numeric product and size leave no deferred constraint")
+            ~over:stage2 pending;
+          p_all ~min:2
+            (order ^ ": a size-only 1 keeps the broadcast tops implied by a two-axis product of 1")
+            [ n; m ] ~f:(top env)));
+  case "a product's broadcast top reaches a setter-sized operand before its default" (fun () ->
+      (* [r ⊑ o]: once [r] takes the top, the bound forces [o] to it. Spent first, the setter's
+         [default] on [o] would refuse that. *)
+      let r = Row.get_var () and m = Row.get_var () and o = Row.get_var () in
       let constraints : Row.constraint_ list =
         [
-          Dim_size { dim = Var n; size = 1; origin = [] };
-          Rows_constr
-            {
-              r = One_row row;
-              constr = Total_elems { numerator = Num_elems 1; divided_by = []; keep_axis = false };
-              origin = [];
-            };
+          setter o;
+          Dim_ineq { res = Var r; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+          unit_product r m;
         ]
       in
-      let pending, env = Row.solve_inequalities ~stage:Stage1 constraints Row.empty_env in
-      let pending, env = Row.solve_inequalities ~stage:Stage2 pending env in
-      let top v =
-        match Row.get_dim_from_env env v with
-        | Some (Dim { d = 1; basis; _ }) -> String.equal basis Row.bcast_if_1
-        | _ -> false
+      match
+        let pending, env = Row.solve_inequalities ~stage:Stage1 constraints Row.empty_env in
+        Row.solve_inequalities ~stage:Stage2 pending env
+      with
+      | exception Row.Shape_error (msg, _) ->
+          Stdio.printf "refused: %s\n" msg;
+          p "the bound and both claims solve" false
+      | pending, env ->
+          p_empty "the bound and both claims solve" ~over:constraints pending;
+          p_all ~min:3 "the product's axes and the bounded setter axis take the broadcast top"
+            [ r; m; o ] ~f:(top env));
+  case "a product's broadcast top reaches a product axis a named use site bounds" (fun () ->
+      (* [r * o = 1], [r ⊑ o] and [1_rgb ⊑ o]: the top on both axes satisfies every bound. Taking
+         [o]'s use-site [rgb] in the same fold as [r]'s top would refuse [top ⊑ o]. *)
+      let r = Row.get_var () and o = Row.get_var () in
+      let constraints : Row.constraint_ list =
+        [
+          Dim_ineq { res = Var r; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+          Dim_ineq
+            {
+              res = Row.get_dim ~d:1 ~basis:"rgb" ();
+              opnd = Var o;
+              from_ = Sexp.Atom "use site";
+              origin = [];
+            };
+          unit_product r o;
+        ]
       in
-      p_empty "the numeric product and size leave no deferred constraint" ~over:constraints pending;
-      p_all ~min:2 "a size-only 1 keeps the broadcast tops implied by a two-axis product of 1"
-        [ n; m ] ~f:top);
+      match
+        let pending, env = Row.solve_inequalities ~stage:Stage1 constraints Row.empty_env in
+        Row.solve_inequalities ~stage:Stage2 pending env
+      with
+      | exception Row.Shape_error (msg, _) ->
+          Stdio.printf "refused: %s\n" msg;
+          p "the bounds and the product's claims solve" false
+      | pending, env ->
+          p_empty "the bounds and the product's claims solve" ~over:constraints pending;
+          p_all ~min:2 "both product axes take the broadcast top" [ r; o ] ~f:(top env));
+  (* Each batch is a Stage1 call, the worklist carried, then Stage2. *)
+  let staged batches =
+    let pending, env =
+      List.fold batches ~init:([], Row.empty_env) ~f:(fun (pending, env) batch ->
+          Row.solve_inequalities ~stage:Stage1 (pending @ batch) env)
+    in
+    Row.solve_inequalities ~stage:Stage2 pending env
+  in
+  let solves_with label batches ~f =
+    match staged batches with
+    | exception Row.Shape_error (msg, _) ->
+        Stdio.printf "%s: refused: %s\n" label msg;
+        p (label ^ ": solves") false
+    | pending, env ->
+        p_empty (label ^ ": solves") ~over:(List.concat batches) pending;
+        f env
+  in
+  let total_1 dims : Row.constraint_ =
+    Rows_constr
+      {
+        r = One_row { beg_dims = []; dims; bcast = Broadcastable; prov = Row.empty_provenance };
+        constr = Total_elems { numerator = Num_elems 1; divided_by = []; keep_axis = false };
+        origin = [];
+      }
+  in
+  let bound d v : Row.constraint_ =
+    Dim_ineq { res = d; opnd = Var v; from_ = Sexp.Atom "use site"; origin = [] }
+  in
+  let plain d = Row.get_default_dim ~d () and rgb_1 = Row.get_dim ~d:1 ~basis:"rgb" () in
+  case "a product's last factor is a size fact whichever factor the data sizes first" (fun () ->
+      (* [a * b = 1], the data's [a = 1_default] and a consumer's [2_default ⊑ b], which only the
+         top meets at size 1. Data first, substitution leaves [b] the product's only factor. *)
+      List.iter [ true; false ] ~f:(fun data_first ->
+          let a = Row.get_var () and b = Row.get_var () in
+          let data : Row.constraint_ = Dim_eq { d1 = Var a; d2 = plain 1; origin = [] } in
+          let product = total_1 [ Var a; Var b ] in
+          let label = if data_first then "data first" else "product first" in
+          solves_with label
+            (if data_first then [ [ data ]; [ product; bound (plain 2) b ] ]
+             else [ [ product ]; [ data; bound (plain 2) b ] ])
+            ~f:(fun env ->
+              p
+                (label ^ ": a takes the data's 1_default, b the broadcast top")
+                ((match Row.get_dim_from_env env a with
+                   | Some (Dim { d = 1; basis; _ }) -> String.equal basis Row.default_basis
+                   | _ -> false)
+                && top env b))));
+  case "a second total over one factor keeps the first total's top" (fun () ->
+      let a = Row.get_var () and b = Row.get_var () in
+      solves_with "[a; b] then [b] with total 1, 2_default ⊑ b"
+        [ [ total_1 [ Var a; Var b ] ]; [ total_1 [ Var b ]; bound (plain 2) b ] ]
+        ~f:(fun env -> p_all ~min:2 "both factors take the broadcast top" [ a; b ] ~f:(top env)));
+  let basis_of env v =
+    match Row.get_dim_from_env env v with
+    | Some (Dim { d = 1; basis; _ }) -> basis
+    | Some _ | None -> "(not 1)"
+  in
+  (* [2*o<+k] reading a plain 1. *)
+  let stride2_window o k : Row.constraint_ =
+    Dim_eq
+      {
+        d1 =
+          Affine
+            {
+              stride = 2;
+              over = Var o;
+              conv = Some { dilation = 1; kernel = Var k; use_padding = false };
+              stride_offset = 0;
+            };
+        d2 = plain 1;
+        origin = [];
+      }
+  in
+  case "a product's factors concatenated, under named bounds" (fun () ->
+      (* [r * o = 1] and [r^o] equal to a plain or an [rgb] 2, under [1_rgb ⊑ r] (and [⊑ o]). The
+         product's eager tops concatenate to a plain 2. Against [2_rgb] they refuse, and one factor
+         at the top lets the concatenation name the other [rgb]. *)
+      List.iter
+        [ ("a plain 2", plain 2); ("2_rgb", Row.get_dim ~d:2 ~basis:"rgb" ()) ]
+        ~f:(fun (name, two) ->
+          List.iter [ true; false ] ~f:(fun both_named ->
+              let r = Row.get_var () and o = Row.get_var () in
+              let label =
+                "r^o = " ^ name ^ if both_named then ", 1_rgb bounds both" else ", 1_rgb bounds r"
+              in
+              let concat : Row.constraint_ =
+                Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = two; origin = [] }
+              in
+              solves_with label
+                [
+                  unit_product r o :: concat :: bound rgb_1 r
+                  :: (if both_named then [ bound rgb_1 o ] else []);
+                ]
+                ~f:(fun env ->
+                  Stdio.printf "%s: r = 1_%s, o = 1_%s\n" label (basis_of env r) (basis_of env o)))));
+  case "a stride-2 window over a plain 1 with both unit claims held" (fun () ->
+      (* [2*o<+k] reading a plain 1, [o] and [k] each sized by its own total of 1. Two tops would
+         make the window's input a top, which the plain 1 refuses; the singleton arms' eager
+         [default]s fit it. *)
+      let o = Row.get_var () and k = Row.get_var () in
+      let window = stride2_window o k in
+      let pending, _ =
+        Row.solve_inequalities ~stage:Stage1
+          [ total_1 [ Var o ]; total_1 [ Var k ]; window ]
+          Row.empty_env
+      in
+      p_all ~min:2 "Stage1 holds a size claim on each of o and k" [ o; k ] ~f:(fun v ->
+          List.exists pending ~f:(function
+            | Row.Dim_size { dim = Var x; size = 1; _ } -> Row.equal_dim_var x v
+            | _ -> false));
+      solves_with "the window with o and k sized by their own totals"
+        [ [ total_1 [ Var o ]; total_1 [ Var k ]; window ] ]
+        ~f:(fun env ->
+          Stdio.printf "window: o = 1_%s, k = 1_%s\n" (basis_of env o) (basis_of env k)));
+  case "a product beside an unrelated window" (fun () ->
+      (* The two cases above in one system: the eager answer, the product's tops beside the window's
+         singleton [default]s, fits it; it is one candidate over every claim. *)
+      let r = Row.get_var () and o = Row.get_var () in
+      let wo = Row.get_var () and k = Row.get_var () in
+      solves_with "r^o = a plain 2 under 1_rgb bounds, beside the window"
+        [
+          [
+            unit_product r o;
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            total_1 [ Var wo ];
+            total_1 [ Var k ];
+            stride2_window wo k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "joint: r = 1_%s, o = 1_%s; window: o = 1_%s, k = 1_%s\n" (basis_of env r)
+            (basis_of env o) (basis_of env wo) (basis_of env k)));
+  case "a product's factors apart, as pending equations and stored bounds need them" (fun () ->
+      (* Each with the product's factors in both orders. The satisfying choice puts one factor, or
+         the whole product, at the top and lets the equations name the rest. *)
+      let edge v w : Row.constraint_ =
+        Dim_ineq { res = Var v; opnd = Var w; from_ = Sexp.Atom "use site"; origin = [] }
+      in
+      let concat r o two : Row.constraint_ =
+        Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = two; origin = [] }
+      in
+      List.iter [ true; false ] ~f:(fun r_first ->
+          let order = if r_first then "r first" else "r second" in
+          let product r o =
+            if r_first then total_1 [ Var r; Var o ] else total_1 [ Var o; Var r ]
+          in
+          (* [o] must take the top: [2_default ⊑ o], and [r^o = 2_rgb] names [r]. *)
+          (let r = Row.get_var () and o = Row.get_var () in
+           let label = "r^o = 2_rgb, 1_rgb ⊑ r, 2_default ⊑ o, " ^ order in
+           solves_with label
+             [
+               [
+                 product r o;
+                 concat r o (Row.get_dim ~d:2 ~basis:"rgb" ());
+                 bound rgb_1 r;
+                 bound (plain 2) o;
+               ];
+             ]
+             ~f:(fun env ->
+               Stdio.printf "%s: r = 1_%s, o = 1_%s\n" label (basis_of env r) (basis_of env o)));
+          (* The concatenation's factor [o] is also the window's output: [r] and [o] at the top
+             together, and the window names [k] plain. *)
+          (let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+           let label = "r^o = 2_default under 1_rgb bounds, o the window's output, " ^ order in
+           solves_with label
+             [
+               [
+                 product r o;
+                 total_1 [ Var k ];
+                 concat r o (plain 2);
+                 bound rgb_1 r;
+                 bound rgb_1 o;
+                 stride2_window o k;
+               ];
+             ]
+             ~f:(fun env ->
+               Stdio.printf "%s: r = 1_%s, o = 1_%s, k = 1_%s\n" label (basis_of env r)
+                 (basis_of env o) (basis_of env k)));
+          (* A stored edge [x ⊑ o]: [x] at the top forces [o] to it, and the concatenation names [r]
+             plain. *)
+          let r = Row.get_var () and x = Row.get_var () and o = Row.get_var () in
+          let label = "r * x = 1, r^o = 2_default, 1_rgb ⊑ o, x ⊑ o, " ^ order in
+          solves_with label
+            [ [ product r x; concat r o (plain 2); bound rgb_1 o; edge x o ] ]
+            ~f:(fun env ->
+              Stdio.printf "%s: r = 1_%s, x = 1_%s, o = 1_%s\n" label (basis_of env r)
+                (basis_of env x) (basis_of env o))));
+  case "a window into a quotient-sized input, and a held setter" (fun () ->
+      List.iter [ true; false ] ~f:(fun i_first ->
+          let order = if i_first then "i's total first" else "o's total first" in
+          (* [i] is the input of [2*o<+k] over a plain kernel 1, [i] and [o] each sized by its own
+             total of 1: the eager [default]s fit. [i] alone at the top would refuse on its own
+             commitment, as no output derives a top input from a plain kernel. *)
+          (let i = Row.get_var () and o = Row.get_var () in
+           let window : Row.constraint_ =
+             Dim_eq
+               {
+                 d1 =
+                   Affine
+                     {
+                       stride = 2;
+                       over = Var o;
+                       conv = Some { dilation = 1; kernel = plain 1; use_padding = false };
+                       stride_offset = 0;
+                     };
+                 d2 = Var i;
+                 origin = [];
+               }
+           in
+           let totals =
+             if i_first then [ total_1 [ Var i ]; total_1 [ Var o ] ]
+             else [ total_1 [ Var o ]; total_1 [ Var i ] ]
+           in
+           let label = "2*o<+k over a plain kernel into i, " ^ order in
+           solves_with label
+             [ totals @ [ window ] ]
+             ~f:(fun env ->
+               Stdio.printf "%s: i = 1_%s, o = 1_%s\n" label (basis_of env i) (basis_of env o)));
+          (* [r^o = 2_rgb], [1_rgb ⊑ r], and [w ⊑ o] with a setter's 2 on [w]: [r] at the top makes
+             [o] [rgb], which forces [w] to [1_rgb] against the held setter. *)
+          let r = Row.get_var () and o = Row.get_var () and w = Row.get_var () in
+          let product = if i_first then total_1 [ Var r; Var o ] else total_1 [ Var o; Var r ] in
+          let label =
+            "r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, " ^ if i_first then "r first" else "o first"
+          in
+          solves_with label
+            [
+              [
+                product;
+                Dim_eq
+                  {
+                    d1 = Concat [ Var r; Var o ];
+                    d2 = Row.get_dim ~d:2 ~basis:"rgb" ();
+                    origin = [];
+                  };
+                bound rgb_1 r;
+                Dim_ineq { res = Var w; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+                Dim_size { dim = Var w; size = 2; fallback = Fallback_default; origin = [] };
+              ];
+            ]
+            ~f:(fun env ->
+              Stdio.printf "%s: r = 1_%s, o = 1_%s, w = %s\n" label (basis_of env r)
+                (basis_of env o)
+                (match Row.get_dim_from_env env w with
+                | Some (Dim { d; basis; _ }) -> Printf.sprintf "%d_%s" d basis
+                | _ -> "?"))));
+  case "two deductions sharing a factor keep separate joint candidates" (fun () ->
+      (* A total of 1 over [o; r], then one over [k; r] with [r^o = 2_default] under [1_rgb] bounds
+         and the window [2*o<+k] over a plain 1. The first deduction's [r], [o] at the top together
+         fit, and the window names [k] plain; keyed by one shared factor, the two deductions would
+         merge into a candidate that puts [k] at the top too. *)
+      let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      solves_with "[o; r] then [k; r], each with total 1"
+        [
+          [ total_1 [ Var o; Var r ] ];
+          [
+            total_1 [ Var k; Var r ];
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            stride2_window o k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "shared factor: r = 1_%s, o = 1_%s, k = 1_%s\n" (basis_of env r)
+            (basis_of env o) (basis_of env k)));
+  case "the eager answer, with earlier deductions first" (fun () ->
+      List.iter [ true; false ] ~f:(fun r_first ->
+          (* Totals over [o; q] and [r], [r^o = 2_default], [w ⊑ o] and [w^q = 3_default]. The eager
+             answer fits: [o], [q] at the top, [r] plain. [r] alone at the top would make [o], and
+             through the edge [w], plain, so [q] would be 2 against its own size, which the probe
+             keeps checked. *)
+          let r = Row.get_var () and o = Row.get_var () and q = Row.get_var () in
+          let w = Row.get_var () in
+          let rest : Row.constraint_ list =
+            [
+              Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+              Dim_ineq { res = Var w; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+              Dim_eq { d1 = Concat [ Var w; Var q ]; d2 = plain 3; origin = [] };
+            ]
+          in
+          let label =
+            "[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, "
+            ^ if r_first then "r's total first" else "[o; q]'s total first"
+          in
+          solves_with label
+            (if r_first then [ [ total_1 [ Var r ] ]; total_1 [ Var o; Var q ] :: rest ]
+             else [ [ total_1 [ Var o; Var q ] ]; total_1 [ Var r ] :: rest ])
+            ~f:(fun env ->
+              Stdio.printf "%s: r = 1_%s, o = 1_%s, q = 1_%s, w = %s\n" label (basis_of env r)
+                (basis_of env o) (basis_of env q)
+                (match Row.get_dim_from_env env w with
+                | Some (Dim { d; basis; _ }) -> Printf.sprintf "%d_%s" d basis
+                | _ -> "?")));
+      (* The pinned three-factor refusal below, after an earlier total over [k] alone: with no
+         candidate fitting, [k] takes the [default] of its earlier deduction, the later total's
+         claim on [k] is then satisfied, and [r], [o] take the top. *)
+      let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      solves_with "[k], then [r; o; k] under the concatenation and the window"
+        [
+          [ total_1 [ Var k ] ];
+          [
+            total_1 [ Var r; Var o; Var k ];
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            stride2_window o k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "earlier [k]: r = 1_%s, o = 1_%s, k = 1_%s\n" (basis_of env r)
+            (basis_of env o) (basis_of env k)));
+  case "the eager answer replays each deduction against what earlier ones left open" (fun () ->
+      let show env v = basis_of env v in
+      (* [x], then [x; k], each with total 1: the second leaves [k] alone, which its closed row
+         bound [default]. *)
+      (let x = Row.get_var () and k = Row.get_var () in
+       solves_with "[x], then [x; k]"
+         [ [ total_1 [ Var x ] ]; [ total_1 [ Var x; Var k ] ] ]
+         ~f:(fun env ->
+           Stdio.printf "[x], then [x; k]: x = 1_%s, k = 1_%s\n" (show env x) (show env k)));
+      (* [a; b], then [a^k = 2_default], then [k; r]: the tops on [a], [b] let the concatenation
+         name [k] plain before [k; r] leaves [r] alone. *)
+      (let a = Row.get_var ()
+       and b = Row.get_var ()
+       and k = Row.get_var ()
+       and r = Row.get_var () in
+       solves_with "[a; b], a^k = 2, then [k; r]"
+         [
+           [ total_1 [ Var a; Var b ] ];
+           [ Dim_eq { d1 = Concat [ Var a; Var k ]; d2 = plain 2; origin = [] } ];
+           [ total_1 [ Var k; Var r ] ];
+         ]
+         ~f:(fun env ->
+           Stdio.printf "[a; b], a^k = 2, then [k; r]: a = 1_%s, b = 1_%s, k = 1_%s, r = 1_%s\n"
+             (show env a) (show env b) (show env k) (show env r)));
+      (* [x], [x; k], then the boundary's three-factor system: [k] is plain before [r; o; k]. *)
+      let x = Row.get_var () and r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      solves_with "[x], [x; k], then [r; o; k] under the concatenation and the window"
+        [
+          [ total_1 [ Var x ] ];
+          [ total_1 [ Var x; Var k ] ];
+          [
+            total_1 [ Var r; Var o; Var k ];
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            stride2_window o k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "[x], [x; k], [r; o; k]: r = 1_%s, o = 1_%s, k = 1_%s\n" (show env r)
+            (show env o) (show env k)));
+  case "boundary: a proper subset of one deduction at the top is not tried" (fun () ->
+      (* Known refusal, deferred to the follow-up "complete search (or backtracking) for
+         unit-quotient fallback". One total of 1 over [r; o; k], [r^o = 2_default] under [1_rgb]
+         bounds, and the window [2*o<+k] over a plain 1: it needs [r], [o] at the top and [k] plain.
+         Neither one claim nor the whole deduction fits, and the eager tops refuse it, as before. *)
+      let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      p "one total over [r; o; k] under the concatenation and the window is refused"
+        (match
+           staged
+             [
+               [
+                 total_1 [ Var r; Var o; Var k ];
+                 Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+                 bound rgb_1 r;
+                 bound rgb_1 o;
+                 stride2_window o k;
+               ];
+             ]
+         with
+        | _ -> false
+        | exception Row.Shape_error _ -> true));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));

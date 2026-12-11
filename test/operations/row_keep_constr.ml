@@ -8,7 +8,9 @@ open Verdict.Claims
    [apply_row_constraint] derives. Such a row derives one equation per axis, here one per variable,
    and every one of them must survive the fold: each variable takes its own size, so a dropped
    equation leaves its variable unsolved. Stage1 goes through [apply_rows_constraint] and is the
-   control. These are solver tests, with no backend. *)
+   control; there a unit total's 1 per variable is a size claim held while Stage1's constraints
+   arrive (gh-ocannl-2677), so the check carries the worklist to Stage2. These are solver tests,
+   with no backend. *)
 let origin : Row.constraint_origin list = []
 let dim d = Row.get_default_dim ~d ()
 
@@ -29,6 +31,17 @@ let check label ~stage ~constr ~want =
     Row.solve_inequalities ~stage
       [ Row.Rows_constr { r = One_row row; constr; origin } ]
       Row.empty_env
+  in
+  let label, pending, env =
+    match (stage, constr) with
+    | Row.Stage1, Total_elems _ ->
+        p_all (label ^ ": every variable's size claim is held") vars ~f:(fun v ->
+            List.exists pending ~f:(function
+              | Row.Dim_size { dim = Var x; size = 1; _ } -> Row.equal_dim_var x v
+              | _ -> false));
+        let pending, env = Row.solve_inequalities ~stage:Stage2 pending env in
+        (label ^ ", carried to Stage2", pending, env)
+    | _ -> (label, pending, env)
   in
   p_all2
     (label ^ ": every variable takes its own size")
