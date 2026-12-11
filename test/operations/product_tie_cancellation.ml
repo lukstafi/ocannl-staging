@@ -167,7 +167,7 @@ let test_on_hand_built_constraints () =
   refused "3 v / 2 v is no whole number of elements" (self ~coeff:3 ~denom:2) (closed_row []);
   (* What cancels leaves the rest of the product to the check. *)
   let w = Row.get_var () in
-  let _, env =
+  let held, env =
     solve
       [
         Rows_constr
@@ -178,7 +178,10 @@ let test_on_hand_built_constraints () =
           };
       ]
   in
-  p "the other variable takes the quotient, v stays free"
+  (* gh-ocannl-2677: the quotient of 1 is a size claim on [w], held while Stage1's constraints
+     arrive. *)
+  let _, env = Row.solve_inequalities ~stage:Stage2 held env in
+  p "the other variable takes the quotient by Stage2, v stays free"
     (Option.equal Int.equal (value env w) (Some 1) && Option.is_none (value env v));
   (* A round-up total fixes [v] only up to the slack window: nothing cancels. *)
   let remaining, env =

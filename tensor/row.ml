@@ -7851,70 +7851,79 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           else Either.Second (out, env')
         else if List.is_empty top_sizes then Either.First (top_sizes, env)
         else
-          (* A candidate is refused by its own commitment or by what follows from it. *)
-          let vetted (claims, commit) =
-            let saved = capture_globals () in
-            let others =
-              List.filter top_sizes ~f:(fun c -> not (List.mem claims c ~equal:phys_equal))
-            in
-            let committed =
-              match commit env claims with
-              | exception Shape_error _ -> None
-              | out, env' ->
-                  let fits =
-                    bindings_unchanged env env'
-                    ||
-                    let probe = capture_globals () in
-                    Exn.protect
-                      ~finally:(fun () -> restore_globals probe)
-                      ~f:(fun () ->
-                        match
-                          solve ~extra_total_vars ~unblocked_dims ~hold_tops:true
-                            (ineqs' @ out @ others @ default_sizes)
-                            env'
-                        with
-                        | _ -> true
-                        | exception Shape_error _ -> false)
-                  in
-                  if fits then Some (out, env') else None
-            in
-            match committed with
-            | Some (out, env') -> Some (out @ others, env')
-            | None ->
-                restore_globals saved;
-                None
+          (* A claim an ordinary equation already sized is satisfied: it leaves without a search. *)
+          let satisfied = function
+            | Dim_size { dim; size; _ } -> (
+                match subst_dim env dim with Dim { d; _ } -> d = size | _ -> false)
+            | _ -> false
           in
-          let group_of = function
-            | Dim_size { fallback = Fallback_broadcast_top { group; _ }; _ } -> Some group
-            | _ -> None
-          in
-          let same_group = Option.equal (List.equal equal_dim_var) in
-          let groups =
-            List.filter_map top_sizes ~f:group_of
-            |> List.stable_dedup ~compare:(List.compare compare_dim_var)
-            |> List.filter_map ~f:(fun g ->
-                match List.filter top_sizes ~f:(fun c -> same_group (group_of c) (Some g)) with
-                | _ :: _ :: _ as siblings -> Some siblings
-                | _ -> None)
-          in
-          let oldest =
-            let first =
-              List.fold top_sizes ~init:Int.max_value ~f:(fun m c -> min m (arrival_of c))
-            in
-            List.filter top_sizes ~f:(fun c -> arrival_of c = first)
-          in
-          let candidates =
-            ((oldest, eager_commit) :: List.map top_sizes ~f:(fun c -> ([ c ], fold_claims)))
-            @ List.map groups ~f:(fun g -> (g, fold_claims))
-          in
-          match List.find_map candidates ~f:vetted with
-          | Some (out, env') -> Either.Second (out, env')
-          | None ->
-              let out, env' = eager_commit env oldest in
-              let rest =
-                List.filter top_sizes ~f:(fun c -> not (List.mem oldest c ~equal:phys_equal))
+          let top_sizes = List.filter top_sizes ~f:(Fn.non satisfied) in
+          if List.is_empty top_sizes then Either.Second ([], env)
+          else
+            (* A candidate is refused by its own commitment or by what follows from it. *)
+            let vetted (claims, commit) =
+              let saved = capture_globals () in
+              let others =
+                List.filter top_sizes ~f:(fun c -> not (List.mem claims c ~equal:phys_equal))
               in
-              Either.Second (out @ rest, env')
+              let committed =
+                match commit env claims with
+                | exception Shape_error _ -> None
+                | out, env' ->
+                    let fits =
+                      bindings_unchanged env env'
+                      ||
+                      let probe = capture_globals () in
+                      Exn.protect
+                        ~finally:(fun () -> restore_globals probe)
+                        ~f:(fun () ->
+                          match
+                            solve ~extra_total_vars ~unblocked_dims ~hold_tops:true
+                              (ineqs' @ out @ others @ default_sizes)
+                              env'
+                          with
+                          | _ -> true
+                          | exception Shape_error _ -> false)
+                    in
+                    if fits then Some (out, env') else None
+              in
+              match committed with
+              | Some (out, env') -> Some (out @ others, env')
+              | None ->
+                  restore_globals saved;
+                  None
+            in
+            let group_of = function
+              | Dim_size { fallback = Fallback_broadcast_top { group; _ }; _ } -> Some group
+              | _ -> None
+            in
+            let same_group = Option.equal (List.equal equal_dim_var) in
+            let groups =
+              List.filter_map top_sizes ~f:group_of
+              |> List.stable_dedup ~compare:(List.compare compare_dim_var)
+              |> List.filter_map ~f:(fun g ->
+                  match List.filter top_sizes ~f:(fun c -> same_group (group_of c) (Some g)) with
+                  | _ :: _ :: _ as siblings -> Some siblings
+                  | _ -> None)
+            in
+            let oldest =
+              let first =
+                List.fold top_sizes ~init:Int.max_value ~f:(fun m c -> min m (arrival_of c))
+              in
+              List.filter top_sizes ~f:(fun c -> arrival_of c = first)
+            in
+            let candidates =
+              ((oldest, eager_commit) :: List.map top_sizes ~f:(fun c -> ([ c ], fold_claims)))
+              @ List.map groups ~f:(fun g -> (g, fold_claims))
+            in
+            match List.find_map candidates ~f:vetted with
+            | Some (out, env') -> Either.Second (out, env')
+            | None ->
+                let out, env' = eager_commit env oldest in
+                let rest =
+                  List.filter top_sizes ~f:(fun c -> not (List.mem oldest c ~equal:phys_equal))
+                in
+                Either.Second (out @ rest, env')
       in
       match spend_top env with
       | Either.Second (top_sizes', top_env) ->

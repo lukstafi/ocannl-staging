@@ -28,7 +28,7 @@ refusal: Total_elems constraint failed: the dimension cancels, leaving a fractio
 1 v / v over a row of 3 is refused: true
 refusal: Total_elems constraint failed: the dimension cancels, leaving a fractional 3/2 elements
 3 v / 2 v is no whole number of elements: true
-the other variable takes the quotient, v stays free: true
+the other variable takes the quotient by Stage2, v stays free: true
 a round-up total stays waiting: true
 the cancelled variable closes at the end: true
 the cancelled variable closes, nothing left to wait on: true
