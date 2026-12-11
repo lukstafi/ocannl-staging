@@ -1460,6 +1460,38 @@ module Seam = struct
     Exn.protect ~f:body ~finally:(fun () -> set seam previous)
 end
 
+(* Trace-only observers, per domain (gh-ocannl-1263): a search in another domain neither reaches nor
+   disturbs this domain's observers, and observing changes nothing a search measures or ranks.
+   Unlike a {!Seam}, observers compose, each installation calling the enclosing observer first. Each
+   is contained on its own (gh-ocannl-2246): one that raises is reported on stderr and dropped for
+   this event, and the observers after it still see the event. *)
+module Observer = struct
+  type 'a t = { key : ('a -> unit) Stdlib.Domain.DLS.key; what : string }
+
+  (* [what] names the observer in the stderr report of one that raised. *)
+  let make ~what = { key = Stdlib.Domain.DLS.new_key (fun () _ -> ()); what }
+  let notify t event = Stdlib.Domain.DLS.get t.key event
+
+  (* Returns the enclosing chain, for a caller that restores it. *)
+  let chain t f =
+    let enclosing = Stdlib.Domain.DLS.get t.key in
+    let contained event =
+      try f event
+      with exn when not (process_fatal_exn exn) ->
+        Stdio.eprintf "autotune: a %s observer raised (ignored): %s\n%!" t.what (Exn.to_string exn)
+    in
+    Stdlib.Domain.DLS.set t.key (fun event ->
+        enclosing event;
+        contained event);
+    enclosing
+
+  let install t f = ignore (chain t f : _ -> unit)
+
+  let with_observer t f body =
+    let enclosing = chain t f in
+    Exn.protect ~f:body ~finally:(fun () -> Stdlib.Domain.DLS.set t.key enclosing)
+end
+
 (* gh-ocannl-1352: one search at a time, process-wide. The compile path a search drives was never
    made safe for two domains at once -- [Tnode]'s uid counter, [Low_level]'s analysis cache and
    pricing counter, [Context]'s print proxies, a device's constant buffer cache, Base hash tables
@@ -1692,36 +1724,15 @@ type timing_call = {
   timing_phase : Ir.Hip_timing_phase.probe_event option;
 }
 
-(* Trace-only observation of every timing call, per domain (gh-ocannl-1263) -- the treatment
-   [autotune_log] got for searches in different domains: a search in another domain neither reaches
-   nor disturbs this domain's observers. Observers compose, each installation calling the enclosing
-   observer first. Observing changes nothing a search measures or ranks. Default a no-op; no
-   configuration selects it. A search's own accounting goes through [time_routine]'s per-call
-   [on_call] instead, so it never depends on who else observes. *)
-let timing_call_observer : (timing_call -> unit) Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () _ -> ())
+(* Trace-only observation of every timing call (gh-ocannl-1263). Default a no-op; no configuration
+   selects it. A search's own accounting goes through [time_routine]'s per-call [on_call] instead,
+   so it never depends on who else observes. *)
+let timing_call_observer : timing_call Observer.t = Observer.make ~what:"timing-call"
 
-(* gh-ocannl-2246: each observer is contained on its own, as [install_compile_observer]'s are: one
-   that raises is reported and dropped for this record, the observers after it still see it, and the
-   call it observes returns its reading -- so a call whose record was published never also reaches
-   the raised-call observers below. *)
-let chain_timing_call_observer f =
-  let enclosing = Stdlib.Domain.DLS.get timing_call_observer in
-  let contained call =
-    try f call
-    with exn when not (process_fatal_exn exn) ->
-      Stdio.eprintf "autotune: a timing-call observer raised (ignored): %s\n%!" (Exn.to_string exn)
-  in
-  Stdlib.Domain.DLS.set timing_call_observer (fun call ->
-      enclosing call;
-      contained call);
-  enclosing
-
-let install_timing_call_observer f = ignore (chain_timing_call_observer f : timing_call -> unit)
-
-let with_timing_call_observer f body =
-  let enclosing = chain_timing_call_observer f in
-  Exn.protect ~f:body ~finally:(fun () -> Stdlib.Domain.DLS.set timing_call_observer enclosing)
+(* gh-ocannl-2246: a timing call whose record was published returns its reading, so it never also
+   reaches the raised-call observers below. *)
+let install_timing_call_observer f = Observer.install timing_call_observer f
+let with_timing_call_observer f body = Observer.with_observer timing_call_observer f body
 
 (* gh-ocannl-2246: the sibling of [timing_call_observer] for the tagged calls that return no record
    because they raised after their pre-dispatch validation began. See the interface. *)
@@ -1732,32 +1743,14 @@ type timing_call_raised = {
   raised_timing_phase : Ir.Hip_timing_phase.probe_event option;
 }
 
-let timing_call_raised_observer : (timing_call_raised -> unit) Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () _ -> ())
+(* The call's own exception is the one that propagates, past every observer. *)
+let timing_call_raised_observer : timing_call_raised Observer.t =
+  Observer.make ~what:"raised-timing-call"
 
-(* Contained per observer like the timing-call observers: one that raises is reported and dropped,
-   the observers after it still see the call, and the call's own exception is the one that
-   propagates. *)
-let chain_timing_call_raised_observer f =
-  let enclosing = Stdlib.Domain.DLS.get timing_call_raised_observer in
-  let contained raised =
-    try f raised
-    with exn when not (process_fatal_exn exn) ->
-      Stdio.eprintf "autotune: a raised-timing-call observer raised (ignored): %s\n%!"
-        (Exn.to_string exn)
-  in
-  Stdlib.Domain.DLS.set timing_call_raised_observer (fun raised ->
-      enclosing raised;
-      contained raised);
-  enclosing
-
-let install_timing_call_raised_observer f =
-  ignore (chain_timing_call_raised_observer f : timing_call_raised -> unit)
+let install_timing_call_raised_observer f = Observer.install timing_call_raised_observer f
 
 let with_timing_call_raised_observer f body =
-  let enclosing = chain_timing_call_raised_observer f in
-  Exn.protect ~f:body ~finally:(fun () ->
-      Stdlib.Domain.DLS.set timing_call_raised_observer enclosing)
+  Observer.with_observer timing_call_raised_observer f body
 
 (* Reports [exn] as it leaves a tagged call, unwrapping the phase tag [Outcome.tag] put on it; the
    caller re-raises it, with its backtrace, to the boundary that classifies it. *)
@@ -1768,7 +1761,7 @@ let report_timing_call_raised ~label ~timing_phase exn =
     | Outcome.Cause_at (phase, _) -> (Some phase, exn)
     | _ -> (None, exn)
   in
-  Stdlib.Domain.DLS.get timing_call_raised_observer
+  Observer.notify timing_call_raised_observer
     { raised_label = label; raised_phase; raised_exn; raised_timing_phase = timing_phase }
 
 (* gh-ocannl-1314: what one compile of a [tune] call cost, by phase. See the interface. *)
@@ -1782,21 +1775,8 @@ type compile_record = {
 }
 
 (* Trace-only, per domain, composed like [timing_call_observer]. *)
-let compile_observer : (compile_record -> unit) Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () _ -> ())
-
-let install_compile_observer f =
-  let enclosing = Stdlib.Domain.DLS.get compile_observer in
-  (* Each observer is contained on its own: one that raises is reported and dropped for this record,
-     and the observers after it still see it. *)
-  let contained r =
-    try f r
-    with exn when not (process_fatal_exn exn) ->
-      Stdio.eprintf "autotune: a compile observer raised (ignored): %s\n%!" (Exn.to_string exn)
-  in
-  Stdlib.Domain.DLS.set compile_observer (fun r ->
-      enclosing r;
-      contained r)
+let compile_observer : compile_record Observer.t = Observer.make ~what:"compile"
+let install_compile_observer f = Observer.install compile_observer f
 
 (* The measurement proper, after the warmup: the calibration and the timed loop, with the device
    reduced to [batch depth], which dispatches [depth] launches back to back, synchronizes once and
@@ -2441,7 +2421,7 @@ let calibrate_and_time_from ~window_bound_ms ~hopeless_against ~hopeless_ratio:r
     }
   in
   on_call call;
-  Stdlib.Domain.DLS.get timing_call_observer call;
+  Observer.notify timing_call_observer call;
   result
 
 (* Exposed for tests with an injected clock: the per-call observers [time_routine] gives a search,
@@ -2478,10 +2458,6 @@ let binds_hardware_dims (opt : LL.optimized) = not (List.is_empty (LL.hardware_a
 let dispatchable ~is_gpu (opts : LL.optimized list) =
   (not is_gpu) || List.exists opts ~f:binds_hardware_dims
 
-let axis_type_is_hardware = function
-  | LL.Grid | LL.Workgroup | LL.Workgroup_reduce -> true
-  | LL.Serial | LL.Unrolled | LL.Vectorized -> false
-
 (* Whether a menu move could turn a form that binds no hardware dimension into one that does. Only
    two families can: a placement retype (or a [Split] whose halves are hardware-typed), and
    [Tensorize], whose lane loop is a fresh [Workgroup] axis — which is exactly the move the seeding
@@ -2493,8 +2469,10 @@ let axis_type_is_hardware = function
    silently dropped. *)
 let optop_can_bind_hardware (op : SC.saved_optop) =
   match op with
-  | SC.Split { outer; inner; _ } -> axis_type_is_hardware outer || axis_type_is_hardware inner
-  | SC.Retype { ty; _ } -> axis_type_is_hardware ty
+  | SC.Split { outer; inner; _ } ->
+      Option.is_some (LL.hardware_kind_of_axis outer)
+      || Option.is_some (LL.hardware_kind_of_axis inner)
+  | SC.Retype { ty; _ } -> Option.is_some (LL.hardware_kind_of_axis ty)
   | SC.Swap _ | SC.Unroll _ -> false
   | SC.Tensorize _ | SC.Partition _ | SC.Pad _ | SC.Coalesce _ | SC.Stage _ | SC.Privatize _
   | SC.Expand_zero _ | SC.Fuse_epilogue _ | SC.Split_reduce _ | SC.Fold_mma _ ->
@@ -2788,6 +2766,13 @@ let sr_block_hoist ~static_indices (opt : LL.optimized) ~axis ~tn ~swaps ~coales
           then cells
           else [])
 
+(* [schedule ()] applied to a hermetic copy of [opt], so a refusal leaves [opt] untouched: [None]
+   where building the schedule or applying it refuses. *)
+let apply_on_copy ~static_indices schedule opt =
+  match Sched.apply_classified ~static_indices (schedule ()) (LL.hermetic_copy opt) with
+  | exception Outcome.Cause_at _ -> None
+  | post -> Some post
+
 (* [coalesce_reduction_pair] (gh-ocannl-1414) lives in {!Sketch_families}, which this module
    includes: the contraction layout of the coalesced sketch branch (gh-ocannl-1279) prepares its
    pair through it too, so a split of the merged loop and a tile of it start from one
@@ -2808,10 +2793,7 @@ let split_reduce_sites ?(static_indices = []) (opt : LL.optimized) : sr_site lis
       List.length verdicts <> List.length ops
       || not (List.for_all verdicts ~f:(fun (_, v) -> Sched.equal_op_verdict v Sched.Op_legal))
     then None
-    else
-      match Sched.apply_classified ~static_indices ops (LL.hermetic_copy opt) with
-      | opt' -> Some opt'
-      | exception Outcome.Cause_at _ -> None
+    else apply_on_copy ~static_indices (fun () -> ops) opt
   in
   let splittable o ~axis ~tn =
     let op, _, _, _ = Sched.split_reduce ~axis ~target:tn ~num_blocks:2 in
@@ -3194,6 +3176,22 @@ let summaries_roofline ~peak_flops ~peak_memory_bandwidth (summaries : CM.summar
              ~bytes:(CM.total_bytes s) ())
         |> Option.map ~f:(fun (a, b) -> a +. b))
 
+(* A rate override's grammar: empty defers to the backend's advisory figure, [none] switches the
+   term off, anything else must be a positive finite rate. *)
+let parse_rate ~key ~what raw =
+  let raw = String.strip raw in
+  match String.lowercase raw with
+  | "" -> `Advisory
+  | "none" -> `Off
+  | _ -> (
+      match Float.of_string raw with
+      | f when Float.is_finite f && Float.(f > 0.) -> `Value f
+      | _ | (exception _) ->
+          raise
+          @@ Utils.User_error
+               (Printf.sprintf "Autotune: ocannl_%s should be a positive %s, or none; found: %s" key
+                  what raw))
+
 (* gh-ocannl-1253: the ranking score's cache capacity — config [model_cache_capacity] (bytes;
    [none]: no capacity, so no DRAM tier) beats the backend's advisory [cache_capacity_bytes], and
    its cache bandwidth — config [model_cache_bandwidth] (bytes/s; [none]: re-reads within capacity
@@ -3218,36 +3216,12 @@ let cache_capacity_override =
 
 let cache_bandwidth_override =
   lazy
-    (let raw = String.strip (Utils.get_global_arg ~arg_name:"model_cache_bandwidth" ~default:"") in
-     match String.lowercase raw with
-     | "" -> `Advisory
-     | "none" -> `Off
-     | _ -> (
-         match Float.of_string raw with
-         | f when Float.is_finite f && Float.(f > 0.) -> `Value f
-         | _ | (exception _) ->
-             raise
-             @@ Utils.User_error
-                  ("Autotune: ocannl_model_cache_bandwidth should be a positive rate in bytes/s, \
-                    or none; found: " ^ raw)))
+    (parse_rate ~key:"model_cache_bandwidth" ~what:"rate in bytes/s"
+       (Utils.get_global_arg ~arg_name:"model_cache_bandwidth" ~default:""))
 
 (* gh-ocannl-1442: the ranking score's own rates -- config [model_issue_rate] (operations/s) and
    [model_dram_bandwidth] (bytes/s), each [none]: priced at the envelope's ceiling -- beat the
    backend's advisory [issue_rate] / [dram_bandwidth]. Same readers and class as the two above. *)
-let parse_rate ~key ~what raw =
-  let raw = String.strip raw in
-  match String.lowercase raw with
-  | "" -> `Advisory
-  | "none" -> `Off
-  | _ -> (
-      match Float.of_string raw with
-      | f when Float.is_finite f && Float.(f > 0.) -> `Value f
-      | _ | (exception _) ->
-          raise
-          @@ Utils.User_error
-               (Printf.sprintf "Autotune: ocannl_%s should be a positive %s, or none; found: %s" key
-                  what raw))
-
 let issue_rate_override =
   lazy
     (parse_rate ~key:"model_issue_rate" ~what:"rate in operations/s"
@@ -3776,9 +3750,10 @@ let ranking_legs_ms ?capabilities ~limits segs =
 let model_score ~static_indices ~limits (opt : LL.optimized) (sched : Sched.schedule) : float option
     =
   let peak_flops, peak_memory_bandwidth = envelope ~limits in
-  match Sched.apply_classified ~static_indices sched (LL.hermetic_copy opt) with
-  | exception Outcome.Cause_at _ -> None
-  | post -> summaries_roofline ~peak_flops ~peak_memory_bandwidth [ CM.analyze post.LL.llc ]
+  Option.bind
+    (apply_on_copy ~static_indices (fun () -> sched) opt)
+    ~f:(fun post ->
+      summaries_roofline ~peak_flops ~peak_memory_bandwidth [ CM.analyze post.LL.llc ])
 
 let model_prefilter ~keep_fraction (scored : ('a * float option) list) : ('a * float option) list =
   let scores = List.filter_map scored ~f:snd in
@@ -4140,6 +4115,28 @@ let append_calibration_row file row =
          %!"
         file msg
 
+(* [measured_ms] is [None] for a refused candidate, whose row still carries its admission and settle
+   status (gh-ocannl-2523). *)
+let append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms ~admission ~settle
+    (flops, bytes, opaque, flops_approx, bytes_approx, model_ms, kernels) =
+  append_calibration_row file
+    {
+      CM.Calibration.backend;
+      digest = dshort digest;
+      routine;
+      label;
+      measured_ms;
+      model_ms;
+      kernels;
+      flops;
+      bytes;
+      flops_approx;
+      bytes_approx;
+      opaque;
+      admission;
+      settle = batch_settle_name settle;
+    }
+
 let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest ~settle ~measured_ms
     (opts : LL.optimized list) =
   let file = Lazy.force calibration_file in
@@ -4150,9 +4147,8 @@ let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest 
   let peak_flops, peak_memory_bandwidth = envelope ~limits in
   let have_envelope = Option.is_some peak_flops || Option.is_some peak_memory_bandwidth in
   if log_enabled () || (not (String.is_empty file)) || have_envelope then (
-    let flops, bytes, opaque, flops_approx, bytes_approx, model_ms, n_kernels =
-      analyze_calibration ~peak_flops ~peak_memory_bandwidth opts
-    in
+    let analysis = analyze_calibration ~peak_flops ~peak_memory_bandwidth opts in
+    let flops, bytes, opaque, flops_approx, bytes_approx, model_ms, n_kernels = analysis in
     let dtag = dshort digest in
     (let seconds = Float.max 1e-12 (measured_ms *. 1e-3) in
      (* Per-leg audit: an exact aggregate leg exceeding the measurement indicts the envelope no
@@ -4213,23 +4209,8 @@ let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest 
       flops bytes
       (if opaque then " (opaque: counts may under-estimate)" else "");
     if not (String.is_empty file) then
-      append_calibration_row file
-        {
-          CM.Calibration.backend;
-          digest = dtag;
-          routine;
-          label;
-          measured_ms = Some measured_ms;
-          model_ms;
-          kernels = n_kernels;
-          flops;
-          bytes;
-          flops_approx;
-          bytes_approx;
-          opaque;
-          admission = Admitted;
-          settle = batch_settle_name settle;
-        })
+      append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms:(Some measured_ms)
+        ~admission:Admitted ~settle analysis)
 
 let emit_calibration ~backend ~device ~limits ~routine ~label ~digest ~settle ~timing_result opts =
   match admitted_timing_ms timing_result with
@@ -4244,26 +4225,9 @@ let emit_calibration ~backend ~device ~limits ~routine ~label ~digest ~settle ~t
       let file = Lazy.force calibration_file in
       if not (String.is_empty file) then
         let peak_flops, peak_memory_bandwidth = envelope ~limits in
-        let flops, bytes, opaque, flops_approx, bytes_approx, model_ms, n_kernels =
-          analyze_calibration ~peak_flops ~peak_memory_bandwidth opts
-        in
-        append_calibration_row file
-          {
-            CM.Calibration.backend;
-            digest = dshort digest;
-            routine;
-            label;
-            measured_ms = None;
-            model_ms;
-            kernels = n_kernels;
-            flops;
-            bytes;
-            flops_approx;
-            bytes_approx;
-            opaque;
-            admission = timing_admission timing_result;
-            settle = batch_settle_name settle;
-          }
+        append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms:None
+          ~admission:(timing_admission timing_result) ~settle
+          (analyze_calibration ~peak_flops ~peak_memory_bandwidth opts)
 
 (* Whether the spec's label promises a tensorized pipeline — used to flag "no Tile_mma emitted"
    census anomalies (gh-ocannl-479). *)
@@ -4656,16 +4620,24 @@ let validate_segments_for_model ?(fork_join = false) ~(limits : Ir.Backend_intf.
 
 let seeded_preset ~limits seg = Sched.default_gpu ~limits seg
 
+(* The seeded pipeline's fission: locals promoted, the seeded preset on each segment a [replay] does
+   not schedule, and its zero expansion. *)
+let seeded_fission ?arity_cuts ?keep_mapping ?replay ~scatter_packets ~limits ~static_indices opt =
+  Sched.fission_segmented ~scatter_packets ~promote_locals:true ?arity_cuts ?keep_mapping ?replay
+    ~preset:(seeded_preset ~limits)
+    ~zero_sched:(fun tns -> Sched.zero_expansion ~limits tns)
+    ~static_indices opt
+
 (* gh-ocannl-1348: a segment no sketch takes gets its accumulations' reduction loops sunk below
    their write loops, then the default preset of the interchanged code: the number of [Swap]s and
    the schedule, or [None] where nothing sinks. *)
 let seeded_sunk_schedule ~limits ~accum_prec ~admit_narrow ~static_indices seg =
   match reduction_sink ~admit_narrow ~accum_prec seg with
   | [] -> None
-  | swaps -> (
-      match Sched.apply_classified ~static_indices swaps (LL.hermetic_copy seg) with
-      | exception Outcome.Cause_at _ -> None
-      | swapped -> Some (List.length swaps, swaps @ seeded_preset ~limits swapped))
+  | swaps ->
+      Option.map
+        (apply_on_copy ~static_indices (fun () -> swaps) seg)
+        ~f:(fun swapped -> (List.length swaps, swaps @ seeded_preset ~limits swapped))
 
 (* The seeded plan's segments of [opt], the routine its split (if any) has been applied to: the
    segmentation and [Sched.fission_segmented]'s tuples, and whether the plan's segments applied.
@@ -4678,12 +4650,10 @@ let seeded_sunk_schedule ~limits ~accum_prec ~admit_narrow ~static_indices seg =
    second timing of the default pipeline under the single's label. *)
 let seeded_replay ?(fallback = true) ~scatter_packets ~limits ~accum_prec ~admit_narrow
     ~static_indices segments (opt : LL.optimized) =
-  let preset = seeded_preset ~limits in
-  let zero_sched tns = Sched.zero_expansion ~limits tns in
   let default () =
-    Sched.fission_segmented ~scatter_packets ~promote_locals:true
+    seeded_fission
       ?keep_mapping:(Sched.fission_keep_mapping ~is_gpu:true ~limits)
-      ~preset ~zero_sched ~static_indices opt
+      ~scatter_packets ~limits ~static_indices opt
   in
   match segments with
   | None -> (default (), false)
@@ -4701,8 +4671,7 @@ let seeded_replay ?(fallback = true) ~scatter_packets ~limits ~accum_prec ~admit
         | Seeded_preset | Seeded_sketch _ | Seeded_sunk _ -> None
       in
       match
-        Sched.fission_segmented ~scatter_packets ~promote_locals:true ~replay:(plan, schedule)
-          ~preset ~zero_sched ~static_indices opt
+        seeded_fission ~replay:(plan, schedule) ~scatter_packets ~limits ~static_indices opt
       with
       | (_, tuples) as segmented ->
           ignore
@@ -4748,11 +4717,9 @@ let seeded_single_seeds ?census ?(scatter_packets = false) ~capabilities ~is_gpu
             (split_reduce_prelude plan.sp_split)
             (LL.hermetic_copy opt)
         in
-        Sched.fission_segmented ~scatter_packets ~promote_locals:true
+        seeded_fission
           ~replay:(segmentation, fun _ _ -> None)
-          ~preset:(seeded_preset ~limits)
-          ~zero_sched:(fun tns -> Sched.zero_expansion ~limits tns)
-          ~static_indices opt
+          ~scatter_packets ~limits ~static_indices opt
       with
       | exception Outcome.Cause_at _ -> []
       | _, tuples ->
@@ -5684,13 +5651,7 @@ let model_family_search ?(on_rejected = fun () -> ()) ?(admit = fun _ -> true)
           ~bytes:(f.CM.fr_bytes + inc) ()
       in
       let applied p =
-        match
-          Sched.apply_classified ~static_indices
-            (sketch_schedule ~accum_prec ~p base_opt)
-            (LL.hermetic_copy base_opt)
-        with
-        | exception Outcome.Cause_at _ -> None
-        | post -> Some post
+        apply_on_copy ~static_indices (fun () -> sketch_schedule ~accum_prec ~p base_opt) base_opt
       in
       let score_sketch p =
         if not (admit p) then (
@@ -6262,12 +6223,15 @@ let seeded_split_min_serial () =
    hence the summation order, hence the result -- depends on the routine alone. *)
 let seeded_split_threads = 32768
 
+(* The split-reduce block counts a search times on a GPU, smallest first. *)
+let gpu_split_blocks = [ 32; 128; 512 ]
+
 (* The untuned plan's split reductions (gh-ocannl-1325): the {!split_reduce_sites} -- so the split's
    own legality and the gh-537 enabling interchange are the search's -- whose serial chain per
    output cell (the accumulation's trip count over its cell count) is at least [min_serial], each at
-   the block count of the search's menu ([32; 128; 512], at most half the split loop) that comes
-   closest to {!seeded_split_threads} first-pass threads without exceeding it, else the smallest. A
-   scatter site ([Set_dynamic]) is left to the search.
+   the block count of the search's menu ({!gpu_split_blocks}, at most half the split loop) that
+   comes closest to {!seeded_split_threads} first-pass threads without exceeding it, else the
+   smallest. A scatter site ([Set_dynamic]) is left to the search.
 
    The block count also stays within the square root of the chain (gh-ocannl-1414): the combine
    reads one partial per block, so beyond it the combine's serial chain outgrows the first pass's. A
@@ -6284,7 +6248,8 @@ let seeded_split_sites ~facts ~min_serial ~static_indices (opt : LL.optimized) :
         if s.sr_dynamic || chain < min_serial then None
         else
           let fitting =
-            List.filter [ 512; 128; 32 ] ~f:(fun b -> 2 * b <= s.sr_red && b * b <= chain)
+            List.filter (List.rev gpu_split_blocks) ~f:(fun b ->
+                2 * b <= s.sr_red && b * b <= chain)
           in
           match List.find fitting ~f:(fun b -> s.sr_out * b <= seeded_split_threads) with
           | Some b -> Some (s, b)
@@ -6442,12 +6407,9 @@ let seeded_ranker ~capabilities ~limits ~static_indices (gate : CM.preset_rates)
   let plain =
     lazy
       (Ir.Indexing.discarding_symbols (fun () ->
-           match
-             Sched.apply_classified ~static_indices (seeded_preset ~limits pre)
-               (LL.hermetic_copy pre)
-           with
-           | exception Outcome.Cause_at _ -> None
-           | preset_post -> score preset_post))
+           Option.bind
+             (apply_on_copy ~static_indices (fun () -> seeded_preset ~limits pre) pre)
+             ~f:score))
   in
   fun post ->
     match (score post, Lazy.force plain) with
@@ -6534,11 +6496,9 @@ let seeded_segment_params ~capabilities ~limits ~accum_prec ~static_indices ~gat
     (seeded_segment_judgment ~capabilities ~limits ~accum_prec ~static_indices ~gate ~ranked_below
        pre)
 
-let seeded_decisions ?memo ?(census = true) ~facts ~scatter_packets ~capabilities ~limits
+let seeded_decisions ?memo ?(print_census = true) ~facts ~scatter_packets ~capabilities ~limits
     ~accum_prec ~admit_narrow ~static_indices ~gate ~ranked_below ~sink_enabled (opt : LL.optimized)
     =
-  let preset = seeded_preset ~limits in
-  let zero_sched tns = Sched.zero_expansion ~limits tns in
   let keep_mapping = Sched.fission_keep_mapping ~is_gpu:true ~limits in
   let digest ~with_placements seg =
     SC.digest (SC.canonicalize ~static_indices ~with_placements seg)
@@ -6546,10 +6506,10 @@ let seeded_decisions ?memo ?(census = true) ~facts ~scatter_packets ~capabilitie
   (* One decision per distinct segment code — a model's repeated layers decide once. Probed on the
      segment alone: a sketch that does not apply or validate there leaves the segment to the default
      preset rather than costing the routine its other seeds. A search's derivations share its [memo]
-     (gh-ocannl-1697), and only the plan's own prints the census ([census]): a seeded split single's
-     derivation is not the untuned plan. *)
+     (gh-ocannl-1697), and only the plan's own prints the census ([print_census]): a seeded split
+     single's derivation is not the untuned plan. *)
   let decided = match memo with Some m -> m.sm_seed | None -> Hashtbl.create (module String) in
-  let census_on () = census && log_seeding_enabled () in
+  let census_on () = print_census && log_seeding_enabled () in
   (* Each segment code's census verdict, every kind of segment included (gh-ocannl-1407). Recorded
      as decided and printed once the plan's segmentation is chosen ([census_plan]), so a segment of
      the segmentation the refinement discards prints nothing. *)
@@ -6614,8 +6574,8 @@ let seeded_decisions ?memo ?(census = true) ~facts ~scatter_packets ~capabilitie
      per segment. *)
   let derive ~arity_cuts =
     match
-      Sched.fission_segmented ~scatter_packets ~promote_locals:true ?keep_mapping ~arity_cuts
-        ~preset ~zero_sched ~static_indices (LL.hermetic_copy opt)
+      seeded_fission ?keep_mapping ~arity_cuts ~scatter_packets ~limits ~static_indices
+        (LL.hermetic_copy opt)
     with
     | exception Outcome.Cause_at _ -> None
     | plan, tuples ->
@@ -6688,28 +6648,29 @@ let seeded_plan_choice (plan : seeded_plan) =
         sd_refined = plan.sp_refined;
       }
 
+(* The splits alone: the plan before any per-segment decision, and where none is taken. *)
+let unsegmented_plan ~admit_narrow split =
+  {
+    sp_split = split;
+    sp_segments = None;
+    sp_refined = 0;
+    sp_start = None;
+    sp_admit_narrow = admit_narrow;
+  }
+
 (* The plan on [opt], the routine [split] was applied to. *)
-let seeded_plan_on ?memo ?census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
+let seeded_plan_on ?memo ?print_census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
     ~admit_narrow ~static_indices ~gate ~ranked_below ~sink_enabled ~split opt =
   match
-    seeded_decisions ?memo ?census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
+    seeded_decisions ?memo ?print_census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
       ~admit_narrow ~static_indices ~gate ~ranked_below ~sink_enabled opt
   with
-  | None ->
-      {
-        sp_split = split;
-        sp_segments = None;
-        sp_refined = 0;
-        sp_start = None;
-        sp_admit_narrow = admit_narrow;
-      }
+  | None -> unsegmented_plan ~admit_narrow split
   | Some (segmentation, segs, refined) ->
       {
-        sp_split = split;
+        (unsegmented_plan ~admit_narrow split) with
         sp_segments = Some (segmentation, segs);
         sp_refined = refined;
-        sp_start = None;
-        sp_admit_narrow = admit_narrow;
       }
 
 let seeded_plan ?min_reduction ?seed_gate ?min_serial ?reduction_sink ?seed_narrow ?memo
@@ -6770,9 +6731,9 @@ let seeded_plan ?min_reduction ?seed_gate ?min_serial ?reduction_sink ?seed_narr
                   | split_opt ->
                       Some
                         {
-                          (seeded_plan_on ~memo ~census:false ~facts ~scatter_packets ~capabilities
-                             ~limits ~accum_prec ~admit_narrow ~static_indices ~gate ~ranked_below
-                             ~sink_enabled ~split split_opt)
+                          (seeded_plan_on ~memo ~print_census:false ~facts ~scatter_packets
+                             ~capabilities ~limits ~accum_prec ~admit_narrow ~static_indices ~gate
+                             ~ranked_below ~sink_enabled ~split split_opt)
                           with
                           sp_start = Some start;
                         });
@@ -6793,22 +6754,15 @@ let seeded_resplit ?memo (plan : seeded_plan) split (opt : LL.optimized) =
 
 (* The seeded pipeline on [opt] (mutated as a compile's transform input is): the splits, the plan
    decided on the split routine, its replay. Shared by the untuned compile's transform and by
-   [model_default], which starts from it (gh-ocannl-1253). *)
+   [model_default], which starts from it (gh-ocannl-1253). [seeding] is {!seeded_settings}'s
+   answer. *)
 let seeded_apply ?(on_choice = fun (_ : seeded_choice) -> ()) ~capabilities ~facts ~limits
-    ~accum_prec ~static_indices ~gate ~min_serial ~sink_enabled ~admit_narrow (opt : LL.optimized) :
-    LL.optimized list =
+    ~accum_prec ~static_indices ~seeding:(gate, min_serial, sink_enabled, admit_narrow)
+    (opt : LL.optimized) : LL.optimized list =
   let t0 = Unix.gettimeofday () in
   let scatter_packets = Sched.scatter_packets_enabled ~facts in
   let opt, split = seeded_split ~facts ~min_serial ~static_indices opt in
-  on_choice
-    (seeded_plan_choice
-       {
-         sp_split = split;
-         sp_segments = None;
-         sp_refined = 0;
-         sp_start = None;
-         sp_admit_narrow = admit_narrow;
-       });
+  on_choice (seeded_plan_choice (unsegmented_plan ~admit_narrow split));
   let plan =
     seeded_plan_on ~facts ~scatter_packets ~capabilities ~limits ~accum_prec ~admit_narrow
       ~static_indices ~gate
@@ -6854,6 +6808,40 @@ let model_untuned_plan ~facts ~limits =
 
 let model_seeding ~facts ~limits =
   if seeded_default_backend facts then model_untuned_plan ~facts ~limits else None
+
+(* [model_default]'s incumbent, scored on a hermetic copy of [opt]: the seeded plan where [untuned]
+   is one and {!uses_seeded_incumbent} holds, else the untuned default pipeline (gh-ocannl-1253,
+   gh-ocannl-2506). Its label, the action reproducing it, its segments, and the seeded plan's choice
+   -- the anchors' source (gh-ocannl-1477). {!Make.model_explain} reads the incumbent through this
+   too, so the explained incumbent is the selected one. *)
+let model_incumbent ~capabilities ~facts ~limits ~static_indices ~untuned opt =
+  match untuned with
+  | Some seeding ->
+      let choice = ref no_seeded_choice in
+      let segs =
+        seeded_apply
+          ~on_choice:(fun c -> choice := c)
+          ~capabilities ~facts ~limits ~accum_prec:capabilities.Ir.Backend_intf.accum_prec
+          ~static_indices ~seeding (LL.hermetic_copy opt)
+      in
+      if uses_seeded_incumbent ~facts !choice then ("seeded", `Seeded seeding, segs, !choice)
+      else ("default", `Default, segs, !choice)
+  | None ->
+      ( "default",
+        `Default,
+        Sched.maybe_default_schedules ~facts ~limits ~static_indices (LL.hermetic_copy opt),
+        no_seeded_choice )
+
+(* The program [model_default]'s candidates compete on: [untuned]'s split prelude applied (gated by
+   [splits_untuned_reductions], gh-ocannl-1325, gh-ocannl-2506), or [opt] itself where there is no
+   untuned plan. On a hermetic copy unless [~hermetic:false]. *)
+let model_split_prelude ?(hermetic = true) ~facts ~static_indices ~untuned (opt : LL.optimized) =
+  match untuned with
+  | Some (_, min_serial, _, _) ->
+      fst
+        (seeded_split ~facts ~min_serial ~static_indices
+           (if hermetic then LL.hermetic_copy opt else opt))
+  | None -> opt
 
 (* With a seeded incumbent, the scalar blocktiles keep the seeded plan's narrowing points and
    summation order, including at sites with widened accumulators (gh-ocannl-1405, gh-ocannl-2195).
@@ -7592,28 +7580,19 @@ module Make (D : Driver) = struct
             (* The split-reduce prelude (gh-ocannl-484 task 3) applies whole-routine BEFORE fission:
                the partials edge it mints is what fission cuts at, giving the two passes separate
                kernels and the event-chain synchronization the combine needs. *)
+            let split_prelude = function
+              | [] -> ([], [])
+              | sites ->
+                  let sched = split_reduce_prelude sites in
+                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
+                  (sched, saved)
+            in
             let prelude, prelude_saved =
               match flavor with
               | F_preset _ | F_saved _ | F_sketch _ -> ([], [])
-              | F_split { sites; staff } ->
-                  let sched = split_reduce_prelude (sites @ staff) in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_seeded { sp_split = _ :: _ as sites; _ } ->
-                  let sched = split_reduce_prelude sites in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_seeded { sp_split = []; _ } -> ([], [])
-              | F_swap { plan = { sp_split = _ :: _ as sites; _ }; _ } ->
-                  let sched = split_reduce_prelude sites in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_swap { plan = { sp_split = []; _ }; _ } -> ([], [])
-              | F_resplit { plan = { sp_split = _ :: _ as sites; _ }; _ } ->
-                  let sched = split_reduce_prelude sites in
-                  let saved, _ = SC.to_saved (SC.base_registry canon) sched in
-                  (sched, saved)
-              | F_resplit { plan = { sp_split = []; _ }; _ } -> ([], [])
+              | F_split { sites; staff } -> split_prelude (sites @ staff)
+              | F_seeded plan | F_swap { plan; _ } | F_resplit { plan; _ } ->
+                  split_prelude plan.sp_split
               | F_split_saved (psaved, _, _) ->
                   let sched, _ = SC.of_saved canon psaved in
                   (sched, psaved)
@@ -7908,14 +7887,13 @@ module Make (D : Driver) = struct
         ()
     with
     | None -> None
-    | Some (gate, min_serial, sink_enabled, admit_narrow) ->
+    | Some seeding ->
         let limits = D.hardware_limits ctx in
         let capabilities = D.codegen_capabilities ctx in
         let accum_prec = capabilities.Ir.Backend_intf.accum_prec in
         let static_indices = Idx.bound_symbols bindings in
         Some
-          (seeded_apply ~on_choice ~capabilities ~facts ~limits ~accum_prec ~static_indices ~gate
-             ~min_serial ~sink_enabled ~admit_narrow)
+          (seeded_apply ~on_choice ~capabilities ~facts ~limits ~accum_prec ~static_indices ~seeding)
 
   (* gh-ocannl-1479: the launch sweep's pinned sketch -- one whole-routine scalar blocktile leaf of
      the matmul family, whatever the seeding would pick at the size, so every timed point of a fit
@@ -7945,19 +7923,23 @@ module Make (D : Driver) = struct
               validate_segments_for_model ~limits
                 [ Sched.apply_classified ~static_indices (sketch_schedule ~accum_prec ~p opt) opt ])
 
-  (* gh-ocannl-1859: giving back what a caller will never receive. Best-effort, like the search's
-     own: a failure to release must not replace the failure the caller has to act on. *)
+  (* The one way the tuner releases a context (gh-ocannl-550, gh-ocannl-1859). Best-effort: it runs
+     on failure paths where the device may already be refusing work, and a failure to give memory
+     back must never replace the outcome the caller has to act on. Process-fatal conditions still
+     propagate. *)
   let release_quietly ~what ctx =
     try D.release ctx
     with exn when not (process_fatal_exn exn) ->
       logf "release of %s failed: %s" what (Exn.to_string exn)
 
-  (* [report]'s exception propagates by design, so the caller never receives [result]. *)
-  let report_or_release ~report result =
+  (* [report]'s exception propagates by design, so the caller never receives [result] and its
+     buffers would become unreachable while the pool table goes on rooting them. Every site that
+     reports a compiled routine it then hands back reports through this. *)
+  let report_or_release ?(what = "a compile its report failed on") ~report result =
     (try report ()
      with exn ->
        let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-       release_quietly ~what:"a compile its report failed on" (fst result);
+       release_quietly ~what (fst result);
        Stdlib.Printexc.raise_with_backtrace exn backtrace);
     result
 
@@ -8134,14 +8116,6 @@ module Make (D : Driver) = struct
                 ~is_gpu ~limits ~replay ~preset ~static_indices opt))
           ~f:(fun (_, _, _, post) -> post)
       in
-      (* The model-argmin pipeline choice for one lowering — label, roofline score (seconds), and
-         the action reproducing it. Shared between the in-compile transform seam and the placement
-         pre-search's leaf scoring (hermetic lowerings of decided placement vectors). *)
-      let seeded_segs ?on_choice seeding opt =
-        let gate, min_serial, sink_enabled, admit_narrow = seeding in
-        seeded_apply ?on_choice ~capabilities ~facts ~limits ~accum_prec ~static_indices ~gate
-          ~min_serial ~sink_enabled ~admit_narrow opt
-      in
       (* Whether the applied seeded plan differs from the default pipeline, as [seeded_default]
          judges it: a plan that seeds, splits and sinks nothing IS the default pipeline, so a
          compilation failure of it is the default's and is not retried. *)
@@ -8153,39 +8127,21 @@ module Make (D : Driver) = struct
          copy registers the nodes its transforms create (a fissioned segment's promoted locals) in
          the copy's placements, not the compiling context's, and the compile then fails on an
          undecided node (gh-ocannl-1477's fissioned chain, on HIP). *)
-      let prelude ?(hermetic = true) (opt : LL.optimized) =
-        match Lazy.force untuned_here with
-        | Some (_, min_serial, _, _) ->
-            fst
-              (seeded_split ~facts ~min_serial ~static_indices
-                 (if hermetic then LL.hermetic_copy opt else opt))
-        | None -> opt
+      let prelude ?hermetic opt =
+        model_split_prelude ?hermetic ~facts ~static_indices ~untuned:(Lazy.force untuned_here) opt
       in
+      (* The model-argmin pipeline choice for one lowering — label, roofline score (seconds), and
+         the action reproducing it. Shared between the in-compile transform seam and the placement
+         pre-search's leaf scoring (hermetic lowerings of decided placement vectors). *)
       let select (opt : LL.optimized) =
-        let incumbent_choice = ref no_seeded_choice in
         try
-          (* The incumbent -- the seeded plan where there is one, else the untuned default pipeline
-             -- scored on a hermetic copy: both the anchor candidate and the fallback. *)
-          let incumbent_label, incumbent_action, incumbent_scratch =
-            match Lazy.force untuned_here with
-            | Some seeding ->
-                let segs =
-                  seeded_segs
-                    ~on_choice:(fun c -> incumbent_choice := c)
-                    seeding (LL.hermetic_copy opt)
-                in
-                if uses_seeded_incumbent ~facts !incumbent_choice then
-                  ("seeded", `Seeded seeding, segs)
-                else ("default", `Default, segs)
-            | None ->
-                ( "default",
-                  `Default,
-                  Sched.maybe_default_schedules ~facts ~limits ~static_indices
-                    (LL.hermetic_copy opt) )
+          (* The incumbent: both the anchor candidate and the fallback. *)
+          let incumbent_label, incumbent_action, incumbent_scratch, incumbent_choice =
+            model_incumbent ~capabilities ~facts ~limits ~static_indices
+              ~untuned:(Lazy.force untuned_here) opt
           in
-          (* gh-ocannl-1477: what the incumbent plan seeded, by first unit -- the anchors'
-             source. *)
-          let seeded_record = !incumbent_choice.sd_seeded in
+          (* gh-ocannl-1477: what the incumbent plan seeded, by first unit. *)
+          let seeded_record = incumbent_choice.sd_seeded in
           let default_score = score incumbent_scratch in
           (* The candidates compete on the program the seeded plan starts from, its split prelude
              included, so a winner keeps the reductions the untuned compile splits. *)
@@ -8339,9 +8295,9 @@ module Make (D : Driver) = struct
           | `Seeded seeding ->
               seeded_changed := false;
               validate_segments_for_model ~fork_join:is_cpu ~limits
-                (seeded_segs
+                (seeded_apply
                    ~on_choice:(fun c -> seeded_changed := seeded_choice_changed c)
-                   seeding opt)
+                   ~capabilities ~facts ~limits ~accum_prec ~static_indices ~seeding opt)
           | `Whole p ->
               let opt = prelude ~hermetic:false opt in
               validate_segments_for_model ~fork_join:is_cpu ~limits
@@ -8713,28 +8669,10 @@ module Make (D : Driver) = struct
       (* [model_default]'s incumbent and searched program, as it derives them. *)
       let seeding = model_seeding ~facts ~limits in
       let untuned = model_untuned_plan ~facts ~limits in
-      let record = ref no_seeded_choice in
-      let incumbent_label, incumbent =
-        match untuned with
-        | Some (gate, min_serial, sink_enabled, admit_narrow) ->
-            let segs =
-              seeded_apply
-                ~on_choice:(fun c -> record := c)
-                ~capabilities:caps ~facts ~limits ~accum_prec ~static_indices ~gate ~min_serial
-                ~sink_enabled ~admit_narrow (LL.hermetic_copy opt)
-            in
-            let label = if uses_seeded_incumbent ~facts !record then "seeded" else "default" in
-            (label, segs)
-        | None ->
-            ( "default",
-              Sched.maybe_default_schedules ~facts ~limits ~static_indices (LL.hermetic_copy opt) )
+      let incumbent_label, _, incumbent, record =
+        model_incumbent ~capabilities:caps ~facts ~limits ~static_indices ~untuned opt
       in
-      let base =
-        match untuned with
-        | Some (_, min_serial, _, _) ->
-            fst (seeded_split ~facts ~min_serial ~static_indices (LL.hermetic_copy opt))
-        | None -> opt
-      in
+      let base = model_split_prelude ~facts ~static_indices ~untuned opt in
       (* The sketch leaves [model_default]'s family search visits on [prog] (a whole routine or one
          segment), in its visiting order. Exactly the leaves it can score: a schedule that fails to
          apply, or whose scheduled form fails validation, is excluded from its ranking too. *)
@@ -8751,7 +8689,7 @@ module Make (D : Driver) = struct
             | exception Outcome.Cause_at _ -> None
             | segs -> Some (label p, explain ~ex_admitted:(admits p) segs))
       in
-      let record = !record.sd_seeded in
+      let record = record.sd_seeded in
       (* gh-ocannl-1278: the coalesced tuner branch's whole-routine leaves, listed on request to
          check the score's ranking of them against timings, and always where [model_default] ranks
          them (gh-ocannl-1600, {!model_ranks_coalesced}), so its pick is among the listed rows.
@@ -9118,7 +9056,7 @@ module Make (D : Driver) = struct
         cost.link_s cost.kernels_compiled cost.kernels cost.kernels_reused;
       (* Trace-only: each observer is contained where it is installed ([install_compile_observer]),
          so an observer that raises cannot fail a compiled candidate nor strand its context. *)
-      Stdlib.Domain.DLS.get compile_observer
+      Observer.notify compile_observer
         {
           compile_routine = Lazy.force routine_name;
           compile_stage = stage;
@@ -9215,27 +9153,10 @@ module Make (D : Driver) = struct
         Stdio.eprintf "autotune: pre-search failure report callback failed: %s\n%!"
           (Exn.to_string report_exn)
     in
-    (* The ONE way this function releases anything (gh-ocannl-550). Releasing is best-effort
-       everywhere: it runs on failure paths where the device may already be refusing work, and a
-       failure to give memory back must never replace the outcome the caller has to act on.
-       Process-fatal conditions still propagate. A helper rather than the ad-hoc guard this started
-       as, because "is this call wrapped?" produced its own review finding once already. *)
-    let release_quietly ~what ctx =
-      try D.release ctx
-      with exn when not (process_fatal_exn exn) ->
-        logf "release of %s failed: %s" what (Exn.to_string exn)
-    in
-    (* [emit_report] on a path that then hands a routine back: the callback's exception propagates
-       by design, so the caller never receives [result] and its buffers become unreachable while the
-       pool table goes on rooting them. Every site that reports a compiled routine reports through
-       this. *)
-    let report_or_release r ~result =
-      match emit_report r with
-      | () -> ()
-      | exception exn ->
-          let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-          release_quietly ~what:"the routine of a failed completion report" (fst result);
-          Stdlib.Printexc.raise_with_backtrace exn backtrace
+    let report_or_release r result =
+      report_or_release ~what:"the routine of a failed completion report"
+        ~report:(fun () -> emit_report r)
+        result
     in
     (* gh-ocannl-1408: the deferred compile of a {!tune_deferred} call. The report has been
        delivered and sealed, so the compile's own failure paths raise without a second one; the
@@ -9281,10 +9202,7 @@ module Make (D : Driver) = struct
       if defer then (
         emit_report r;
         deferred_compile compile)
-      else
-        let result = compile () in
-        report_or_release r ~result;
-        Fn.const result
+      else Fn.const (report_or_release r (compile ()))
     in
     let raise_pre_search ?base (failure : Outcome.failure) =
       (match failure with
@@ -10696,12 +10614,11 @@ module Make (D : Driver) = struct
                [label_by_digest] hold strings and floats and never a [compiled]. *)
             release_quietly ~what:("candidate " ^ dshort c.digest_after) c.cctx
           in
-          let admit entry =
-            let kept, _evicted =
-              List.split_n (List.sort (entry :: !beam) ~compare:by_time) beam_width
-            in
-            beam := kept
+          (* The beam and a round each keep their [beam_width] fastest. *)
+          let keep_fastest acc entry =
+            acc := List.take (List.sort (entry :: !acc) ~compare:by_time) beam_width
           in
+          let admit entry = keep_fastest beam entry in
           (* The exit sweep: whatever the search still owns when it stops. Every ranked candidate
              was released at its timing, so that is the pending one, cut short between its compile
              and the end of its timing window; the ranked ones are swept too, which costs nothing
@@ -10877,6 +10794,43 @@ module Make (D : Driver) = struct
                against a device still holding everything this arm had compiled. *)
             release_all_candidates ();
             Outcome.raise_failure (Outcome.Fatal fatal)
+          in
+          (* A timed candidate's run failure, its decline already recorded. In every case the
+             candidate is released (gh-ocannl-550): one that failed to run is as dead as one that
+             lost, and an out-of-memory decline is exactly when the freed buffers are worth most. *)
+          let settle_run_failure ?(on_no_writes = fun () -> ()) c ~candidate
+              (failure : Outcome.failure) =
+            match failure with
+            | Classified { execution_effect = Outcome.No_device_writes; _ } ->
+                on_no_writes ();
+                (* [D.run] marks a routine executed before the later [sync] can report an
+                   asynchronous failure. A rejection the backend proved wrote nothing withdraws that
+                   claim, so the next candidate compiled in this lineage does not wait on a routine
+                   that never completed. A no-op for a [Preflight] decline, which precedes the
+                   dispatch that makes the claim. *)
+                D.rollback_execution c.cctx (D.routine_id c.routine);
+                release_candidate c
+            | Classified ({ execution_effect = Outcome.Writes_may_have_occurred; _ } as classified)
+              ->
+                (* Counted once as a decline (its cause is real evidence about the candidate) and
+                   then escalated: the timing lineage may hold partially written buffers, and there
+                   is no restore API to rebuild its inputs and parameters, so timing the next
+                   candidate on it would score suspect data. The exit sweep in
+                   [emit_partial_and_raise] can only reach what the beam or [best_so_far] holds, and
+                   this candidate is in neither, so releasing it here is what keeps it from
+                   outliving the arm -- which matters because [Train.tune_placements] CONTAINS this
+                   failure and goes on to search its sibling arm on the same device. *)
+                D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
+                  (Outcome.exception_of_cause classified.cause);
+                release_candidate c;
+                emit_partial_and_raise (Outcome.fatal_of_classified ~candidate classified)
+            | Fatal fatal ->
+                (* An unattributed launch/sync failure says nothing about what the device did, so
+                   the lineage is condemned before the exception unwinds -- a caller that catches it
+                   cannot reuse a ledger claiming the failed routine completed. *)
+                D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine) fatal.Outcome.exn;
+                release_candidate c;
+                emit_partial_and_raise fatal
           in
           (* The post-search fallbacks to the untuned default (nothing timed; the winner replay
              failed or degenerated). Through the containment-aware form, so a failure here reports
@@ -11194,6 +11148,21 @@ module Make (D : Driver) = struct
                       Hash_set.add seen c.digest_after;
                       if Hash_set.mem departed_digests c.digest_after then
                         Int.incr n_timings_retimed;
+                      (* The family counters answer whether a candidate compiled and reached a
+                         timing window, independently of whether that window yielded a usable
+                         verdict: a refused window counts as a timed one does. *)
+                      let count_family_window () =
+                        (match spec with
+                        | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
+                        | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
+                        | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
+                        | Fiss (F_sketch { staff; _ }) ->
+                            Int.incr n_fiss_sketch_timed;
+                            if not (List.is_empty staff) then Int.incr n_staffed_timed
+                        | Fiss (F_split _) -> Int.incr n_sr_timed
+                        | _ -> ());
+                        if spec_expects_mma spec then Int.incr n_mma_timed
+                      in
                       match
                         timing_window ~label:(spec_label spec) ~stop:(budget_stop spec)
                           ?hopeless_against:
@@ -11240,28 +11209,19 @@ module Make (D : Driver) = struct
                           None
                       | Ok (`Timed timing_result)
                         when Option.is_none (admitted_timing_ms timing_result) ->
-                          (* The family counters answer whether a candidate compiled and reached a
-                             timing window, independently of whether that window yielded a usable
-                             verdict. Keep that accounting stable under refusal; the historical
-                             [timings_contended] counter covers every unusable timing result. *)
+                          (* The historical [timings_contended] counter covers every unusable timing
+                             result. *)
+                          count_family_window ();
                           (match spec with
-                          | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
-                          | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
-                          | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
-                          | Fiss (F_sketch { entries; staff; fine; _ }) -> (
-                              Int.incr n_fiss_sketch_timed;
-                              if not (List.is_empty staff) then Int.incr n_staffed_timed;
-                              if not fine then
-                                match entries with
-                                | [ (key, _) ] -> Hash_set.add coarse_single_refused key
-                                | _ :: _ :: _ -> fs_composite := `Refused
-                                | [] -> ())
+                          | Fiss (F_sketch { entries; fine = false; _ }) when not !in_playoff -> (
+                              match entries with
+                              | [ (key, _) ] -> Hash_set.add coarse_single_refused key
+                              | _ :: _ :: _ -> fs_composite := `Refused
+                              | [] -> ())
                           | Fiss (F_split { sites; staff }) ->
-                              Int.incr n_sr_timed;
                               if List.length sites >= 2 && List.is_empty staff then
                                 sr_composite_timed := true
                           | _ -> ());
-                          if spec_expects_mma spec then Int.incr n_mma_timed;
                           let refusal = timing_admission timing_result in
                           count_refusal refusal;
                           Hash_set.add contended_digests c.digest_after;
@@ -11289,26 +11249,21 @@ module Make (D : Driver) = struct
                           note_admitted_window ~digest:c.digest_after timing_result;
                           (* Publish window accounting before the post-admission injection seam: it
                              can raise, and the partial report still owns this completed window. *)
+                          count_family_window ();
                           (match spec with
-                          | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
-                          | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
-                          | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
-                          | Fiss (F_sketch { entries; staff; fine; _ }) -> (
-                              Int.incr n_fiss_sketch_timed;
-                              if not (List.is_empty staff) then Int.incr n_staffed_timed;
-                              if not fine then
-                                match (entries, staff) with
-                                | [ (key, _) ], [] -> Hash_set.add coarse_single_measured key
-                                | [ (key, _) ], _ :: _ ->
-                                    (* A staffed single schedules a composite of the coarse keys
-                                       (gh-ocannl-1138): published here, before the callbacks that
-                                       can cut the search, as an explicit composite's window is. *)
-                                    Hash_set.add coarse_single_measured key;
-                                    fs_composite := `Timed
-                                | _ :: _ :: _, _ -> fs_composite := `Timed
-                                | [], _ -> ())
+                          | Fiss (F_sketch { entries; staff; fine = false; _ }) when not !in_playoff
+                            -> (
+                              match (entries, staff) with
+                              | [ (key, _) ], [] -> Hash_set.add coarse_single_measured key
+                              | [ (key, _) ], _ :: _ ->
+                                  (* A staffed single schedules a composite of the coarse keys
+                                     (gh-ocannl-1138): published here, before the callbacks that can
+                                     cut the search, as an explicit composite's window is. *)
+                                  Hash_set.add coarse_single_measured key;
+                                  fs_composite := `Timed
+                              | _ :: _ :: _, _ -> fs_composite := `Timed
+                              | [], _ -> ())
                           | Fiss (F_split { sites; staff }) -> (
-                              Int.incr n_sr_timed;
                               match sites with
                               | _ when not (List.is_empty staff) ->
                                   (* A staffed single, ranked by its sweep in its own backdrop,
@@ -11325,7 +11280,6 @@ module Make (D : Driver) = struct
                               | _ :: _ :: _ -> sr_composite_timed := true
                               | [] -> ())
                           | _ -> ());
-                          if spec_expects_mma spec then Int.incr n_mma_timed;
                           Hashtbl.set timed_ms_by_digest ~key:c.digest_after ~data:ms;
                           Option.iter !last_window_depth ~f:(fun depth ->
                               Hashtbl.set timed_depth_by_digest ~key:c.digest_after ~data:depth);
@@ -11385,55 +11339,18 @@ module Make (D : Driver) = struct
                               { grid_label = spec_label spec; grid_ms = ms; grid_record = grid }
                               :: !grid_serial_timed;
                           Some (c, ms)
-                      | Error (Outcome.Classified classified) -> (
+                      | Error (Outcome.Classified classified as failure) ->
                           record_decline declines classified;
                           logf "%s: RUN FAILED at %s %s" (spec_label spec)
                             (phase_label classified.phase)
                             (Outcome.detail_of_cause classified.cause);
-                          match classified.execution_effect with
-                          | Outcome.No_device_writes ->
-                              last_attempt := `Declined;
-                              (* [D.run] marks a routine executed before the later [sync] can report
-                                 an asynchronous failure. A rejection the backend proved wrote
-                                 nothing withdraws that claim, so the next candidate compiled in
-                                 this lineage does not wait on a routine that never completed. A
-                                 no-op for a [Preflight] decline, which precedes the dispatch that
-                                 makes the claim. *)
-                              D.rollback_execution c.cctx (D.routine_id c.routine);
-                              (* gh-ocannl-550: a candidate that failed to run is as dead as one
-                                 that lost, and on the failure that motivated all of this it is
-                                 deader — an out-of-memory decline is exactly when the freed buffers
-                                 are worth most. *)
-                              release_candidate c;
-                              None
-                          | Outcome.Writes_may_have_occurred ->
-                              (* Counted once as a decline (its cause is real evidence about the
-                                 candidate) and then escalated: the timing lineage may hold
-                                 partially written buffers, and there is no restore API to rebuild
-                                 its inputs and parameters, so timing the next candidate on it would
-                                 score suspect data. *)
-                              D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                                (Outcome.exception_of_cause classified.cause);
-                              (* gh-ocannl-550: the exit sweep in [emit_partial_and_raise] can only
-                                 reach what the beam or [best_so_far] holds, and this candidate is
-                                 in neither — it failed before being admitted. Releasing it here is
-                                 what keeps the in-flight one from outliving the arm, which matters
-                                 precisely because [Train.tune_placements] CONTAINS this failure and
-                                 goes on to search its sibling arm on the same device. *)
-                              release_candidate c;
-                              emit_partial_and_raise
-                                (Outcome.fatal_of_classified ~candidate:(spec_label spec) classified)
-                          )
-                      | Error (Outcome.Fatal fatal) ->
-                          (* An unattributed launch/sync failure says nothing about what the device
-                             did, so the lineage is condemned before the exception unwinds — a
-                             caller that catches it cannot reuse a ledger claiming the failed
-                             routine completed. *)
-                          D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                            fatal.Outcome.exn;
-                          (* Not in the beam either (see above). *)
-                          release_candidate c;
-                          emit_partial_and_raise fatal))
+                          settle_run_failure
+                            ~on_no_writes:(fun () -> last_attempt := `Declined)
+                            c ~candidate:(spec_label spec) failure;
+                          None
+                      | Error (Outcome.Fatal _ as failure) ->
+                          settle_run_failure c ~candidate:(spec_label spec) failure;
+                          None))
             in
             (* gh-ocannl-550: the per-candidate allocation census, on the same [autotune_log] stream
                as the candidate lines it follows, so a growth curve can be read against the classes
@@ -11701,7 +11618,7 @@ module Make (D : Driver) = struct
                     cause = Outcome.Seed_evicted { family = "split_reduce"; detail };
                     execution_effect = Outcome.No_device_writes;
                   });
-            let sr_num_blocks = if is_gpu then [ 32; 128; 512 ] else [ 8; 32; 128 ] in
+            let sr_num_blocks = if is_gpu then gpu_split_blocks else [ 8; 32; 128 ] in
             (* gh-ocannl-1697: with the seeded sweep, the split singles are the seeded plan's own
                ([F_resplit], the seeded split sweep below), so none is timed around presets. *)
             let sr_specs =
@@ -11874,29 +11791,14 @@ module Make (D : Driver) = struct
                             (* Unreachable: a finals window is timed in full. *)
                             logf "%s: %s: NOT TIMED, cut as hopeless" what label;
                             release_candidate c
-                        | Error (Outcome.Classified classified) -> (
+                        | Error (Outcome.Classified classified as failure) ->
                             logf "%s: %s: RUN FAILED at %s %s" what label
                               (phase_label classified.phase)
                               (Outcome.detail_of_cause classified.cause);
                             record_decline declines classified;
-                            (* As a candidate's run failure (see [try_spec]): one that wrote nothing
-                               withdraws its executed claim; one that may have written condemns the
-                               lineage. *)
-                            match classified.execution_effect with
-                            | Outcome.No_device_writes ->
-                                D.rollback_execution c.cctx (D.routine_id c.routine);
-                                release_candidate c
-                            | Outcome.Writes_may_have_occurred ->
-                                D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                                  (Outcome.exception_of_cause classified.cause);
-                                release_candidate c;
-                                emit_partial_and_raise
-                                  (Outcome.fatal_of_classified ~candidate:label classified))
-                        | Error (Outcome.Fatal fatal) ->
-                            D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                              fatal.Outcome.exn;
-                            release_candidate c;
-                            emit_partial_and_raise fatal));
+                            settle_run_failure c ~candidate:label failure
+                        | Error (Outcome.Fatal _ as failure) ->
+                            settle_run_failure c ~candidate:label failure));
               List.map (Array.to_list readings) ~f:List.rev
             in
             (* A finals contender for a schedule [spec] whose window timed [digest] when known: its
@@ -12867,12 +12769,7 @@ module Make (D : Driver) = struct
                  compares its own best against the incumbent and, if it wins, replaces the beam
                  wholesale. Its entries were released at their timings, like every candidate's. *)
               round := [];
-              let round_admit entry =
-                let kept, _evicted =
-                  List.split_n (List.sort (entry :: !round) ~compare:by_time) beam_width
-                in
-                round := kept
-              in
+              let round_admit entry = keep_fastest round entry in
               progress_phase_begin (Printf.sprintf "round%d" !rounds_run) (Some (List.length cands));
               (* gh-ocannl-1527: a round candidate feeds only the round's own accumulator, which
                  keeps its [beam_width] fastest; once that is full, a reading over its slowest
@@ -13344,7 +13241,7 @@ module Make (D : Driver) = struct
             emit_report completed_report;
             deferred_compile result)
           else (
-            report_or_release completed_report ~result:(result ());
+            ignore (report_or_release completed_report (result ()) : _ * _);
             result)
 
   (* [?log] and [?progress] scope [autotune_log] and [autotune_progress] to this call: every
