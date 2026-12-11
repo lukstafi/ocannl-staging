@@ -221,13 +221,9 @@ let view ?(range = fun _ -> None) ?dyn_axis ?vec ~(dims : int array) (idcs : Idx
             let span = a - lo + 1 and size = product lo a in
             let dyn = List.exists (List.range lo (a + 1)) ~f:is_dyn in
             let g =
-              match idx with
-              | _ when dyn -> Unknown { span; size }
-              | Idx.Fixed_idx c -> Known { span; size; terms = []; offset = c }
-              | Idx.Iterator s -> Known { span; size; terms = [ (1, s) ]; offset = 0 }
-              | Idx.Affine { symbols; offset } ->
-                  Known { span; size; terms = Idx.coalesce_affine_terms symbols; offset }
-              | Idx.Concat _ | Idx.Sub_axis -> Unknown { span; size }
+              match Idx.affine_terms idx with
+              | Some (terms, offset) when not dyn -> Known { span; size; terms; offset }
+              | _ -> Unknown { span; size }
             in
             groups := g :: !groups;
             run_start := a + 1);

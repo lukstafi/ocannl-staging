@@ -153,40 +153,8 @@ type affine_subst = { terms : (int * Indexing.symbol) list; offset : int }
 
 let normalize_affine ~terms ~offset = Indexing.affine ~symbols:terms ~offset
 
-(* Rename the symbols of one access component. A transform that inserts a nest accessing an existing
-   node at the original access with some loops replaced by fresh ones ([Stage]'s load, [Privatize]'s
-   transfers, [Split_reduce]'s combine) derives that access by renaming the original components,
-   never by rebuilding them from their affine decompositions ({!terms_of_index}): a [Sub_axis] has
-   none, and rebuilt as the empty sum it comes back as [Fixed_idx 0], the same address but an
-   ordinary in-bounds coordinate to the address queries, turning the flattened component after it
-   into an out-of-range one (gh-ocannl-1165). A rename has nothing to rewrite in a [Sub_axis] or a
-   [Fixed_idx], so it keeps them by construction. *)
-let rename_index ~(f : Indexing.symbol -> Indexing.symbol) (idx : Indexing.axis_index) :
-    Indexing.axis_index =
-  match idx with
-  | Indexing.Fixed_idx _ | Indexing.Sub_axis -> idx
-  | Indexing.Iterator s -> Indexing.Iterator (f s)
-  | Indexing.Affine { symbols; offset } ->
-      normalize_affine ~terms:(List.map symbols ~f:(fun (c, s) -> (c, f s))) ~offset
-  | Indexing.Concat syms -> Indexing.Concat (List.map syms ~f)
-
-let subst_axis_index ~sym ~(by : affine_subst) (idx : Indexing.axis_index) : Indexing.axis_index =
-  match idx with
-  | Indexing.Fixed_idx _ | Indexing.Sub_axis -> idx
-  | Indexing.Iterator s ->
-      if Indexing.equal_symbol s sym then normalize_affine ~terms:by.terms ~offset:by.offset
-      else idx
-  | Indexing.Affine { symbols; offset } ->
-      if List.exists symbols ~f:(fun (_, s) -> Indexing.equal_symbol s sym) then
-        let terms, offset =
-          List.fold symbols ~init:([], offset) ~f:(fun (acc, off) (c, s) ->
-              if Indexing.equal_symbol s sym then
-                (acc @ List.map by.terms ~f:(fun (bc, bs) -> (c * bc, bs)), off + (c * by.offset))
-              else (acc @ [ (c, s) ], off))
-        in
-        normalize_affine ~terms ~offset
-      else idx
-  | Indexing.Concat _ -> idx (* Eliminated during lowering; scheduled loops never carry these. *)
+let subst_axis_index ~sym ~(by : affine_subst) idx =
+  Indexing.subst_symbol sym ~by:(normalize_affine ~terms:by.terms ~offset:by.offset) idx
 
 let map_code ~fidx (llc : Low_level.t) : Low_level.t = Low_level.map_indices ~fidx llc
 
@@ -720,12 +688,9 @@ let tensorize_llc ~(zero_fringe : Tn.t -> bool) ~i ~j ~k ~lane ~simd_width ~tile
           match c with
           | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) when Float.is_integer bound
             -> (
+              (* A [Fixed_idx] has no micro term, so the match below rejects it too. *)
               let terms, offset =
-                match idx with
-                | Indexing.Iterator s -> ([ (1, s) ], 0)
-                | Indexing.Affine { symbols; offset } ->
-                    (Indexing.coalesce_affine_terms symbols, offset)
-                | Indexing.Fixed_idx _ | Indexing.Sub_axis | Indexing.Concat _ -> reject ()
+                match Indexing.affine_terms idx with Some form -> form | None -> reject ()
               in
               let is_micro s = List.exists [ i; j; k ] ~f:(Indexing.equal_symbol s) in
               let micro_terms, outer_terms =
@@ -1282,29 +1247,6 @@ let fresh_tile_id =
     Int.incr c;
     !c
 
-(* The per-axis affine decomposition of one access component, for the transforms that partition an
-   access's symbols (tile part vs outer part, the reduction loop vs the cell) or substitute into it.
-   Only [Fixed_idx], [Iterator] and [Affine] have one ([Terms]). A [Sub_axis] is NAMED rather than
-   decomposed (gh-ocannl-1293): read as the empty sum at offset 0 it is [Fixed_idx 0] -- the same
-   rendered address, but an ordinary in-bounds coordinate where the axis actually keeps its stride
-   and makes the component after it a flattened index over the run ([Indexing.Sub_axis]). So every
-   caller says, in its own match arm, what a flattened run means for it: a component carrying no
-   symbol of its own whose access is then derived by renaming ({!rename_index}), never rebuilt from
-   the terms ([Stage], [Privatize], [Split_reduce]); or a refusal ([Fuse_epilogue]'s tail
-   relocation, {!add_symbol}). [Concatenated] is the [Concat] the callers refuse. *)
-type index_terms =
-  | Terms of (int * Indexing.symbol) list * int  (** The terms and the offset. *)
-  | Flattened  (** A [Sub_axis]. *)
-  | Concatenated  (** A [Concat]. *)
-
-let terms_of_index (idx : Indexing.axis_index) : index_terms =
-  match idx with
-  | Indexing.Fixed_idx k -> Terms ([], k)
-  | Indexing.Iterator s -> Terms ([ (1, s) ], 0)
-  | Indexing.Affine { symbols; offset } -> Terms (symbols, offset)
-  | Indexing.Sub_axis -> Flattened
-  | Indexing.Concat _ -> Concatenated
-
 (* The factor a [Stage] tile axis is compacted by (gh-ocannl-502, generalized by gh-ocannl-1148):
    the gcd of its tile part's coefficients, so [1] when the part is empty or any term is
    unit-coefficient. The tile coordinate is the tile part divided by this factor. Dividing every
@@ -1321,13 +1263,13 @@ let stage_compaction_factor (tile_part : (int * Indexing.symbol) list) : int =
 (* [idx] plus the fresh symbol [s] (coefficient 1): the tile coordinate a cooperative-tile transform
    adds to an accumulator's base index. [None] for an index with no per-axis affine form to extend,
    which each caller refuses in its own words: a [Concat], and a [Sub_axis] -- the latter has no
-   per-axis affine form ({!terms_of_index}), and extended as the empty sum it would come back as
-   [Iterator s], an ordinary coordinate where the flattened component after it carries the address
-   (gh-ocannl-1165). *)
+   per-axis affine form ({!Indexing.terms_of_index}), and extended as the empty sum it would come
+   back as [Iterator s], an ordinary coordinate where the flattened component after it carries the
+   address (gh-ocannl-1165). *)
 let add_symbol (idx : Indexing.axis_index) (s : Indexing.symbol) : Indexing.axis_index option =
-  match terms_of_index idx with
-  | Flattened | Concatenated -> None
-  | Terms (terms, offset) -> Some (normalize_affine ~terms:((1, s) :: terms) ~offset)
+  match Indexing.terms_of_index idx with
+  | Indexing.Flattened | Indexing.Concatenated -> None
+  | Indexing.Terms (terms, offset) -> Some (normalize_affine ~terms:((1, s) :: terms) ~offset)
 
 (* All reads [Get (source, idcs)] with their enclosing loop stacks (outermost-first; [floop.body] is
    dummied out) and the outermost [Local_scope] the read sits in: [Some (d, id)] when it is in the
@@ -1643,15 +1585,15 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
   (* Per source axis: tile part (terms over tile loops), outer part, offset. A flattened
      ([Sub_axis]) axis carries no symbol of its own, so it has neither part and is no tile axis: the
      component after it holds the flattened coordinate, the load reads the source through
-     {!rename_index}, which keeps the [Sub_axis], and its edge guard bounds that component by the
-     run's extent product ({!Affine.axis_extents}). The hoisted path refuses a flattened access
-     below. *)
+     {!Indexing.rename_symbols}, which keeps the [Sub_axis], and its edge guard bounds that
+     component by the run's extent product ({!Affine.axis_extents}). The hoisted path refuses a
+     flattened access below. *)
   let decomp =
     Array.map idcs0 ~f:(fun idx ->
-        match terms_of_index idx with
-        | Concatenated -> refuse "Schedule.Stage: Concat indices are unsupported"
-        | Flattened -> ([], [], 0)
-        | Terms (terms, offset) ->
+        match Indexing.terms_of_index idx with
+        | Indexing.Concatenated -> refuse "Schedule.Stage: Concat indices are unsupported"
+        | Indexing.Flattened -> ([], [], 0)
+        | Indexing.Terms (terms, offset) ->
             let tile_part, outer_part = List.partition_tf terms ~f:(fun (_, s) -> is_tile s) in
             (tile_part, outer_part, offset))
   in
@@ -2156,7 +2098,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
         in
         let subst_terms terms = List.map terms ~f:(fun (c, s) -> (c, load_sym s)) in
         ( List.map fresh ~f:(fun (s, s') -> (s', extent s)),
-          Array.map idcs0 ~f:(rename_index ~f:load_sym),
+          Array.map idcs0 ~f:(Indexing.rename_symbols ~f:load_sym),
           Array.map tile_axes ~f:(fun (a, _) ->
               normalize_affine ~terms:(subst_terms (tile_terms a)) ~offset:0),
           reused )
@@ -3021,14 +2963,14 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
          not occur — the accumulator is carried across that loop. A flattened ([Sub_axis]) axis
          carries no symbol of its own, so it has neither part and is no tile axis: the component
          after it holds the flattened coordinate, the transfers address the target through
-         {!rename_index}, which keeps the [Sub_axis], and their guards bound that component by the
-         run's extent product ({!Affine.axis_extents}). *)
+         {!Indexing.rename_symbols}, which keeps the [Sub_axis], and their guards bound that
+         component by the run's extent product ({!Affine.axis_extents}). *)
       let decomp =
         Array.map idcs0 ~f:(fun idx ->
-            match terms_of_index idx with
-            | Concatenated -> refuse "Schedule.Privatize: Concat indices are unsupported"
-            | Flattened -> ([], [], 0)
-            | Terms (terms, offset) ->
+            match Indexing.terms_of_index idx with
+            | Indexing.Concatenated -> refuse "Schedule.Privatize: Concat indices are unsupported"
+            | Indexing.Flattened -> ([], [], 0)
+            | Indexing.Terms (terms, offset) ->
                 if List.exists terms ~f:(fun (_, s) -> Indexing.equal_symbol s over) then
                   refuse
                     ("Schedule.Privatize: the target's indices mention the accumulation loop "
@@ -3307,7 +3249,7 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
         let load_sym s = Option.value (Map.find fresh_syms s) ~default:s in
         let subst_terms terms = List.map terms ~f:(fun (c, s) -> (c, load_sym s)) in
         (* [load_sym] renames only inner loops, which occur in tile parts alone. *)
-        let src_idcs = Array.map idcs0 ~f:(rename_index ~f:load_sym) in
+        let src_idcs = Array.map idcs0 ~f:(Indexing.rename_symbols ~f:load_sym) in
         let t_idcs =
           if scalar_acc then [| Indexing.Fixed_idx 0 |]
           else
@@ -3685,14 +3627,15 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
             let enclosing_syms = List.map enclosing ~f:(fun fl -> fl.index) in
             (* A flattened ([Sub_axis]) component mentions no symbol, so no enclosing loop pins it:
                the component after it holds the flattened coordinate and is pinned like any other,
-               and the combine nest's cell keeps the [Sub_axis] through {!rename_index},
+               and the combine nest's cell keeps the [Sub_axis] through {!Indexing.rename_symbols},
                re-iterating that coordinate over its own loop's range. *)
             let comp_terms =
               Array.map idcs ~f:(fun idx ->
-                  match terms_of_index idx with
-                  | Concatenated -> refuse "Schedule.Split_reduce: Concat indices are unsupported"
-                  | Flattened -> ([], 0)
-                  | Terms (terms, off) -> (terms, off))
+                  match Indexing.terms_of_index idx with
+                  | Indexing.Concatenated ->
+                      refuse "Schedule.Split_reduce: Concat indices are unsupported"
+                  | Indexing.Flattened -> ([], 0)
+                  | Indexing.Terms (terms, off) -> (terms, off))
             in
             let all_syms =
               Array.to_list comp_terms |> List.concat_map ~f:(fun (t, _) -> List.map t ~f:snd)
@@ -3750,7 +3693,9 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
             in
             let c_idcs =
               Array.map idcs
-                ~f:(rename_index ~f:(List.Assoc.find_exn to_combine ~equal:Indexing.equal_symbol))
+                ~f:
+                  (Indexing.rename_symbols
+                     ~f:(List.Assoc.find_exn to_combine ~equal:Indexing.equal_symbol))
             in
             let loops =
               List.map to_combine ~f:(fun (s, ci) ->
@@ -4515,11 +4460,11 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
   let subst_tail ~(site_idcs : Indexing.axis_index array) : Low_level.t =
     let stmt = Set { tn = out; idcs = tail_idcs; llsc = tail_llsc; debug = tail_debug } in
     Array.foldi site_idcs ~init:stmt ~f:(fun ax stmt idx ->
-        match terms_of_index idx with
-        | Flattened -> fail_flattened ()
-        | Terms (terms, offset) ->
+        match Indexing.terms_of_index idx with
+        | Indexing.Flattened -> fail_flattened ()
+        | Indexing.Terms (terms, offset) ->
             map_code ~fidx:(subst_axis_index ~sym:tail_syms.(ax) ~by:{ terms; offset }) stmt
-        | Concatenated -> fail "the store-back site's indices must be affine")
+        | Indexing.Concatenated -> fail "the store-back site's indices must be affine")
   in
   (* Does [idcs], with symbols ranging over [env] extents (zero-based loops), cover [target]'s index
      space bijectively over all enclosing iterations? Per axis: offset 0 and the (coefficient,
@@ -4534,10 +4479,10 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
        whichever axis the cover check would have failed on first. *)
     let decomps =
       Array.map idcs ~f:(fun idx ->
-          match terms_of_index idx with
-          | Flattened -> fail_flattened ()
-          | Concatenated -> None
-          | Terms (terms, offset) -> Some (terms, offset))
+          match Indexing.terms_of_index idx with
+          | Indexing.Flattened -> fail_flattened ()
+          | Indexing.Concatenated -> None
+          | Indexing.Terms (terms, offset) -> Some (terms, offset))
     in
     Array.length idcs = rank
     && Array.for_alli decomps ~f:(fun ax decomp ->
@@ -9776,7 +9721,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
             ~by:{ terms = [ (packet_size, packet); (-1, bit) ]; offset = packet_size - 1 }
         in
         let fidx idx =
-          rename_index idx ~f:(fun s ->
+          Indexing.rename_symbols idx ~f:(fun s ->
               List.Assoc.find build_outer s ~equal:Indexing.equal_symbol
               |> Option.value_map ~default:s ~f:fst)
           |> back_index

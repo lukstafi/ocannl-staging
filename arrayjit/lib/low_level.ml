@@ -1681,11 +1681,7 @@ let norm_position_comp ~statics_set (idx : Indexing.axis_index) =
         not (Set.mem statics_set s))
     |> List.sort ~compare:[%compare: int * Indexing.symbol]
   in
-  match idx with
-  | Indexing.Fixed_idx c -> Some ([], c)
-  | Indexing.Iterator s -> Some (drop_statics [ (1, s) ], 0)
-  | Indexing.Affine { symbols; offset } -> Some (drop_statics symbols, offset)
-  | Indexing.Sub_axis | Indexing.Concat _ -> None
+  Option.map (Indexing.affine_terms idx) ~f:(fun (terms, offset) -> (drop_statics terms, offset))
 
 (* Whether two access positions denote the same cell at every iteration: per-axis affine-form
    equality with statics zeroed. The [inline_complex_computations] exemption ("a read at the
@@ -3615,14 +3611,12 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
       if Array.length arr <> Array.length dims then raise @@ Non_virtual "145:lane-extract-layout";
       let terms = ref [] and offset = ref 0 and stride = ref 1 in
       for i = Array.length arr - 1 downto 0 do
-        (match arr.(i) with
-        | Indexing.Fixed_idx k -> offset := !offset + (k * !stride)
-        | Indexing.Sub_axis -> ()
-        | Indexing.Iterator s -> terms := (!stride, s) :: !terms
-        | Indexing.Affine { symbols; offset = o } ->
+        (match Indexing.terms_of_index arr.(i) with
+        | Indexing.Terms (ts, o) ->
             offset := !offset + (o * !stride);
-            List.iter symbols ~f:(fun (c, s) -> terms := (c * !stride, s) :: !terms)
-        | Indexing.Concat _ -> raise @@ Non_virtual "145:lane-extract-layout");
+            List.iter ts ~f:(fun (c, s) -> terms := (c * !stride, s) :: !terms)
+        | Indexing.Flattened -> ()
+        | Indexing.Concatenated -> raise @@ Non_virtual "145:lane-extract-layout");
         stride := !stride * dims.(i)
       done;
       (Indexing.coalesce_affine_terms !terms, !offset)
@@ -3834,34 +3828,18 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     let subst_step env (idx : Indexing.axis_index) : Indexing.axis_index =
       match idx with
       | Indexing.Iterator s when Map.mem env s -> Map.find_exn env s
-      | Indexing.Affine { symbols; offset } ->
-          (* We need to substitute each symbol in the affine expression. If a symbol maps to a
-             non-Iterator, we need to handle it specially. *)
-          let expand_symbol (coeff, s) =
+      | Indexing.Affine _ ->
+          let image s =
             match Map.find env s with
-            | Some (Indexing.Iterator new_s) -> [ (coeff, new_s) ]
-            | Some (Indexing.Fixed_idx _ | Indexing.Sub_axis) ->
-                [] (* Fixed index contributes to offset *)
-            | Some (Indexing.Affine { symbols = inner_symbols; offset = _ }) ->
-                (* Expand nested affine: coeff * (inner_symbols + inner_offset) *)
-                List.map inner_symbols ~f:(fun (inner_coeff, inner_s) ->
-                    (coeff * inner_coeff, inner_s))
+            (* A term bound to a [Sub_axis] contributes neither a term nor an offset. *)
+            | Some Indexing.Sub_axis -> Some (Indexing.Fixed_idx 0)
             | Some (Indexing.Concat _) ->
                 (* Concat should not appear in affine substitution *)
                 failwith "BUG: Concat in affine substitution not supported"
-            | None -> [ (coeff, s) ]
+            | image -> image
           in
-          let all_terms = List.concat_map symbols ~f:expand_symbol in
-          (* Calculate the new offset by adding contributions from Fixed_idx substitutions *)
-          let offset_additions =
-            List.fold symbols ~init:0 ~f:(fun acc (coeff, s) ->
-                match Map.find env s with
-                | Some (Indexing.Fixed_idx i) -> acc + (coeff * i)
-                | Some (Indexing.Affine { offset = inner_offset; _ }) -> acc + (coeff * inner_offset)
-                | _ -> acc)
-          in
-          let new_offset = offset + offset_additions in
-          Indexing.affine ~symbols:all_terms ~offset:new_offset
+          (* Every image left has an affine decomposition, so the substitution is total. *)
+          Option.value_exn (Indexing.subst_affine image idx)
       | idx -> idx
     in
     (* gh-133 Stage B: a solved producer symbol can be bound to an affine expression that still
@@ -3872,14 +3850,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
       let stepped = subst_step env idx in
       if Indexing.equal_axis_index stepped idx then stepped else subst env stepped
     in
-    (* Canonical [(coeff, symbol) list, offset] view of an affine-like position. *)
-    let canon idx =
-      match idx with
-      | Indexing.Iterator s -> Some ([ (1, s) ], 0)
-      | Indexing.Affine { symbols; offset } -> Some (Indexing.coalesce_affine_terms symbols, offset)
-      | Indexing.Fixed_idx i -> Some ([], i)
-      | Indexing.Sub_axis | Indexing.Concat _ -> None
-    in
+    let canon = Indexing.affine_terms in
     (* Per-symbol loop bounds of this producer computation, as [(from_, width)], for range guards on
        solved symbols. A loop need not start at 0 (gh-ocannl-1795): a guard over [0, width) would
        admit [0] and refuse [to_] of a [from_ = 1] loop. *)
@@ -16373,15 +16344,7 @@ let serialize_workgroup_barriers ~scope_prec ~set_local_value_prec ~reassociable
      substituting their index symbols with the canonical slot coordinates (plus extent guards where
      an axis is narrower than its slot maximum). *)
   let rename_sym sym_map s = Option.value (Map.find sym_map s) ~default:s in
-  let rename_idx sym_map = function
-    | Indexing.Iterator s -> Indexing.Iterator (rename_sym sym_map s)
-    | Indexing.Affine { symbols; offset } ->
-        Indexing.affine
-          ~symbols:(List.map symbols ~f:(fun (c, s) -> (c, rename_sym sym_map s)))
-          ~offset
-    | Indexing.Concat syms -> Indexing.Concat (List.map syms ~f:(rename_sym sym_map))
-    | (Indexing.Fixed_idx _ | Indexing.Sub_axis) as idx -> idx
-  in
+  let rename_idx sym_map = Indexing.rename_symbols ~f:(rename_sym sym_map) in
   let rec elim_hw sym_map (c : t) : t =
     match c with
     | Tile_mma tm ->
@@ -16604,20 +16567,12 @@ let serialize_workgroup_barriers ~scope_prec ~set_local_value_prec ~reassociable
         | Some rep -> (rep, Array.append cur_wg_idcs idcs)
       in
       let subst_backward_index ~sym ~k ~to_ (c : t) : t =
+        let by = Indexing.affine ~symbols:[ (-1, k) ] ~offset:to_ in
         let subst_idx = function
-          | Indexing.Iterator s when Indexing.equal_symbol s sym ->
-              Indexing.affine ~symbols:[ (-1, k) ] ~offset:to_
-          | Indexing.Affine { symbols; offset } ->
-              let offset, symbols =
-                List.fold symbols ~init:(offset, []) ~f:(fun (off, acc) (coeff, s) ->
-                    if Indexing.equal_symbol s sym then (off + (coeff * to_), (-coeff, k) :: acc)
-                    else (off, (coeff, s) :: acc))
-              in
-              Indexing.affine ~symbols:(List.rev symbols) ~offset
           | Indexing.Concat syms when List.mem syms sym ~equal:Indexing.equal_symbol ->
               invalid_arg
                 "Low_level.serialize_workgroup_barriers: backward Scan_loop index in Concat"
-          | idx -> idx
+          | idx -> Indexing.subst_symbol sym ~by idx
         in
         subst_indices_bound ~sym ~idx:subst_idx c
       in
@@ -16896,18 +16851,11 @@ let serialize_workgroup_barriers ~scope_prec ~set_local_value_prec ~reassociable
   in
   let try_shift_symbol_by_one ~sym (stmts : t list) : t list option =
     let exception Unshiftable_concat in
+    let by = Indexing.affine ~symbols:[ (1, sym) ] ~offset:1 in
     let shift_idx = function
-      | Indexing.Iterator s when Indexing.equal_symbol s sym ->
-          Indexing.affine ~symbols:[ (1, sym) ] ~offset:1
-      | Indexing.Affine { symbols; offset } as idx ->
-          let delta =
-            List.fold symbols ~init:0 ~f:(fun acc (coeff, s) ->
-                if Indexing.equal_symbol s sym then acc + coeff else acc)
-          in
-          if delta = 0 then idx else Indexing.affine ~symbols ~offset:(offset + delta)
       | Indexing.Concat syms when List.mem syms sym ~equal:Indexing.equal_symbol ->
           raise Unshiftable_concat
-      | idx -> idx
+      | idx -> Indexing.subst_symbol sym ~by idx
     in
     try Some (List.map stmts ~f:(subst_indices_bound ~sym ~idx:shift_idx))
     with Unshiftable_concat -> None
@@ -16931,22 +16879,11 @@ let serialize_workgroup_barriers ~scope_prec ~set_local_value_prec ~reassociable
   in
   let subst_symbol_const ~sym ~value (c : t) : t =
     let subst_idx = function
-      | Indexing.Iterator s when Indexing.equal_symbol s sym -> Indexing.Fixed_idx value
-      | Indexing.Affine { symbols; offset } as idx ->
-          let changed = ref false in
-          let offset, symbols =
-            List.fold symbols ~init:(offset, []) ~f:(fun (off, acc) (coeff, s) ->
-                if Indexing.equal_symbol s sym then (
-                  changed := true;
-                  (off + (coeff * value), acc))
-                else (off, (coeff, s) :: acc))
-          in
-          if not !changed then idx else Indexing.affine ~symbols:(List.rev symbols) ~offset
       | Indexing.Concat syms when List.mem syms sym ~equal:Indexing.equal_symbol ->
           invalid_arg
             "Low_level.serialize_workgroup_barriers: loop-variant conditional sync over Concat \
              index"
-      | idx -> idx
+      | idx -> Indexing.subst_symbol sym ~by:(Indexing.Fixed_idx value) idx
     in
     let on_embed idx =
       match subst_idx idx with

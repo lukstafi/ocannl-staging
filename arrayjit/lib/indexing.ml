@@ -358,6 +358,52 @@ let symbols_of_index (idx : axis_index) : symbol list =
 let mentions_nonstatic ~statics idx =
   List.exists (symbols_of_index idx) ~f:(fun s -> not (Set.mem statics s))
 
+type index_terms = Terms of (int * symbol) list * int | Flattened | Concatenated
+
+let terms_of_index (idx : axis_index) : index_terms =
+  match idx with
+  | Fixed_idx k -> Terms ([], k)
+  | Iterator s -> Terms ([ (1, s) ], 0)
+  | Affine { symbols; offset } -> Terms (symbols, offset)
+  | Sub_axis -> Flattened
+  | Concat _ -> Concatenated
+
+let affine_terms idx = match terms_of_index idx with Terms (ts, o) -> Some (ts, o) | _ -> None
+
+let rename_symbols ~f (idx : axis_index) : axis_index =
+  match idx with
+  | Fixed_idx _ | Sub_axis -> idx
+  | Iterator s -> Iterator (f s)
+  | Affine { symbols; offset } ->
+      affine ~symbols:(List.map symbols ~f:(fun (c, s) -> (c, f s))) ~offset
+  | Concat syms -> Concat (List.map syms ~f)
+
+let subst_affine sub (idx : axis_index) : axis_index option =
+  Option.bind (affine_terms idx) ~f:(fun (terms, offset) ->
+      let images = List.map terms ~f:(fun (_, s) -> sub s) in
+      (* An index no image touches comes back as it is, so a walker substituting into a whole
+         program keeps every untouched index physically shared. *)
+      if List.for_all images ~f:Option.is_none then Some idx
+      else
+        List.map2_exn terms images ~f:(fun (c, s) image ->
+            match image with
+            | None -> Some ([ (c, s) ], 0)
+            | Some i' ->
+                Option.map (affine_terms i') ~f:(fun (ts, o) ->
+                    (List.map ts ~f:(fun (c', s') -> (c * c', s')), c * o)))
+        |> Option.all
+        |> Option.map ~f:(fun parts ->
+            affine ~symbols:(List.concat_map parts ~f:fst)
+              ~offset:(offset + List.sum (module Int) parts ~f:snd)))
+
+let subst_symbol sym ~by (idx : axis_index) : axis_index =
+  match idx with
+  | Sub_axis | Concat _ -> idx
+  | _ -> (
+      match subst_affine (fun s -> Option.some_if (equal_symbol s sym) by) idx with
+      | Some idx -> idx
+      | None -> invalid_arg "Indexing.subst_symbol: the image has no affine decomposition")
+
 let statics_set (statics : static_symbol list) : Set.M(Symbol).t =
   Set.of_list (module Symbol) (List.map statics ~f:(fun s -> s.static_symbol))
 

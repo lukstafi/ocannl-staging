@@ -647,7 +647,7 @@ let () =
 
 (* {1 Composition: a coalesced pair under [Fuse_epilogue]}
 
-   The one caller of the shared per-axis decomposition ([Schedule.terms_of_index]) that refuses a
+   The one caller of the shared per-axis decomposition ([Indexing.terms_of_index]) that refuses a
    flattened component rather than carrying it (gh-ocannl-1293): relocating the elementwise tail
    [out[h', e'] = d[h', e'] + 1] into the store-back of the coalesced [d[Sub_axis; f]] substitutes
    the site's per-axis index for each tail symbol, and a flattened site has none. Read as the empty

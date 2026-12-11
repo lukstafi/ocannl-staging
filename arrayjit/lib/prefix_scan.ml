@@ -118,7 +118,7 @@ let rec eval_d_with seen d (node : d_node) =
 let eval_d_node node d = eval_d_with (Hashtbl.create (module Int)) d node
 
 let lin_of_index dom (i : Idx.axis_index) =
-  let* terms, offset = terms_of i in
+  let* terms, offset = Idx.affine_terms i in
   List.fold terms
     ~init:(Some (0, 0))
     ~f:(fun acc (coef, s) ->
@@ -267,7 +267,7 @@ let eval (rt : routine) dom ~before sub (s : LL.scalar_t) : value option =
     match s with
     | LL.Constant c -> note (Lin { cr = 0; cq = 0; c })
     | LL.Embed_index i ->
-        let* i = subst_idx sub i in
+        let* i = Idx.subst_affine sub i in
         let* v = lin_of_index dom i in
         note v
     | LL.Get (tn, idcs) -> (
@@ -275,7 +275,7 @@ let eval (rt : routine) dom ~before sub (s : LL.scalar_t) : value option =
         else
           let* idcs =
             Array.to_list idcs
-            |> List.map ~f:(subst_idx sub)
+            |> List.map ~f:(Idx.subst_affine sub)
             |> Option.all |> Option.map ~f:Array.of_list
           in
           match writers rt tn with
@@ -456,7 +456,7 @@ let is_const rt dom ~before v s =
 
 let rec index_mentions sym (s : LL.scalar_t) =
   let idx i =
-    match terms_of i with
+    match Idx.affine_terms i with
     | Some (terms, _) -> List.exists terms ~f:(fun (_, s) -> Idx.equal_symbol s sym)
     | None -> true
   in
@@ -895,14 +895,14 @@ let find_gate rt pos (n : nest) : gate option =
                      Idx.equal_symbol lp.index y_r.index
                      || Idx.equal_symbol lp.index fwd.scan.index
                      ||
-                     match Option.bind (phi lp.index) ~f:terms_of with
+                     match Option.bind (phi lp.index) ~f:Idx.affine_terms with
                      | Some (terms, _) -> not (List.exists terms ~f:(fun (_, s) -> triangular s))
                      | None -> false))
                 ()
             in
             let* p_mapped =
               Array.to_list p_fwd_read
-              |> List.map ~f:(subst_idx phi)
+              |> List.map ~f:(Idx.subst_affine phi)
               |> Option.all |> Option.map ~f:Array.of_list
             in
             let* () = Option.some_if ([%equal: Idx.axis_index array] p_mapped p_read) () in

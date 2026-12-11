@@ -395,8 +395,8 @@ files.
   Per-axis bounds come from `Affine.axis_extents`, the view's group sizes. An access a transform
   derives from an original one (`Stage`'s load, `Privatize`'s transfers, `Split_reduce`'s combine
   cell, which a tuner composition reaches) is the original with loops renamed,
-  `Schedule.rename_index`, which keeps a `Sub_axis` by construction — never a rebuild from the
-  components' `terms_of_index` decompositions. Those used to read a `Sub_axis` as the empty sum at
+  `Indexing.rename_symbols`, which keeps a `Sub_axis` by construction — never a rebuild from the
+  components' `Indexing.terms_of_index` decompositions. Those used to read a `Sub_axis` as the empty sum at
   offset 0, i.e. as `Fixed_idx 0`; it is now the `Flattened` case of the decomposition's own variant
   (gh-ocannl-1293), so each caller's match states what a flattened run means to it: no symbol of
   its own, the access renamed (`Stage`, `Privatize`, `Split_reduce`), or a refusal naming the
