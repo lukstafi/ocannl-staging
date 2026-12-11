@@ -105,9 +105,6 @@ let exempt_zero_reference_exports =
     "Operation.uniform1";
     "Operation.uniform_at1";
     "Operation.wrap";
-    (* gh-ocannl-2085: the range test [integer_leaf_holds] and [integer_constant_converts] share,
-       whose own doc says what it decides; Metal's literal hook now calls the latter. *)
-    "Ops.integer_value_fits";
     "Schedulers.cpu_mma_limits";
     (* gh-ocannl-1009 widened the census to lib/, the user-facing recipe library. gh-ocannl-1010
        then gave its recipe modules (Train, Parallel, Calibrate, Mixed_prec, Precision_policy)
@@ -137,12 +134,11 @@ let exempt_zero_reference_exports =
 
 (* gh-ocannl-1009: the type census, filled from its first run. Every entry is a live type the
    name-occurs-once rule cannot see live: its values are built and taken apart through its
-   constructors or record labels alone -- rank-2 wrappers such as [Ops.apply_prec] destructured as
-   [{ f }], variants matched by constructor -- and the census does not resolve a constructor or
-   label to its type (the support module's header says why). Annotating a use site with the type's
-   name would take the entry off this list. *)
-let exempt_unmentioned_types =
-  [ "Nn_blocks.position_embedding"; "Ops.apply_prec"; "Ops.prec_family" ]
+   constructors or record labels alone -- rank-2 wrappers destructured as [{ f }], variants matched
+   by constructor -- and the census does not resolve a constructor or label to its type (the support
+   module's header says why). Annotating a use site with the type's name would take the entry off
+   this list. *)
+let exempt_unmentioned_types = [ "Nn_blocks.position_embedding" ]
 
 let require_implementations ~fail implementations =
   if List.is_empty implementations then (
