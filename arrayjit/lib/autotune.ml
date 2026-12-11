@@ -6754,10 +6754,11 @@ let seeded_resplit ?memo (plan : seeded_plan) split (opt : LL.optimized) =
 
 (* The seeded pipeline on [opt] (mutated as a compile's transform input is): the splits, the plan
    decided on the split routine, its replay. Shared by the untuned compile's transform and by
-   [model_default], which starts from it (gh-ocannl-1253). *)
+   [model_default], which starts from it (gh-ocannl-1253). [seeding] is {!seeded_settings}'s
+   answer. *)
 let seeded_apply ?(on_choice = fun (_ : seeded_choice) -> ()) ~capabilities ~facts ~limits
-    ~accum_prec ~static_indices ~gate ~min_serial ~sink_enabled ~admit_narrow (opt : LL.optimized) :
-    LL.optimized list =
+    ~accum_prec ~static_indices ~seeding:(gate, min_serial, sink_enabled, admit_narrow)
+    (opt : LL.optimized) : LL.optimized list =
   let t0 = Unix.gettimeofday () in
   let scatter_packets = Sched.scatter_packets_enabled ~facts in
   let opt, split = seeded_split ~facts ~min_serial ~static_indices opt in
@@ -6808,12 +6809,6 @@ let model_untuned_plan ~facts ~limits =
 let model_seeding ~facts ~limits =
   if seeded_default_backend facts then model_untuned_plan ~facts ~limits else None
 
-(* With a seeded incumbent, the scalar blocktiles keep the seeded plan's narrowing points and
-   summation order, including at sites with widened accumulators (gh-ocannl-1405, gh-ocannl-2195).
-   The model may also rank tensorized matmuls (gh-ocannl-1663), which can reround the sum. The
-   family tree still judges the backend formats and numerics policy. Convolution reorders the
-   reduction and stays outside this admission. A coalesced layout competes only where the score
-   prices what distinguishes its geometry (gh-ocannl-1600). *)
 (* [model_default]'s incumbent, scored on a hermetic copy of [opt]: the seeded plan where [untuned]
    is one and {!uses_seeded_incumbent} holds, else the untuned default pipeline (gh-ocannl-1253,
    gh-ocannl-2506). Its label, the action reproducing it, its segments, and the seeded plan's choice
@@ -6821,13 +6816,13 @@ let model_seeding ~facts ~limits =
    too, so the explained incumbent is the selected one. *)
 let model_incumbent ~capabilities ~facts ~limits ~static_indices ~untuned opt =
   match untuned with
-  | Some ((gate, min_serial, sink_enabled, admit_narrow) as seeding) ->
+  | Some seeding ->
       let choice = ref no_seeded_choice in
       let segs =
         seeded_apply
           ~on_choice:(fun c -> choice := c)
           ~capabilities ~facts ~limits ~accum_prec:capabilities.Ir.Backend_intf.accum_prec
-          ~static_indices ~gate ~min_serial ~sink_enabled ~admit_narrow (LL.hermetic_copy opt)
+          ~static_indices ~seeding (LL.hermetic_copy opt)
       in
       if uses_seeded_incumbent ~facts !choice then ("seeded", `Seeded seeding, segs, !choice)
       else ("default", `Default, segs, !choice)
@@ -6848,6 +6843,12 @@ let model_split_prelude ?(hermetic = true) ~facts ~static_indices ~untuned (opt 
            (if hermetic then LL.hermetic_copy opt else opt))
   | None -> opt
 
+(* With a seeded incumbent, the scalar blocktiles keep the seeded plan's narrowing points and
+   summation order, including at sites with widened accumulators (gh-ocannl-1405, gh-ocannl-2195).
+   The model may also rank tensorized matmuls (gh-ocannl-1663), which can reround the sum. The
+   family tree still judges the backend formats and numerics policy. Convolution reorders the
+   reduction and stays outside this admission. A coalesced layout competes only where the score
+   prices what distinguishes its geometry (gh-ocannl-1600). *)
 let model_admits ?(coalesced = false) ~seeding p =
   Option.is_none seeding || scalar_blocktile p
   || (coalesced && Option.is_some p.sk_coalesce && scalar_blocktile { p with sk_coalesce = None })
@@ -7886,14 +7887,13 @@ module Make (D : Driver) = struct
         ()
     with
     | None -> None
-    | Some (gate, min_serial, sink_enabled, admit_narrow) ->
+    | Some seeding ->
         let limits = D.hardware_limits ctx in
         let capabilities = D.codegen_capabilities ctx in
         let accum_prec = capabilities.Ir.Backend_intf.accum_prec in
         let static_indices = Idx.bound_symbols bindings in
         Some
-          (seeded_apply ~on_choice ~capabilities ~facts ~limits ~accum_prec ~static_indices ~gate
-             ~min_serial ~sink_enabled ~admit_narrow)
+          (seeded_apply ~on_choice ~capabilities ~facts ~limits ~accum_prec ~static_indices ~seeding)
 
   (* gh-ocannl-1479: the launch sweep's pinned sketch -- one whole-routine scalar blocktile leaf of
      the matmul family, whatever the seeding would pick at the size, so every timed point of a fit
@@ -8116,14 +8116,6 @@ module Make (D : Driver) = struct
                 ~is_gpu ~limits ~replay ~preset ~static_indices opt))
           ~f:(fun (_, _, _, post) -> post)
       in
-      (* The model-argmin pipeline choice for one lowering — label, roofline score (seconds), and
-         the action reproducing it. Shared between the in-compile transform seam and the placement
-         pre-search's leaf scoring (hermetic lowerings of decided placement vectors). *)
-      let seeded_segs ?on_choice seeding opt =
-        let gate, min_serial, sink_enabled, admit_narrow = seeding in
-        seeded_apply ?on_choice ~capabilities ~facts ~limits ~accum_prec ~static_indices ~gate
-          ~min_serial ~sink_enabled ~admit_narrow opt
-      in
       (* Whether the applied seeded plan differs from the default pipeline, as [seeded_default]
          judges it: a plan that seeds, splits and sinks nothing IS the default pipeline, so a
          compilation failure of it is the default's and is not retried. *)
@@ -8138,6 +8130,9 @@ module Make (D : Driver) = struct
       let prelude ?hermetic opt =
         model_split_prelude ?hermetic ~facts ~static_indices ~untuned:(Lazy.force untuned_here) opt
       in
+      (* The model-argmin pipeline choice for one lowering — label, roofline score (seconds), and
+         the action reproducing it. Shared between the in-compile transform seam and the placement
+         pre-search's leaf scoring (hermetic lowerings of decided placement vectors). *)
       let select (opt : LL.optimized) =
         try
           (* The incumbent: both the anchor candidate and the fallback. *)
@@ -8300,9 +8295,9 @@ module Make (D : Driver) = struct
           | `Seeded seeding ->
               seeded_changed := false;
               validate_segments_for_model ~fork_join:is_cpu ~limits
-                (seeded_segs
+                (seeded_apply
                    ~on_choice:(fun c -> seeded_changed := seeded_choice_changed c)
-                   seeding opt)
+                   ~capabilities ~facts ~limits ~accum_prec ~static_indices ~seeding opt)
           | `Whole p ->
               let opt = prelude ~hermetic:false opt in
               validate_segments_for_model ~fork_join:is_cpu ~limits
