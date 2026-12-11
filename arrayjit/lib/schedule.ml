@@ -7542,6 +7542,50 @@ let unify_candidates ~block_size ~fill ~limits (chains : (Indexing.symbol * int)
   in
   List.filter ~f:uniform [ own; at narrowest; one; split_short ]
 
+(* The presets' block size (config [gpu_schedule_block_size] unless given, clamped to the device's
+   caps) and parallelism threshold (config [gpu_schedule_min_parallel] unless given), shared by
+   {!default_gpu} and {!zero_expansion}.
+
+   The threshold's default is 64 (was 1024): a kernel launches either way, so on GPU any real
+   parallelism beats the serial 1x1 fallback — a single GPU thread is 1-2 orders of magnitude slower
+   than a CPU core, and the "too small to pay for a launch" reasoning of the CPU preset's fan-out
+   threshold does not transfer (there is no cheaper non-launching alternative). The remaining small
+   threshold keeps sub-simdgroup-scale programs (tutorials, scalar tails) fully serial: their
+   segments then coalesce back to a single kernel and fission's placement promotions are undone, so
+   tiny programs keep byte-identical artifacts and context contents. *)
+let preset_sizes ~limits ?block_size ?min_parallel () =
+  let block_size =
+    Option.value_or_thunk block_size ~default:(fun () ->
+        Utils.registered_int ~arg_name:"gpu_schedule_block_size")
+  in
+  let block_size = clamp_block_size ~limits block_size in
+  let min_parallel =
+    Option.value_or_thunk min_parallel ~default:(fun () ->
+        Utils.registered_int ~arg_name:"gpu_schedule_min_parallel")
+  in
+  (block_size, min_parallel)
+
+(* The presets' two-loop mapping of a (possibly suffix-selected) chain of loop extents, as [(groups,
+   lanes)] per launch: a lone loop is split into [Grid] blocks of at most [block_size] [Workgroup]
+   lanes; a pair maps its first loop to groups and at most [block_size] of its second to lanes, a
+   longer second loop's outer part staying [Serial]. {!two_loop_ops} states the mapping as ops. *)
+let two_loop_geometry ~block_size = function
+  | [] -> (0, 0)
+  | [ n ] -> ((n + block_size - 1) / block_size, min block_size n)
+  | n0 :: n1 :: _ -> (n0, min block_size n1)
+
+let two_loop_ops ~block_size : (Indexing.symbol * int) list -> optop list = function
+  | [] -> []
+  | [ (s0, n0) ] ->
+      let op, _, _ = split ~axis:s0 ~factor:(min block_size n0) ~outer:Grid ~inner:Workgroup in
+      [ op ]
+  | (s0, _) :: (s1, n1) :: _ ->
+      if n1 <= block_size then
+        [ Retype { axis = s0; ty = Grid }; Retype { axis = s1; ty = Workgroup } ]
+      else
+        let op, _, _ = split ~axis:s1 ~factor:block_size ~outer:Serial ~inner:Workgroup in
+        [ Retype { axis = s0; ty = Grid }; op ]
+
 (* The useful work a nest's mapping exposes: [(groups, active)] — [Grid] groups launched, and
    iterations executed by distinct threads (padding threads of a split tail are not work). *)
 let plan_work p =
@@ -7549,13 +7593,12 @@ let plan_work p =
     Option.value ~default:Int.max_value (checked_product (List.map (p.lp_grid @ p.lp_block) ~f:snd))
   )
 
-(* The same pair for the presets' two-loop mapping of a (possibly suffix-selected) chain: a lone
-   loop is split into blocks, a pair maps its first loop to groups and at most [block_size] of its
-   second to lanes; a longer second loop's outer part is [Serial] and does not count. *)
-let preset_work ~block_size = function
-  | [] -> (0, 0)
-  | [ n ] -> ((n + block_size - 1) / block_size, n)
-  | n0 :: n1 :: _ -> (n0, n0 * min block_size n1)
+(* The same pair for the presets' two-loop mapping ({!two_loop_geometry}) of a chain: a lone loop's
+   split tail pads lanes that are not work, and a longer second loop's outer [Serial] part does not
+   count. *)
+let preset_work ~block_size extents =
+  let groups, lanes = two_loop_geometry ~block_size extents in
+  match extents with [ n ] -> (groups, n) | _ -> (groups, groups * lanes)
 
 (* Whether the lane plans are worth taking over the presets' proved plan: per participating nest no
    fewer groups and no fewer active threads, and more active threads somewhere. A construction
@@ -7630,15 +7673,27 @@ let chain_loops chain =
    stage-1 rule); duplicated, every lane recomputes it serially (summation order unchanged);
    cooperative, the lanes compute it together where it spans their workgroup. *)
 type lane_preamble_reduction = Preamble_refused | Preamble_duplicated | Preamble_cooperative
-[@@deriving sexp_of, equal]
+[@@deriving sexp_of, equal, enumerate]
 
-(* [Some None] is [auto]; [None] is no mode. The value is canonical: stripped and lowercased. *)
-let lane_preamble_reduction_of_string = function
+(* A lane mode's config keyword, read by its parse, the cache key's resolution
+   ({!resolve_search_shaping_value}) and {!default_schedule_fingerprint}. *)
+let lane_preamble_reduction_name = function
+  | Preamble_refused -> "refused"
+  | Preamble_duplicated -> "duplicated"
+  | Preamble_cooperative -> "cooperative"
+
+(* A lane-mode keyword's parse over the modes [all] and their keywords [name]: [Some None] is
+   [auto]; [None] is no mode. The value is canonical: stripped and lowercased. *)
+let lane_mode_of_string all name = function
   | "auto" -> Some None
-  | "refused" -> Some (Some Preamble_refused)
-  | "duplicated" -> Some (Some Preamble_duplicated)
-  | "cooperative" -> Some (Some Preamble_cooperative)
-  | _ -> None
+  | value ->
+      Option.map (List.find all ~f:(fun mode -> String.equal (name mode) value)) ~f:Option.some
+
+(* The keyword of a lane-mode setting, [auto] being [None]. *)
+let lane_mode_keyword name = function None -> "auto" | Some mode -> name mode
+
+let lane_preamble_reduction_of_string =
+  lane_mode_of_string all_of_lane_preamble_reduction lane_preamble_reduction_name
 
 let gpu_lane_preamble_reduction () =
   Utils.registered_keyword ~arg_name:"gpu_lane_preamble_reduction"
@@ -7682,14 +7737,14 @@ let lane_all_reduce_simdgroups_for limits =
    (gh-ocannl-1167): taken where a kernel admits it, and a reason for fission to cut a kernel
    ([cut]); taken where a kernel admits it, but no reason to cut ([admitted]); never taken
    ([off]). *)
-type serial_lanes = Lanes_cut | Lanes_admitted | Lanes_off [@@deriving sexp_of, equal]
+type serial_lanes = Lanes_cut | Lanes_admitted | Lanes_off [@@deriving sexp_of, equal, enumerate]
 
-let serial_lanes_of_string = function
-  | "auto" -> Some None
-  | "cut" -> Some (Some Lanes_cut)
-  | "admitted" -> Some (Some Lanes_admitted)
-  | "off" -> Some (Some Lanes_off)
-  | _ -> None
+let serial_lanes_name = function
+  | Lanes_cut -> "cut"
+  | Lanes_admitted -> "admitted"
+  | Lanes_off -> "off"
+
+let serial_lanes_of_string = lane_mode_of_string all_of_serial_lanes serial_lanes_name
 
 let gpu_serial_lanes () =
   Utils.registered_keyword ~arg_name:"gpu_serial_lanes" ~expected:"auto, cut, admitted or off"
@@ -7715,21 +7770,16 @@ let serial_lanes_for limits = resolve_serial_lanes limits (gpu_serial_lanes ())
    keys are matched by name because the fingerprint walks the class's keys by name; any other key,
    and a value its parser rejects, passes through unchanged, which renders it (never under-keys). *)
 let resolve_search_shaping_value (limits : Backend_intf.hardware_limits) ~key value =
-  let preamble = function
-    | Preamble_refused -> "refused"
-    | Preamble_duplicated -> "duplicated"
-    | Preamble_cooperative -> "cooperative"
-  in
-  let lanes = function Lanes_cut -> "cut" | Lanes_admitted -> "admitted" | Lanes_off -> "off" in
   let resolved parse resolve render =
     Option.value_map (parse value) ~default:value ~f:(fun mode -> render (resolve limits mode))
   in
   match key with
   | "gpu_lane_preamble_reduction" ->
-      resolved lane_preamble_reduction_of_string resolve_lane_preamble_reduction preamble
+      resolved lane_preamble_reduction_of_string resolve_lane_preamble_reduction
+        lane_preamble_reduction_name
   | "gpu_lane_all_reduce_simdgroups" ->
       resolved lane_all_reduce_simdgroups_of_string resolve_lane_all_reduce_simdgroups Int.to_string
-  | "gpu_serial_lanes" -> resolved serial_lanes_of_string resolve_serial_lanes lanes
+  | "gpu_serial_lanes" -> resolved serial_lanes_of_string resolve_serial_lanes serial_lanes_name
   | "gpu_schedule_block_size" ->
       resolved Int.of_string_opt (fun limits n -> clamp_block_size ~limits n) Int.to_string
   | _ -> value
@@ -7941,22 +7991,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
     ?all_reduce_simdgroups ?lanes ?(limits = Backend_intf.no_hardware_limits)
     (opt : Low_level.optimized) : schedule =
   let open Low_level in
-  let block_size =
-    Option.value_or_thunk block_size ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_block_size")
-  in
-  let block_size = clamp_block_size ~limits block_size in
-  (* Default 64 (was 1024): a kernel launches either way, so on GPU any real parallelism beats the
-     serial 1x1 fallback — a single GPU thread is 1-2 orders of magnitude slower than a CPU core,
-     and the "too small to pay for a launch" reasoning of the CPU preset's fan-out threshold does
-     not transfer (there is no cheaper non-launching alternative). The remaining small threshold
-     keeps sub-simdgroup-scale programs (tutorials, scalar tails) fully serial: their segments then
-     coalesce back to a single kernel and fission's placement promotions are undone, so tiny
-     programs keep byte-identical artifacts and context contents. *)
-  let min_parallel =
-    Option.value_or_thunk min_parallel ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_min_parallel")
-  in
+  let block_size, min_parallel = preset_sizes ~limits ?block_size ?min_parallel () in
   let fill = Option.value workgroup_fill ~default:(gpu_schedule_workgroup_fill ()) in
   (* The presets' proved two-loop schedule, the thread count of its launch (1 when it stays serial)
      and its per-nest chains ([None] when it stays serial): the fallback of the lane plans below. *)
@@ -7982,13 +8017,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
       (* Alignment can remove the axis which made a suffix attractive. Compare the proved geometry,
          not the proposal: retaining a short singleton can otherwise turn a parallel original into a
          serial kernel, or reduce its group count even above the threshold. *)
-      let geometry = function
-        | [ For_loop fc ] ->
-            let n = fc.to_ + 1 in
-            ((n + block_size - 1) / block_size, min block_size n)
-        | For_loop fc0 :: For_loop fc1 :: _ -> (fc0.to_ + 1, min block_size (fc1.to_ + 1))
-        | _ -> (0, 0)
-      in
+      let geometry chain = two_loop_geometry ~block_size (List.map (chain_loops chain) ~f:snd) in
       let chains =
         if not !selection_changed then selected
         else
@@ -8010,28 +8039,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
         (* Emit per-nest ops. Every annotated nest contributes exactly one Grid and one Workgroup
            loop, so hardware slots are uniform ([.x] of each kind) across nests and every
            materialized write covers all active dimensions ([validate_parallel]'s requirement). *)
-        ( List.concat_map chains ~f:(fun chain ->
-              match chain with
-              | [] -> []
-              | [ For_loop fc ] ->
-                  let n0 = fc.to_ + 1 in
-                  let op, _, _ =
-                    split ~axis:fc.index ~factor:(min block_size n0) ~outer:Grid ~inner:Workgroup
-                  in
-                  [ op ]
-              | For_loop fc0 :: For_loop fc1 :: _ ->
-                  let n1 = fc1.to_ + 1 in
-                  if n1 <= block_size then
-                    [
-                      Retype { axis = fc0.index; ty = Grid };
-                      Retype { axis = fc1.index; ty = Workgroup };
-                    ]
-                  else
-                    let op, _, _ =
-                      split ~axis:fc1.index ~factor:block_size ~outer:Serial ~inner:Workgroup
-                    in
-                    [ Retype { axis = fc0.index; ty = Grid }; op ]
-              | _ -> []),
+        ( List.concat_map chains ~f:(fun chain -> two_loop_ops ~block_size (chain_loops chain)),
           List.fold chains ~init:1 ~f:(fun m chain ->
               let g, b = geometry chain in
               max m (g * b)),
@@ -9214,15 +9222,7 @@ let promote_crossing plc (segs_with_replicas : (segment * funit list) list) :
    (largest node) the zeros stay whole-node — a serial kernel renders them as [memset]. *)
 let zero_expansion ?block_size ?min_parallel ?workgroup_fill
     ~(limits : Backend_intf.hardware_limits) (tns : Tn.t list) : schedule =
-  let block_size =
-    Option.value_or_thunk block_size ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_block_size")
-  in
-  let block_size = clamp_block_size ~limits block_size in
-  let min_parallel =
-    Option.value_or_thunk min_parallel ~default:(fun () ->
-        Utils.registered_int ~arg_name:"gpu_schedule_min_parallel")
-  in
+  let block_size, min_parallel = preset_sizes ~limits ?block_size ?min_parallel () in
   let dims tn = Lazy.force tn.Tn.dims in
   let numel tn = Array.fold (dims tn) ~init:1 ~f:( * ) in
   if
@@ -9260,29 +9260,8 @@ let zero_expansion ?block_size ?min_parallel ?workgroup_fill
         List.concat (List.map2_exn expanded plans ~f:(fun (op, _, _) p -> op :: plan_ops p))
     | None ->
         List.concat_map expanded ~f:(fun (op, _, selected) ->
-            let annots =
-              match selected with
-              | [] -> assert false
-              | [ (s0, n0) ] ->
-                  let sp, _, _ =
-                    split ~axis:s0 ~factor:(min block_size n0) ~outer:Low_level.Grid
-                      ~inner:Low_level.Workgroup
-                  in
-                  [ sp ]
-              | (s0, _) :: (s1, n1) :: _ ->
-                  if n1 <= block_size then
-                    [
-                      Retype { axis = s0; ty = Low_level.Grid };
-                      Retype { axis = s1; ty = Low_level.Workgroup };
-                    ]
-                  else
-                    let sp, _, _ =
-                      split ~axis:s1 ~factor:block_size ~outer:Low_level.Serial
-                        ~inner:Low_level.Workgroup
-                    in
-                    [ Retype { axis = s0; ty = Low_level.Grid }; sp ]
-            in
-            op :: annots)
+            if List.is_empty selected then assert false;
+            op :: two_loop_ops ~block_size selected)
 
 let seg_llc replicas seg =
   Low_level.unflat_lines (List.concat_map (replicas @ seg.g_units) ~f:(fun u -> u.f_stmts))
@@ -9914,27 +9893,15 @@ let default_schedule_fingerprint ~facts =
       (* [lane-reductions-v1] (gh-ocannl-1124): lanes over a preamble reduction, per [preamble];
          [auto] resolves per device from the limits, which the cache key hashes whole. *)
       let preamble =
-        match gpu_lane_preamble_reduction () with
-        | None -> "auto"
-        | Some Preamble_refused -> "refused"
-        | Some Preamble_duplicated -> "duplicated"
-        | Some Preamble_cooperative -> "cooperative"
+        lane_mode_keyword lane_preamble_reduction_name (gpu_lane_preamble_reduction ())
       in
       (* [lane-economics-v1] (gh-ocannl-1167): whether the lane geometry is taken and whether
          fission cuts for it, per [lanes]; [auto] resolves per device from the limits, as [preamble]
          does. *)
-      let lanes =
-        match gpu_serial_lanes () with
-        | None -> "auto"
-        | Some Lanes_cut -> "cut"
-        | Some Lanes_admitted -> "admitted"
-        | Some Lanes_off -> "off"
-      in
+      let lanes = lane_mode_keyword serial_lanes_name (gpu_serial_lanes ()) in
       (* [lane-all-reduce-v1] (gh-ocannl-1168): how many simdgroups a cooperative reduction may
          span, per [all_reduce]; [auto] resolves per device from the limits, as [preamble] does. *)
-      let all_reduce =
-        match gpu_lane_all_reduce_simdgroups () with None -> "auto" | Some k -> Int.to_string k
-      in
+      let all_reduce = lane_mode_keyword Int.to_string (gpu_lane_all_reduce_simdgroups ()) in
       let scatter = if scatter_packets_enabled ~facts then "+scatter-packets-v1" else "" in
       (* [zero-topology-v1] (gh-ocannl-1169): under [keep_mapping], zero segments cut where a node
          would lose its lane plan, over shape-sorted zero runs. *)
