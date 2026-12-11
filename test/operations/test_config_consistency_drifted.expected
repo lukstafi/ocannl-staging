@@ -1,13 +1,15 @@
 every read of a key with a registered default goes through its kind's typed getter, with no ~default: true
 every config key read under a literal default is read under one default: true
-drift "default_prec" "double" found
-drift "cd_ident_style" "heuristic " found
-drift "ll_ident_style" " HEURISTIC" found
-drift "backend" " " found
-ocannl_config.reference shows backend= , but the code reads backend under the default ""
-ocannl_config.reference shows ll_ident_style= HEURISTIC, but the code reads ll_ident_style under the default "heuristic"
-ocannl_config.reference shows cd_ident_style=heuristic , but the code reads cd_ident_style under the default "heuristic"
+drift "#default_prec=double"
+drift "#cd_ident_style=HEURISTIC"
+drift "#cd_ident_style=heuristic "
+drift "#ll_ident_style= heuristic"
+drift "#backend= "
 ocannl_config.reference shows default_prec=double, but the code reads default_prec under the default "single"
+ocannl_config.reference shows cd_ident_style=HEURISTIC, but the code reads cd_ident_style under the default "heuristic"
+ocannl_config.reference shows cd_ident_style=heuristic , but the code reads cd_ident_style under the default "heuristic"
+ocannl_config.reference shows ll_ident_style= heuristic, but the code reads ll_ident_style under the default "heuristic"
+ocannl_config.reference shows backend= , but the code reads backend under the default ""
 every default the reference file shows is the default the code reads its key under: false
 every config key a module-level lazy reads is listed under its source file in the process-lifetime section of docs/agent-notes/build-and-test.md, and every entry there is one: true
 every scanned root meets its source-count floor: true

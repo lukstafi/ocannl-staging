@@ -35,11 +35,11 @@ let uncomment line =
       | _ -> line)
   | None -> line
 
-(* Each setting [filename] states or documents, as [(key, value)]: the key as the configuration
-   reader spells it, the value the text after its first [=] as written, blanks included -- a row
-   copied into an [ocannl_config] keeps them, and which are significant is each reader's to say. *)
-let reference_settings filename =
-  In_channel.read_lines filename
+(* Each setting [lines] state or document, as [(key, value)]: the key as the configuration reader
+   spells it, the value the text after its first [=] as written, blanks included -- a row copied
+   into an [ocannl_config] keeps them, and which are significant is each reader's to say. *)
+let settings_of_lines lines =
+  lines
   |> List.map ~f:(fun line -> uncomment (String.lstrip line))
   |> List.filter_map ~f:(fun line ->
       if
@@ -61,36 +61,30 @@ let reference_settings filename =
             if String.is_empty key then None else Some (key, value)
         | None -> None)
 
+let reference_settings filename = settings_of_lines (In_channel.read_lines filename)
+
 let extract_keys filename =
   reference_settings filename |> List.map ~f:fst |> Set.of_list (module String)
 
 (* The wrong-value control of check 10 (its rule runs it beside the plain run and requires exit 1):
-   every check runs over the same inputs, but check 10 sees these values in place of the
-   reference's: another literal default, an exactly matched default with a trailing blank, the same
-   with a leading blank and a case change, and the unset default given a blank. Each is announced,
-   and check 10's diagnostics go to stdout too, so [test_config_consistency_drifted.expected] pins
-   that every drifted key is refused by name. *)
-let drifts =
+   every check runs over the same inputs, but check 10 reads the reference's lines followed by these
+   raw rows, through the same [settings_of_lines], so each must be refused by name -- which
+   [test_config_consistency_drifted.expected] pins. One wrong value per way a row can differ from
+   its default: another literal, a case change, a trailing blank, a leading blank, and the unset
+   default given a blank. *)
+let drift_lines =
   [
-    ("default_prec", "double");
-    ("cd_ident_style", "heuristic ");
-    ("ll_ident_style", " HEURISTIC");
-    ("backend", " ");
+    "#default_prec=double";
+    "#cd_ident_style=HEURISTIC";
+    "#cd_ident_style=heuristic ";
+    "#ll_ident_style= heuristic";
+    "#backend= ";
   ]
 
 let drifted, argv =
   if Array.length argv > 1 && String.equal argv.(1) "--drifted" then
     (true, Array.append [| argv.(0) |] (Array.subo argv ~pos:2))
   else (false, argv)
-
-let drift_rows rows =
-  if not drifted then rows
-  else (
-    List.iter drifts ~f:(fun (key, wrong) ->
-        printf "drift %S %S %s\n" key wrong
-          (if List.Assoc.mem rows key ~equal:String.equal then "found" else "absent"));
-    List.map rows ~f:(fun (key, value) ->
-        (key, Option.value (List.Assoc.find drifts key ~equal:String.equal) ~default:value)))
 
 let () =
   if Array.length argv < 3 then (
@@ -435,7 +429,11 @@ let () =
       ("ll_ident_style", (Option.some, Ir.Tnode.default_ident_style));
     ]
   in
-  let reference_rows = drift_rows (reference_settings reference_file) in
+  let reference_rows =
+    let drifts = if drifted then drift_lines else [] in
+    List.iter drifts ~f:(printf "drift %S\n");
+    settings_of_lines (In_channel.read_lines reference_file @ drifts)
+  in
   let code_default key =
     let literal =
       Option.map (Map.find literal_defaults key) ~f:(fun reads ->
