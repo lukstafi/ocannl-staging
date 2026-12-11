@@ -747,7 +747,8 @@ files.
   in a match arm before the call (the inliner's `subst_step` drops a term bound to a `Sub_axis`).
   The concrete-value twin of `Low_level.axis_index_total` is `Low_level.eval_axis_index` beside it,
   with `eval_index_condition` over guards; `index_totality_and_bounds` pins their parity on
-  overflow and negated-offset bounds.
+  overflow and negated-offset bounds, which holds below `Interval.exact_int_cutoff` (`2^53`): past
+  it the interval check declines what the checked int64 arithmetic still evaluates.
 - `Indexing.affine` is the construction boundary for affine indices (gh-ocannl-774): its private
   payload preserves pattern matching while forcing coalescing and `Fixed_idx`/`Iterator`
   normalization; sexp decoding normalizes too. `Affine.is_surjective` proves dense row-major

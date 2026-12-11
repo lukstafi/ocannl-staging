@@ -68,6 +68,7 @@ eval_axis_index negative coefficient product at int64: value: true
 eval_axis_index negative coefficient product at int64: agrees with axis_index_total: true
 eval_axis_index Sub_axis declines: value: true
 eval_axis_index Sub_axis declines: agrees with axis_index_total: true
+eval_axis_index evaluates 3 * 2^52 at int64 where axis_index_total declines: true
 eval_axis_index declines a non-integer precision: true
 eval_index_condition: a < 4 holds at a = 3: true
 eval_index_condition: a < 3 fails at a = 3: true

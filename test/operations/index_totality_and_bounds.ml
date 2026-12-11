@@ -420,6 +420,15 @@ let () =
     (aff [ (-2, a); (1, b) ] 5)
     ~expected:(Some ((-2 * (max_i32 + 1)) + 3 + 5));
   check "Sub_axis declines" ~prec:i32 ~env:[] Idx.Sub_axis ~expected:None;
+  (* Past the interval analysis's exact-integer cutoff ([2^53]) the totality check declines while
+     the checked integer arithmetic still evaluates: parity holds only below it. *)
+  (let big = 1 lsl 52 in
+   let env = [ (a, Int64.of_int big) ] and sym_interval _ = Iv.of_int big in
+   p "eval_axis_index evaluates 3 * 2^52 at int64 where axis_index_total declines"
+     (Option.equal Int64.equal
+        (LL.eval_axis_index ~prec:i64 ~env (aff [ (3, a) ] 0))
+        (Some (Int64.of_int (3 * big)))
+     && not (LL.axis_index_total ~prec:i64 ~sym_interval (aff [ (3, a) ] 0))));
   (* [axis_index_total] also judges float index precisions; the concrete twin evaluates only signed
      integer ones. *)
   p "eval_axis_index declines a non-integer precision"
