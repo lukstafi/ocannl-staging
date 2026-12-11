@@ -253,12 +253,15 @@ val codegen_tag :
     changing the kernel or what a timing measures, and a winner crowned under one such regime must
     not replay under another. Four layers: the process-wide gates (the index and pool-slot width
     [large_models], [buffer_aliasing]'s [restrict] suppression, and the {e effective}
-    routine-logging predicate — which includes the [log_level > 1] threshold, so a verbosity bump
-    alone never churns keys — together with the settings that only matter once logging reaches the
-    kernel ([prefer_backend_uniformity]'s logging spelling, the stream-log routing); the [limits]
-    record's key projection ({!Ir.Backend_intf.limits_key}, gh-ocannl-1253), which describes the
-    device candidates are generated, rendered and timed against, leaving out the fields only the
-    untimed choosers read; and, inside it, the backend's own
+    routine-logging predicate ([debug_log_from_routines] with [log_level > 1], not the raw flag nor
+    [log_level] itself: with routine logging on, a verbosity change moves keys exactly when it
+    crosses that threshold; on CUDA and HIP the backend's own tag below hashes
+    {!Ir.Utils.with_runtime_debug}, the same threshold under
+    [output_debug_files_in_build_directory]) — together with the settings that only matter once
+    logging reaches the kernel ([prefer_backend_uniformity]'s logging spelling, the stream-log
+    routing); the [limits] record's key projection ({!Ir.Backend_intf.limits_key}, gh-ocannl-1253),
+    which describes the device candidates are generated, rendered and timed against, leaving out the
+    fields only the untimed choosers read; and, inside it, the backend's own
     {!Ir.Backend_intf.hardware_limits.codegen_tag}; and the [capabilities] record, whose
     precision-resolution functions are tabulated over every precision and whose mma arm table over
     every storage triple and emission scope ({!Ir.Backend_intf.codegen_capabilities_fingerprint}),
@@ -394,10 +397,11 @@ type entry = {
           written before the field. *)
   default_fingerprint : string option; [@sexp.option]
       (** {!Schedule.default_schedule_fingerprint} at store time, present iff [default_ms] is: the
-          settings that define the untuned default pipeline are [Search_shaping], outside the key,
-          so a config change can redefine what "the default pipeline" means without missing the
-          cache. A replaying process compares fingerprints and drops a stale [default_ms] (the
-          schedule itself stays valid — only this diagnostic is config-relative). *)
+          untuned default pipeline's own settings ([gpu_schedule_block_size],
+          [gpu_schedule_min_parallel], …) are [Search_shaping], outside the key, so a config change
+          can redefine what "the default pipeline" means without missing the cache. A replaying
+          process compares fingerprints and drops a stale [default_ms] (the schedule itself stays
+          valid — only this diagnostic is config-relative). *)
   best_steps : trajectory option; [@sexp.option]
       (** The storing search's best-so-far as a step function of its admitted timings
           ([Autotune.report.best_steps], gh-ocannl-1110): a measurement of the program like
