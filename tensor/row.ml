@@ -1223,9 +1223,15 @@ let row_group_map ~f = function
       let r3 = f r3 in
       Three_rows (r1, r2, r3)
 
+(* The basis a size claim takes when, at resolution, neither the dimension's own solution nor a GLB
+   of the same size supplies one. A setter's number defaults. A total's unit quotient is a size fact
+   only, and alone keeps the claim-free broadcast top it has always produced (gh-ocannl-2677). *)
+type size_fallback = Fallback_default | Fallback_broadcast_top of site_tag
+[@@deriving compare, equal, sexp_of]
+
 type constraint_ =
   | Dim_eq of { d1 : dim; d2 : dim; origin : constraint_origin list }
-  | Dim_size of { dim : dim; size : int; origin : constraint_origin list }
+  | Dim_size of { dim : dim; size : int; fallback : size_fallback; origin : constraint_origin list }
   | Row_eq of { r1 : t; r2 : t; origin : constraint_origin list }
   | Dim_ineq of { res : dim; opnd : dim; from_ : Sexp.t; origin : constraint_origin list }
   | Row_ineq of { res : t; opnd : t; origin : constraint_origin list }
@@ -1274,7 +1280,7 @@ end
 let drop_constraint_origin (c : constraint_) : constraint_ =
   match c with
   | Dim_eq { d1; d2; origin = _ } -> Dim_eq { d1; d2; origin = [] }
-  | Dim_size { dim; size; origin = _ } -> Dim_size { dim; size; origin = [] }
+  | Dim_size { dim; size; fallback; origin = _ } -> Dim_size { dim; size; fallback; origin = [] }
   | Row_eq { r1; r2; origin = _ } -> Row_eq { r1; r2; origin = [] }
   | Dim_ineq { res; opnd; from_; origin = _ } -> Dim_ineq { res; opnd; from_; origin = [] }
   | Row_ineq { res; opnd; origin = _ } -> Row_ineq { res; opnd; origin = [] }
@@ -1291,8 +1297,17 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
   match (c1, c2) with
   | Dim_eq { d1; d2; origin = _ }, Dim_eq { d1 = d1'; d2 = d2'; origin = _ } ->
       equal_dim d1 d1' && equal_dim d2 d2'
-  | Dim_size { dim; size; origin = _ }, Dim_size { dim = dim'; size = size'; origin = _ } ->
-      equal_dim dim dim' && Int.equal size size'
+  | ( Dim_size { dim; size; fallback; origin = _ },
+      Dim_size { dim = dim'; size = size'; fallback = fallback'; origin = _ } ) ->
+      (* The fallback's site is trace provenance, ignored as [equal_dim] ignores a dim's. *)
+      let same_fallback =
+        match (fallback, fallback') with
+        | Fallback_default, Fallback_default | Fallback_broadcast_top _, Fallback_broadcast_top _ ->
+            true
+        | Fallback_default, Fallback_broadcast_top _ | Fallback_broadcast_top _, Fallback_default ->
+            false
+      in
+      equal_dim dim dim' && Int.equal size size' && same_fallback
   | Row_eq { r1; r2; origin = _ }, Row_eq { r1 = r1'; r2 = r2'; origin = _ } ->
       equal_row r1 r1' && equal_row r2 r2'
   | ( Dim_ineq { res; opnd; from_; origin = _ },
@@ -1311,6 +1326,13 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
       | Terminal_dim _ | Terminal_row _ | Shape_row _ ),
       _ ) ->
       false
+
+(* A total's quotient that leaves a factor 1 proves its size only. A data extent can state the same
+   axis as a strict [1_default] (an atom, [flank_equations]); committed as [1_(bcast_if_1)], the
+   quotient refused that in one order and accepted it in the other (gh-ocannl-2677). As a held claim
+   it resolves after ordinary equations, and alone keeps the broadcast top. *)
+let unit_quotient ~site ~origin v =
+  Dim_size { dim = Var v; size = 1; fallback = Fallback_broadcast_top (Site site); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
    their bounds and the constraints settle, and no operation result closes. In [Stage6b] the results
@@ -1784,8 +1806,7 @@ let rec row_conjunction ~prov ~origin stage constr1 constr2 =
           else if quotient <= 0 && Option.is_none num_var then elems_mismatch n1 n2
           else if quotient = 1 && Option.is_none num_var then
             (* The difference variables must all be 1 *)
-            List.map diff_vars ~f:(fun v ->
-                Dim_eq { d1 = Var v; d2 = get_bcast_dim ~d:1 ~site:42 (); origin })
+            List.map diff_vars ~f:(fun v -> unit_quotient ~site:42 ~origin v)
           else
             (* The product of difference variables equals the quotient *)
             let r =
@@ -1930,12 +1951,10 @@ let rec row_conjunction ~prov ~origin stage constr1 constr2 =
                 if reminder = 1 then
                   (* reminder is 1: equate all variables on both sides to 1 *)
                   let divided_by_eqs =
-                    List.map divided_by ~f:(fun v ->
-                        Dim_eq { d1 = Var v; d2 = get_bcast_dim ~d:1 ~site:43 (); origin })
+                    List.map divided_by ~f:(fun v -> unit_quotient ~site:43 ~origin v)
                   in
                   let exact_vars_eqs =
-                    List.map vars ~f:(fun v ->
-                        Dim_eq { d1 = Var v; d2 = get_bcast_dim ~d:1 ~site:44 (); origin })
+                    List.map vars ~f:(fun v -> unit_quotient ~site:44 ~origin v)
                   in
                   Some (divided_by_eqs @ exact_vars_eqs, Exact dims)
                 else if List.is_empty divided_by && List.length vars = 1 && reminder > 0 then
@@ -2168,9 +2187,9 @@ let reduce_row_constraint (constr : row_constraint) ~(beg_dims : dim list) ~(dim
 
 (* The equations of each flank axis with the exact dim it consumes. They are strict, as the
    closed-row and equal-rank arms pair an [Exact]'s dims: a data extent is a solved dimension whose
-   [default] tag is an atom (docs/shape_inference.md, "Three kinds of labels"). A total's quotient
-   deduction can size the same axis to [1_(bcast_if_1)] first and be refused here, in that order
-   only (gh-ocannl-2677). *)
+   [default] tag is an atom (docs/shape_inference.md, "Three kinds of labels"). A total's unit
+   quotient over the same axis is a held size claim ([unit_quotient]), so it takes this basis
+   whichever comes first (gh-ocannl-2677). *)
 let flank_equations ~origin flank_pairs =
   List.map flank_pairs ~f:(fun (exact, flank) -> Dim_eq { d1 = exact; d2 = flank; origin })
 
@@ -2762,11 +2781,7 @@ let%track5_sexp rec apply_row_constraint stage origin (r : row) (constr : row_co
           | Num_elems 1, vs1, vs2 ->
               Settled
                 (Env_result.make
-                   (List.map
-                      ~f:(fun v ->
-                        Dim_eq { d1 = Var v; d2 = get_bcast_dim ~d:1 ~site:46 (); origin })
-                      (vs1 @ vs2)
-                   @ extras)
+                   (List.map ~f:(fun v -> unit_quotient ~site:46 ~origin v) (vs1 @ vs2) @ extras)
                    env)
           | _ -> Pending (extras, env)
         with Given_up -> Pending (extras, env))
@@ -2875,8 +2890,7 @@ let%track5_sexp apply_rows_constraint ~stage origin (rows : row_group) (constr :
             else if n = known_product then
               (* Equate all product vars to d=1 and add Total_elems 1 for each row var *)
               let var_eqs =
-                List.map all_product_vars ~f:(fun v ->
-                    Dim_eq { d1 = Var v; d2 = get_bcast_dim ~d:1 ~site:45 (); origin })
+                List.map all_product_vars ~f:(fun v -> unit_quotient ~site:45 ~origin v)
               in
               (* The identity-reshape preference survives only if no axes were consumed, and goes to
                  a single row variable: the sole one, or the last output-kind one (mirroring the
@@ -3832,7 +3846,8 @@ let%track6_sexp rec unify_dim ?settling ~stage origin (eq : dim * dim) env : con
      this way). When [v] may be empty, emit a basis-free [Dim_size 0] so an empty segment never
      takes a basis from the sum. *)
   | Concat [ Var v ], Dim { d = 0; _ } | Dim { d = 0; _ }, Concat [ Var v ] ->
-      if may_be_empty env v then ([ Dim_size { dim = Var v; size = 0; origin } ], env)
+      if may_be_empty env v then
+        ([ Dim_size { dim = Var v; size = 0; fallback = Fallback_default; origin } ], env)
       else ([ held ], env)
   | Concat [ x ], d | d, Concat [ x ] ->
       (* Single-component concat erases to its component. *)
@@ -3999,7 +4014,8 @@ let%track6_sexp rec unify_dim ?settling ~stage origin (eq : dim * dim) env : con
              0_default] depend on constraint order. When [v] may not be empty, wait so a stated [0]
              meets the same verdict in every order. *)
           ignore (Lazy.force residual_basis : string);
-          if may_be_empty env v then ([ Dim_size { dim = Var v; size = 0; origin } ], env)
+          if may_be_empty env v then
+            ([ Dim_size { dim = Var v; size = 0; fallback = Fallback_default; origin } ], env)
           else ([ Dim_eq { d1 = dim1; d2 = dim2; origin } ], env)
       | [] ->
           (* Fully solved: the sum meets [d] under [solved_basis], not [residual_basis]. A residual
@@ -5144,7 +5160,8 @@ let rename_row_constraint rn = function
   | Exact dims -> Exact (List.map dims ~f:(rename_dim rn))
 
 let rename_constraint rn = function
-  | Dim_size { dim; size; origin } -> Dim_size { dim = rename_dim rn dim; size; origin }
+  | Dim_size { dim; size; fallback; origin } ->
+      Dim_size { dim = rename_dim rn dim; size; fallback; origin }
   | Dim_eq { d1; d2; origin } -> Dim_eq { d1 = rename_dim rn d1; d2 = rename_dim rn d2; origin }
   | Row_eq { r1; r2; origin } -> Row_eq { r1 = rename_row rn r1; r2 = rename_row rn r2; origin }
   | Dim_ineq { res; opnd; from_; origin } ->
@@ -6362,10 +6379,7 @@ let%track5_sexp rec eliminate_row_constraint ~deferred_dims stage origin ~(glb :
                 env
           | Num_elems 1, vs, _ when is_stage5_up stage ->
               Env_result.make
-                (no_further_axes ~guess:false ()
-                :: List.map vs ~f:(fun v ->
-                    let d2 = get_bcast_dim ~d:1 ~site:54 () in
-                    Dim_eq { d1 = Var v; d2; origin }))
+                (no_further_axes ~guess:false () :: List.map vs ~f:(unit_quotient ~site:54 ~origin))
                 env
           | Num_elems d, [], None when d <> 1 && is_stage3_up stage ->
               let dim = get_default_dim ~d ~site:55 () in
@@ -7334,6 +7348,16 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
   let rec solve ?(extra_total_vars = lazy dim_var_set_empty) ?(unblocked_dims = dim_var_set_empty)
       ineqs (env : environment) : constraint_ list * _ =
     let sizes, ineqs = List.partition_tf ineqs ~f:(function Dim_size _ -> true | _ -> false) in
+    (* gh-ocannl-2677: a unit quotient's broadcast top satisfies a setter's size-only claim on the
+       same axis, while a setter's [default] would refuse the top's consequences. So the top claims
+       resolve in a tier of their own, and what they emit runs through the ordinary worklist before
+       a [default] is spent. *)
+    let top_sizes, default_sizes =
+      List.partition_tf sizes ~f:(function
+        | Dim_size { fallback = Fallback_broadcast_top _; _ } -> true
+        | _ -> false)
+    in
+    let sizes = top_sizes @ default_sizes in
     (* gh-ocannl-2156, gh-ocannl-2223: held window and shared-claim concat equations also constrain
        closing order. A window's plain extent waits for the window; against a fixed extent, an open
        kernel waits for the iterator so kernel inference can use it. Recompute after substitution
@@ -7553,27 +7577,32 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           | None ->
               (* Substituted inside unify_dim. *)
               unify_dim ~stage origin (d1, d2) env)
-      | Dim_size { dim; size; origin } -> (
+      | Dim_size { dim; size; fallback; origin } -> (
           let dim = subst_dim env dim in
           match dim with
           | Dim { d; _ } when d = size -> ([], env)
           | (Var _ | Affine _ | Concat _) when not (is_stage2_up stage) -> ([ ineq ], env)
           | _ -> (
-              let basis =
+              let fallback () =
+                match fallback with
+                | Fallback_default -> get_default_dim ~d:size ()
+                | Fallback_broadcast_top (Site site) -> get_bcast_dim ~d:size ~site ()
+              in
+              let sized =
                 match dim with
-                | Dim { basis; _ } -> basis
+                | Dim { basis; _ } -> get_dim ~d:size ~basis ()
                 | Var v -> (
                     match find_dim env.dim_env v with
                     | Some (Bounds_dim { glb = Some (Dim { d; basis; _ }); _ }) when d = size ->
-                        basis
-                    | _ -> default_basis)
-                | Sym _ | Affine _ | Concat _ -> default_basis
+                        get_dim ~d:size ~basis ()
+                    | _ -> fallback ())
+                | Sym _ | Affine _ | Concat _ -> fallback ()
               in
               (* A setter's 0 arrives here when its reference has no basis: it meets the statement
                  rule as the [Dim_eq] a basis would make it (gh-ocannl-2368). *)
               match if size = 0 then stated_zero env dim (get_default_dim ~d:0 ()) else None with
               | Some v -> zero_waits ~stage ineq env v
-              | None -> unify_dim ~stage origin (dim, get_dim ~d:size ~basis ()) env))
+              | None -> unify_dim ~stage origin (dim, sized) env))
       | Row_eq { r1; r2; origin } ->
           (* Substituted inside unify_row. *)
           unify_row ~stage origin (r1, r2) env
@@ -7711,33 +7740,38 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     let finish_pass () =
       (* Give held sizes their turn once the ordinary worklist stops changing. A size can select its
          use-site basis before a retry of an arithmetic total would choose a default. *)
-      let sizes', sized_env = List.fold sizes ~init:([], env) ~f in
-      let sizes' = List.rev sizes' in
-      (* An unchanged constraint can still gain information from a binding solved later in the pass.
-         Retry it before spending any window or closing choice. *)
-      if
-        (not (List.equal equal_constraint_up_to_origin sizes' sizes))
-        || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
-      then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
+      let top_sizes', top_env = List.fold top_sizes ~init:([], env) ~f in
+      let top_sizes' = List.rev top_sizes' in
+      if not (List.equal equal_constraint_up_to_origin top_sizes' top_sizes) then
+        solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
       else
-        match if is_stage2_up stage then settle () else None with
-        | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
-        | None -> (
-            (* Only at the final fixpoint, when nothing else can close, let one waiting dimension
-               use ordinary closing and retry. Prefer a kernel, but a cycle with no fixed extent has
-               only first-arm dependencies. Keep the choice even if it emits no guess. *)
-            let next_guess =
-              if not (is_stage7 stage) then None
-              else
-                match Set.min_elt deferred_kernels with
-                | Some _ as kernel -> kernel
-                | None -> Set.min_elt deferred_dims
-            in
-            match next_guess with
-            | Some dim ->
-                solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
-                  (ineqs' @ sizes) env
-            | None -> (ineqs' @ sizes, env))
+        let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
+        let sizes' = top_sizes' @ List.rev sizes' in
+        (* An unchanged constraint can still gain information from a binding solved later in the
+           pass. Retry it before spending any window or closing choice. *)
+        if
+          (not (List.equal equal_constraint_up_to_origin sizes' sizes))
+          || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
+        then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
+        else
+          match if is_stage2_up stage then settle () else None with
+          | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
+          | None -> (
+              (* Only at the final fixpoint, when nothing else can close, let one waiting dimension
+                 use ordinary closing and retry. Prefer a kernel, but a cycle with no fixed extent
+                 has only first-arm dependencies. Keep the choice even if it emits no guess. *)
+              let next_guess =
+                if not (is_stage7 stage) then None
+                else
+                  match Set.min_elt deferred_kernels with
+                  | Some _ as kernel -> kernel
+                  | None -> Set.min_elt deferred_dims
+              in
+              match next_guess with
+              | Some dim ->
+                  solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
+                    (ineqs' @ sizes) env
+              | None -> (ineqs' @ sizes, env))
     in
     if List.is_empty ineqs' || List.equal equal_constraint_up_to_origin ineqs' ineqs then
       finish_pass ()

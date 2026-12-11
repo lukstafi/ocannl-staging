@@ -15,9 +15,10 @@ open Verdict.Claims
    conjoined with the reduction). The pairing is strict, as the closed-row arm pairs: a data
    extent's [default] tag is an atom, so a flank [3_rgb] is refused whichever comes first, and an
    [Exact [x]] pairs the same whether or not [x] is solved first. A 0 among the exact dims handed on
-   by a row equation is inherited, one stated over the row waits and is refused from Stage5. The
-   known gap (ahrefs/ocannl#2677) pins today's order-dependent verdicts where a total sizes the
-   flank axis to 1 itself. These are solver tests, with no backend. *)
+   by a row equation is inherited, one stated over the row waits and is refused from Stage5. Where a
+   total sizes the flank axis to 1 itself, its quotient is a size claim that takes the data's basis
+   in every order, and alone keeps the broadcast top (gh-ocannl-2677). These are solver tests, with
+   no backend. *)
 
 type 'a outcome = Solved of 'a | Shape_error of string * Row.error_trace list | Other of string
 
@@ -314,13 +315,12 @@ let zero_cases stage =
               check_refused_zero (label ^ ", through Stage5") a (fun () ->
                   snd @@ Row.solve_inequalities ~stage:Stage5 pending env)))
 
-(* Known gap, ahrefs/ocannl#2677: a total that sizes the flank axis to 1 itself, through
-   [row_conjunction]'s quotient deduction, commits the broadcast top [1_(bcast_if_1)], a size fact
-   given a basis. The data's strict [1_default] is then refused when the deduction runs first, and
-   accepted when the data's equation does (a stored [Exact], then the total): the verdict depends on
-   the order. Each scenario carries today's verdict (refused: [true]); #2677's size-only deduction
-   is to flip each refusal to a solve. *)
-let known_gap_cases stage =
+(* gh-ocannl-2677: a total that sizes the flank axis to 1 itself, through [row_conjunction]'s
+   quotient deduction, proves a size only. Committed as the broadcast top [1_(bcast_if_1)], it made
+   the data's strict [1_default] refused when the deduction ran first and accepted when the data's
+   equation did. As a held size claim it yields to the data's basis in every order: each scenario
+   solves with [a = 1_default], and keeps it carried through the later stages. *)
+let quotient_cases stage =
   let at = " at " ^ stage_name stage in
   let exact_c r = Row.Rows_constr { r = One_row r; constr = exact [ 3; 1 ]; origin } in
   let total_c r = Row.Rows_constr { r = One_row r; constr = total_3; origin } in
@@ -332,64 +332,144 @@ let known_gap_cases stage =
         origin;
       }
   in
+  (* [first] at Stage1, then [second] at [stage]; the worklist is kept, as the solver keeps it. *)
+  let solve_kept ?(first = []) second () =
+    let pending, env = Row.solve_inequalities ~stage:Stage1 first Row.empty_env in
+    Row.solve_inequalities ~stage (pending @ second) env
+  in
   let scenarios =
     [
       ( "{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1]",
-        true,
+        [ 3 ],
         fun v a ->
-          solve ~stage
-            ~first:[ total_c (row ~dims:[ Var a ] v) ]
-            [ exact_c (row ~dims:[ Var a ] v) ] );
+          solve_kept ~first:[ total_c (row ~dims:[ Var a ] v) ] [ exact_c (row ~dims:[ Var a ] v) ]
+      );
       ( "{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3",
-        false,
+        [ 3 ],
         fun v a ->
-          solve ~stage
-            ~first:[ exact_c (row ~dims:[ Var a ] v) ]
-            [ total_c (row ~dims:[ Var a ] v) ] );
+          solve_kept ~first:[ exact_c (row ~dims:[ Var a ] v) ] [ total_c (row ~dims:[ Var a ] v) ]
+      );
       ( "{ ..v.., a } gets [Exact [3; 1]; Total_elems 3]",
-        true,
-        fun v a -> solve ~stage [ exact_c (row ~dims:[ Var a ] v); total_c (row ~dims:[ Var a ] v) ]
+        [ 3 ],
+        fun v a -> solve_kept [ exact_c (row ~dims:[ Var a ] v); total_c (row ~dims:[ Var a ] v) ]
       );
       ( "{ ..v.., a } gets [Total_elems 3; Exact [3; 1]]",
-        true,
-        fun v a -> solve ~stage [ total_c (row ~dims:[ Var a ] v); exact_c (row ~dims:[ Var a ] v) ]
+        [ 3 ],
+        fun v a -> solve_kept [ total_c (row ~dims:[ Var a ] v); exact_c (row ~dims:[ Var a ] v) ]
       );
       ( "{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]]",
-        true,
+        [ 3 ],
         fun v a ->
           let r =
             row ~dims:[ Affine { stride = 1; over = Var a; conv = None; stride_offset = 0 } ] v
           in
-          solve ~stage [ total_c r; exact_c r ] );
+          solve_kept [ total_c r; exact_c r ] );
       ( "v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1]",
-        true,
+        [ 1 ],
         fun v a ->
-          solve ~stage
+          solve_kept
             ~first:[ total_1 (row v) ]
             [
               Row.Rows_constr
                 { r = One_row (row ~dims:[ Var a ] v); constr = Exact [ Var a; dim 1 ]; origin };
             ] );
       ( "{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b",
-        true,
+        [ 3 ],
         fun v a ->
           let b = Row.get_var () in
-          solve ~stage
+          solve_kept
             ~first:[ total_c (row ~dims:[ Var a ] v) ]
             [ exact_c (row ~dims:[ Var b ] v); Row.Dim_eq { d1 = Var a; d2 = Var b; origin } ] );
     ]
   in
-  List.iter scenarios ~f:(fun (name, expect_refused, run) ->
+  let a_is_data_1 env a =
+    Option.equal Int.equal (Row.get_dim_val env a) (Some 1)
+    && Option.equal String.equal (basis_of env a) (Some Row.default_basis)
+  in
+  List.iter scenarios ~f:(fun (name, expect_v, run) ->
       let v = fresh () in
       let a = Row.get_var () in
       let label = name ^ at in
       let got = outcome (run v a) in
       Stdio.printf "%s: %s\n" label (describe got);
-      let refused = match got with Shape_error _ -> true | Solved _ | Other _ -> false in
-      pf "%s: %s (known gap, ahrefs/ocannl#2677)" label
-        (if expect_refused then "refused" else "solves")
-        (Bool.equal refused expect_refused
-        && match got with Other _ -> false | Solved _ | Shape_error _ -> true))
+      p (label ^ ": solves") (match got with Solved _ -> true | Shape_error _ | Other _ -> false);
+      match got with
+      | Shape_error _ | Other _ -> ()
+      | Solved (pending, env) ->
+          p (label ^ ": a = 1_default, the data's basis") (a_is_data_1 env a);
+          pf "%s: v admits exactly %s" label (sizes_to_string expect_v)
+            (Shape_test.admits_exactly env v expect_v);
+          let later =
+            List.drop_while
+              Row.[ Stage2; Stage3; Stage4; Stage5; Stage6a; Stage6b; Stage7 ]
+              ~f:(fun s -> Row.compare_stage s stage <= 0)
+          in
+          let carried =
+            outcome (fun () ->
+                List.fold later ~init:(pending, env) ~f:(fun (pending, env) s ->
+                    Row.solve_inequalities ~stage:s pending env))
+          in
+          let label = label ^ ", carried to Stage7" in
+          p
+            (label ^ ": solves, a = 1_default, v admits exactly " ^ sizes_to_string expect_v)
+            (match carried with
+            | Solved (_, env) -> a_is_data_1 env a && Shape_test.admits_exactly env v expect_v
+            | Shape_error _ | Other _ -> false))
+
+(* Alone, the quotient keeps the broadcast top it has always given a flank axis: the held claim
+   survives Stage1 with [a] open, whichever of the total and [v]'s [Exact] comes first, and resolves
+   to [1_(bcast_if_1)] at Stage2. A use-site GLB of size 1 supplies its basis instead. *)
+let lone_quotient_cases () =
+  let total_c v a =
+    Row.Rows_constr { r = One_row (row ~dims:[ Var a ] v); constr = total_3; origin }
+  in
+  let exact_3 v = Row.Rows_constr { r = One_row (row v); constr = exact [ 3 ]; origin } in
+  let run label ~glb ~want first second =
+    let v = fresh () in
+    let a = Row.get_var () in
+    let glb_c =
+      Option.to_list glb
+      |> List.map ~f:(fun d ->
+          Row.Dim_ineq { res = d; opnd = Var a; from_ = Sexp.Atom "use site"; origin })
+    in
+    let pending, env =
+      List.fold
+        [ first v a; second v a ]
+        ~init:([], Row.empty_env)
+        ~f:(fun (pending, env) c -> Row.solve_inequalities ~stage:Stage1 (pending @ [ c ]) env)
+    in
+    let pending, env = Row.solve_inequalities ~stage:Stage1 (pending @ glb_c) env in
+    p
+      (label ^ ": after Stage1 a is open, its size claim held")
+      (Option.is_none (Row.get_dim_val env a)
+      && List.exists pending ~f:(function
+        | Row.Dim_size { dim = Var x; size = 1; _ } -> Row.equal_dim_var x a
+        | _ -> false));
+    let got =
+      outcome (fun () ->
+          List.fold
+            Row.[ Stage2; Stage3; Stage4; Stage5; Stage6a; Stage6b; Stage7 ]
+            ~init:(pending, env)
+            ~f:(fun (pending, env) s -> Row.solve_inequalities ~stage:s pending env))
+    in
+    Stdio.printf "%s: %s\n" label (describe got);
+    p
+      (label ^ ": a = 1_" ^ want ^ " through Stage7")
+      (match got with
+      | Solved (_, env) ->
+          Option.equal Int.equal (Row.get_dim_val env a) (Some 1)
+          && Option.equal String.equal (basis_of env a) (Some want)
+      | Shape_error _ | Other _ -> false)
+  in
+  run "{ ..v.., a } holds Total_elems 3, then v gets Exact [3]" ~glb:None ~want:Row.bcast_if_1
+    total_c (fun v _ -> exact_3 v);
+  run "v holds Exact [3], then { ..v.., a } gets Total_elems 3" ~glb:None ~want:Row.bcast_if_1
+    (fun v _ -> exact_3 v)
+    total_c;
+  run "{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a"
+    ~glb:(Some (rgb 1))
+    ~want:"rgb" total_c
+    (fun v _ -> exact_3 v)
 
 (* The shape program: [wrap] with the batch row open stores the array's dims, reduced by the output
    axis, on the batch row variable at construction; forcing the dims closes it. *)
@@ -431,6 +511,5 @@ let () =
       Verdict.case ("data bases at " ^ stage_name stage) (fun () -> basis_cases stage);
       Verdict.case ("zero extents at " ^ stage_name stage) (fun () -> zero_cases stage));
   List.iter [ Row.Stage1; Stage2 ] ~f:(fun stage ->
-      Verdict.case
-        ("known gap ahrefs/ocannl#2677 at " ^ stage_name stage)
-        (fun () -> known_gap_cases stage))
+      Verdict.case ("quotient sizes at " ^ stage_name stage) (fun () -> quotient_cases stage));
+  Verdict.case "a lone quotient" lone_quotient_cases

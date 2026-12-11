@@ -537,10 +537,18 @@ files.
   axes and defers open bases; at each solver fixpoint, ordinary constraints run first, then held
   sizes, then window settling. Keeping sizes in an outer pass let a Stage2 window pair settle
   before a held output size reached it (review of gh-ocannl-2131). An open size takes its matching
-  use-site basis or `default`. A size also accepts an axis whose numeric product already made it
-  `1_(bcast_if_1)`: it does not re-tag that arithmetic solution to `default`. Thus `set_dim n 1`
-  alone closes a free axis to `default`, but two open axes with total 1 can both take the broadcast
-  top before the size claim is checked (pinned in `solved_capture_basis.ml`). A dimension publication records the actual tag even
+  use-site basis or else its `fallback`: `default` for a setter's number. A total's unit quotient
+  (the arms that once bound a factor to `1_(bcast_if_1)`) is a `Dim_size` too, with the broadcast
+  top as its fallback (`unit_quotient` in `tensor/row.ml`, gh-ocannl-2677), so an ordinary equation such as a data
+  flank's strict `1_default` supplies the basis in every order. The top claims resolve in a tier of
+  their own, and what they emit runs through the ordinary worklist before a `default` claim is
+  spent. Thus `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1
+  both take the broadcast top, and a bound `r ⊑ o` carries it to a setter-sized `o` (pinned in
+  `solved_capture_basis.ml`; sorting the claims without the tier refuses the bound). A quotient
+  above 1, and a closed-row total's single remaining factor (`apply_row_constraint`'s
+  `Num_elems n, [v], []`, even at 1), still bind an eager `default`:
+  `test_concat_dim_solver`'s held-row-total case relies on that tag reaching a concatenation
+  residual first. A dimension publication records the actual tag even
   when the reference held its size already. `set_equal` between dimensions carries the solved
   tag in either argument order and checks two held tags; any row in the pair keeps only the
   product (the Row-Row arm still compares rows). Two live dimension bindings also retain their
@@ -797,8 +805,8 @@ files.
   solved to 2x7 (gh-ocannl-2633; `test/operations/row_exact_flank_equations`). The pairing is a
   strict `Dim_eq`, as in the closed-row and equal-rank arms: a data extent's `default` is an atom,
   and a size-only pairing would decide by whether substitution had run yet and turn an inherited 0
-  into a stated one. Known gap: a total's quotient deduction sizes a flank to `1_(bcast_if_1)`, and
-  the data's `1_default` then refuses in some orders only (ahrefs/ocannl#2677, pinned in the test).
+  into a stated one. A total's unit quotient over the same flank is a held size claim instead, so
+  the data's `1_default` wins in every order (gh-ocannl-2677, pinned in the test).
 - An open row's total over a `Concat` or valid (unpadded) window stays a `Rows_constr` until
   substitution makes the consumed axes factorable (gh-ocannl-2127). `reduce_row_constraint` raises
   `Given_up` there; application and elimination keep the whole row and its total, as the closed-row

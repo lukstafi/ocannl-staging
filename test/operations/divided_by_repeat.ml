@@ -83,9 +83,17 @@ let test_closed_row () =
       Row.Rows_constr { r = One_row (closed_row []); constr = total ~divided_by:[ w; v ] 1; origin };
     ]
   in
+  (* gh-ocannl-2677: each factor's 1 is a size claim, held while Stage1's constraints arrive. *)
   let remaining, env = solve cs in
-  p "1 / (w * v) over the empty row solves w = v = 1" (is_value env w 1 && is_value env v 1);
-  p_empty "1 / (w * v) over the empty row, nothing left to wait on" ~over:cs remaining;
+  p_all ~min:2 "1 / (w * v) over the empty row holds a size claim on each of w and v at Stage1"
+    [ w; v ] ~f:(fun x ->
+      List.exists remaining ~f:(function
+        | Row.Dim_size { dim = Var y; size = 1; _ } -> Row.equal_dim_var x y
+        | _ -> false));
+  let remaining, env = Row.solve_inequalities ~stage:Stage2 remaining env in
+  p "1 / (w * v) over the empty row solves w = v = 1 at Stage2"
+    (is_value env w 1 && is_value env v 1);
+  p_empty "1 / (w * v) over the empty row, nothing left to wait on at Stage2" ~over:cs remaining;
   refused "6 / (w * w) over a row of 4 is refused" (fun () ->
       let w = Row.get_var () in
       solve

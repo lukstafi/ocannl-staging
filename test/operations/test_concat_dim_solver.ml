@@ -644,7 +644,7 @@ let test_zero_component () =
   (* A setter's number is a [Dim_size] when its reference carries no basis: its 0 meets the same
      verdict as the stated equation. *)
   let size0 u : Row.constraint_ =
-    Row.Dim_size { dim = Row.Var u; size = 0; origin = dummy_origin }
+    Row.Dim_size { dim = Row.Var u; size = 0; fallback = Fallback_default; origin = dummy_origin }
   in
   in_every_order "[u; 4] = [k; 2], k = 2, u sized 0 by a setter: refused" ~n:3
     (fun u k _ -> [ concat u k ~basis:Row.default_basis; eq (Row.Var k) (dim 2); size0 u ])

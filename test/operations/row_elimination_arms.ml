@@ -221,7 +221,7 @@ let check_duplicate_row_total_at_stage3 () =
           };
         Row.Dim_ineq
           { res = Row.get_dim ~d:2 ~basis:"rgb" (); opnd = Var x; from_ = Sexp.List []; origin };
-        Row.Dim_size { dim = Var x; size = 2; origin };
+        Row.Dim_size { dim = Var x; size = 2; fallback = Fallback_default; origin };
       ]
       Row.empty_env
   in

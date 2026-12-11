@@ -296,31 +296,82 @@ w holds Exact [3; 0], then w = { ..v.., a } at Stage5: a has basis default
 [3; 0] = { ..v.., a } (control) at Stage5: a = 0: true
 [3; 0] = { ..v.., a } (control) at Stage5: a has basis default
 { ..v.., a } gets Exact [3; 0] at Stage5: refused with a Shape_error sizing a to 0: true
-{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1: refused (known gap, ahrefs/ocannl#2677): true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1: solved
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1: solves: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1: a = 1_default, the data's basis: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1: v admits exactly 3: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
 { ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage1: solved
-{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage1: solves (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1: Shape_error: solved dimensions for axis: different bases
-{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1: refused (known gap, ahrefs/ocannl#2677): true
-v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1: Shape_error: solved dimensions for axis: different bases
-v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2: refused (known gap, ahrefs/ocannl#2677): true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage1: solves: true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage1: a = 1_default, the data's basis: true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage1: v admits exactly 3: true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1: solved
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1: solves: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1: a = 1_default, the data's basis: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1: v admits exactly 3: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1: solved
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1: solves: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1: a = 1_default, the data's basis: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1: v admits exactly 3: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1: solved
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1: solves: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1: a = 1_default, the data's basis: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1: v admits exactly 3: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1: solved
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1: solves: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1: a = 1_default, the data's basis: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1: v admits exactly 1: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 1: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1: solved
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1: solves: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1: a = 1_default, the data's basis: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1: v admits exactly 3: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage1, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2: solved
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2: solves: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2: a = 1_default, the data's basis: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2: v admits exactly 3: true
+{ ..v.., a } holds Total_elems 3, then gets Exact [3; 1] at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
 { ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage2: solved
-{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage2: solves (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2: Shape_error: solved dimensions for axis: different bases
-{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2: refused (known gap, ahrefs/ocannl#2677): true
-v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2: Shape_error: solved dimensions for axis: different bases
-v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2: refused (known gap, ahrefs/ocannl#2677): true
-{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2: Shape_error: solved dimensions for axis: different bases
-{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2: refused (known gap, ahrefs/ocannl#2677): true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage2: solves: true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage2: a = 1_default, the data's basis: true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage2: v admits exactly 3: true
+{ ..v.., a } holds Exact [3; 1], then gets Total_elems 3 at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2: solved
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2: solves: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2: a = 1_default, the data's basis: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2: v admits exactly 3: true
+{ ..v.., a } gets [Exact [3; 1]; Total_elems 3] at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2: solved
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2: solves: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2: a = 1_default, the data's basis: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2: v admits exactly 3: true
+{ ..v.., a } gets [Total_elems 3; Exact [3; 1]] at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2: solved
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2: solves: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2: a = 1_default, the data's basis: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2: v admits exactly 3: true
+{ ..v.., 1*a } gets [Total_elems 3; Exact [3; 1]] at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2: solved
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2: solves: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2: a = 1_default, the data's basis: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2: v admits exactly 1: true
+v holds Total_elems 1, then { ..v.., a } gets Exact [a; 1] at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 1: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2: solved
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2: solves: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2: a = 1_default, the data's basis: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2: v admits exactly 3: true
+{ ..v.., a } holds Total_elems 3, then { ..v.., b } gets Exact [3; 1], then a = b at Stage2, carried to Stage7: solves, a = 1_default, v admits exactly 3: true
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3]: after Stage1 a is open, its size claim held: true
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3]: solved
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3]: a = 1_bcast_if_1 through Stage7: true
+v holds Exact [3], then { ..v.., a } gets Total_elems 3: after Stage1 a is open, its size claim held: true
+v holds Exact [3], then { ..v.., a } gets Total_elems 3: solved
+v holds Exact [3], then { ..v.., a } gets Total_elems 3: a = 1_bcast_if_1 through Stage7: true
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: after Stage1 a is open, its size claim held: true
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: solved
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: a = 1_rgb through Stage7: true

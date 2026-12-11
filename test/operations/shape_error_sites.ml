@@ -4,7 +4,7 @@ open Ocannl.Operation.DSL_modules
 open Verdict.Claims
 
 let dim d = Row.get_default_dim ~d ()
-let size dim size = Row.Dim_size { dim; size; origin = [] }
+let size dim size = Row.Dim_size { dim; size; fallback = Fallback_default; origin = [] }
 
 let caught f =
   match f () with

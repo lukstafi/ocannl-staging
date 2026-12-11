@@ -189,37 +189,73 @@ let () =
         (Poly.equal eager ([ 1 ], [ Row.default_basis ], [ 1 ], [ "h" ]));
       let held = build ~eager:false in
       p "set_dim closes both windows with the eager sizes and tags" (Poly.equal eager held));
-  case "a size claim preserves an arithmetically inferred broadcast top" (fun () ->
-      let n = Row.get_var () and m = Row.get_var () in
-      let row : Row.t =
-        {
-          beg_dims = [];
-          dims = [ Var n; Var m ];
-          bcast = Broadcastable;
-          prov = Row.empty_provenance;
-        }
-      in
+  (* A two-axis product of 1 proves each axis's size only, as held claims whose fallback is the
+     broadcast top (gh-ocannl-2677). A setter's claim on the same axis falls back to [default]. The
+     top satisfies the setter and not the reverse, so the product's claims resolve first, and what
+     they imply runs before the setter's default is spent. *)
+  let unit_product n m : Row.constraint_ =
+    Rows_constr
+      {
+        r =
+          One_row
+            {
+              beg_dims = [];
+              dims = [ Var n; Var m ];
+              bcast = Broadcastable;
+              prov = Row.empty_provenance;
+            };
+        constr = Total_elems { numerator = Num_elems 1; divided_by = []; keep_axis = false };
+        origin = [];
+      }
+  in
+  let setter v : Row.constraint_ =
+    Dim_size { dim = Var v; size = 1; fallback = Fallback_default; origin = [] }
+  in
+  let top env v =
+    match Row.get_dim_from_env env v with
+    | Some (Dim { d = 1; basis; _ }) -> String.equal basis Row.bcast_if_1
+    | _ -> false
+  in
+  List.iter [ true; false ] ~f:(fun setter_first ->
+      let order = if setter_first then "setter before" else "setter after" in
+      case
+        ("a size claim preserves an arithmetically inferred broadcast top, " ^ order
+       ^ " the product's held claims")
+        (fun () ->
+          let n = Row.get_var () and m = Row.get_var () in
+          let claims, env =
+            Row.solve_inequalities ~stage:Stage1 [ unit_product n m ] Row.empty_env
+          in
+          let stage2 = if setter_first then setter n :: claims else claims @ [ setter n ] in
+          let pending, env = Row.solve_inequalities ~stage:Stage2 stage2 env in
+          p_empty
+            (order ^ ": the numeric product and size leave no deferred constraint")
+            ~over:stage2 pending;
+          p_all ~min:2
+            (order ^ ": a size-only 1 keeps the broadcast tops implied by a two-axis product of 1")
+            [ n; m ] ~f:(top env)));
+  case "a product's broadcast top reaches a setter-sized operand before its default" (fun () ->
+      (* [r ⊑ o]: once [r] takes the top, the bound forces [o] to it. Spent first, the setter's
+         [default] on [o] would refuse that. *)
+      let r = Row.get_var () and m = Row.get_var () and o = Row.get_var () in
       let constraints : Row.constraint_ list =
         [
-          Dim_size { dim = Var n; size = 1; origin = [] };
-          Rows_constr
-            {
-              r = One_row row;
-              constr = Total_elems { numerator = Num_elems 1; divided_by = []; keep_axis = false };
-              origin = [];
-            };
+          setter o;
+          Dim_ineq { res = Var r; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+          unit_product r m;
         ]
       in
-      let pending, env = Row.solve_inequalities ~stage:Stage1 constraints Row.empty_env in
-      let pending, env = Row.solve_inequalities ~stage:Stage2 pending env in
-      let top v =
-        match Row.get_dim_from_env env v with
-        | Some (Dim { d = 1; basis; _ }) -> String.equal basis Row.bcast_if_1
-        | _ -> false
-      in
-      p_empty "the numeric product and size leave no deferred constraint" ~over:constraints pending;
-      p_all ~min:2 "a size-only 1 keeps the broadcast tops implied by a two-axis product of 1"
-        [ n; m ] ~f:top);
+      match
+        let pending, env = Row.solve_inequalities ~stage:Stage1 constraints Row.empty_env in
+        Row.solve_inequalities ~stage:Stage2 pending env
+      with
+      | exception Row.Shape_error (msg, _) ->
+          Stdio.printf "refused: %s\n" msg;
+          p "the bound and both claims solve" false
+      | pending, env ->
+          p_empty "the bound and both claims solve" ~over:constraints pending;
+          p_all ~min:3 "the product's axes and the bounded setter axis take the broadcast top"
+            [ r; m; o ] ~f:(top env));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));
