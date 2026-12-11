@@ -35,7 +35,9 @@ let uncomment line =
       | _ -> line)
   | None -> line
 
-let extract_keys filename =
+(* Each setting [filename] states or documents, as [(key, value)]: the key as the configuration
+   reader spells it, the value the text after its first [=]. *)
+let reference_settings filename =
   In_channel.read_lines filename
   |> List.map ~f:(fun line -> uncomment (String.strip line))
   |> List.filter_map ~f:(fun line ->
@@ -45,7 +47,7 @@ let extract_keys filename =
       then None
       else
         match String.lsplit2 line ~on:'=' with
-        | Some (key, _) ->
+        | Some (key, value) ->
             let key =
               String.lowercase
               @@ String.strip ~drop:(fun c -> Char.equal '-' c || Char.equal ' ' c) key
@@ -55,9 +57,11 @@ let extract_keys filename =
                 String.drop_prefix key 6 |> String.strip ~drop:(Char.equal '_')
               else key
             in
-            if String.is_empty key then None else Some key
+            if String.is_empty key then None else Some (key, value)
         | None -> None)
-  |> Set.of_list (module String)
+
+let extract_keys filename =
+  reference_settings filename |> List.map ~f:fst |> Set.of_list (module String)
 
 let () =
   if Array.length argv < 3 then (
@@ -375,6 +379,43 @@ let () =
         List.iter reads ~f:(fun (default, site) ->
             eprintf "%s is read under the default %S at %s\n" key default site);
       one);
+  (* 10. A value the reference file shows for a key is the default the code reads the key under: the
+     key's [Utils.config_key_defaults] row, compared through its kind as the typed getters
+     canonicalize a value, or else the one literal default its reads pass (check 9 refuses a
+     second). The reference is the only owner of a default no program reads, so nothing else would
+     notice it drift. A key read under no literal default, or under several, is not compared. The
+     empty default means unset, which the reference shows as [#key=], except for the keys whose read
+     site resolves an unset value itself and the reference shows that resolution:
+     [Backends.get_backend] resolves [backend] to [cc]. *)
+  let resolved_at_read_site = [ "backend" ] in
+  let shown_defaults =
+    List.filter_map (reference_settings reference_file) ~f:(fun (key, shown) ->
+        match Utils.registered_config_default key with
+        | Some (kind, default) -> Some (key, shown, default, Utils.canonical_config_value kind)
+        | None -> (
+            match
+              Option.map (Map.find literal_defaults key) ~f:(fun reads ->
+                  List.dedup_and_sort ~compare:String.compare (List.map reads ~f:fst))
+            with
+            | Some [ default ]
+              when not
+                     (String.is_empty default
+                     && List.mem resolved_at_read_site key ~equal:String.equal) ->
+                Some (key, shown, default, Option.some)
+            | _ -> None))
+  in
+  p_all ~min:100
+    "every default the reference file shows is the default the code reads its key under"
+    shown_defaults ~f:(fun (key, shown, default, canonical) ->
+      let agree =
+        match (canonical shown, canonical default) with
+        | Some shown, Some default -> String.equal shown default
+        | _ -> false
+      in
+      if not agree then
+        eprintf "%s shows %s=%s, but the code reads %s under the default %S\n" reference_file key
+          shown key default;
+      agree);
   (* 8. gh-ocannl-1535: the settings a process keeps from their first read. A lazy created at module
      initialization is forced once, and its value -- or the exception a refused value raised, which
      every later force re-raises -- answers for the rest of the process, so a test that states one
