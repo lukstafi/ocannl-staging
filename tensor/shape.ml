@@ -639,7 +639,7 @@ type transpose_type =
   | Pointwise_un
   | Permute of einsum_spec * delayed_var_ref list
   | Batch_slice of Idx.static_symbol
-  | Uint4x32_to_prec of Ir.Ops.prec Lazy.t
+  | Uint4x32_to_prec
   | Defined_by_cd_logic
 [@@deriving equal, sexp_of]
 
@@ -674,7 +674,7 @@ let logic_to_spec = function
       spec_text spec
   | Transpose (Transpose, _) -> "T"
   | Transpose (Batch_slice _, _) -> "@|"
-  | Transpose (Uint4x32_to_prec _, _) -> "U4x32"
+  | Transpose (Uint4x32_to_prec, _) -> "U4x32"
   | Broadcast (Defined_by_cd_logic, _, _)
   | Transpose (Defined_by_cd_logic, _)
   | Broadcast_tern (Defined_by_cd_logic, _, _, _) ->
@@ -732,13 +732,22 @@ module Update_step_record : sig
             operations. [derive_projections] reads it for the clamped-window decision (gh-504) and
             to commit the margins' neutral ([padding_elem]), so a step is only created once its
             operation's assignments are known -- see [Tensor.op]. *)
+    result_prec : Ir.Ops.prec Lazy.t option; [@sexp_drop_if fun _ -> true]
+        (** The storage precision of the node the step writes, where the caller has that node:
+            [Uint4x32_to_prec]'s packing factor reads it. Left lazy, as the node's precision may
+            settle after the step is made; left out of sexps, which would force it. *)
     mutable discarded_by : string option; [@sexp_drop_if fun _ -> true]
         (** The provenance of the rewind that discarded the step (gh-ocannl-1789): the mark lives on
             the step, so it lasts exactly as long as someone can present it. *)
   }
   [@@deriving sexp_of]
 
-  val make : shape:t -> logic:logic -> neutral_elem:float option -> update_step
+  val make :
+    shape:t ->
+    logic:logic ->
+    neutral_elem:float option ->
+    result_prec:Ir.Ops.prec Lazy.t option ->
+    update_step
   (** A fresh step, with a new id and no projections yet. *)
 
   val discard_since : update_mark:int -> provenance:string -> unit
@@ -776,6 +785,7 @@ end = struct
     id : update_id;
     mutable unsafe_projections : Idx.projections option;
     neutral_elem : float option;
+    result_prec : Ir.Ops.prec Lazy.t option; [@sexp_drop_if fun _ -> true]
     mutable discarded_by : string option; [@sexp_drop_if fun _ -> true]
   }
   [@@deriving sexp_of]
@@ -795,7 +805,7 @@ end = struct
     "a weak registry of the steps made since the last closure, which rewinds read: not inference \
      state"]
 
-  let make ~shape ~logic ~neutral_elem =
+  let make ~shape ~logic ~neutral_elem ~result_prec =
     let step =
       {
         shape;
@@ -803,6 +813,7 @@ end = struct
         id = get_update_id ();
         unsafe_projections = None;
         neutral_elem;
+        result_prec;
         discarded_by = None;
       }
     in
@@ -833,8 +844,15 @@ end = struct
   type snapshot = { snap_step : update_step; snap_projections : Idx.projections option }
 
   let snapshot
-      ({ shape = _; logic = _; id = _; unsafe_projections; neutral_elem = _; discarded_by = _ } as
-       step) =
+      ({
+         shape = _;
+         logic = _;
+         id = _;
+         unsafe_projections;
+         neutral_elem = _;
+         result_prec = _;
+         discarded_by = _;
+       } as step) =
     { snap_step = step; snap_projections = unsafe_projections }
 
   let restore { snap_step; snap_projections } = snap_step.unsafe_projections <- snap_projections
@@ -851,6 +869,7 @@ type update_step = Update_step_record.update_step = private {
   id : update_id;
   mutable unsafe_projections : Idx.projections option;
   neutral_elem : float option;
+  result_prec : Ir.Ops.prec Lazy.t option; [@sexp_drop_if fun _ -> true]
   mutable discarded_by : string option; [@sexp_drop_if fun _ -> true]
 }
 [@@deriving sexp_of]
@@ -1900,7 +1919,7 @@ let rank_zero_slice_error (tn : Tn.t) =
    the step's capture sizes are added there and are absent from the result
    ({!capture_constraints}). *)
 let%debug4_sexp get_inequalities ?projection_sizing
-    ({ shape = cur_sh; logic; _ } as _upd : update_step) :
+    ({ shape = cur_sh; logic; result_prec; _ } as _upd : update_step) :
     proj_axis_env * zero_permissions * Row.constraint_ list =
   let for_projections = Option.is_some projection_sizing in
   unmark_unused cur_sh.id;
@@ -2549,7 +2568,16 @@ let%debug4_sexp get_inequalities ?projection_sizing
                   ];
               };
           ] )
-  | Transpose (Uint4x32_to_prec target_prec, sh) ->
+  | Transpose (Uint4x32_to_prec, sh) ->
+      let target_prec =
+        match result_prec with
+        | Some prec -> prec
+        | None ->
+            invalid_arg
+              [%string
+                "Shape: the Uint4x32_to_prec step of %{cur_sh.debug_name} was made without its \
+                 result node's precision (make_update_step ~result_prec)"]
+      in
       let var = get_var () in
       let own_coeff () =
         Utils.safe_lazy [%string "Uint4x32 %{sh.id#Int} to_prec_of %{cur_sh.id#Int}"] (fun () ->

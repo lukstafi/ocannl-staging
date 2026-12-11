@@ -55,7 +55,7 @@ let window_work () =
   let step =
     Shape.make_update_step ~shape:q.shape
       ~logic:(Shape.Terminal { is_param = false; logic = Fetch (Constant 0.) })
-      ~neutral_elem:None
+      ~neutral_elem:None ~result_prec:None
   in
   { tensor = q; capture = v; step }
 

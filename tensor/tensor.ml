@@ -894,8 +894,10 @@ let fetch_zeros array shape =
     from birth: {!Shape.derive_projections} reads it, so there is no window in which a derivation
     could observe a step without it. {!raw_accum} knows its accumulation up-front; {!op} reads the
     neutral element off the assignments [op_asn] built, and creates the step afterwards. *)
-let register_update_step ~neutral_elem ~shape ~shape_logic : Shape.update_step =
-  let update_step = Shape.make_update_step ~shape ~logic:shape_logic ~neutral_elem in
+let register_update_step ~neutral_elem ~result_prec ~shape ~shape_logic : Shape.update_step =
+  let update_step =
+    Shape.make_update_step ~shape ~logic:shape_logic ~neutral_elem ~result_prec:(Some result_prec)
+  in
   Shape.propagate_shapes update_step;
   update_step
 
@@ -927,7 +929,7 @@ let raw_accum ~initialize_neutral ~accum ~(t : t) ~(lhs_is_grad : bool) ~shape_l
   let update_step =
     register_update_step
       ~neutral_elem:(Some (Ir.Ops.neutral_elem accum))
-      ~shape:t.shape ~shape_logic
+      ~result_prec:lhs.Tn.storage_prec ~shape:t.shape ~shape_logic
   in
   let projections =
     make_projections ~shape:t.shape ~shape_logic ~get_step:(fun () -> update_step)
@@ -990,11 +992,7 @@ let mint_grad_node ?stated delayed_prec ~label ~unpadded_dims shape =
    {!term}, whose [grad_asn] is the constant [empty_comp] -- so it owns no backprop fragment, and a
    later consumer finding it no longer a backprop root generates no requirement for it. Parameters
    are built by [term] too (and [force_param_diff] gives them an empty backprop besides). Decided by
-   the maintainer ("exempt all terms", ahrefs/ocannl#1724): there is no code to propagate.
-
-   [shape_logic] is the result's shape logic, given the result value node's storage precision:
-   [Shape.Uint4x32_to_prec]'s packing factor reads it (see [unop_by_result_prec]), and the node
-   exists only inside [op]. *)
+   the maintainer ("exempt all terms", ahrefs/ocannl#1724): there is no code to propagate. *)
 let%track7_sexp op ~(label : string list) ~shape_logic ?terminal_op ?(terminal_backprop = false)
     ~op_asn ~grad_asn ?(grad_spec = If_needed) ?(top_down_prec = false) make_shape
     (orig_ts : t list) : t =
@@ -1178,7 +1176,6 @@ let%track7_sexp op ~(label : string list) ~shape_logic ?terminal_op ?(terminal_b
     if not (ti.shape.Shape.closed || Lazy.is_val tn.Tn.storage_prec) then
       Tn.follow_prec_if_free tn prec
   in
-  let shape_logic = shape_logic ~result_prec:v.Tn.storage_prec in
   let embedded_nodes = ref @@ Set.singleton (module Tn) v in
   let children =
     List.folding_map orig_ts
@@ -1268,7 +1265,8 @@ let%track7_sexp op ~(label : string list) ~shape_logic ?terminal_op ?(terminal_b
      chain. The dependencies may have different accumulation operations which would cause false
      conflicts. *)
   let neutral_elem = Asgns.collect_neutral_elem this_op_asn.asgns in
-  update_step := Some (register_update_step ~neutral_elem ~shape ~shape_logic);
+  update_step :=
+    Some (register_update_step ~neutral_elem ~result_prec:v.Tn.storage_prec ~shape ~shape_logic);
   (* Apply delayed top-down precision updates to parameter subtensors. Deferred until the operation
      is registered (gh-ocannl-1301): a construction that fails before that leaves no link on its
      operands, so it does not taint the session. *)
@@ -1495,7 +1493,7 @@ let%track7_sexp binop ?op_label ?(compose_op = Shape.Pointwise_bin) ~op_asn ~gra
   let grad_asn ~t ~g ~projections = grad_asn ~t ~g ~t1 ~t2 ~projections in
   op
     ~label:(Option.to_list op_label @ label)
-    ~shape_logic:(fun ~result_prec:_ -> Shape.Broadcast (compose_op, t1.shape, t2.shape))
+    ~shape_logic:(Shape.Broadcast (compose_op, t1.shape, t2.shape))
     ~op_asn ~grad_asn ?grad_spec ?top_down_prec
     (Shape.make ?batch_dims ?input_dims ?output_dims ?batch_axes ?input_axes ?output_axes ?deduced
        ())
@@ -1508,8 +1506,7 @@ let%track7_sexp ternop ?op_label ?(ternary_op = Shape.Pointwise_tern) ~op_asn ~g
   let grad_asn ~t ~g ~projections = grad_asn ~t ~g ~t1 ~t2 ~t3 ~projections in
   op
     ~label:(Option.to_list op_label @ label)
-    ~shape_logic:(fun ~result_prec:_ ->
-      Shape.Broadcast_tern (ternary_op, t1.shape, t2.shape, t3.shape))
+    ~shape_logic:(Shape.Broadcast_tern (ternary_op, t1.shape, t2.shape, t3.shape))
     ~op_asn ~grad_asn ?grad_spec ?top_down_prec
     (Shape.make ?batch_dims ?input_dims ?output_dims ?batch_axes ?input_axes ?output_axes ?deduced
        ())
@@ -1526,48 +1523,23 @@ let%track7_sexp blockop ?op_label ~spec ?spec_source ~delayed_vars ~op_asn ~grad
   in
   op
     ~label:(Option.to_list op_label @ label)
-    ~shape_logic:(fun ~result_prec:_ -> shape_logic)
-    ~op_asn ~grad_asn ?grad_spec ?top_down_prec
+    ~shape_logic ~op_asn ~grad_asn ?grad_spec ?top_down_prec
     (Shape.make ?batch_dims ?input_dims ?output_dims ?batch_axes ?input_axes ?output_axes ?deduced
        ())
     rhses_list
 
-(* Not exported: [transpose_op] runs inside [op] before the construction window opens, so a caller's
-   callback reading an operand's dims (say) could close that operand's shape without this
-   operation's constraints. The exported entries pass constructors only: {!unop} and
-   {!uint4x32_to_prec_unop}. *)
-let%track7_sexp unop_by_result_prec ?op_label ~transpose_op ~op_asn ~grad_asn ?grad_spec t1
+let%track7_sexp unop ?op_label ?(transpose_op = Shape.Pointwise_un) ~op_asn ~grad_asn ?grad_spec t1
     ?(label = []) ?top_down_prec ?batch_dims ?batch_axes ?input_dims ?output_dims ?input_axes
     ?output_axes ?deduced () : t =
   let op_asn ~t ~projections = op_asn ~t ~t1 ~projections in
   let grad_asn ~t ~g ~projections = grad_asn ~t ~g ~t1 ~projections in
   op
     ~label:(Option.to_list op_label @ label)
-    ~shape_logic:(fun ~result_prec -> Shape.Transpose (transpose_op result_prec, t1.shape))
+    ~shape_logic:(Shape.Transpose (transpose_op, t1.shape))
     ~op_asn ~grad_asn ?grad_spec ?top_down_prec
     (Shape.make ?batch_dims ?input_dims ?output_dims ?batch_axes ?input_axes ?output_axes ?deduced
        ())
     [ t1 ]
-
-let%track7_sexp unop ?op_label ?(transpose_op = Shape.Pointwise_un) ~op_asn ~grad_asn ?grad_spec t1
-    ?label ?top_down_prec ?batch_dims ?batch_axes ?input_dims ?output_dims ?input_axes ?output_axes
-    ?deduced () : t =
-  (* A packed conversion's factor is the result's precision, whatever precision it was given. *)
-  let transpose_op result_prec =
-    match transpose_op with
-    | Shape.Uint4x32_to_prec _ -> Shape.Uint4x32_to_prec result_prec
-    | _ -> transpose_op
-  in
-  unop_by_result_prec ?op_label ~transpose_op ~op_asn ~grad_asn ?grad_spec t1 ?label ?top_down_prec
-    ?batch_dims ?batch_axes ?input_dims ?output_dims ?input_axes ?output_axes ?deduced ()
-
-let%track7_sexp uint4x32_to_prec_unop ?op_label ~op_asn ~grad_asn ?grad_spec t1 ?label
-    ?top_down_prec ?batch_dims ?batch_axes ?input_dims ?output_dims ?input_axes ?output_axes
-    ?deduced () : t =
-  unop_by_result_prec ?op_label
-    ~transpose_op:(fun result_prec -> Shape.Uint4x32_to_prec result_prec)
-    ~op_asn ~grad_asn ?grad_spec t1 ?label ?top_down_prec ?batch_dims ?batch_axes ?input_dims
-    ?output_dims ?input_axes ?output_axes ?deduced ()
 
 let%track7_sexp term ?init_data ?fetch_op ?grad_spec ?(label = []) ?(top_down_prec = true)
     ?batch_dims ?batch_axes ?input_dims ?output_dims ?input_axes ?output_axes ?deduced () : t =
@@ -1593,7 +1565,7 @@ let%track7_sexp term ?init_data ?fetch_op ?grad_spec ?(label = []) ?(top_down_pr
     Shape.make ?batch_dims ?input_dims ?output_dims ?batch_axes ?input_axes ?output_axes ?deduced ()
   in
   let grad_spec = Option.value grad_spec ~default:If_needed in
-  let shape_logic ~result_prec:_ =
+  let shape_logic =
     (* Parameters get their terminal logic set later, via [Shape.set_terminal]. *)
     let is_param = false in
     match terminal_op with

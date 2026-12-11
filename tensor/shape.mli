@@ -212,10 +212,11 @@ type transpose_type =
           The {!delayed_var_ref}s capture the dimension or row variables of the spec labels equal to
           their [var_ref.ref_label]; see {!get_variable_ref} for what a capture binds. *)
   | Batch_slice of Ir.Indexing.static_symbol  (** Removes the leftmost batch axis. *)
-  | Uint4x32_to_prec of Ir.Ops.prec Lazy.t
+  | Uint4x32_to_prec
       (** Converts precision in a bit-effient way, with a corresponding conversion in total number
-          of elements. Currently, assumes the incoming tensor (RHS) has just a single axis to not
-          force unnecessary minimum sizes on output axes. *)
+          of elements: the packing factor is the result node's storage precision, read from the
+          step's {!field-result_prec}. Currently, assumes the incoming tensor (RHS) has just a
+          single axis to not force unnecessary minimum sizes on output axes. *)
   | Defined_by_cd_logic
       (** A placeholder for operations where the shape logic is defined by the %cd extension. *)
 [@@deriving equal, sexp_of]
@@ -319,6 +320,11 @@ type update_step = private {
           [derive_projections] reads it for the clamped-window decision (gh-504) and to commit the
           margins' neutral ([padding_elem]), so a step is only created once its operation's
           assignments are known -- see [Tensor.op]. *)
+  result_prec : Ir.Ops.prec Lazy.t option;
+      (** The storage precision of the node the step writes, where the caller has that node (every
+          [Tensor] step does): {!constructor-Uint4x32_to_prec}'s packing factor reads it, and a step
+          of that logic made with [None] is refused when its constraints are generated. Lazy, as the
+          node's precision may settle after the step is made; left out of sexps. *)
   mutable discarded_by : string option;
       (** The provenance of the rewind that discarded the step, which {!get_projections} then
           refuses (gh-ocannl-1789); left out of sexps. *)
@@ -334,7 +340,12 @@ type update_step = private {
     Private (gh-ocannl-1573): read and matched freely; built only by {!make_update_step}, and only
     [Shape]'s projection derivation publishes [unsafe_projections], once. *)
 
-val make_update_step : shape:t -> logic:logic -> neutral_elem:float option -> update_step
+val make_update_step :
+  shape:t ->
+  logic:logic ->
+  neutral_elem:float option ->
+  result_prec:Ir.Ops.prec Lazy.t option ->
+  update_step
 (** A fresh update step with a new id and no projections yet. It is not registered: see
     {!propagate_shapes}. *)
 

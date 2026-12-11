@@ -310,10 +310,11 @@ type transpose_type =
           The optional {!Ir.Indexing.variable_ref}s will capture the solutions of the dimensions
           corresponding to the specification labels equal to [ref_label] of a reference. *)
   | Batch_slice of Ir.Indexing.static_symbol  (** Removes the leftmost batch axis. *)
-  | Uint4x32_to_prec of Ir.Ops.prec Lazy.t
+  | Uint4x32_to_prec
       (** Converts precision in a bit-effient way, with a corresponding conversion in total number
-          of elements. Currently, assumes the incoming tensor (RHS) has just a single axis to not
-          force unnecessary minimum sizes on output axes. *)
+          of elements: the packing factor is the result node's storage precision, read from the
+          step's [result_prec]. Currently, assumes the incoming tensor (RHS) has just a single
+          axis to not force unnecessary minimum sizes on output axes. *)
 
 (** If you miss expressivity here, leave a note on
     {{:https://github.com/ahrefs/ocannl/issues/305}issue 305}. *)
@@ -555,7 +556,7 @@ What a scheme holds:
 
 **Capture references made outside `f`** (gh-ocannl-1791). A reference made before the trace that `f`'s operations bind (`~capture_dims`) is an input of the scheme. The trace sees it as unbound and unsolved, so the scheme does not depend on its state at trace time. Each application relates the variable of its first binding in `f` to the reference's state at that application, exactly as the body's own first binding would: an open binding (dimension, row, or the product of a row and a dimension), or a solution held across a closure. A reference shared by several applications therefore keeps them consistent, and an application that conflicts with what an earlier one bound it to is refused at `instantiate`. An explicit `instantiate` also binds the reference, so its solution is published, after the application's Stage-1 solve and at the closure. The scheme's printout lists each input as `capture <label> = <its first binding>`.
 
-**Random draws in `f`** (gh-ocannl-1890). A packed uint4x32 conversion (`uniform`, `uniform_at`, dropout's mask, a default-initialized `{ w }` declared inside `f`) registers a total-elements constraint whose coefficient, the values per 128-bit block, depends on the conversion result's precision. That coefficient is a lazy over the result node's own `storage_prec` (`Tensor.op` passes it to `Uint4x32_to_prec`). The node's consumers set the precision top-down (`update_infer_prec`) as they register, and only Stage 2 and later stages read a lazy coefficient, so it is forced at the closure and reads its call site's precision with no step of its own. A scheme never reads it: its trace, checks and instances solve Stage 1 only. The scheme therefore carries a hole in its place, holding none of the trace's nodes (the trace's final environment, kept for printing, is scrubbed too), and the conversion node each application's body registers fills it. An automatic `%op` scheme checks the shapes around the draw, and its body then registers the draw against its own precision. An explicit `instantiate` has no body and no conversion node, so it refuses a scheme with draws.
+**Random draws in `f`** (gh-ocannl-1890). A packed uint4x32 conversion (`uniform`, `uniform_at`, dropout's mask, a default-initialized `{ w }` declared inside `f`) registers a total-elements constraint whose coefficient, the values per 128-bit block, depends on the conversion result's precision. That coefficient is a lazy over the result node's own `storage_prec` (`Tensor.op` passes it to the update step as its `result_prec`, which `Uint4x32_to_prec` reads). The node's consumers set the precision top-down (`update_infer_prec`) as they register, and only Stage 2 and later stages read a lazy coefficient, so it is forced at the closure and reads its call site's precision with no step of its own. A scheme never reads it: its trace, checks and instances solve Stage 1 only. The scheme therefore carries a hole in its place, holding none of the trace's nodes (the trace's final environment, kept for printing, is scrubbed too), and the conversion node each application's body registers fills it. An automatic `%op` scheme checks the shapes around the draw, and its body then registers the draw against its own precision. An explicit `instantiate` has no body and no conversion node, so it refuses a scheme with draws.
 
 A capture reference bound both as a dimension and as a row inside `f` is carried as well: the product tie between the two is a constant (`Utils.safe_value`).
 
