@@ -2522,34 +2522,21 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
 
 (** {2 [Privatize]: accumulator privatization}
 
-    Virtualization already privatizes accumulators — that is what [Local_scope] is — but it is
-    forbidden from touching materialized nodes (they are observable). [Privatize { target; over }]
-    recovers the same form inside one kernel for a materialized accumulation: the read-modify-write
-    of [target] across the [over] loop's whole subtree is contracted to a per-thread [Local]
-    accumulator tile — initialized from [target] before the loop, accumulated in place, stored back
-    after — keeping a single final write per element. Because the tile is routine-local scratch
-    whose address cannot alias the kernel's device pointers, downstream C/CUDA/MSL compilers can
-    register-allocate it without [restrict] (gh-ocannl-164).
+    Contract in schedule.mli. Tile shape: per [target] axis, the index terms over loops nested
+    inside [over] form the tile part sizing that axis; those loops must be [Serial], since a
+    workgroup-indexed private tile would make the store-back nest write other threads' elements.
+    Terms over loops outside [over] are the per-thread element selection, kept in the init-load and
+    store-back indices; no tile part at all yields a scalar accumulator (dims [|1|]). Init/store
+    nests iterate fresh serial symbols with per-axis edge guards (construct-then-fold, as in
+    [Stage]). A preceding covering zero initializer is removed, and the tile opens from zero, only
+    when [zero_seed_candidate] proves it; other zeroings remain in place and the tile init-load
+    observes their effect.
 
-    Tile shape: per [target] axis, the index terms over loops nested inside [over] (they must be
-    [Serial] — a workgroup-indexed private tile would make the store-back nest write other threads'
-    elements) form the tile part sizing that axis; terms over loops outside [over] are the
-    per-thread element selection, kept in the init-load and store-back indices. No tile part at all
-    yields a scalar accumulator (dims [|1|]). Init/store nests iterate fresh serial symbols with
-    per-axis edge guards (construct-then-fold, as in [Stage]). A preceding covering zero initializer
-    is removed and the tile opens from zero when [zero_seed_candidate] proves the whole target RMW
-    is inside [over], including every loop that repeats a cell. Other zeroings remain in place and
-    the tile init-load observes their effect.
-
-    Tile precision: [acc_prec], the backend's accumulator residency for [target]'s storage
-    ({!privatize} resolves it), so the tile is the materialized twin of the scope local the serial
-    rendering widens into and narrows once at the store-back (gh-ocannl-1116) — where code
-    generation's own accumulator-width decision, asked of the program the schedule was applied to,
-    would widen (gh-ocannl-1151; see [tile_prec] below, and the interface documents the rule). Any
-    other body keeps a storage-precision tile, which code generation renders exactly as it would
-    [target], so the narrowing points do not move. Before it the tile was minted at storage
-    precision, and every step of the privatized reduction narrowed where the serial and scope
-    renderings did not — a seeded [Privatize] silently changed a tuned reduction's width. *)
+    Tile precision: [acc_prec] only where code generation's own accumulator-width decision would
+    widen ([tile_prec] below, gh-ocannl-1151), storage precision otherwise. A tile minted at storage
+    precision unconditionally narrowed every step of the privatized reduction where the serial and
+    scope renderings did not, so a seeded [Privatize] silently changed a tuned reduction's width
+    (gh-ocannl-1116). *)
 
 let privatize_index_vectors_check = "privatize_index_vectors"
 
@@ -3298,37 +3285,10 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
 
 (** {2 [Split_reduce]: deterministic two-pass split reduction (gh-ocannl-484)}
 
-    Parallel reductions without atomics. The Serial reduction loop [axis] is split into [num_blocks]
-    contiguous chunks; each chunk accumulates into its own row of a fresh scratch node [partials] of
-    dims [num_blocks x target-dims] (minted in the tile namespace, placed [On_device], registered in
-    the traced store), initialized to the accumulation identity; a synthesized combine statement
-    then folds the partials into [target] in a fixed balanced-tree order. Both passes are ordinary
-    statements of the routine: the fresh block loop is freely annotatable (its index pins the
-    partials row, so parallelizing it is race-free), the [partials] producer/consumer pair is
-    exactly the materialized cross-nest edge kernel fission cuts at, and the combine tree is a
-    function of the schedule alone — reproducible run to run, unlike atomics. Within each chunk the
-    original serial order and rounding are preserved; across chunks the reduction is reassociated
-    (the same license as [Swap] of accumulations), so results are deterministic {e per schedule},
-    not bitwise-equal to the unsplit serial reduction — schedule identity pins numerics.
-
-    Two accumulation forms are recognized in the [axis] subtree (which must contain no other access
-    of [target], and the rest of the statement must not touch [target] either — its combined value
-    exists only after the combine statement):
-
-    - Static: a single rmw [Set] — [target[idcs] := target[idcs] ⊕ e] with
-      [⊕ ∈ {Add, Max, Min, Mul}] (or FMA), [idcs] free of [axis]. Each loop enclosing [axis] in the
-      statement must pin exactly one component of [idcs] (injectively, one symbol per component):
-      distinct enclosing iterations then use distinct partial cells — no partial is re-initialized —
-      and the combine nest re-iterates exactly the written cells through per-component fresh
-      symbols. The per-block init [partials := identity] sits inside the block loop, so no separate
-      zeroing pass is needed.
-    - Dynamic (the gh-466 embedding-backward scatter): a single [Set_dynamic] add-accumulation of
-      its own row ([Get_dynamic] rmw form as built by [rewrite_one_hot_reductions]), possibly under
-      guards. The write is redirected to [partials] with the block index prepended (dynamic axis
-      shifted by one): within a block, colliding rows stay serial; across blocks, rows live in
-      disjoint partials slices — so the block loop parallelizes what the scatter alone cannot
-      (gh-484 task 2). Rows are data-dependent, so [partials] is zeroed by a preceding whole-node
-      [Zero_out] statement (its own fission segment) and the combine covers all of [target]. *)
+    Contract in schedule.mli. The static form's pinning discipline is what lets each block
+    initialize its partial cell inside the block loop: distinct enclosing iterations write distinct
+    partial cells, so no partial is re-initialized mid-accumulation, and the combine nest
+    re-iterates exactly the written cells through per-component fresh symbols. *)
 
 exception Split_reduce_inner_cell of Indexing.symbol list
 (** Raised by {!apply_split_reduce}'s static-form pinning discipline when the accumulation cell
@@ -4175,47 +4135,27 @@ let apply_tensorize op (opt : Low_level.optimized) : Low_level.optimized =
 let settled_on_device plc tn =
   match Tn.Placements.get plc tn with Some (Tn.On_device, _) -> true | _ -> false
 
-(** Epilogue fusion (gh-ocannl-486): fold the sole-consumer, index-space-compatible elementwise tail
-    that re-reads [target] — the typical bias add / activation / residual after a reduction — into
-    [target]'s store-back site, so the tail's separate memory pass over the output disappears and
-    the fused routine is a single kernel/segment. Three fusion sites are recognized, in order:
+(** Epilogue fusion (gh-ocannl-486); contract in schedule.mli. Sites are tried in order: the lane-0
+    fragment store-back synthesized by [contract_tensorized_accumulator] (site 1; the extended
+    region stays structurally recognizable by [C_syntax.try_mma_fragment_scope], which renders the
+    extra statements after the backend's intrinsic block), the whole-K [Tile_mma] (site 1b), then
+    the unique plain write of [target]: the [Privatize] tile store-back, where the tail goes
+    per-element right after the final write, inside its pad masks and under any [Grid]/[Workgroup]
+    thread loops (the GPU block-tiling pipeline's register-tiled store, gh-ocannl-1325), or the
+    plain accumulation nest.
 
-    - the lane-0 fragment store-back synthesized by [contract_tensorized_accumulator] (the tail
-      becomes a fourth, lane-0-guarded statement of the marked region — the region stays
-      structurally recognizable by [C_syntax.try_mma_fragment_scope], which renders the extra
-      statements after the backend's intrinsic block);
-    - the [Privatize] tile store-back (per-element, right after the final write, inside its pad
-      masks and under any [Grid]/[Workgroup] thread loops: the GPU block-tiling pipeline's
-      register-tiled store, gh-ocannl-1325);
-    - the plain accumulation nest (the tail slides inside the parallel/output loops, right after the
-      serial reduction loop — the classic loop fusion).
-
-    Elementwise tails never reorder the reduction, so on the C backends the fused values are BITWISE
-    equal to the two-kernel form. The store-back of [target] itself is kept (v1): [target] may be
-    observable, and eliding it is a separate dead-store concern.
-
-    Preconditions (checked, a typed {!refuse} otherwise): the tail is the first real statement after
-    the last statement writing [target]; it is a perfect Serial nest over exactly [target]'s dims
-    whose leaf assigns a different node at the identity index tuple; every read of [target] in the
-    tail uses that same tuple; the tail is elementwise (no local scopes, dynamic or merge-buffer
-    reads); no later statement mentions [target] (sole consumer); the tail's other operands are not
-    written by the reduction statement; and the store-back tiles cover [target]'s index space
-    bijectively, with no surplus enclosing loop (extent > 1, not indexing the site) re-executing the
-    store-back per iteration (so the relocated tail writes each output element exactly once, from
-    the completed accumulation). At the fragment and whole-K sites the tail goes to the LAST site: a
-    site a later sibling statement writes [target] after is passed over (a write after the fused
-    site is refused). A Serial loop starting above 0 — a [Partition]'s later segment, the last
-    writer of a k-split (gh-ocannl-1733), batched or not — is descended, its trip count counted for
-    the surplus check; a site indexed by such a loop covers only that segment's part of the output
-    and is refused. Every enclosing loop of extent > 1 is checked for dependence (gh-ocannl-1844):
-    no write of [target] in its body, in another iteration, may touch a cell the relocated tail read
-    — a write textually before the site runs again after it in the next iteration. Writes are read
-    from [affine_relations] (scalar-scope bodies and [Tile_mma] fallbacks included) and judged with
-    [Affine.pair_conflict]; an undecided one refuses. A routine holding an impure scope body (e.g. a
-    tensor write inside a [Local_scope], which only an as-written routine can bring here) is refused
-    first, since the plain-write sites' scanners do not look inside scope bodies (gh-ocannl-2266).
-    Nodes related by buffer aliasing ([Tnode.alias_of]) are not analyzed — sole-consumption is
-    judged by node identity. *)
+    Checks the interface leaves implicit: "elementwise" means no local scopes, dynamic or
+    merge-buffer reads in the tail; the tail's other operands must not be written by the reduction
+    statement; and the store-back tiles must cover [target]'s index space bijectively, with no
+    surplus enclosing loop (extent > 1, not indexing the site) re-executing the store-back per
+    iteration, so the relocated tail writes each output element exactly once, from the completed
+    accumulation. A Serial loop starting above 0 (a [Partition]'s later segment) is descended, its
+    trip count counted for the surplus check. The dependence check (gh-ocannl-1844) reads [target]'s
+    writes from [affine_relations] (scalar-scope bodies and [Tile_mma] fallbacks included). The
+    plain-write sites' scanners do not look inside scope bodies, hence the purity refusal first
+    (gh-ocannl-2266). Nodes related by buffer aliasing ([Tnode.alias_of]) are not analyzed —
+    sole-consumption is judged by node identity. The store-back of [target] itself is kept (v1):
+    [target] may be observable, and eliding it is a separate dead-store concern. *)
 let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.optimized =
   let open Low_level in
   let fail msg = refuse ("Schedule.Fuse_epilogue: " ^ msg) in
@@ -5648,19 +5588,9 @@ let apply ?static_indices sched opt =
 
 (** {2 The op-legality oracle}
 
-    gh-494 waypoint 3: schedule ops consult the affine engine instead of every transform (and every
-    candidate compile) embedding its own analysis. A schedule op is a thread-pairing transform over
-    the routine's access relations, so its obligation is a query: does pairing the op's loop
-    symbol(s) as thread identity leave every write-involving access pair of every written node
-    [Disjoint] or [Same_thread]?
-
-    Verdicts are three-valued and both proven directions are sound: [Op_legal] means the queries
-    prove the annotation race-free; [Op_illegal] means a definite violation is proven (e.g. a
-    materialized node's unguarded write provably independent of the retyped axis — every iteration
-    rewrites the same cells); everything else is [Op_unknown] — the op may still be valid under
-    semantics the queries do not model (per-thread copies of scratch, renderer fallbacks), so
-    consumers must treat [Op_unknown] as "compile and see", never as a rejection. The autotuner
-    prunes [Op_illegal] menu proposals before compiling them. *)
+    Contract in schedule.mli ([op_legality]). gh-494 waypoint 3: schedule ops consult the affine
+    engine instead of every transform (and every candidate compile) embedding its own analysis. The
+    autotuner prunes [Op_illegal] menu proposals before compiling them. *)
 
 type op_verdict = Op_legal | Op_illegal of string | Op_unknown of string
 [@@deriving sexp_of, equal]
@@ -6450,10 +6380,6 @@ let access_legality (opt : Low_level.optimized) (op : optop) : op_verdict =
 let op_legality (opt : Low_level.optimized) (op : optop) : op_verdict =
   match scope_verdict opt op with Some v -> v | None -> access_legality opt op
 
-(** [schedule_legality opt sched]: per-op verdicts, each against the code with the preceding ops
-    applied (on a hermetic copy — checking never mutates [opt]). Stops after a proven-illegal op or
-    a failing application; an op whose application is refused reports [Op_illegal] with the refusal
-    (any other exception propagates: it is a transform bug, gh-ocannl-1323). *)
 let schedule_legality (opt : Low_level.optimized) (sched : schedule) : (optop * op_verdict) list =
   let opt = Low_level.hermetic_copy opt in
   (* Applied the way {!apply_classified} applies it: an impure entry is refused before any op is
@@ -6488,36 +6414,27 @@ let schedule_legality (opt : Low_level.optimized) (sched : schedule) : (optop * 
 
 (** {2 The default GPU annotator}
 
-    [default_gpu] computes a schedule that makes elementwise / outer-parallel kernels launch with
-    real grid and workgroup dimensions (schedule-ir-optops §6). It is deliberately conservative:
-    parallelizing is only proposed when the analysis below proves that annotating cannot introduce a
-    race, otherwise the empty schedule is returned and the kernel runs 1×1 as before.
-
-    Thread identity after annotation is the tuple of annotated-loop index values. The safety
-    argument, per kernel:
+    The race-freedom argument behind [default_gpu] (contract in schedule.mli). Thread identity after
+    annotation is the tuple of annotated-loop index values; per kernel:
 
     - A written node's every write vector contains each of its nest's chosen parallel symbols as a
       plain [Iterator] component, so equal components imply the same thread (injectivity) — and
       [Split]'s [factor*i_o + i_i] substitution preserves injectivity because [i_i < factor].
     - All accesses to a written node agree on every component that mentions a parallel symbol, so
       reads only ever hit the reading thread's own elements.
-    - Cross-nest pairs over a written node (producer/consumer, WAW, WAR) are races once threads
-      interleave — sibling nests execute with no global synchronization between them — unless the
-      accesses are {e aligned}: each thread then touches only its own elements in both nests, and a
-      thread's writes are visible to its own later reads by program order, so values match the
-      serial execution. Nests transitively linked by such pairs form a dependency component;
-      alignment of a component means: (a) every member's chain is trimmed to one common prefix with
-      pointwise-equal extents — the annotator then emits identical geometry for all members, so a
-      hardware thread maps to the same chain-index tuple in every member nest; and (b) per axis
-      position of every write/access pair over a shared node, either neither side's component
-      mentions its own nest's (trimmed) parallel symbols, or both are plain [Iterator]s of symbols
-      at the same chain position. Statically-unknown ([Get_dynamic]) accesses never align. If no
-      common trim depth >= 1 aligns every pair of the component, the analysis bails. Bare statements
-      (outside every nest, executed unconditionally by every thread) have no parallel symbols, so a
-      bare access to a nest-written node bails by the same rule. Non-materialized (routine-local)
-      scratch is per-thread, hence exempt when its writes mention no parallel symbols (each thread
-      writes its whole private copy); otherwise it needs alignment like a materialized node (each
-      thread reads back exactly the slice of its private copy that it wrote).
+    - Cross-nest pairs over a written node (producer/consumer, WAW, WAR) must be {e aligned} (as the
+      interface defines it), judged per dependency component: the nests transitively linked by such
+      pairs. Aligned, each thread touches only its own elements in both nests, and a thread's writes
+      are visible to its own later reads by program order, so values match the serial execution; the
+      identical geometry emitted for the component's trimmed chains maps a hardware thread to the
+      same chain-index tuple in every member nest. Statically-unknown ([Get_dynamic]) accesses never
+      align. If no common trim depth >= 1 aligns every pair of the component, the analysis bails.
+      Bare statements (outside every nest, executed unconditionally by every thread) have no
+      parallel symbols, so a bare access to a nest-written node bails by the same rule.
+      Non-materialized (routine-local) scratch is per-thread, hence exempt when its writes mention
+      no parallel symbols (each thread writes its whole private copy); otherwise it needs alignment
+      like a materialized node (each thread reads back exactly the slice of its private copy that it
+      wrote).
     - Whole-node [Zero_out] of a materialized node, barriers, opaque [Staged_compilation],
       pre-existing hardware annotations, and materialized writes outside every nest all bail. *)
 
@@ -7254,14 +7171,10 @@ let aligned_chains ?max_chain ?(expanded_zeros = []) (opt : Low_level.optimized)
 
 (** {2 The launch-geometry predicate (gh-ocannl-709)}
 
-    One static reading of what a device permits of a launch's {e geometry}, so the pre-driver gate
-    below and autotune's seeding pre-filter ({!Autotune.Sketch_families}) cannot disagree about a
-    cap. Before this the two encoded the caps independently: the gate covered five dimensions and
-    the seeder pre-filtered exactly one of them, which is how a search could only learn the other
-    four one wasted compile at a time. The caps live here; what a caller supplies is a geometry, and
-    the two callers differ only in where their geometry comes from — the gate reads it off the
-    lowered code ({!Low_level.launch_dims}), the seeder predicts it from the parameters it is about
-    to commit to. *)
+    Contract in schedule.mli ([launch_geometry_excess]). Before it the pre-driver gate and
+    autotune's seeding pre-filter ({!Autotune.Sketch_families}) encoded the caps independently: the
+    gate covered five dimensions and the seeder pre-filtered exactly one of them, so a search could
+    only learn the other four one wasted compile at a time. *)
 
 type launch_geometry = {
   lg_grid_y : int option;
@@ -7270,13 +7183,6 @@ type launch_geometry = {
   lg_block_y : int option;
   lg_block_z : int option;
 }
-(** As much of a candidate's launch geometry as its caller knows; [None] is "not predicted here",
-    and exempts that dimension rather than refusing on it. Five fields, not six: [grid.(0)] is
-    2^31-scale on every backend that binds hardware axes, so no backend has a cap to report for it
-    (the same reason the gate's table has five rows). A seeder's prediction is a {e lower bound} —
-    it describes the site's own nest, while [Low_level.launch_dims] maxes over the kernel's zeroing
-    and companion nests too — so an under-prediction costs a compile the gate then declines, and
-    only an over-prediction could withhold a legal candidate. *)
 
 let unknown_launch_geometry =
   { lg_grid_y = None; lg_grid_z = None; lg_block_x = None; lg_block_y = None; lg_block_z = None }
@@ -7296,10 +7202,6 @@ type launch_excess = {
   lx_limit : int;
   lx_phrase : string;
 }
-(** The first dimension of a geometry the device refuses. [lx_phrase] is the verb phrase both
-    callers render — "requests a .z workgroup extent of 128, exceeding the device limit of 64" — so
-    the gate's [detail] and the seeder's refutation witness say the same thing about the same
-    candidate, and a reader comparing a decline log against a refutation log sees one sentence. *)
 
 let launch_geometry_excess ~(limits : Backend_intf.hardware_limits) (geom : launch_geometry) :
     launch_excess option =
@@ -8332,36 +8234,17 @@ let cpu_preset ?min_work (opt : Low_level.optimized) : schedule =
 
 (** {2 Kernel fission at cross-workgroup edges}
 
-    The default annotator's cross-nest interference check (see {!analyze_parallel_chains}) is a fact
-    about hardware threads: sibling nests of one kernel execute with no grid-wide synchronization
-    between them, so a producer/consumer (or WAW/WAR) pair of top-level statements over a
-    materialized node is a race once threads interleave — and the whole routine used to fall back to
-    a 1×1 launch. Fission recovers the synchronization from the stream instead: top-level statements
-    are partitioned into {e segments} at those dependency edges, each segment compiles to its own
-    kernel, and the routine's task launches them in order on the routine's stream with a device-side
-    event chained at each boundary (queue FIFO alone does not order overlapping command buffers over
-    Metal's untracked resources; see [Raise_backend.link]). Each segment then gets the default
-    schedule independently, on its own launch geometry. Dependency edges the aligned cross-nest rule
-    proves race-free do {e not} cut, provided the shared kernel keeps every nest's standalone
-    parallelism (see {!aligned_merge}): elementwise chains over one intermediate stay a single
-    kernel, while parallelism switches (a batch-parallel producer feeding a reduce-over-batch
-    consumer) and alignment-trimming merges still cut. On GPU backends every merge -- dependent or
-    conflict-free -- is also judged against the default GPU schedule ({!keeps_mapping},
-    gh-ocannl-1126): one that costs a statement its own mapping keeps the boundary. The probe is the
-    schedule the kernel will receive; under [gpu_serial_lanes = admitted] a merge between nests with
-    a lane path is judged without the lane geometry, so no boundary is kept for lanes between them
-    (gh-ocannl-1167), while a neighbour with no lane path is still cut off rather than cost a nest
-    its lanes (gh-ocannl-1239).
+    Contract at [fission_scheduled] and [maybe_default_schedules] in schedule.mli. The cuts are the
+    cross-nest edges the default annotator's interference check ({!analyze_parallel_chains})
+    rejects; the merges that survive them are {!aligned_merge}'s (no loss of standalone
+    parallelism), {!keeps_mapping}'s on GPU (gh-ocannl-1126) and the zero fold of {!group_units}
+    (gh-ocannl-1175). Why the stream's FIFO alone does not order the segments on Metal: see
+    [Raise_backend.link].
 
     Segmentation is conservative and total (no [Bail]): a statement opaque to the analysis
     ([Staged_compilation], barriers, pre-annotated loops) or one the annotator can never cover (bare
     materialized writes, materialized writes inside [Local_scope] bodies, non-injective nests) is
     isolated into its own serial segment rather than poisoning its neighbors' schedules.
-    Materialized whole-node [Zero_out]s are likewise isolated and — on GPU — expanded
-    ({!optop.Expand_zero}) and annotated with the same geometry policy as ordinary nests. A zero
-    whose segment holds it alone and initializes the reduction that opens the next segment folds,
-    expanded, into that segment when the ordinary merge rules re-admit the whole segment with it
-    (the fold pass of {!group_units}, gh-ocannl-1175): one launch fewer, no other boundary moved.
 
     Two constructs cross segment boundaries and need repair, because a kernel's locals die at launch
     end:
@@ -8371,7 +8254,7 @@ let cpu_preset ?min_work (opt : Low_level.optimized) : schedule =
       of every consuming segment. This is valid exactly when nothing written between the
       definition's original position and the segment start overlaps the definition's reads (the
       replica then computes the same value); otherwise the offending segments are merged back and
-      run serially, preserving today's behavior.
+      run serially.
     - [Local]-placed scratch tensor nodes whose accesses end up split across segments are promoted
       to [On_device] ({!Tnode.Placements.promote_local_to_device}): [Local] is always a compiler
       decision premised on single-kernel lifetime, and fission runs before any consumer of the
@@ -8381,10 +8264,7 @@ let cpu_preset ?min_work (opt : Low_level.optimized) : schedule =
     grouping would take it into whatever segment precedes it; it joins that segment only when the
     unit accumulating into its node would join too (gh-ocannl-1343) -- otherwise the node crosses to
     its accumulation, its promotion makes the zero a bare materialized write, and both segments lose
-    their annotation.
-
-    Adjacent segments that both end up unannotated are coalesced back (fewer launches); if
-    everything coalesces, the routine compiles to a single kernel exactly as before. *)
+    their annotation. *)
 
 (* Per top-level statement: tensor-node access sets, scope-local references crossing statement
    boundaries, and the statement kind for segmentation. [None] = opaque to the analysis. *)
