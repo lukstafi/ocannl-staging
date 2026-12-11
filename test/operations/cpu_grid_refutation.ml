@@ -112,16 +112,21 @@ let run_child settings =
       None
 
 (* The pool mode this host renders under [auto], read in a fresh child so no ambient setting answers
-   for it. *)
+   for it; [None] unless the child exited 0 with a recognized mode. Only a probe that succeeded and
+   answered [none] may close the pool-mode leg: a failed probe is a failure, not a host without a
+   runtime. *)
 let host_mode () =
-  let ((_, out, _) as result) =
-    Fresh_process.run [ host_mode_flag; "--ocannl_cc_parallel_grid=auto" ]
-  in
-  match String.strip out with
-  | ("openmp" | "dispatch" | "none") as mode -> mode
+  let result = Fresh_process.run [ host_mode_flag; "--ocannl_cc_parallel_grid=auto" ] in
+  match result with
+  | Unix.WEXITED 0, out, _ -> (
+      match String.strip out with
+      | ("openmp" | "dispatch" | "none") as mode -> Some mode
+      | _ ->
+          Fresh_process.report ~label:"cpu_grid_refutation host-mode child" result;
+          None)
   | _ ->
       Fresh_process.report ~label:"cpu_grid_refutation host-mode child" result;
-      "none"
+      None
 
 let parent () =
   let disabled = run_child [ "--ocannl_cc_parallel_grid=false" ] in
@@ -130,7 +135,9 @@ let parent () =
     (Option.exists disabled ~f:(fun (whole, _) -> refuted whole));
   p "cc_parallel_grid=false refutes every packed Grid shape, with the serial-rendering witness"
     (Option.exists disabled ~f:(fun (_, packed) -> refuted packed));
-  let mode = host_mode () in
+  let probed = host_mode () in
+  p "the host-mode probe exits 0 with a recognized parallel-Grid mode" (Option.is_some probed);
+  let mode = Option.value probed ~default:"none" in
   let leg =
     Verdict.leg ~aggregation:`Environment
       ~when_:(not (String.equal mode "none"))
