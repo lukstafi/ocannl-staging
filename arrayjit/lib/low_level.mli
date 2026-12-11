@@ -59,8 +59,8 @@ type axis_type = Serial | Grid | Workgroup | Workgroup_reduce | Unrolled | Vecto
 [@@deriving sexp, compare, equal, enumerate]
 
 val axis_type_label : axis_type -> string
-(** Loop keyword used by the human-readable printers: plain ["for"] for [Serial], ["for@<axis>"]
-    otherwise. *)
+(** Loop keyword used by the human-readable printers: plain ["for"] for [Serial] (the legacy output,
+    unchanged), ["for@<axis>"] otherwise. *)
 
 (** Which pass minted a [Local_scope] (gh-ocannl-687). The construct has two producers, and a
     consumer that walks the IR looking for schedulable structure means only one of them:
@@ -448,8 +448,9 @@ val classify_statement : t -> statement_class
 
 val direct_write : t -> Tnode.t option
 (** The tensor node a statement writes itself (not through a sub-statement): [Set], [Set_dynamic],
-    [Set_from_vec], [Zero_out], and a [Tile_mma]'s accumulator. Derived directly from
-    {!classify_statement} (gh-ocannl-1451, gh-ocannl-2536). *)
+    [Set_from_vec], [Zero_out], and a [Tile_mma]'s accumulator [d] (its [fallback] is the same
+    write, spelled scalar). Derived directly from {!classify_statement}, so write classification has
+    one owner (gh-ocannl-1451, gh-ocannl-2536). *)
 
 val map_stmt_children :
   stmt:(t -> t) ->
@@ -460,8 +461,11 @@ val map_stmt_children :
 (** One-layer structural child map (gh-ocannl-2536): rebuilds a statement with [stmt] applied to its
     sub-statements, [scalar] to its scalar operands and, when given, [idx] to each of its
     {!Indexing.axis_index}es (write indices and a [Tile_mma]'s [d]/[a]/[b] base indices). Loop
-    binders, [Tile_mma.lane] and every other field are copied. Exhaustive on {!t}, so a rewriter
-    intercepts the constructors it customizes and delegates the rest here.
+    binders, [Tile_mma.lane] and every other field are copied. Exhaustive on {!t} and {!scalar_t},
+    so adding a constructor breaks compilation here rather than in every rewriting pass that would
+    otherwise duplicate the reconstruction: a rewriter intercepts the constructors it customizes
+    (binder shadowing, hardware-loop elimination, replica remapping, [Tile_mma.lane] renaming,
+    [Embed_index] folding) and delegates the rest here.
 
     Children are mapped left to right, in the order the constructor declares them (row D1 of
     gh-ocannl-2666): [Seq]'s first statement before its second, a [Scan_loop]'s carried initializers
@@ -568,8 +572,10 @@ end
 val direct_read : scalar_t -> (Tnode.t * Indexing.axis_index array * Read_site.direct) option
 (** The tensor node a scalar expression reads itself (not through a sub-expression), with its static
     indices and {!Read_site.direct}, or [None] (gh-ocannl-1628). Exhaustive on {!scalar_t}, the
-    scalar twin of {!direct_write}; [Get_merge_buffer] reads the merge buffer rather than the node's
-    context buffer and returns [None]. *)
+    scalar twin of {!direct_write}, and shared by the read collector ({!read_charge}) and the
+    buffer-access walk, so buffer-read classification (such as a gather counting its table) cannot
+    drift between them. [Get_merge_buffer] reads the merge buffer rather than the node's context
+    buffer and returns [None]. *)
 
 type read_charge = {
   loads : Set.M(Tnode).t;  (** Contributors loaded whichever way the selects below go. *)
@@ -725,6 +731,9 @@ val is_pure_index_conjunction : scalar_t -> bool
     simplifier separately checks the active domains before replacing [And] with [Mul]. *)
 
 val scalar_precision : scalar_t -> Ops.prec
+(** The precision of a scalar value: its origin tensor node's storage precision for a read, a local
+    or a scope, the precision annotating the (first) operand of an operation, [single] for a
+    [Constant], [int64] for [Constant_bits] and the index precision for an [Embed_index]. *)
 
 val operand_eval_precisions : eval:Ops.prec -> Ops.op -> Ops.prec array -> Ops.prec array
 (** Evaluation precisions of the direct operands, in operand order. [eval] is the enclosing slot's
@@ -1235,13 +1244,22 @@ val elide_covered_zeros : t list -> t option list
 
 (** {2 Hardware axis analyses}
 
-    Phase B of docs/design/axis-types-for-loops.md. Hardware slot assignment is positional, not
-    stored in the IR: among a kernel's annotated loops of one kind, the innermost binds [.x] (slot
-    0), the next [.y], then [.z]; [Workgroup] and [Workgroup_reduce] share the block/threadgroup
-    slot space. [Grid] slots [>= 2] all share the hardware [.z] dimension by folding
-    (gh-ocannl-643): the launch's [.z] extent is their per-slot maxima multiplied out
-    ({!launch_dims}) and each such loop binds [(z / stride) % cap] ({!grid_fold}); [Workgroup] slots
-    stay capped at 3. *)
+    Phase B of docs/design/axis-types-for-loops.md: pure analyses of hardware-annotated loops.
+    Hardware slot assignment is positional, not stored in the IR: among a kernel's annotated loops
+    of one kind, the innermost binds [.x] (slot 0), the next [.y], then [.z] — a loop's slot is the
+    maximum nesting depth of same-kind annotated loops strictly inside it, so sibling nests align
+    positionally. [Grid] occupies the grid dimensions; [Workgroup] and [Workgroup_reduce] share the
+    block/threadgroup slot space.
+
+    [Grid] slots beyond the three hardware dimensions are legal (gh-ocannl-643: a rank-4 batched
+    matmul's chain is two batch loops + row + column, four grid-annotated loops): slots [>= 2] all
+    share the hardware [.z] dimension by folding. The launch's [.z] extent is their per-slot maxima
+    multiplied out ({!launch_dims}), and each such loop binds [(z / stride) % cap] ({!grid_fold};
+    rendered by [C_syntax.hardware_binding]). The decode is a bijection between [.z] values and slot
+    coordinate tuples, so thread identity and the coverage rule are unchanged; a nest whose extent
+    at a slot is below the slot maximum keeps the ordinary [If] guard ({!guard_annotated_extents}).
+    [Workgroup] slots stay capped at 3: threadgroup shape interacts with barriers and thread-id
+    semantics, and no annotator emits deeper workgroup nests. *)
 
 type launch_dims = { grid : int array; block : int array } [@@deriving sexp_of, equal]
 (** Arrays of length 3 ([.x], [.y], [.z]); all-1s for all-[Serial] code. *)
@@ -1370,8 +1388,10 @@ val launch_block_threads : launch_dims -> int
 val grid_fold : hardware_axis_info list -> slot:int -> int * int option
 (** The binding arithmetic of a [Grid] loop at [slot >= 2] under the [.z] fold: [(stride, cap)] such
     that the loop binds [(z / stride) % cap] — [stride] the product of the per-slot maxima of grid
-    slots in [\[2, slot)], [cap = None] (no modulo) when no higher grid slot exists in the kernel.
-    [(1, None)] — the bare [.z] register — for the common single-slot-2 case. *)
+    slots in [\[2, slot)], [cap = Some m] with [m] the loop's own slot maximum when a higher grid
+    slot exists in the kernel, [None] (no modulo) when this is the topmost folded slot, since then
+    [z / stride < m] already. [(1, None)] — the bare [.z] register — for the common single-slot-2
+    case. *)
 
 val scope_purity_violation : t -> string option
 (** gh-ocannl-584: the predicate form of {!validate_scope_bodies} — [None] when every [Local_scope]
@@ -1773,30 +1793,35 @@ type optimize_ctx = {
 val empty_optimize_ctx : unit -> optimize_ctx
 
 val copy_optimize_ctx : optimize_ctx -> optimize_ctx
-(** A shallow-copy fork of the lineage state ([computations] and [placements] tables): the copy sees
-    everything decided so far; its later mutations are invisible to the original and to sibling
-    copies. Backend [compile] forks the incoming context's [optimize_ctx] through this, so sibling
-    candidate compiles from one frontier are hermetic. *)
+(** A shallow-copy fork of the lineage state (each of its tables): the copy sees everything decided
+    so far; its later mutations are invisible to the original and to sibling copies. Backend
+    [compile] forks the incoming context's [optimize_ctx] through this, so sibling candidate
+    compiles from one frontier are hermetic. *)
 
 (** {2 The placement provenances this module reads back}
 
     The tags some code interrogates are {!Tnode.provenance} constructors, so both functions below
-    are exhaustive matches rather than comparisons that can silently stop matching; the one-site
-    tags this module mints are [Site] literals at their raise sites. *)
+    are exhaustive matches rather than comparisons that can silently stop matching: adding a cap
+    breaks them until its policy is stated. The one-site tags this module mints are [Site] literals
+    at their raise sites, where the surrounding comment is the explanation. *)
 
 val is_cap_provenance : Tnode.provenance -> bool
-(** Whether the tag is one of [decide_placements]' three heuristic caps: a flippable policy prior
-    rather than a legality or observability verdict. *)
+(** Whether the tag is one of [decide_placements]' three heuristic caps: a policy prior, which the
+    decision-vector search may flip back to inlining ([`Inline]), rather than a legality rejection
+    or an observability pessimization, which it must not flip. *)
 
 val cap_provenance_setting : Tnode.provenance -> string option
 (** The configuration key whose cap forced the decision, when a cap did — the setting to raise to
-    try to keep the node virtual instead of materializing it. *)
+    try to keep the node virtual instead of materializing it, paying recompute instead of memory: a
+    remedy a diagnostic advising materialization cannot otherwise mention (gh-ocannl-609). Every cap
+    has a key: a policy prior nobody can change is not a prior. *)
 
 val decide_materialized : ?provenance:Tnode.provenance -> optimize_ctx -> Tnode.t list -> unit
-
 (** Records an [On_device] decision for each node this lineage has not already resolved otherwise —
-    the "materialize this node" move of the placement lattice. Nodes already resolved to [Virtual] /
-    [Local] / [Effectively_constant] keep their resolution: decisions are final within a lineage.
+    the "materialize this node" move of the placement lattice, and the [Materialize] half of the
+    inlining decision vector. Nodes already resolved to [Virtual] / [Local] / [Effectively_constant]
+    keep their resolution: decisions are final within a lineage, since already-compiled routines
+    depend on them.
 
     [Context.decide_materialized] is the context-level form (it forks the lineage first) and is what
     ordinary [Assignments] callers want. This raw form serves the paths holding an [optimize_ctx]
@@ -2465,7 +2490,8 @@ val canonicalize_sub_accumulations : t -> t
     split-reduce and accumulator residency treat them uniformly with [Ops.Add]. Excludes integer
     precisions, pointwise/non-reduction [Sub], right-hand [b - tn[idcs]], pre-existing [Local_scope]
     [Set_local]s and [Set_dynamic] scatters. Run by [optimize_proc] immediately after the entry
-    validation gates and before [cached_analyze_proc]; exposed for direct testing. *)
+    validation gates and before [cached_analyze_proc]; exposed for direct testing. The full
+    allowlist is the comment at the implementation. *)
 
 val sink_narrow_reduction_loops : t -> t
 (** In a perfect serial nest updating a narrow-float node read only at the written cell, put cell
@@ -2474,7 +2500,7 @@ val sink_narrow_reduction_loops : t -> t
     single-term axes (gh-ocannl-2479), need only interchange. For independent positive affine pairs
     that overlap (gh-ocannl-2423, gh-ocannl-2464), cell loops own every window that reaches the
     cell. Both preserve each cell's contribution order. Part of {!post_virtualization_pipeline},
-    after {!rewrite_one_hot_reductions}. *)
+    after {!rewrite_one_hot_reductions}. The full allowlist is the comment at the implementation. *)
 
 val widen_narrow_scatters :
   accum_prec:(Ops.prec -> Ops.prec) ->
@@ -2493,7 +2519,8 @@ val widen_narrow_scatters :
     bit-preserving on non-finites), routine [Local] targets without proven full-table coverage ahead
     of the load, slice-alias or virtual targets, multi-scatter statements, mismatched self-read
     index precisions, or statements touching [T] elsewhere. Called by {!specialize_proc} directly
-    after {!post_virtualization_pipeline}; exposed for direct testing. *)
+    after {!post_virtualization_pipeline}; exposed for direct testing. The full allowlist is the
+    comment at the implementation. *)
 
 val rewrite_one_hot_reductions : ?static_indices:Indexing.static_symbol list -> t -> t
 (** gh-343: rewrites the narrow one-hot embedding pattern -- an [Add] reduction over a loop variable
