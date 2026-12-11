@@ -95,5 +95,7 @@ r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, r first: r = 1_rgb, o = 1_bcast_i
 2*o<+k over a plain kernel into i, o's total first: i = 1_default, o = 1_bcast_if_1
 r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: solves: true
 r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: r = 1_rgb, o = 1_bcast_if_1, w = 2_default
+[o; r] then [k; r], each with total 1: solves: true
+shared factor: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
 one total over [r; o; k] under the concatenation and the window is refused: true
 set_equal refuses a closed broadcast top against a plain 1: true

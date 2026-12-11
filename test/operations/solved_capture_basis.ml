@@ -533,6 +533,26 @@ let () =
                 (match Row.get_dim_from_env env w with
                 | Some (Dim { d; basis; _ }) -> Printf.sprintf "%d_%s" d basis
                 | _ -> "?"))));
+  case "two deductions sharing a factor keep separate joint candidates" (fun () ->
+      (* A total of 1 over [o; r], then one over [k; r] with [r^o = 2_default] under [1_rgb] bounds
+         and the window [2*o<+k] over a plain 1. The first deduction's [r], [o] at the top together
+         fit, and the window names [k] plain; keyed by one shared factor, the two deductions would
+         merge into a candidate that puts [k] at the top too. *)
+      let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      solves_with "[o; r] then [k; r], each with total 1"
+        [
+          [ total_1 [ Var o; Var r ] ];
+          [
+            total_1 [ Var k; Var r ];
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            stride2_window o k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "shared factor: r = 1_%s, o = 1_%s, k = 1_%s\n" (basis_of env r)
+            (basis_of env o) (basis_of env k)));
   case "boundary: a proper subset of one deduction at the top is not tried" (fun () ->
       (* Known refusal, deferred to the follow-up "complete search (or backtracking) for
          unit-quotient fallback". One total of 1 over [r; o; k], [r^o = 2_default] under [1_rgb]

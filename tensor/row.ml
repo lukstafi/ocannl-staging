@@ -1230,12 +1230,12 @@ let row_group_map ~f = function
    (gh-ocannl-2677). *)
 type size_fallback =
   | Fallback_default
-  | Fallback_broadcast_top of { site : site_tag; group : dim_var; eager_basis : string }
-      (** [group] names the deduction: the factors one quotient sized share it, as the first
-          factor's variable, kept as an identity and never substituted. [eager_basis] is what the
-          deduction bound before gh-ocannl-2677: the top for a product's factors, [default] for a
-          single remaining factor. A claim no candidate places takes it, so a shape the eager
-          deduction solved still solves. *)
+  | Fallback_broadcast_top of { site : site_tag; group : dim_var list; eager_basis : string }
+      (** [group] names the deduction: the factors one quotient sized share it, as the list of their
+          variables, kept as an identity and never substituted. Two deductions sharing a factor stay
+          apart. [eager_basis] is what the deduction bound before gh-ocannl-2677: the top for a
+          product's factors, [default] for a single remaining factor. A claim no candidate places
+          takes it, so a shape the eager deduction solved still solves. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =
@@ -1353,12 +1353,12 @@ let unit_quotient ?(eager_basis = bcast_if_1) ~site ~group ~origin v =
 (* The unit claims of one deduction, siblings of one group. *)
 let unit_quotients ~site ~origin = function
   | [] -> []
-  | group :: _ as vs -> List.map vs ~f:(unit_quotient ~site ~group ~origin)
+  | _ :: _ as group -> List.map group ~f:(unit_quotient ~site ~group ~origin)
 
 (* A total's quotient [n] for its one remaining factor: a size fact at 1 ([unit_quotient]), also
    when substitution left the factor alone; the [default] atom above 1. *)
 let single_factor_quotient ~site ~origin v n =
-  if n = 1 then unit_quotient ~eager_basis:default_basis ~site ~group:v ~origin v
+  if n = 1 then unit_quotient ~eager_basis:default_basis ~site ~group:[ v ] ~origin v
   else Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
@@ -1978,11 +1978,9 @@ let rec row_conjunction ~prov ~origin stage constr1 constr2 =
                 if reminder = 1 then
                   (* reminder is 1: equate all variables on both sides to 1 *)
                   let claims =
-                    match divided_by @ vars with
-                    | [] -> []
-                    | group :: _ ->
-                        List.map divided_by ~f:(unit_quotient ~site:43 ~group ~origin)
-                        @ List.map vars ~f:(unit_quotient ~site:44 ~group ~origin)
+                    let group = divided_by @ vars in
+                    List.map divided_by ~f:(unit_quotient ~site:43 ~group ~origin)
+                    @ List.map vars ~f:(unit_quotient ~site:44 ~group ~origin)
                   in
                   Some (claims, Exact dims)
                 else if List.is_empty divided_by && List.length vars = 1 && reminder > 0 then
@@ -7819,14 +7817,12 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
             | Dim_size { fallback = Fallback_broadcast_top { group; _ }; _ } -> Some group
             | _ -> None
           in
+          let same_group = Option.equal (List.equal equal_dim_var) in
           let groups =
             List.filter_map top_sizes ~f:group_of
-            |> List.stable_dedup ~compare:compare_dim_var
+            |> List.stable_dedup ~compare:(List.compare compare_dim_var)
             |> List.filter_map ~f:(fun g ->
-                match
-                  List.filter top_sizes ~f:(fun c ->
-                      Option.equal equal_dim_var (group_of c) (Some g))
-                with
+                match List.filter top_sizes ~f:(fun c -> same_group (group_of c) (Some g)) with
                 | _ :: _ :: _ as siblings -> Some siblings
                 | _ -> None)
           in

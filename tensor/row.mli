@@ -285,12 +285,12 @@ val row_group_to_list : row_group -> t list
     site is trace provenance. *)
 type size_fallback =
   | Fallback_default
-  | Fallback_broadcast_top of { site : site_tag; group : dim_var; eager_basis : string }
-      (** [group] names the deduction: the factors one quotient sized share it, as the first
-          factor's variable, kept as an identity and never substituted. [eager_basis] is what the
-          deduction bound before gh-ocannl-2677: the top for a product's factors, [default] for a
-          single remaining factor. A claim no candidate places takes it, so a shape the eager
-          deduction solved still solves. *)
+  | Fallback_broadcast_top of { site : site_tag; group : dim_var list; eager_basis : string }
+      (** [group] names the deduction: the factors one quotient sized share it, as the list of their
+          variables, kept as an identity and never substituted. Two deductions sharing a factor stay
+          apart. [eager_basis] is what the deduction bound before gh-ocannl-2677: the top for a
+          product's factors, [default] for a single remaining factor. A claim no candidate places
+          takes it, so a shape the eager deduction solved still solves. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =
