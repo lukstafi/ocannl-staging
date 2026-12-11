@@ -653,13 +653,35 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
      operand's valid region; the clamp is rendered here as a range guard on the accumulation
      statement — an out-of-range position contributes the accumulation identity, which is the same
      as not visiting it. [index_interval] bounds a semantic index over the loop ranges of its
-     symbols; [None] when a symbol's range is unknown (e.g. a static routine binding), leaving the
-     access unguarded (conservative: such accesses are in-range by construction). *)
-  let index_interval ~sizes (idx : Indexing.axis_index) : (int * int) option =
-    Option.bind (Indexing.affine_terms idx)
-      ~f:
-        (Indexing.affine_range ~range:(fun s ->
-             Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
+     symbols; [`Unbounded] when a symbol's range is unknown (e.g. a static routine binding), leaving
+     the access unguarded (conservative: such accesses are in-range by construction). A bound the
+     host integer cannot represent is [`Overflow], never a wrapped range: a wrapped bound can look
+     in range and drop a guard the access needs, so the caller keeps both guards. *)
+  let index_interval ~sizes (idx : Indexing.axis_index) =
+    let exception Range_overflow in
+    let add a b =
+      let c = a + b in
+      if Bool.equal (a >= 0) (b >= 0) && not (Bool.equal (c >= 0) (a >= 0)) then
+        raise Range_overflow
+      else c
+    in
+    let mul a b =
+      if a = 0 || b = 0 then 0
+      else
+        let c = a * b in
+        if c / a <> b || (a = -1 && b = Int.min_value) || (b = -1 && a = Int.min_value) then
+          raise Range_overflow
+        else c
+    in
+    match
+      Option.bind (Indexing.affine_terms idx)
+        ~f:
+          (Indexing.affine_range ~add ~mul ~range:(fun s ->
+               Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
+    with
+    | Some range -> `Bounded range
+    | None -> `Unbounded
+    | exception Range_overflow -> `Overflow
   in
   (* Range-guard conditions for the axes of an access at (semantic, pre-padding-shift) [idcs] that
      can escape the operand's valid region [0, N) — unless the escape is covered by committed
@@ -695,19 +717,22 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
         if i >= Array.length sem_dims then None
         else
           match index_interval ~sizes idx with
-          | None -> None
-          | Some (lo, hi) -> (
+          | `Unbounded -> None
+          | (`Bounded _ | `Overflow) as range -> (
               let n = sem_dims.(i) in
-              if lo >= 0 && hi < n then None
+              let below, above =
+                match range with `Bounded (lo, hi) -> (lo < 0, hi >= n) | `Overflow -> (true, true)
+              in
+              if not (below || above) then None
               else
                 let covered =
-                  match padding with
-                  | Some (pads, v) ->
+                  match (padding, range) with
+                  | Some (pads, v), `Bounded (lo, hi) ->
                       i < Array.length pads
                       && Float.(v = Ops.neutral_elem accum)
                       && lo >= -pads.(i).Ops.left
                       && hi < n + pads.(i).Ops.right
-                  | None -> false
+                  | _ -> false
                 in
                 if covered then (
                   Option.iter covered_write ~f:(fun r -> r := true);
@@ -716,12 +741,12 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
                   (* One canonical shape per role: a lower bound is a direct [0 <= idx], an upper
                      bound the strict [idx < n]. *)
                   let lower =
-                    if lo < 0 then
+                    if below then
                       Some (Low_level.Binop (Ops.Cmple, embed (Indexing.Fixed_idx 0), embed idx))
                     else None
                   in
                   let upper =
-                    if hi >= n then
+                    if above then
                       Some (Low_level.Binop (Ops.Cmplt, embed idx, embed (Indexing.Fixed_idx n)))
                     else None
                   in

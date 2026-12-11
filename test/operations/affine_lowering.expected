@@ -2,6 +2,10 @@ injective scatter: no neutral-init Zero_out: true
 injective scatter: plain setter (no read-modify-write): true
 non-injective scatter: emits neutral-init Zero_out: true
 non-injective scatter: read-modify-write accumulation: true
+overflowing scatter 2^61*s - 1: lower guard kept: true
+overflowing scatter 2^61*s - 1: upper guard kept: true
+overflowing scatter -(2^61+1)*s + 2: lower guard kept: true
+overflowing scatter -(2^61+1)*s + 2: upper guard kept: true
 AC6 unit-solve(plain): virtual=[10. 11. 12. 13. 14. 15.] expected=[10. 11. 12. 13. 14. 15.]
 AC6 unit-solve(plain) dst virtualized (Stage B path exercised): true
 AC6 unit-solve(plain) virtual matches expected: true
