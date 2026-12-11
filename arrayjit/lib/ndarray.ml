@@ -92,20 +92,6 @@ let precision_to_bigarray_kind (type ocaml elt_t) (prec : (ocaml, elt_t) Ops.pre
   | Ops.Single -> Bigarray.Float32
   | Ops.Double -> Bigarray.Float64
 
-let precision_string = function
-  | Byte_nd _ -> "byte"
-  | Uint16_nd _ -> "uint16"
-  | Int32_nd _ -> "int32"
-  | Uint32_nd _ -> "uint32"
-  | Int64_nd _ -> "int64"
-  | Uint64_nd _ -> "uint64"
-  | Uint4x32_nd _ -> "uint4x32"
-  | Half_nd _ -> "half"
-  | Bfloat16_nd _ -> "bfloat16"
-  | Fp8_nd _ -> "fp8"
-  | Single_nd _ -> "single"
-  | Double_nd _ -> "double"
-
 let get_prec = function
   | Byte_nd _ -> Ops.byte
   | Uint16_nd _ -> Ops.uint16
@@ -119,6 +105,8 @@ let get_prec = function
   | Fp8_nd _ -> Ops.fp8
   | Single_nd _ -> Ops.single
   | Double_nd _ -> Ops.double
+
+let precision_string nd = Ops.prec_string (get_prec nd)
 
 type 'r apply_with_prec = {
   f : 'ocaml 'elt_t. ('ocaml, 'elt_t) Ops.precision -> ('ocaml, 'elt_t) bigarray -> 'r;

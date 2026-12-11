@@ -221,35 +221,25 @@ let prec_string = function
 
 let prec_of_string s = prec_of_sexp (Sexp.Atom (String.(capitalize @@ lowercase s) ^ "_prec"))
 
-let equal_prec p1 p2 =
-  match (p1, p2) with
-  | Void_prec, Void_prec -> true
-  | Byte_prec _, Byte_prec _ -> true
-  | Uint16_prec _, Uint16_prec _ -> true
-  | Int32_prec _, Int32_prec _ -> true
-  | Uint32_prec _, Uint32_prec _ -> true
-  | Int64_prec _, Int64_prec _ -> true
-  | Uint64_prec _, Uint64_prec _ -> true
-  | Uint4x32_prec _, Uint4x32_prec _ -> true
-  | Half_prec _, Half_prec _ -> true
-  | Bfloat16_prec _, Bfloat16_prec _ -> true
-  | Fp8_prec _, Fp8_prec _ -> true
-  | Single_prec _, Single_prec _ -> true
-  | Double_prec _, Double_prec _ -> true
-  | Void_prec, _
-  | Byte_prec _, _
-  | Uint16_prec _, _
-  | Int32_prec _, _
-  | Uint32_prec _, _
-  | Int64_prec _, _
-  | Uint64_prec _, _
-  | Uint4x32_prec _, _
-  | Half_prec _, _
-  | Bfloat16_prec _, _
-  | Fp8_prec _, _
-  | Single_prec _, _
-  | Double_prec _, _ ->
-      false
+open struct
+  (* The constructor order of [prec]: [equal_prec] and [compare_prec] compare it. *)
+  let prec_rank = function
+    | Void_prec -> 0
+    | Byte_prec _ -> 1
+    | Uint16_prec _ -> 2
+    | Int32_prec _ -> 3
+    | Uint32_prec _ -> 4
+    | Int64_prec _ -> 5
+    | Uint64_prec _ -> 6
+    | Uint4x32_prec _ -> 7
+    | Half_prec _ -> 8
+    | Bfloat16_prec _ -> 9
+    | Fp8_prec _ -> 10
+    | Single_prec _ -> 11
+    | Double_prec _ -> 12
+end
+
+let equal_prec p1 p2 = prec_rank p1 = prec_rank p2
 
 (** Strict exact-integer cutoff: [2^53]. *)
 let exact_int_cutoff = 9007199254740992.0
@@ -338,45 +328,7 @@ let widens_exactly ~from ~to_ =
       | Some (lo, hi), None, Some limit -> Float.(max (abs lo) hi <= limit)
       | _ -> false)
 
-let compare_prec p1 p2 =
-  match (p1, p2) with
-  | Void_prec, Void_prec -> 0
-  | Byte_prec _, Byte_prec _ -> 0
-  | Uint16_prec _, Uint16_prec _ -> 0
-  | Int32_prec _, Int32_prec _ -> 0
-  | Uint32_prec _, Uint32_prec _ -> 0
-  | Int64_prec _, Int64_prec _ -> 0
-  | Uint64_prec _, Uint64_prec _ -> 0
-  | Uint4x32_prec _, Uint4x32_prec _ -> 0
-  | Half_prec _, Half_prec _ -> 0
-  | Bfloat16_prec _, Bfloat16_prec _ -> 0
-  | Fp8_prec _, Fp8_prec _ -> 0
-  | Single_prec _, Single_prec _ -> 0
-  | Double_prec _, Double_prec _ -> 0
-  | Void_prec, _ -> -1
-  | _, Void_prec -> 1
-  | Byte_prec _, _ -> -1
-  | _, Byte_prec _ -> 1
-  | Uint16_prec _, _ -> -1
-  | _, Uint16_prec _ -> 1
-  | Int32_prec _, _ -> -1
-  | _, Int32_prec _ -> 1
-  | Uint32_prec _, _ -> -1
-  | _, Uint32_prec _ -> 1
-  | Int64_prec _, _ -> -1
-  | _, Int64_prec _ -> 1
-  | Uint64_prec _, _ -> -1
-  | _, Uint64_prec _ -> 1
-  | Uint4x32_prec _, _ -> -1
-  | _, Uint4x32_prec _ -> 1
-  | Half_prec _, _ -> -1
-  | _, Half_prec _ -> 1
-  | Bfloat16_prec _, _ -> -1
-  | _, Bfloat16_prec _ -> 1
-  | Fp8_prec _, _ -> -1
-  | _, Fp8_prec _ -> 1
-  | Single_prec _, _ -> -1
-  | _, Single_prec _ -> 1
+let compare_prec p1 p2 = compare_int (prec_rank p1) (prec_rank p2)
 
 let prec_in_bytes = function
   | Void_prec -> 0
@@ -889,6 +841,17 @@ let c_sat01_gate_condition =
   ( "__extension__ ({ __auto_type ocannl_sat01_x__ = (",
     "); (ocannl_sat01_x__ > 0) & (ocannl_sat01_x__ < 1); })" )
 
+open struct
+  (* The C math library's function for [name] at [prec]: the [double] one for [double], integer and
+     fp8 operands, the [float] one (suffix [f]) otherwise. *)
+  let libm_name prec name =
+    match prec with
+    | Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
+    | Uint64_prec _ | Fp8_prec _ ->
+        name
+    | Void_prec | Uint4x32_prec _ | Half_prec _ | Bfloat16_prec _ | Single_prec _ -> name ^ "f"
+end
+
 let binop_c_syntax prec v =
   match (v, prec) with
   | Arg1, _ -> invalid_arg "Ops.binop_c_syntax: Arg1 is not an operator"
@@ -898,12 +861,11 @@ let binop_c_syntax prec v =
   | Sub, _ -> ("(", " -", ")")
   | Mul, _ -> ("(", " *", ")")
   | Div, _ -> ("(", " /", ")")
-  | ToPowOf, Double_prec _ -> ("pow(", ",", ")")
   | ( ToPowOf,
       ( Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _ | Uint64_prec _
       | Fp8_prec _ ) ) ->
       invalid_arg "Ops.binop_c_syntax: ToPowOf not supported for integer precisions"
-  | ToPowOf, _ -> ("powf(", ",", ")")
+  | ToPowOf, _ -> (libm_name prec "pow" ^ "(", ",", ")")
   | ( Relu_gate,
       ( Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _ | Uint64_prec _
       | Fp8_prec _ ) ) ->
@@ -924,10 +886,8 @@ let binop_c_syntax prec v =
   | Min, (Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _ | Uint64_prec _)
     ->
       ("OCANNL_MIN(", ",", ")")
-  | Max, (Double_prec _ | Fp8_prec _) -> ("fmax(", ",", ")")
-  | Max, _ -> ("fmaxf(", ",", ")")
-  | Min, (Double_prec _ | Fp8_prec _) -> ("fmin(", ",", ")")
-  | Min, _ -> ("fminf(", ",", ")")
+  | Max, _ -> (libm_name prec "fmax" ^ "(", ",", ")")
+  | Min, _ -> (libm_name prec "fmin" ^ "(", ",", ")")
   (* C's [%] takes integer operands only; a float remainder is [fmod], which truncates the quotient
      as [%] does on integers (gh-ocannl-1684). *)
   | Mod, Double_prec _ -> ("fmod(", ",", ")")
@@ -1000,21 +960,6 @@ let unop_cd_syntax = function
 let vec_unop_cd_syntax = function Uint4x32_to_prec_uniform -> "uint4x32_to_prec_uniform"
 
 let unop_c_syntax prec op =
-  let fmax () =
-    (* See: https://en.cppreference.com/w/c/numeric/math/fmax option (4) *)
-    match prec with
-    | Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-    | Uint64_prec _ | Fp8_prec _ ->
-        "fmax"
-    | _ -> "fmaxf"
-  in
-  let fmin () =
-    match prec with
-    | Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-    | Uint64_prec _ | Fp8_prec _ ->
-        "fmin"
-    | _ -> "fminf"
-  in
   match (op, prec) with
   | (Identity | Round_prec), _ -> ("", "")
   (* The integer arms are integer-typed (gh-ocannl-1883), through the common-type comparisons of the
@@ -1023,48 +968,22 @@ let unop_c_syntax prec op =
     ->
       ("OCANNL_MAX(0, ", ")")
   | Relu, Fp8_prec _ -> ("fmax(0, ", ")")
-  | Relu, _ -> (fmax () ^ "(0.0, ", ")")
+  | Relu, _ ->
+      (* See: https://en.cppreference.com/w/c/numeric/math/fmax option (4) *)
+      (libm_name prec "fmax" ^ "(0.0, ", ")")
   | ( Satur01,
       (Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _ | Uint64_prec _) )
     ->
       ("OCANNL_MAX(0, OCANNL_MIN(1, ", "))")
   | Satur01, Fp8_prec _ -> ("fmax(0, fmin(1, ", "))")
-  | Satur01, _ -> (fmax () ^ "(0.0, " ^ fmin () ^ "(1.0, ", "))")
-  | ( Exp,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("exp(", ")")
-  | Exp, _ -> ("expf(", ")")
-  | ( Log,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("log(", ")")
-  | Log, _ -> ("logf(", ")")
-  | ( Exp2,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("exp2(", ")")
-  | Exp2, _ -> ("exp2f(", ")")
-  | ( Log2,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("log2(", ")")
-  | Log2, _ -> ("log2f(", ")")
-  | ( Sin,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("sin(", ")")
-  | Sin, _ -> ("sinf(", ")")
-  | ( Cos,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("cos(", ")")
-  | Cos, _ -> ("cosf(", ")")
-  | ( Sqrt,
-      ( Double_prec _ | Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _
-      | Uint64_prec _ | Fp8_prec _ ) ) ->
-      ("sqrt(", ")")
-  | Sqrt, _ -> ("sqrtf(", ")")
+  | Satur01, _ -> (libm_name prec "fmax" ^ "(0.0, " ^ libm_name prec "fmin" ^ "(1.0, ", "))")
+  | Exp, _ -> (libm_name prec "exp" ^ "(", ")")
+  | Log, _ -> (libm_name prec "log" ^ "(", ")")
+  | Exp2, _ -> (libm_name prec "exp2" ^ "(", ")")
+  | Log2, _ -> (libm_name prec "log2" ^ "(", ")")
+  | Sin, _ -> (libm_name prec "sin" ^ "(", ")")
+  | Cos, _ -> (libm_name prec "cos" ^ "(", ")")
+  | Sqrt, _ -> (libm_name prec "sqrt" ^ "(", ")")
   | ( Recip,
       ( Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _ | Uint64_prec _
       | Fp8_prec _ ) ) ->
@@ -1074,8 +993,7 @@ let unop_c_syntax prec op =
       ( Byte_prec _ | Uint16_prec _ | Int32_prec _ | Uint32_prec _ | Int64_prec _ | Uint64_prec _
       | Fp8_prec _ ) ) ->
       invalid_arg "Ops.unop_c_syntax: Recip_sqrt not supported for integer precisions"
-  | Recip_sqrt, Double_prec _ -> ("(1.0 / sqrt(", "))")
-  | Recip_sqrt, _ -> ("(" ^ c_float_literal prec "1.0" ^ " / sqrtf(", "))")
+  | Recip_sqrt, _ -> ("(" ^ c_float_literal prec "1.0" ^ " / " ^ libm_name prec "sqrt" ^ "(", "))")
   | Neg, _ -> ("(-(", "))")
   | Trunc, Double_prec _ -> ("trunc(", ")")
   (* An integer operand is its own truncation: [truncf] returned a [float], which [%] does not take
