@@ -3732,11 +3732,29 @@ let captured_log_prefix = ref "!@#"
 
 type captured_log_processor = { log_processor_prefix : string; process_logs : string list -> unit }
 
-let captured_log_processors : captured_log_processor list ref = ref []
+(* Where a registration goes (gh-ocannl-2767). Only the outermost capturing window captures: one
+   opened inside it runs its body in place, so the processors registered there join the enclosing
+   window's, which serves them all once, with the lines in stdout order, and releases them on exit;
+   closing the inner window clears nothing. With no window open, registrations wait for the next
+   window: a CUDA or HIP launch registers whenever routine logging is on, and its device-side
+   [printf] reaches stdout at a later synchronization, which can fall inside that next window. Each
+   launch's prefix is its own run id, so a waiting processor claims only its own launch's lines;
+   dropped, it would leave the window to swallow them. The next window adopts the waiting
+   processors. Under [never_capture_stdout] no next window captures, so a registration made with
+   none open is dropped; one made inside an open window still belongs to it. *)
+type log_processor_scope =
+  | Awaiting_window of captured_log_processor list
+  | In_window of captured_log_processor list
+
+let log_processor_scope = ref (Awaiting_window [])
 
 let add_log_processor ~prefix process_logs =
-  captured_log_processors :=
-    { log_processor_prefix = prefix; process_logs } :: !captured_log_processors
+  let processor = { log_processor_prefix = prefix; process_logs } in
+  match !log_processor_scope with
+  | In_window processors -> log_processor_scope := In_window (processor :: processors)
+  | Awaiting_window processors ->
+      if not (never_capture_stdout ()) then
+        log_processor_scope := Awaiting_window (processor :: processors)
 
 external input_scan_line : Stdlib.in_channel -> int = "caml_ml_input_scan_line"
 external flush_c_streams : unit -> unit = "ocannl_flush_c_streams"
@@ -3756,119 +3774,149 @@ let stdout_capture_depth = Atomic.make 0
 let capture_stdout_logs_window arg =
   if never_capture_stdout () || not (debug_log_from_routines ()) then arg ()
   else
-    Exn.protect
-      ~finally:(fun () -> captured_log_processors := [])
-      ~f:(fun () ->
-        Stdlib.flush Stdlib.stdout;
-        flush_c_streams ();
-        (* Ensure previous stdout is flushed *)
-        let original_stdout_fd = Unix.dup Unix.stdout in
-
-        let pipe_read_fd, pipe_write_fd = Unix.pipe ~cloexec:true () in
-        Unix.dup2 pipe_write_fd Unix.stdout;
-
-        (* pipe_write_fd is now the new Stdlib.stdout, do not close it in parent until done. *)
-        (* The reader domain will close pipe_read_fd. *)
-        let collected_logs_ref = ref [] in
-        let reader_domain_failed = Atomic.make false in
-
-        (* The reader's own duplicate of the original stdout, for immediate passthrough. Made here,
-           before the reader is spawned: the reader made it itself, so when [arg] returned before
-           the reader had run, [original_stdout_fd] was already closed, the [dup] failed with
-           [EBADF] and the window lost every line it caught (gh-ocannl-1636). *)
-        let orig_out_fd = Unix.dup ~cloexec:true original_stdout_fd in
-        let reader_domain_logic () =
-          let in_channel = Unix.in_channel_of_descr pipe_read_fd in
-          let orig_out = Unix.out_channel_of_descr orig_out_fd in
-          try
-            while true do
-              let _is_endlined, line = input_line in_channel in
-              match String.chop_prefix ~prefix:!captured_log_prefix line with
-              | Some logline -> collected_logs_ref := logline :: !collected_logs_ref
-              | None ->
-                  (* Forward non-log lines to original stdout immediately *)
-                  Stdlib.output_string orig_out (line ^ "\n");
-                  Stdlib.flush orig_out
-            done
-          with
-          | End_of_file ->
-              (* Normal termination of the reader: the loop above only ends here, so both channels
-                 are closed here, or each window leaks two descriptors -- one per logged launch
-                 under [routine_log_window] (gh-ocannl-1636). *)
-              Stdlib.close_out_noerr orig_out;
-              Stdlib.close_in_noerr in_channel (* This closes pipe_read_fd *)
-          | exn ->
-              Stdlib.close_out_noerr orig_out;
-              Atomic.set reader_domain_failed true;
-              Stdio.eprintf "Exception in stdout reader domain: %s\nBacktrace:\n%s\n%!"
-                (Exn.to_string exn)
-                (Stdlib.Printexc.get_backtrace ());
-              Stdlib.close_in_noerr in_channel (* This closes pipe_read_fd *);
-              Stdlib.Printexc.raise_with_backtrace exn (Stdlib.Printexc.get_raw_backtrace ())
+    match !log_processor_scope with
+    | In_window _ ->
+        (* Nested: stdout is already the enclosing window's pipe, which collects this window's log
+           lines in stdout order, and whose close serves the processors registered here, once. A
+           pipe of its own would take those lines from the enclosing window's processors. *)
+        arg ()
+    | Awaiting_window waiting ->
+        log_processor_scope := In_window waiting;
+        (* Once: the processors run after it, and a registration one of them makes lands in the
+           restored scope, which the [finally] must not overwrite. *)
+        let restored = ref false in
+        let restore () =
+          if not !restored then (
+            restored := true;
+            log_processor_scope := Awaiting_window [])
         in
+        Exn.protect ~finally:restore ~f:(fun () ->
+            Stdlib.flush Stdlib.stdout;
+            flush_c_streams ();
+            (* Ensure previous stdout is flushed *)
+            let original_stdout_fd = Unix.dup Unix.stdout in
 
-        let process_captured_logs () =
-          if not (Atomic.get reader_domain_failed) then
-            let captured_output = List.rev !collected_logs_ref in
-            List.iter (List.rev !captured_log_processors)
-              ~f:(fun { log_processor_prefix; process_logs } ->
-                process_logs
-                @@ List.filter_map captured_output
-                     ~f:(String.chop_prefix ~prefix:log_processor_prefix))
-        in
-        let reader_domain = Domain.spawn reader_domain_logic in
+            let pipe_read_fd, pipe_write_fd = Unix.pipe ~cloexec:true () in
+            Unix.dup2 pipe_write_fd Unix.stdout;
 
-        let result =
-          try arg ()
-          with exn ->
-            (* Ensure cleanup even if arg() fails *)
+            (* pipe_write_fd is now the new Stdlib.stdout, do not close it in parent until done. *)
+            (* The reader domain will close pipe_read_fd. *)
+            let collected_logs_ref = ref [] in
+            let reader_domain_failed = Atomic.make false in
+
+            (* The reader's own duplicate of the original stdout, for immediate passthrough. Made
+               here, before the reader is spawned: the reader made it itself, so when [arg] returned
+               before the reader had run, [original_stdout_fd] was already closed, the [dup] failed
+               with [EBADF] and the window lost every line it caught (gh-ocannl-1636). *)
+            let orig_out_fd = Unix.dup ~cloexec:true original_stdout_fd in
+            let reader_domain_logic () =
+              let in_channel = Unix.in_channel_of_descr pipe_read_fd in
+              let orig_out = Unix.out_channel_of_descr orig_out_fd in
+              try
+                while true do
+                  let _is_endlined, line = input_line in_channel in
+                  match String.chop_prefix ~prefix:!captured_log_prefix line with
+                  | Some logline -> collected_logs_ref := logline :: !collected_logs_ref
+                  | None ->
+                      (* Forward non-log lines to original stdout immediately *)
+                      Stdlib.output_string orig_out (line ^ "\n");
+                      Stdlib.flush orig_out
+                done
+              with
+              | End_of_file ->
+                  (* Normal termination of the reader: the loop above only ends here, so both
+                     channels are closed here, or each window leaks two descriptors -- one per
+                     logged launch under [routine_log_window] (gh-ocannl-1636). *)
+                  Stdlib.close_out_noerr orig_out;
+                  Stdlib.close_in_noerr in_channel (* This closes pipe_read_fd *)
+              | exn ->
+                  Stdlib.close_out_noerr orig_out;
+                  Atomic.set reader_domain_failed true;
+                  Stdio.eprintf "Exception in stdout reader domain: %s\nBacktrace:\n%s\n%!"
+                    (Exn.to_string exn)
+                    (Stdlib.Printexc.get_backtrace ());
+                  Stdlib.close_in_noerr in_channel (* This closes pipe_read_fd *);
+                  Stdlib.Printexc.raise_with_backtrace exn (Stdlib.Printexc.get_raw_backtrace ())
+            in
+
+            let process_captured_logs () =
+              let processors =
+                match !log_processor_scope with
+                | In_window processors -> processors
+                | Awaiting_window _ -> []
+              in
+              (* Stdout is the process's again, so a window a processor opens must capture for
+                 itself, not join this closed one. *)
+              restore ();
+              if not (Atomic.get reader_domain_failed) then (
+                let captured_output = List.rev !collected_logs_ref in
+                (* Every processor runs, the ones nested windows registered included, before the
+                   first failure is raised: these lines are read once. *)
+                let first_failure = ref None in
+                List.iter (List.rev processors) ~f:(fun { log_processor_prefix; process_logs } ->
+                    try
+                      process_logs
+                      @@ List.filter_map captured_output
+                           ~f:(String.chop_prefix ~prefix:log_processor_prefix)
+                    with exn ->
+                      if Option.is_none !first_failure then
+                        first_failure := Some (exn, Stdlib.Printexc.get_raw_backtrace ()));
+                Option.iter !first_failure ~f:(fun (exn, backtrace) ->
+                    Stdlib.Printexc.raise_with_backtrace exn backtrace))
+            in
+            let reader_domain = Domain.spawn reader_domain_logic in
+
+            let result =
+              try arg ()
+              with exn ->
+                (* Ensure cleanup even if arg() fails *)
+                Stdlib.flush Stdlib.stdout;
+                flush_c_streams ();
+                (* Flush to pipe_write_fd *)
+                Unix.close pipe_write_fd;
+                (* Signal EOF to reader domain *)
+                (* Restore stdout before waiting for the reader domain so that the write end of the pipe is
+           effectively closed (both the explicit [pipe_write_fd] descriptor above _and_ the
+           descriptor 1 obtained via [dup2] earlier). Otherwise the reader domain would never see an
+           EOF and [Domain.join] would block indefinitely. *)
+                Unix.dup2 original_stdout_fd Unix.stdout;
+                (* Restore stdout *)
+                Unix.close original_stdout_fd;
+
+                (* Now that all write descriptors for the pipe are closed, we can wait for the
+                   reader domain to finish. *)
+                (try Domain.join reader_domain
+                 with e ->
+                   Stdio.eprintf "Exception while joining reader domain (arg failed): %s\n%!"
+                     (Exn.to_string e));
+
+                process_captured_logs ();
+                Stdlib.Printexc.raise_with_backtrace exn (Stdlib.Printexc.get_raw_backtrace ())
+            in
+
+            (* Normal path: arg() completed successfully *)
             Stdlib.flush Stdlib.stdout;
             flush_c_streams ();
             (* Flush to pipe_write_fd *)
             Unix.close pipe_write_fd;
+
             (* Signal EOF to reader domain *)
-            (* Restore stdout before waiting for the reader domain so that the write end of the pipe is
-           effectively closed (both the explicit [pipe_write_fd] descriptor above _and_ the
-           descriptor 1 obtained via [dup2] earlier). Otherwise the reader domain would never see an
-           EOF and [Domain.join] would block indefinitely. *)
+
+            (* Restore stdout before waiting for the reader domain so that the write end of the pipe
+               is effectively closed and the reader can finish properly. *)
             Unix.dup2 original_stdout_fd Unix.stdout;
             (* Restore stdout *)
             Unix.close original_stdout_fd;
 
-            (* Now that all write descriptors for the pipe are closed, we can wait for the reader
-               domain to finish. *)
             (try Domain.join reader_domain
              with e ->
-               Stdio.eprintf "Exception while joining reader domain (arg failed): %s\n%!"
-                 (Exn.to_string e));
+               Stdio.eprintf "Exception while joining reader domain (arg succeeded): %s\n%!"
+                 (Exn.to_string e);
+               if Atomic.get reader_domain_failed then
+                 Stdlib.Printexc.raise_with_backtrace e (Stdlib.Printexc.get_raw_backtrace ()));
 
             process_captured_logs ();
-            Stdlib.Printexc.raise_with_backtrace exn (Stdlib.Printexc.get_raw_backtrace ())
-        in
-
-        (* Normal path: arg() completed successfully *)
-        Stdlib.flush Stdlib.stdout;
-        flush_c_streams ();
-        (* Flush to pipe_write_fd *)
-        Unix.close pipe_write_fd;
-
-        (* Signal EOF to reader domain *)
-
-        (* Restore stdout before waiting for the reader domain so that the write end of the pipe is
-           effectively closed and the reader can finish properly. *)
-        Unix.dup2 original_stdout_fd Unix.stdout;
-        (* Restore stdout *)
-        Unix.close original_stdout_fd;
-
-        (try Domain.join reader_domain
-         with e ->
-           Stdio.eprintf "Exception while joining reader domain (arg succeeded): %s\n%!"
-             (Exn.to_string e);
-           if Atomic.get reader_domain_failed then
-             Stdlib.Printexc.raise_with_backtrace e (Stdlib.Printexc.get_raw_backtrace ()));
-
-        process_captured_logs ();
-        result)
+            result)
 
 let capture_stdout_logs arg =
   Atomic.incr stdout_capture_depth;
