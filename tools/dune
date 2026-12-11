@@ -34,10 +34,25 @@
  (modules fit_envelope)
  (libraries base stdio arrayjit.utils arrayjit.ir))
 
+; The calibration tools' shared refusal of their arguments: exit 64, apart from a crash's 2.
+
+(library
+ (name usage_refusal)
+ (modules usage_refusal)
+ (libraries stdio))
+
 (executable
  (name calibrate_bandwidth)
  (modules calibrate_bandwidth)
- (libraries base stdio utils ir context ocannl arrayjit.autotune))
+ (libraries
+  base
+  stdio
+  utils
+  ir
+  context
+  ocannl
+  arrayjit.autotune
+  usage_refusal))
 
 ; gh-ocannl-657: the GPU half of the e5m2 codec verification. A tool rather than a test because it
 ; needs a GPU and sweeps 2^32 float patterns plus 17.2e9 doubles; the CPU half is
@@ -152,12 +167,28 @@
 (executable
  (name calibrate_cache_capacity)
  (modules calibrate_cache_capacity)
- (libraries base stdio utils ir context ocannl arrayjit.autotune))
+ (libraries
+  base
+  stdio
+  utils
+  ir
+  context
+  ocannl
+  arrayjit.autotune
+  usage_refusal))
 
 (executable
  (name calibrate_issue_rate)
  (modules calibrate_issue_rate)
- (libraries base stdio utils context ocannl arrayjit.autotune arrayjit.ir))
+ (libraries
+  base
+  stdio
+  utils
+  context
+  ocannl
+  arrayjit.autotune
+  arrayjit.ir
+  usage_refusal))
 
 ; gh-ocannl-2394: extract a saved autotune winner into a digest-free replay fixture.
 

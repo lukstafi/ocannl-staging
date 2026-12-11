@@ -54,6 +54,9 @@
 # fitted line) and the driver stops before any later cell ranks by it: extend the grid past that
 # edge with FILL_CANDIDATES, or set ADMIT_UPPER_EDGE_FILL=1 to pass the capped fit on
 # (--admit-upper-edge). Both are refused in a mode that runs no issue cell.
+# A calibration cell whose tool rejects the arguments this driver passed (exit 64, EX_USAGE) stops
+# the driver: no requested fit exists. A crash (an uncaught exception's 2) is counted failed instead,
+# the later cells running under the shipped constants.
 # CAPACITY_ONLY=1 (gh-ocannl-1687) runs the bandwidth and calibrate cells alone and stops: the
 # DRAM rate and the cache capacity, and nothing else. It is the only mode BACKEND cc takes: cc's
 # advisory model_cache_capacity is that cell's fit, on the plain default pipeline, whose Grid
@@ -402,6 +405,17 @@ if [[ $compare_gate == 1 ]]; then
   exit $((failed > 0 ? 1 : 0))
 fi
 
+# A calibration tool's usage refusal (64, EX_USAGE): arguments this driver passed (a FILL_CANDIDATES
+# count past the tool's integers, say) were rejected, so no requested fit exists to rank by. Any
+# other failure -- an uncaught exception's 2 included -- leaves the later cells under the shipped
+# constants, counted failed, as every calibration cell does.
+stop_on_usage() { # CELL
+  if [[ $last_rc -eq 64 ]]; then
+    echo "gh1253_cells: the $1 cell rejected its arguments (exit 64); stopping"
+    exit 1
+  fi
+}
+
 # A fitted constant read back from a cell's config-pasteable line -- only from a cell that
 # succeeded: a fit its own tool rejected (a non-monotone split exits 1 after printing it) must not
 # reach the later cells. Empty otherwise; the failure is already counted.
@@ -429,14 +443,7 @@ issue_flags() {
       "extend the grid past it with FILL_CANDIDATES, or set ADMIT_UPPER_EDGE_FILL=1 to rank by it; stopping"
     exit 1
   fi
-  # Its usage refusal (64, EX_USAGE): arguments this driver passed (a FILL_CANDIDATES count past
-  # the tool's integers, say) were rejected, so no requested fit exists to rank by. Any other
-  # failure -- an uncaught exception's 2 included -- leaves the later cells under the shipped
-  # constants, counted failed, as every calibration cell does.
-  if [[ $last_rc -eq 64 ]]; then
-    echo "gh1253_cells: the issue cell rejected its arguments (exit 64); stopping"
-    exit 1
-  fi
+  stop_on_usage issue
   rate=$(fitted model_issue_rate "$out/issue.out")
   fill=$(fitted model_fill_threads "$out/issue.out")
   mp=$(fitted model_multiprocessors "$out/issue.out")
@@ -462,6 +469,7 @@ elif [[ ${RANK_ONLY:-0} == 1 ]]; then
 else
   cell bandwidth "$bandwidth" \
     "--ocannl_autotune_calibration_file=$out/calibration.tsv"
+  stop_on_usage bandwidth
   model=(${ilp_flag[@]+"${ilp_flag[@]}"})
   bw=$(fitted model_peak_memory_bandwidth "$out/bandwidth.out")
   if [[ -n "$bw" ]]; then model+=("--ocannl_model_dram_bandwidth=$bw"); fi
@@ -477,6 +485,7 @@ else
       --ks=256,512,1024,2048,3072,4096,6144,8192,12288,16384,24576,32768)
   fi
   cell calibrate "$calibrate" --repeats=10 ${calibrate_flags[@]+"${calibrate_flags[@]}"}
+  stop_on_usage calibrate
   capacity=$(fitted model_cache_capacity "$out/calibrate.out")
   if [[ -n "$capacity" ]]; then
     model+=("--ocannl_model_cache_capacity=$capacity")

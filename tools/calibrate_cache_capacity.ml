@@ -14,16 +14,16 @@
    line saying why the sweep implies none. When no point of the sweep reaches DRAM only the cache
    bandwidth is printed: the capacity is then a lower bound, which no config value expresses.
    Calibrate on an otherwise idle device: the fit reads rates. Backend and device follow the
-   ordinary config (--ocannl_backend=...); startup chatter goes to stderr. *)
+   ordinary config (--ocannl_backend=...); startup chatter goes to stderr. Exit 64 (EX_USAGE) on an
+   argument it rejects ([Usage_refusal]). *)
 
 open Base
 module Cal = Ocannl.Calibrate
 
 let usage () =
-  Stdio.eprintf
+  Usage_refusal.refuse
     "usage: calibrate_cache_capacity [--m=N] [--n=N] [--ks=K1,K2,...] [--repeats=N] [--ocannl_* \
-     flags]\n";
-  Stdlib.exit 2
+     flags]"
 
 let () =
   let args = List.tl_exn (Array.to_list (Sys.get_argv ())) in
