@@ -11,6 +11,8 @@ while the block's lanes at stride 2 along the rows leave every row's second sect
 a narrow sibling's idle lanes are not borrowed: 16 lanes at stride 2 are excess 2: true
 grid blocks and serial iterations multiply the excess: 4 * 3 * 4: true
 and the context is the 4 blocks of 32 threads: true
+the contexts are listed in first-access order: grid nest first: true
+the contexts are listed in first-access order: the other nest first: true
 a lane's 4-wide register tile is one footprint with its lane group's: no excess: true
 a register tile reading down a column still pays: excess 28: true
 blocks of 256 threads with 4 KiB each fill the multiprocessor's threads: occupancy 1: true
