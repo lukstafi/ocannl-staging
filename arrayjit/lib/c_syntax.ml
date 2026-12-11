@@ -7020,18 +7020,13 @@ module C_syntax (B : C_syntax_config) = struct
     else
       match !(ctx.render_stmt_reads) with
       | None -> (f (), [])
-      | Some outer -> (
+      | Some outer ->
           let buf = ref [] in
           ctx.render_stmt_reads := Some buf;
-          match f () with
-          | res ->
-              ctx.render_stmt_reads := Some outer;
-              let reads = !buf in
-              outer := reads @ !outer;
-              (res, reads)
-          | exception e ->
-              ctx.render_stmt_reads := Some outer;
-              raise e)
+          let res = Exn.protect ~f ~finally:(fun () -> ctx.render_stmt_reads := Some outer) in
+          let reads = !buf in
+          outer := reads @ !outer;
+          (res, reads)
 
   let capture_stmt_reads ctx f =
     if not !(ctx.render_census_enabled) then (f (), [])
@@ -7039,13 +7034,8 @@ module C_syntax (B : C_syntax_config) = struct
       let saved = !(ctx.render_stmt_reads) in
       let buf = ref [] in
       ctx.render_stmt_reads := Some buf;
-      match f () with
-      | r ->
-          ctx.render_stmt_reads := saved;
-          (r, !buf)
-      | exception e ->
-          ctx.render_stmt_reads := saved;
-          raise e
+      let r = Exn.protect ~f ~finally:(fun () -> ctx.render_stmt_reads := saved) in
+      (r, !buf)
 
   (* Roll back speculative read-census entries recorded during an attempted rendering (such as
      [try_vectorize] / [try_vectorize_reduce]'s [uniform_scalar] calls) if that rendering declines
