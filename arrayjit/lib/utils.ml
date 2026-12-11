@@ -3795,73 +3795,107 @@ let marker_progress ~head seen =
     | "\000\n" when digits > 0 -> `Complete (Int.of_string (String.prefix rest digits))
     | _ -> `Not_a_marker
 
-(* Where a window's reader stands in its pipe's bytes. It reads them as they come, in whatever
-   pieces, so that a line split across reads, a carriage return or a marker placed inside a line
-   never changes the program's bytes, which pass through unchanged. *)
-type reader_state =
-  | At_line_start of Stdlib.Buffer.t
+(* Where a window's reader stands in a line of its pipe, markers apart. It reads the bytes as they
+   come, in whatever pieces, so that a line split across reads or a carriage return never changes
+   the program's bytes, which pass through unchanged. A nested window's records met once a line has
+   begun, while it is still undecided or is a log line, wait for it, so log lines keep the order
+   they began in. *)
+type line_state =
+  | At_line_start of { started : Stdlib.Buffer.t; deferred : int list }
       (** A line's first bytes, while they are still a proper prefix of the log prefix. *)
   | In_text  (** Inside a program line. *)
-  | In_log of Stdlib.Buffer.t  (** Inside a log line, its prefix consumed. *)
-  | In_marker of { seen : Stdlib.Buffer.t; at_line_start : bool }
-      (** Bytes that may yet be a nested window's marker. *)
+  | In_log of { line : Stdlib.Buffer.t; deferred : int list }
+      (** Inside a log line, its prefix consumed. *)
 
-(* [feed_reader ~head ~prefix ~text ~logged state c]: the state after byte [c], with program bytes
-   added to [text] and each finished log line or marker handed to [logged]. *)
-let rec feed_reader ~head ~prefix ~text ~logged state c =
-  let line_start () =
-    if String.is_empty prefix then In_log (Stdlib.Buffer.create 80)
-    else At_line_start (Stdlib.Buffer.create 8)
-  in
-  let as_text bytes =
-    Stdlib.Buffer.add_string text bytes;
-    feed_reader ~head ~prefix ~text ~logged In_text c
-  in
-  match state with
-  | In_log line ->
+(* The reader's state: its line, and the bytes that may yet be a nested window's marker. A marker is
+   decoded before the line sees any byte, so it leaves the line as it found it. *)
+type reader_state = { line : line_state; marker : Stdlib.Buffer.t option }
+
+let reader_line_start ~prefix =
+  if String.is_empty prefix then In_log { line = Stdlib.Buffer.create 80; deferred = [] }
+  else At_line_start { started = Stdlib.Buffer.create 8; deferred = [] }
+
+let log_deferred ~logged deferred = List.iter (List.rev deferred) ~f:(fun id -> logged (`Nested id))
+
+(* The line state after data byte [c], with program bytes added to [text] and each finished log line
+   handed to [logged]. *)
+let feed_line ~prefix ~text ~logged line c =
+  match line with
+  | In_log { line = log_line; deferred } ->
       if Char.equal c '\n' then (
-        logged (`Record (String.chop_suffix_if_exists ~suffix:"\r" (Stdlib.Buffer.contents line)));
-        line_start ())
+        logged
+          (`Record (String.chop_suffix_if_exists ~suffix:"\r" (Stdlib.Buffer.contents log_line)));
+        log_deferred ~logged deferred;
+        reader_line_start ~prefix)
       else (
-        Stdlib.Buffer.add_char line c;
-        state)
-  | In_marker { seen; at_line_start } -> (
+        Stdlib.Buffer.add_char log_line c;
+        line)
+  | At_line_start { started; deferred } ->
+      Stdlib.Buffer.add_char started c;
+      let bytes = Stdlib.Buffer.contents started in
+      if String.equal bytes prefix then In_log { line = Stdlib.Buffer.create 80; deferred }
+      else if String.is_prefix prefix ~prefix:bytes then line
+      else (
+        Stdlib.Buffer.add_string text bytes;
+        log_deferred ~logged deferred;
+        if Char.equal c '\n' then reader_line_start ~prefix else In_text)
+  | In_text ->
+      Stdlib.Buffer.add_char text c;
+      if Char.equal c '\n' then reader_line_start ~prefix else In_text
+
+(* [feed_reader ~head ~prefix ~text ~logged state c]: the state after byte [c]. *)
+let rec feed_reader ~head ~prefix ~text ~logged state c =
+  match state.marker with
+  | None ->
+      if Char.equal c '\000' then (
+        let seen = Stdlib.Buffer.create 64 in
+        Stdlib.Buffer.add_char seen c;
+        { state with marker = Some seen })
+      else { state with line = feed_line ~prefix ~text ~logged state.line c }
+  | Some seen -> (
       Stdlib.Buffer.add_char seen c;
       let bytes = Stdlib.Buffer.contents seen in
       match marker_progress ~head bytes with
       | `Partial -> state
       | `Complete id ->
-          logged (`Nested id);
-          if at_line_start then line_start () else In_text
-      | `Not_a_marker -> as_text (String.drop_suffix bytes 1))
-  | (At_line_start _ | In_text) when Char.equal c '\000' ->
-      let at_line_start =
-        match state with
-        | At_line_start started ->
-            Stdlib.Buffer.add_buffer text started;
-            Stdlib.Buffer.length started = 0
-        | _ -> false
-      in
-      let seen = Stdlib.Buffer.create 64 in
-      Stdlib.Buffer.add_char seen c;
-      In_marker { seen; at_line_start }
-  | At_line_start started ->
-      Stdlib.Buffer.add_char started c;
-      let bytes = Stdlib.Buffer.contents started in
-      if String.equal bytes prefix then In_log (Stdlib.Buffer.create 80)
-      else if String.is_prefix prefix ~prefix:bytes then state
-      else as_text (String.drop_suffix bytes 1)
-  | In_text ->
-      Stdlib.Buffer.add_char text c;
-      if Char.equal c '\n' then line_start () else In_text
+          let line =
+            match state.line with
+            | At_line_start { started; _ } when Stdlib.Buffer.length started = 0 ->
+                logged (`Nested id);
+                state.line
+            | In_text ->
+                logged (`Nested id);
+                In_text
+            | At_line_start r -> At_line_start { r with deferred = id :: r.deferred }
+            | In_log r -> In_log { r with deferred = id :: r.deferred }
+          in
+          { line; marker = None }
+      | `Not_a_marker ->
+          (* Its first byte is data; a marker may still start in the rest. *)
+          let state =
+            { line = feed_line ~prefix ~text ~logged state.line bytes.[0]; marker = None }
+          in
+          String.fold (String.drop_prefix bytes 1) ~init:state
+            ~f:(feed_reader ~head ~prefix ~text ~logged))
 
 (* The reader's state when its pipe ends: unfinished program bytes pass through, and an unended log
    line still counts. *)
-let finish_reader ~text ~logged = function
-  | At_line_start started -> Stdlib.Buffer.add_buffer text started
+let finish_reader ~prefix ~text ~logged state =
+  let line =
+    match state.marker with
+    | None -> state.line
+    | Some seen ->
+        String.fold (Stdlib.Buffer.contents seen) ~init:state.line
+          ~f:(feed_line ~prefix ~text ~logged)
+  in
+  match line with
+  | At_line_start { started; deferred } ->
+      Stdlib.Buffer.add_buffer text started;
+      log_deferred ~logged deferred
   | In_text -> ()
-  | In_log line -> logged (`Record (Stdlib.Buffer.contents line))
-  | In_marker { seen; _ } -> Stdlib.Buffer.add_buffer text seen
+  | In_log { line; deferred } ->
+      logged (`Record (Stdlib.Buffer.contents line));
+      log_deferred ~logged deferred
 
 (* Windows are owned by one domain at a time: stdout is the process's, so two domains' windows
    cannot overlap. A window of the owning domain nests; another domain's waits for the owner's
@@ -3878,21 +3912,20 @@ let capture_stdout_logs arg =
       Stdlib.Mutex.lock capture_lock;
       Atomic.set capture_owner (Some self));
     let enclosing = Atomic.get current_capture_window in
-    (* Once: the processors run after it, and a window one of them opens saves the restored one,
-       which the [finally] must not overwrite. *)
+    (* Once, when stdout is the enclosing window's again (or the process's): before the processors
+       run, so a window one of them opens saves the restored one, which the [finally] must not
+       overwrite, and so the outermost window's domain gives up ownership before them -- a processor
+       may wait on another domain opening a window of its own. *)
     let restored = ref false in
     let restore () =
       if not !restored then (
         restored := true;
-        Atomic.set current_capture_window enclosing)
-    in
-    Exn.protect
-      ~finally:(fun () ->
-        restore ();
+        Atomic.set current_capture_window enclosing;
         if not owned then (
           Atomic.set capture_owner None;
           Stdlib.Mutex.unlock capture_lock))
-      ~f:(fun () ->
+    in
+    Exn.protect ~finally:restore ~f:(fun () ->
         Stdlib.flush Stdlib.stdout;
         flush_c_streams ();
         (* Ensure previous stdout is flushed *)
@@ -3956,7 +3989,7 @@ let capture_stdout_logs arg =
           let chunk = Bytes.create 65536 in
           let rec read_all state =
             match Unix.read pipe_read_fd chunk 0 (Bytes.length chunk) with
-            | 0 -> finish_reader ~text ~logged state
+            | 0 -> finish_reader ~prefix ~text ~logged state
             | read ->
                 let state = ref state in
                 for i = 0 to read - 1 do
@@ -3971,10 +4004,10 @@ let capture_stdout_logs arg =
             | exception Unix.Unix_error (EINTR, _, _) -> read_all state
           in
           try
-            read_all
-              (if String.is_empty prefix then In_log (Stdlib.Buffer.create 80)
-               else At_line_start (Stdlib.Buffer.create 8));
+            read_all { line = reader_line_start ~prefix; marker = None };
             Stdlib.Buffer.output_buffer orig_out text;
+            (* Flushed here: the close below would hide a write that failed. *)
+            Stdlib.flush orig_out;
             (* Normal termination of the reader: both descriptors are closed here, or each window
                leaks two -- one per logged launch under [routine_log_window] (gh-ocannl-1636). *)
             Stdlib.close_out_noerr orig_out;

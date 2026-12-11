@@ -33,7 +33,11 @@
    longer than a read all reach stdout unchanged. A nested window refused a descriptor partway
    through its setup releases what it took and restores stdout, so the enclosing window still
    closes; and a second domain's window waits for the first domain's to close rather than nest in
-   it. Those two run in a child process under a watchdog alarm, since their failure is a hang.
+   it. Those two run in a child process under a watchdog alarm, since their failure is a hang, as
+   does a processor joining another domain whose logged launch opens a window: the outermost
+   window's domain gives up its ownership before its processors run. A nested window opened inside a
+   log line, or inside a possible log prefix, leaves that line as it was, its record following the
+   line's. Bytes held back until end of file fail the window when they cannot be written.
 
    2. The artifacts directories. [Utils.log_files_dir] creates [log_files/<prefix>/], and the base
    alone when only the prefix's directory is missing, by explicit checks: they were [assert]s used
@@ -90,7 +94,7 @@ let with_stdout_capture f =
       (* Capture can be turned off; this is about the capture, so it is on here. *)
       Utils.with_stated_config [ ("never_capture_stdout", "false") ] f)
 
-let failing_window ~body_raises ~process_logs =
+let failing_window ?(text = "a line that is not a log line\n") ~body_raises ~process_logs () =
   with_stdout_capture @@ fun () ->
   (* Not echoed: the expected reports would read as failures in a green build's output. A failed
      claim below prints them instead. *)
@@ -99,7 +103,7 @@ let failing_window ~body_raises ~process_logs =
           match
             Utils.capture_stdout_logs (fun () ->
                 Utils.add_log_processor ~prefix:"test" process_logs;
-                Stdio.print_string "a line that is not a log line\n";
+                Stdio.print_string text;
                 if body_raises then failwith "the window's body failed")
           with
           | () -> false
@@ -177,6 +181,26 @@ let overlapping_domains () =
   List.equal String.equal !first_lines [ "line" ]
   && List.equal String.equal !second_lines [ "line" ]
 
+(* A processor of the outermost window joins a domain whose logged launch opens a window of its own,
+   as [routine_log_window] does under stream files: the window's domain must have given up its
+   ownership by then. *)
+let processor_joins_launch () =
+  with_stdout_capture @@ fun () ->
+  let launched = ref [] in
+  Utils.capture_stdout_logs (fun () ->
+      Utils.add_log_processor ~prefix:"scope:" (fun _ ->
+          Domain.join
+          @@ Domain.spawn (fun () ->
+              Utils.with_stated_config
+                [ ("debug_log_to_stream_files", "true") ]
+                (fun () ->
+                  Utils.routine_log_window
+                    ~drain:(fun () -> ())
+                    (fun () ->
+                      Utils.add_log_processor ~prefix:"launch:" (fun lines -> launched := lines);
+                      print_tagged "launch:from a worker")))));
+  List.equal String.equal !launched [ "from a worker" ]
+
 let () =
   match Stdlib.Sys.argv with
   | [| _; "--child"; scenario |] ->
@@ -186,6 +210,7 @@ let () =
         | "nested-setup-refused-1" -> nested_setup_refused 1
         | "nested-setup-refused-3" -> nested_setup_refused 3
         | "overlapping-domains" -> overlapping_domains ()
+        | "processor-joins-launch" -> processor_joins_launch ()
         | _ -> false
       in
       Stdlib.exit (if holds then 0 else 1)
@@ -220,7 +245,7 @@ let () =
     ~f:(fun (body_raises, path) ->
       let processor_ran = ref false in
       let raised, text =
-        failing_window ~body_raises ~process_logs:(fun _ -> processor_ran := true)
+        failing_window ~body_raises ~process_logs:(fun _ -> processor_ran := true) ()
       in
       let lines = String.split_lines text in
       let failed_before = List.length (Verdict.failed_checks ()) in
@@ -246,6 +271,22 @@ let () =
       p (label "a processor registered before reader failure never runs") (not !processor_ran);
       if List.length (Verdict.failed_checks ()) > failed_before then
         List.iter lines ~f:(Stdio.eprintf "%s: captured stderr: %s\n" path))
+
+(* Bytes the reader holds back until end of file -- a possible log prefix, a possible marker -- are
+   written only then, and that write failing fails the window too. *)
+let () =
+  List.iter
+    [
+      ("a held possible log prefix", String.prefix !Utils.captured_log_prefix 1);
+      ("a held possible marker", "\000o");
+    ]
+    ~f:(fun (what, text) ->
+      let processor_ran = ref false in
+      let raised, _ =
+        failing_window ~text ~body_raises:false ~process_logs:(fun _ -> processor_ran := true) ()
+      in
+      pf "%s, unwritable at end of file: the window raises" what raised;
+      pf "%s, unwritable at end of file: the processor never runs" what (not !processor_ran))
 
 let () =
   with_stdout_capture @@ fun () ->
@@ -366,10 +407,32 @@ let () =
             Utils.capture_stdout_logs (fun () -> device_log "scope:long");
             Stdio.print_endline "";
             device_log "scope:crlf\r";
+            (* A nested window opened inside a log line, and inside a possible log prefix: its
+               marker leaves the line as it was, and its record follows the line's. *)
+            Stdio.print_string (!Utils.captured_log_prefix ^ "scope:before");
+            Stdio.Out_channel.flush Stdio.stdout;
+            Utils.capture_stdout_logs (fun () -> device_log "scope:nested in a log line");
+            Stdio.print_endline "";
+            Stdio.print_string (String.prefix !Utils.captured_log_prefix 1);
+            Stdio.Out_channel.flush Stdio.stdout;
+            Utils.capture_stdout_logs (fun () -> device_log "scope:nested in a prefix");
+            Stdio.print_endline (String.drop_prefix !Utils.captured_log_prefix 1 ^ "scope:after");
             Stdio.print_string "an unended last line"))
   in
   p "the log lines written around the program's lines reach the outer processor, in order"
-    (calls_are outer [ [ "inside"; "between"; "long"; "crlf" ] ]);
+    (calls_are outer
+       [
+         [
+           "inside";
+           "between";
+           "long";
+           "crlf";
+           "before";
+           "nested in a log line";
+           "after";
+           "nested in a prefix";
+         ];
+       ]);
   p "the program's output reaches stdout byte for byte"
     (String.equal process_stdout
        (String.concat
@@ -448,7 +511,10 @@ let () =
     (fun label -> p label (child_holds ~fd_limit:256 "nested-setup-refused-3"));
   in_leg ~leg
     "a second domain's window waits for the first domain's to close, and both serve their lines"
-    (fun label -> p label (child_holds "overlapping-domains"))
+    (fun label -> p label (child_holds "overlapping-domains"));
+  in_leg ~leg
+    "a processor joining another domain's logged launch, which opens a window of its own, returns"
+    (fun label -> p label (child_holds "processor-joins-launch"))
 
 let rec remove_tree path =
   if Stdlib.Sys.is_directory path then (

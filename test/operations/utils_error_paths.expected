@@ -12,6 +12,10 @@ arg failed: the backtrace header is a line of its own: true
 arg failed: the join's report starts a line: true
 arg failed: no report line holds a literal backslash-n: true
 arg failed: a processor registered before reader failure never runs: true
+a held possible log prefix, unwritable at end of file: the window raises: true
+a held possible log prefix, unwritable at end of file: the processor never runs: true
+a held possible marker, unwritable at end of file: the window raises: true
+a held possible marker, unwritable at end of file: the processor never runs: true
 the processor raises while the window unwinds: true
 the next window runs without the failed processor: true
 the outer processor receives the lines before, inside and after the inner window, in one call: true
@@ -34,6 +38,7 @@ none of their log lines reaches the process's stdout: true
 a nested window refused its pipe leaves the enclosing window to close, restore stdout and serve its line: true
 a nested window refused its reader's descriptor leaves the enclosing window the same: true
 a second domain's window waits for the first domain's to close, and both serve their lines: true
+a processor joining another domain's logged launch, which opens a window of its own, returns: true
 the log directory is log_files/<prefix>: true
 a missing log directory is created, with its parent: true
 a writer's log directory, once created, is required without error: true
