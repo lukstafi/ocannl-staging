@@ -137,22 +137,23 @@ let parent () =
     (Option.exists disabled ~f:(fun (_, packed) -> refuted packed));
   let probed = host_mode () in
   p "the host-mode probe exits 0 with a recognized parallel-Grid mode" (Option.is_some probed);
-  let mode = Option.value probed ~default:"none" in
-  let leg =
-    Verdict.leg ~aggregation:`Environment
-      ~when_:(not (String.equal mode "none"))
-      ~on:"a host with no parallel-Grid runtime" ()
-  in
-  let available (n, witnessed) = n > 0 && not witnessed in
-  let pooled =
-    lazy (run_child [ "--ocannl_cc_parallel_grid=" ^ mode; "--ocannl_cc_parallel_chunks=4" ])
-  in
-  in_leg ~leg "an explicit pool mode with 4 chunks keeps whole-triple row blocks, unwitnessed"
-    (fun label ->
-      p label (Option.exists (Lazy.force pooled) ~f:(fun (whole, _) -> available whole)));
-  in_leg ~leg "an explicit pool mode with 4 chunks keeps packed Grid shapes, unwitnessed"
-    (fun label ->
-      p label (Option.exists (Lazy.force pooled) ~f:(fun (_, packed) -> available packed)))
+  (* A failed probe is that failure alone: no leg is built, so it records no skip. *)
+  Option.iter probed ~f:(fun mode ->
+      let leg =
+        Verdict.leg ~aggregation:`Environment
+          ~when_:(not (String.equal mode "none"))
+          ~on:"a host with no parallel-Grid runtime" ()
+      in
+      let available (n, witnessed) = n > 0 && not witnessed in
+      let pooled =
+        lazy (run_child [ "--ocannl_cc_parallel_grid=" ^ mode; "--ocannl_cc_parallel_chunks=4" ])
+      in
+      in_leg ~leg "an explicit pool mode with 4 chunks keeps whole-triple row blocks, unwitnessed"
+        (fun label ->
+          p label (Option.exists (Lazy.force pooled) ~f:(fun (whole, _) -> available whole)));
+      in_leg ~leg "an explicit pool mode with 4 chunks keeps packed Grid shapes, unwitnessed"
+        (fun label ->
+          p label (Option.exists (Lazy.force pooled) ~f:(fun (_, packed) -> available packed))))
 
 let () =
   let argv = Sys.get_argv () in
