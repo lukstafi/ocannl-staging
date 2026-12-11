@@ -302,12 +302,26 @@ type mma_capability = {
     are supported is decided per call by the backend's [mma_syntax] hook (the emission is the source
     of truth); this record carries what schedule construction needs. *)
 
-type timing_identity = { device_signature : string; toolchain_signature : string option }
+type timing_identity = { device_signature : string; toolchain_signature : Sexp.t option }
 [@@deriving sexp_of, equal]
 (** Concrete device capabilities and optional observed toolchain metadata for timing evidence.
     Separate from conservative construction limits. Include model/throughput properties or stable
     physical identity, not just an ordinal. Toolchain metadata is intentionally partial: its absence
-    does not disable caching or claim that all driver/runtime/compiler inputs are represented. *)
+    does not disable caching or claim that all driver/runtime/compiler inputs are represented. The
+    toolchain signature is structured (a [Sexp.message] on CUDA and HIP, cc's list of observations),
+    or an atom where the backend observes one opaque string (Metal's OS build). *)
+
+(** The rendering the schedule cache's device key hashes: the toolchain signature as text -- an
+    atom's own string, a list in [Sexp.to_string]'s machine layout -- inside the record's sexp. This
+    is the form the field had while it carried printed text (before gh-ocannl-2826), so keys minted
+    then stay the keys minted now. *)
+let sexp_of_timing_identity_key { device_signature; toolchain_signature } =
+  let module Printed = struct
+    type t = { device_signature : string; toolchain_signature : string option } [@@deriving sexp_of]
+  end in
+  let text = function Sexp.Atom s -> s | Sexp.List _ as signature -> Sexp.to_string signature in
+  Printed.sexp_of_t
+    { device_signature; toolchain_signature = Option.map toolchain_signature ~f:text }
 
 type mp_residency_limits = {
   mp_count : int;

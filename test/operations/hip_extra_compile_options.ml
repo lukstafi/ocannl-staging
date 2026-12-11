@@ -119,7 +119,7 @@ let timing_identity =
   Some
     {
       Ir.Backend_intf.device_signature = "hip-extra-options-test";
-      toolchain_signature = Some "hiprtc";
+      toolchain_signature = Some (Sexp.Atom "hiprtc");
     }
 
 let results =

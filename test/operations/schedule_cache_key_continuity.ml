@@ -396,7 +396,10 @@ let synthetic_canon () = SC.canonicalize_code ~node_tag:(fun _ -> "") Ir.Low_lev
 
 let synthetic_timing_identity =
   Some
-    { BI.device_signature = "continuity-device"; toolchain_signature = Some "continuity-toolchain" }
+    {
+      BI.device_signature = "continuity-device";
+      toolchain_signature = Some (Sexp.Atom "continuity-toolchain");
+    }
 
 type synthetic_profile = {
   label : string;

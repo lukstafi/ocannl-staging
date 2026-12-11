@@ -28,7 +28,7 @@ let timing_identity =
   Some
     {
       Ir.Backend_intf.device_signature = "synthetic-device";
-      toolchain_signature = Some "synthetic-compiler";
+      toolchain_signature = Some (Sexp.Atom "synthetic-compiler");
     }
 
 module Numerics = Ir.Numerics

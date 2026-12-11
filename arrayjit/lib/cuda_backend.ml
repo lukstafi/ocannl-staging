@@ -227,7 +227,7 @@ let timing_toolchain () =
   let build = Option.map (driver_build ()) ~f:(fun s -> ("driver_build", Sexp.Atom s)) in
   match List.filter_opt [ api; nvrtc; build ] with
   | [] -> None
-  | fields -> Some (Sexp.to_string (Sexp.message "cuda_toolchain" fields))
+  | fields -> Some (Sexp.message "cuda_toolchain" fields)
 
 module Impl : sig
   include Ir.Backend_impl.Lowered_backend

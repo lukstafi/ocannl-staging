@@ -1405,20 +1405,19 @@ let timing_identity () =
                (* The OpenMP field is appended only when observed, so a dispatch or serial grid's
                   signature, and the entries stored under it, stay as they were. *)
                Some
-                 (Sexp.to_string
-                    (Sexp.List
-                       ([
-                          [%sexp_of: string option] target;
-                          [%sexp_of: string option] executable;
-                          [%sexp_of: string option] os_build;
-                        ]
-                       @ Option.to_list
-                           (Option.map openmp ~f:(fun providers ->
-                                Sexp.List
-                                  [
-                                    Sexp.Atom "openmp_runtime";
-                                    [%sexp_of: (string * string * string) list] providers;
-                                  ]))))));
+                 (Sexp.List
+                    ([
+                       [%sexp_of: string option] target;
+                       [%sexp_of: string option] executable;
+                       [%sexp_of: string option] os_build;
+                     ]
+                    @ Option.to_list
+                        (Option.map openmp ~f:(fun providers ->
+                             Sexp.List
+                               [
+                                 Sexp.Atom "openmp_runtime";
+                                 [%sexp_of: (string * string * string) list] providers;
+                               ])))));
         }
   with Unix.Unix_error _ | Stdlib.Sys_error _ -> None
 
