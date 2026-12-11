@@ -161,11 +161,10 @@ include module type of struct
 end
 
 (** The concrete types of this interface and the {!Driver} signature, declared once with their docs
-    in [autotune_types.ml]. Its [Seeded_memo] stays out, so {!seeded_memo} is abstract here. *)
+    in [autotune_types.ml]. *)
 include module type of struct
-    include Autotune_types
-  end
-  with module Seeded_memo := Autotune_types.Seeded_memo
+  include Autotune_types
+end
 
 (** {2 Candidate labels and the seeded candidate space} *)
 

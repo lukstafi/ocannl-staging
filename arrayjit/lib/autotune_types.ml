@@ -1,8 +1,8 @@
 (** The concrete types of {!Autotune}'s interface and the {!Driver} signature, stated once
     (gh-ocannl-2666, audit AT-24): [autotune.ml] includes this module and [autotune.mli] includes
     its signature, so each type has one declaration and one set of docs. Besides types it holds only
-    the [sexp_of] converters derived beside two of them and the sealed {!Seeded_memo}. It has no
-    [.mli]: its implementation is its interface. *)
+    the [sexp_of] converters derived beside two of them. It has no [.mli]: its implementation is its
+    interface. *)
 
 open Base
 open Sketch_families
@@ -1206,30 +1206,6 @@ type seeded_segment =
   | Seeded_sunk of { digest : string; swaps : int }
       (** {!Autotune.reduction_sink}'s [swaps] interchanges, then the default preset, likewise
           matched. *)
-
-(** The tables behind {!seeded_memo}. Sealed here, and left out of [autotune.mli] (which re-exports
-    only the type), so that a caller shares a memo between derivations without being able to seed it
-    with decisions of its own: a derivation trusts a hit instead of deciding again. *)
-module Seeded_memo : sig
-  type t
-
-  val create : unit -> t
-
-  val seeds : t -> (string, sketch_params option) Hashtbl.t
-  (** Each distinct segment code's seed, by the key {!Autotune.seeded_plan} decides it under. *)
-
-  val sinks : t -> (string, int option) Hashtbl.t
-  (** Each distinct segment code's reduction-sink decision, likewise keyed. *)
-end = struct
-  type t = {
-    seeds : (string, sketch_params option) Hashtbl.t;
-    sinks : (string, int option) Hashtbl.t;
-  }
-
-  let create () = { seeds = Hashtbl.create (module String); sinks = Hashtbl.create (module String) }
-  let seeds m = m.seeds
-  let sinks m = m.sinks
-end
 
 type seeded_memo = Seeded_memo.t
 (** The per-segment decisions several derivations of one search share (gh-ocannl-1697): each
