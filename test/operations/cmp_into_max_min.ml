@@ -5,9 +5,10 @@
    was an ambiguous call Apple's compiler rejects. The comparison's value is a [0] / [1] at its
    node's precision, and the Metal backend now spells it at that type.
 
-   CUDA and HIP still render the truth as a [bool], and their half and bfloat16 [Max] / [Min] call
-   [__hmax] / [__hmin], which a [bool] operand reaches through more than one conversion: those two
-   precisions are a leg closed there. Single precision calls [fmaxf] / [fminf] on every backend.
+   CUDA and HIP render the truth the same way, and nvrtc rejected the call at half and bfloat16
+   ([__hmax] / [__hmin] are overloaded for both types) and at double ([fmax] / [fmin] for both
+   [float] and [double]), so those backends convert the truth too (gh-ocannl-2808). Double is a leg
+   for the backends that have it.
 
    The pairs are asymmetric, so the expected rows tell the comparisons apart: spelling [<] or [<=]
    as any other comparison, or swapping [Max] with [Min], changes a row, and each row holds both a
@@ -30,16 +31,16 @@ let pointwise op_label op_asn =
 
 let base_ctx = Context.auto ()
 let backend_name = String.lowercase (Context.backend_name base_ctx)
-let bool_truth_backend = List.mem [ "cuda"; "hip" ] backend_name ~equal:String.equal
+let supports_f64 = (Context.codegen_capabilities base_ctx).supports_f64
 
 let () =
   let ctx = ref base_ctx in
-  List.iter [ Ir.Ops.single; Ir.Ops.half; Ir.Ops.bfloat16 ] ~f:(fun prec ->
+  List.iter [ Ir.Ops.single; Ir.Ops.half; Ir.Ops.bfloat16; Ir.Ops.double ] ~f:(fun prec ->
       let name = Ir.Ops.prec_string prec in
       let leg =
         Verdict.leg
-          ~when_:(Ir.Ops.equal_prec prec Ir.Ops.single || not bool_truth_backend)
-          ~on:"cuda and hip, whose __hmax / __hmin of a bool truth is ambiguous" ()
+          ~when_:(supports_f64 || not (Ir.Ops.equal_prec prec Ir.Ops.double))
+          ~on:backend_name ()
       in
       let comparisons =
         lazy
