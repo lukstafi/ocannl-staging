@@ -480,10 +480,13 @@ type optop =
           Sole consumption is judged by node identity: nodes related through buffer aliasing
           ([Tnode.alias_of]) are not analyzed.
 
-          At every site the relocated tail writes each output element exactly once, from the
-          completed accumulation: the site's indices must cover [target]'s index space bijectively
-          over the loops enclosing it (an exact mixed radix per axis; an axis a pad mask guards may
-          over-cover, the guard trimming it to the dimension). At the plain sites that is the whole
+          At every site the relocated tail is to write each output element exactly once, from the
+          completed accumulation. The check is per axis: each axis of the site's index must be an
+          exact mixed radix over the loops enclosing the site (an axis a pad mask guards may
+          over-cover, the guard trimming it to the dimension). Axes are not checked against each
+          other: an index that shares a symbol across axes (a diagonal write [d[i, i]]) passes every
+          per-axis check while covering only part of [target], and the relocated tail then writes
+          only those cells — a known gap of v1. At the plain sites the per-axis cover is the whole
           check, since no loop that does not index the write encloses the tail: the [Privatize]
           store-back has none on its path, and in the accumulation nest the tail follows the
           outermost one, the serial reduction loop. At the fragment and whole-K sites the store-back
