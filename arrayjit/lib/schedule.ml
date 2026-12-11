@@ -91,6 +91,10 @@ let init_last_first n ~f =
    extent at most 8 and register tiles are a few elements wide. Refused before any copy is built. *)
 let max_unroll_copies = 4096
 
+(* gh-ocannl-487: the deepest [Stage] pipeline [apply_stage] implements; its refusal of a deeper one
+   says why. *)
+let max_pipeline_depth = 2
+
 let split ~axis ~factor ~outer ~inner =
   let outer_index = Indexing.get_symbol () in
   let inner_index = Indexing.get_symbol () in
@@ -110,6 +114,21 @@ let pad_edge_partition ~block_loop ~extent ~block =
   match pad_edge_breakpoint ~extent ~block with
   | None -> []
   | Some breakpoint -> [ fst (partition ~axis:block_loop ~breakpoints:[ breakpoint ]) ]
+
+let stage ?(shared = false) ?cooperative ?(hoisted = false) ?swizzle ?pad_stride
+    ?(pipeline_depth = 1) ?tile_prec ~source ~tile_loops () =
+  Stage
+    {
+      source;
+      tile_loops;
+      shared;
+      cooperative;
+      hoisted;
+      swizzle;
+      pad_stride;
+      pipeline_depth;
+      tile_prec;
+    }
 
 let tensorize ?tile ~i ~j ~k ~simd_width () =
   let lane = Indexing.get_symbol () in
@@ -1504,7 +1523,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
       "Schedule.Stage: pipeline_depth > 1 requires cooperative staging (the rotation pipelines the \
        cooperative copy against the compute; packing and reused-workgroup stagings have no \
        prefetch to overlap)";
-  if pipeline_depth > 2 then
+  if pipeline_depth > max_pipeline_depth then
     refuse
       (Printf.sprintf
          "Schedule.Stage: pipeline_depth %d is not implemented in gh-ocannl-487: both the portable \
