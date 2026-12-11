@@ -34,7 +34,7 @@
  (modules fit_envelope)
  (libraries base stdio arrayjit.utils arrayjit.ir usage_refusal))
 
-; The tools' shared refusal of their arguments: exit 64, apart from a crash's 2.
+; The calibration tools' shared refusal of their arguments: exit 64, apart from a crash's 2.
 
 (library
  (name usage_refusal)
