@@ -358,10 +358,8 @@ let () =
   in
   case "a product's factors concatenated, under named bounds" (fun () ->
       (* [r * o = 1] and [r^o] equal to a plain or an [rgb] 2, under [1_rgb ⊑ r] (and [⊑ o]). The
-         top claims commit one at a time, each vetted against the pending equations, so the
-         concatenation names what is left: [o] takes [rgb] from [r^o = 2_rgb]. Where it would name a
-         plain residual a bound refuses ([r^o = 2_default] with both bounded), the product's tops
-         commit together, as the quotient always gave them. *)
+         product's eager tops concatenate to a plain 2. Against [2_rgb] they refuse, and one factor
+         at the top lets the concatenation name the other [rgb]. *)
       List.iter
         [ ("a plain 2", plain 2); ("2_rgb", Row.get_dim ~d:2 ~basis:"rgb" ()) ]
         ~f:(fun (name, two) ->
@@ -381,9 +379,9 @@ let () =
                 ~f:(fun env ->
                   Stdio.printf "%s: r = 1_%s, o = 1_%s\n" label (basis_of env r) (basis_of env o)))));
   case "a stride-2 window over a plain 1 with both unit claims held" (fun () ->
-      (* [2*o<+k] reading a plain 1, [o] and [k] each sized by its own total of 1. Committed
-         together, the two tops make the window's input a top, which the plain 1 refuses; one at a
-         time, the window names the other axis. *)
+      (* [2*o<+k] reading a plain 1, [o] and [k] each sized by its own total of 1. Two tops would
+         make the window's input a top, which the plain 1 refuses; the singleton arms' eager
+         [default]s fit it. *)
       let o = Row.get_var () and k = Row.get_var () in
       let window = stride2_window o k in
       let pending, _ =
@@ -399,9 +397,9 @@ let () =
         [ [ total_1 [ Var o ]; total_1 [ Var k ]; window ] ]
         ~f:(fun env ->
           Stdio.printf "window: o = 1_%s, k = 1_%s\n" (basis_of env o) (basis_of env k)));
-  case "a product committed jointly leaves an unrelated window its turn" (fun () ->
-      (* The two cases above in one system, the concatenation's claims first: its vetting refuses,
-         and only the claims its equations connect commit together. *)
+  case "a product beside an unrelated window" (fun () ->
+      (* The two cases above in one system: the eager answer, the product's tops beside the window's
+         singleton [default]s, fits it; it is one candidate over every claim. *)
       let r = Row.get_var () and o = Row.get_var () in
       let wo = Row.get_var () and k = Row.get_var () in
       solves_with "r^o = a plain 2 under 1_rgb bounds, beside the window"
@@ -474,12 +472,12 @@ let () =
             ~f:(fun env ->
               Stdio.printf "%s: r = 1_%s, x = 1_%s, o = 1_%s\n" label (basis_of env r)
                 (basis_of env x) (basis_of env o))));
-  case "a refused or later-refused candidate leaves the next its turn" (fun () ->
+  case "a window into a quotient-sized input, and a held setter" (fun () ->
       List.iter [ true; false ] ~f:(fun i_first ->
           let order = if i_first then "i's total first" else "o's total first" in
           (* [i] is the input of [2*o<+k] over a plain kernel 1, [i] and [o] each sized by its own
-             total of 1: [i] at the top refuses at once, as no output derives a top input from a
-             plain kernel; [o] at the top derives a plain [i]. *)
+             total of 1: the eager [default]s fit. [i] alone at the top would refuse on its own
+             commitment, as no output derives a top input from a plain kernel. *)
           (let i = Row.get_var () and o = Row.get_var () in
            let window : Row.constraint_ =
              Dim_eq
@@ -552,6 +550,52 @@ let () =
         ]
         ~f:(fun env ->
           Stdio.printf "shared factor: r = 1_%s, o = 1_%s, k = 1_%s\n" (basis_of env r)
+            (basis_of env o) (basis_of env k)));
+  case "the eager answer, with earlier deductions first" (fun () ->
+      List.iter [ true; false ] ~f:(fun r_first ->
+          (* Totals over [o; q] and [r], [r^o = 2_default], [w ⊑ o] and [w^q = 3_default]. The eager
+             answer fits: [o], [q] at the top, [r] plain. [r] alone at the top would make [o], and
+             through the edge [w], plain, so [q] would be 2 against its own size, which the probe
+             keeps checked. *)
+          let r = Row.get_var () and o = Row.get_var () and q = Row.get_var () in
+          let w = Row.get_var () in
+          let rest : Row.constraint_ list =
+            [
+              Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+              Dim_ineq { res = Var w; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+              Dim_eq { d1 = Concat [ Var w; Var q ]; d2 = plain 3; origin = [] };
+            ]
+          in
+          let label =
+            "[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, "
+            ^ if r_first then "r's total first" else "[o; q]'s total first"
+          in
+          solves_with label
+            (if r_first then [ [ total_1 [ Var r ] ]; total_1 [ Var o; Var q ] :: rest ]
+             else [ [ total_1 [ Var o; Var q ] ]; total_1 [ Var r ] :: rest ])
+            ~f:(fun env ->
+              Stdio.printf "%s: r = 1_%s, o = 1_%s, q = 1_%s, w = %s\n" label (basis_of env r)
+                (basis_of env o) (basis_of env q)
+                (match Row.get_dim_from_env env w with
+                | Some (Dim { d; basis; _ }) -> Printf.sprintf "%d_%s" d basis
+                | _ -> "?")));
+      (* The pinned three-factor refusal below, after an earlier total over [k] alone: with no
+         candidate fitting, [k] takes the [default] of its earlier deduction, the later total's
+         claim on [k] is then satisfied, and [r], [o] take the top. *)
+      let r = Row.get_var () and o = Row.get_var () and k = Row.get_var () in
+      solves_with "[k], then [r; o; k] under the concatenation and the window"
+        [
+          [ total_1 [ Var k ] ];
+          [
+            total_1 [ Var r; Var o; Var k ];
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            stride2_window o k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "earlier [k]: r = 1_%s, o = 1_%s, k = 1_%s\n" (basis_of env r)
             (basis_of env o) (basis_of env k)));
   case "boundary: a proper subset of one deduction at the top is not tried" (fun () ->
       (* Known refusal, deferred to the follow-up "complete search (or backtracking) for
