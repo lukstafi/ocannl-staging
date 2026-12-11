@@ -10619,12 +10619,11 @@ module Make (D : Driver) = struct
                [label_by_digest] hold strings and floats and never a [compiled]. *)
             release_quietly ~what:("candidate " ^ dshort c.digest_after) c.cctx
           in
-          let admit entry =
-            let kept, _evicted =
-              List.split_n (List.sort (entry :: !beam) ~compare:by_time) beam_width
-            in
-            beam := kept
+          (* The beam and a round each keep their [beam_width] fastest. *)
+          let keep_fastest acc entry =
+            acc := List.take (List.sort (entry :: !acc) ~compare:by_time) beam_width
           in
+          let admit entry = keep_fastest beam entry in
           (* The exit sweep: whatever the search still owns when it stops. Every ranked candidate
              was released at its timing, so that is the pending one, cut short between its compile
              and the end of its timing window; the ranked ones are swept too, which costs nothing
@@ -10800,6 +10799,43 @@ module Make (D : Driver) = struct
                against a device still holding everything this arm had compiled. *)
             release_all_candidates ();
             Outcome.raise_failure (Outcome.Fatal fatal)
+          in
+          (* A timed candidate's run failure, its decline already recorded. In every case the
+             candidate is released (gh-ocannl-550): one that failed to run is as dead as one that
+             lost, and an out-of-memory decline is exactly when the freed buffers are worth most. *)
+          let settle_run_failure ?(on_no_writes = fun () -> ()) c ~candidate
+              (failure : Outcome.failure) =
+            match failure with
+            | Classified { execution_effect = Outcome.No_device_writes; _ } ->
+                on_no_writes ();
+                (* [D.run] marks a routine executed before the later [sync] can report an
+                   asynchronous failure. A rejection the backend proved wrote nothing withdraws that
+                   claim, so the next candidate compiled in this lineage does not wait on a routine
+                   that never completed. A no-op for a [Preflight] decline, which precedes the
+                   dispatch that makes the claim. *)
+                D.rollback_execution c.cctx (D.routine_id c.routine);
+                release_candidate c
+            | Classified ({ execution_effect = Outcome.Writes_may_have_occurred; _ } as classified)
+              ->
+                (* Counted once as a decline (its cause is real evidence about the candidate) and
+                   then escalated: the timing lineage may hold partially written buffers, and there
+                   is no restore API to rebuild its inputs and parameters, so timing the next
+                   candidate on it would score suspect data. The exit sweep in
+                   [emit_partial_and_raise] can only reach what the beam or [best_so_far] holds, and
+                   this candidate is in neither, so releasing it here is what keeps it from
+                   outliving the arm -- which matters because [Train.tune_placements] CONTAINS this
+                   failure and goes on to search its sibling arm on the same device. *)
+                D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
+                  (Outcome.exception_of_cause classified.cause);
+                release_candidate c;
+                emit_partial_and_raise (Outcome.fatal_of_classified ~candidate classified)
+            | Fatal fatal ->
+                (* An unattributed launch/sync failure says nothing about what the device did, so
+                   the lineage is condemned before the exception unwinds -- a caller that catches it
+                   cannot reuse a ledger claiming the failed routine completed. *)
+                D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine) fatal.Outcome.exn;
+                release_candidate c;
+                emit_partial_and_raise fatal
           in
           (* The post-search fallbacks to the untuned default (nothing timed; the winner replay
              failed or degenerated). Through the containment-aware form, so a failure here reports
@@ -11117,6 +11153,21 @@ module Make (D : Driver) = struct
                       Hash_set.add seen c.digest_after;
                       if Hash_set.mem departed_digests c.digest_after then
                         Int.incr n_timings_retimed;
+                      (* The family counters answer whether a candidate compiled and reached a
+                         timing window, independently of whether that window yielded a usable
+                         verdict: a refused window counts as a timed one does. *)
+                      let count_family_window () =
+                        (match spec with
+                        | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
+                        | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
+                        | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
+                        | Fiss (F_sketch { staff; _ }) ->
+                            Int.incr n_fiss_sketch_timed;
+                            if not (List.is_empty staff) then Int.incr n_staffed_timed
+                        | Fiss (F_split _) -> Int.incr n_sr_timed
+                        | _ -> ());
+                        if spec_expects_mma spec then Int.incr n_mma_timed
+                      in
                       match
                         timing_window ~label:(spec_label spec) ~stop:(budget_stop spec)
                           ?hopeless_against:
@@ -11163,28 +11214,19 @@ module Make (D : Driver) = struct
                           None
                       | Ok (`Timed timing_result)
                         when Option.is_none (admitted_timing_ms timing_result) ->
-                          (* The family counters answer whether a candidate compiled and reached a
-                             timing window, independently of whether that window yielded a usable
-                             verdict. Keep that accounting stable under refusal; the historical
-                             [timings_contended] counter covers every unusable timing result. *)
+                          (* The historical [timings_contended] counter covers every unusable timing
+                             result. *)
+                          count_family_window ();
                           (match spec with
-                          | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
-                          | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
-                          | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
-                          | Fiss (F_sketch { entries; staff; fine; _ }) -> (
-                              Int.incr n_fiss_sketch_timed;
-                              if not (List.is_empty staff) then Int.incr n_staffed_timed;
-                              if not fine then
-                                match entries with
-                                | [ (key, _) ] -> Hash_set.add coarse_single_refused key
-                                | _ :: _ :: _ -> fs_composite := `Refused
-                                | [] -> ())
+                          | Fiss (F_sketch { entries; fine = false; _ }) when not !in_playoff -> (
+                              match entries with
+                              | [ (key, _) ] -> Hash_set.add coarse_single_refused key
+                              | _ :: _ :: _ -> fs_composite := `Refused
+                              | [] -> ())
                           | Fiss (F_split { sites; staff }) ->
-                              Int.incr n_sr_timed;
                               if List.length sites >= 2 && List.is_empty staff then
                                 sr_composite_timed := true
                           | _ -> ());
-                          if spec_expects_mma spec then Int.incr n_mma_timed;
                           let refusal = timing_admission timing_result in
                           count_refusal refusal;
                           Hash_set.add contended_digests c.digest_after;
@@ -11212,26 +11254,21 @@ module Make (D : Driver) = struct
                           note_admitted_window ~digest:c.digest_after timing_result;
                           (* Publish window accounting before the post-admission injection seam: it
                              can raise, and the partial report still owns this completed window. *)
+                          count_family_window ();
                           (match spec with
-                          | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
-                          | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
-                          | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
-                          | Fiss (F_sketch { entries; staff; fine; _ }) -> (
-                              Int.incr n_fiss_sketch_timed;
-                              if not (List.is_empty staff) then Int.incr n_staffed_timed;
-                              if not fine then
-                                match (entries, staff) with
-                                | [ (key, _) ], [] -> Hash_set.add coarse_single_measured key
-                                | [ (key, _) ], _ :: _ ->
-                                    (* A staffed single schedules a composite of the coarse keys
-                                       (gh-ocannl-1138): published here, before the callbacks that
-                                       can cut the search, as an explicit composite's window is. *)
-                                    Hash_set.add coarse_single_measured key;
-                                    fs_composite := `Timed
-                                | _ :: _ :: _, _ -> fs_composite := `Timed
-                                | [], _ -> ())
+                          | Fiss (F_sketch { entries; staff; fine = false; _ }) when not !in_playoff
+                            -> (
+                              match (entries, staff) with
+                              | [ (key, _) ], [] -> Hash_set.add coarse_single_measured key
+                              | [ (key, _) ], _ :: _ ->
+                                  (* A staffed single schedules a composite of the coarse keys
+                                     (gh-ocannl-1138): published here, before the callbacks that can
+                                     cut the search, as an explicit composite's window is. *)
+                                  Hash_set.add coarse_single_measured key;
+                                  fs_composite := `Timed
+                              | _ :: _ :: _, _ -> fs_composite := `Timed
+                              | [], _ -> ())
                           | Fiss (F_split { sites; staff }) -> (
-                              Int.incr n_sr_timed;
                               match sites with
                               | _ when not (List.is_empty staff) ->
                                   (* A staffed single, ranked by its sweep in its own backdrop,
@@ -11248,7 +11285,6 @@ module Make (D : Driver) = struct
                               | _ :: _ :: _ -> sr_composite_timed := true
                               | [] -> ())
                           | _ -> ());
-                          if spec_expects_mma spec then Int.incr n_mma_timed;
                           Hashtbl.set timed_ms_by_digest ~key:c.digest_after ~data:ms;
                           Option.iter !last_window_depth ~f:(fun depth ->
                               Hashtbl.set timed_depth_by_digest ~key:c.digest_after ~data:depth);
@@ -11308,55 +11344,18 @@ module Make (D : Driver) = struct
                               { grid_label = spec_label spec; grid_ms = ms; grid_record = grid }
                               :: !grid_serial_timed;
                           Some (c, ms)
-                      | Error (Outcome.Classified classified) -> (
+                      | Error (Outcome.Classified classified as failure) ->
                           record_decline declines classified;
                           logf "%s: RUN FAILED at %s %s" (spec_label spec)
                             (phase_label classified.phase)
                             (Outcome.detail_of_cause classified.cause);
-                          match classified.execution_effect with
-                          | Outcome.No_device_writes ->
-                              last_attempt := `Declined;
-                              (* [D.run] marks a routine executed before the later [sync] can report
-                                 an asynchronous failure. A rejection the backend proved wrote
-                                 nothing withdraws that claim, so the next candidate compiled in
-                                 this lineage does not wait on a routine that never completed. A
-                                 no-op for a [Preflight] decline, which precedes the dispatch that
-                                 makes the claim. *)
-                              D.rollback_execution c.cctx (D.routine_id c.routine);
-                              (* gh-ocannl-550: a candidate that failed to run is as dead as one
-                                 that lost, and on the failure that motivated all of this it is
-                                 deader — an out-of-memory decline is exactly when the freed buffers
-                                 are worth most. *)
-                              release_candidate c;
-                              None
-                          | Outcome.Writes_may_have_occurred ->
-                              (* Counted once as a decline (its cause is real evidence about the
-                                 candidate) and then escalated: the timing lineage may hold
-                                 partially written buffers, and there is no restore API to rebuild
-                                 its inputs and parameters, so timing the next candidate on it would
-                                 score suspect data. *)
-                              D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                                (Outcome.exception_of_cause classified.cause);
-                              (* gh-ocannl-550: the exit sweep in [emit_partial_and_raise] can only
-                                 reach what the beam or [best_so_far] holds, and this candidate is
-                                 in neither — it failed before being admitted. Releasing it here is
-                                 what keeps the in-flight one from outliving the arm, which matters
-                                 precisely because [Train.tune_placements] CONTAINS this failure and
-                                 goes on to search its sibling arm on the same device. *)
-                              release_candidate c;
-                              emit_partial_and_raise
-                                (Outcome.fatal_of_classified ~candidate:(spec_label spec) classified)
-                          )
-                      | Error (Outcome.Fatal fatal) ->
-                          (* An unattributed launch/sync failure says nothing about what the device
-                             did, so the lineage is condemned before the exception unwinds — a
-                             caller that catches it cannot reuse a ledger claiming the failed
-                             routine completed. *)
-                          D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                            fatal.Outcome.exn;
-                          (* Not in the beam either (see above). *)
-                          release_candidate c;
-                          emit_partial_and_raise fatal))
+                          settle_run_failure
+                            ~on_no_writes:(fun () -> last_attempt := `Declined)
+                            c ~candidate:(spec_label spec) failure;
+                          None
+                      | Error (Outcome.Fatal _ as failure) ->
+                          settle_run_failure c ~candidate:(spec_label spec) failure;
+                          None))
             in
             (* gh-ocannl-550: the per-candidate allocation census, on the same [autotune_log] stream
                as the candidate lines it follows, so a growth curve can be read against the classes
@@ -11797,29 +11796,14 @@ module Make (D : Driver) = struct
                             (* Unreachable: a finals window is timed in full. *)
                             logf "%s: %s: NOT TIMED, cut as hopeless" what label;
                             release_candidate c
-                        | Error (Outcome.Classified classified) -> (
+                        | Error (Outcome.Classified classified as failure) ->
                             logf "%s: %s: RUN FAILED at %s %s" what label
                               (phase_label classified.phase)
                               (Outcome.detail_of_cause classified.cause);
                             record_decline declines classified;
-                            (* As a candidate's run failure (see [try_spec]): one that wrote nothing
-                               withdraws its executed claim; one that may have written condemns the
-                               lineage. *)
-                            match classified.execution_effect with
-                            | Outcome.No_device_writes ->
-                                D.rollback_execution c.cctx (D.routine_id c.routine);
-                                release_candidate c
-                            | Outcome.Writes_may_have_occurred ->
-                                D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                                  (Outcome.exception_of_cause classified.cause);
-                                release_candidate c;
-                                emit_partial_and_raise
-                                  (Outcome.fatal_of_classified ~candidate:label classified))
-                        | Error (Outcome.Fatal fatal) ->
-                            D.poison_lineage c.cctx ~routine_name:(D.routine_name c.routine)
-                              fatal.Outcome.exn;
-                            release_candidate c;
-                            emit_partial_and_raise fatal));
+                            settle_run_failure c ~candidate:label failure
+                        | Error (Outcome.Fatal _ as failure) ->
+                            settle_run_failure c ~candidate:label failure));
               List.map (Array.to_list readings) ~f:List.rev
             in
             (* A finals contender for a schedule [spec] whose window timed [digest] when known: its
@@ -12790,12 +12774,7 @@ module Make (D : Driver) = struct
                  compares its own best against the incumbent and, if it wins, replaces the beam
                  wholesale. Its entries were released at their timings, like every candidate's. *)
               round := [];
-              let round_admit entry =
-                let kept, _evicted =
-                  List.split_n (List.sort (entry :: !round) ~compare:by_time) beam_width
-                in
-                round := kept
-              in
+              let round_admit entry = keep_fastest round entry in
               progress_phase_begin (Printf.sprintf "round%d" !rounds_run) (Some (List.length cands));
               (* gh-ocannl-1527: a round candidate feeds only the round's own accumulator, which
                  keeps its [beam_width] fastest; once that is full, a reading over its slowest
