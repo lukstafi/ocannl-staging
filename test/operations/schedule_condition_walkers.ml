@@ -27,15 +27,17 @@
    control guards on another node: it is contracted, and its values match.
 
    The walkers that still enter only an [If]'s body state why beside it; these cases pin those
-   invariants. The loop locators ([find_loops_env] with [rewrite_loop], and [Split_reduce]'s
-   [enclosing_path]): a loop bound only in a condition's scope is no schedule target, refused by
-   [Split] and by [Split_reduce]'s statement lookup ([find_loop ~in_scopes:false]), whose reach
-   bounds [enclosing_path]'s. The contraction's walkers ([matching_tiles], [lane_extent],
-   [bound_symbols], [fallback_indices], [path_to_lane]): a condition's scope binding a loop of its
-   own does not keep the accumulator from being contracted, and a tensor write inside a condition's
-   scope -- the one way a tile or a write could sit there -- is refused at the schedule's entry. The
-   nest-spine walkers ([is_nest], [path_loops]): the GPU preset maps the guarded nest's loop and
-   leaves the condition's loop [Serial].
+   invariants, each walker on its own route. The loop locators: a loop bound only in a condition's
+   scope is no schedule target, refused by [Split] ([rewrite_loop]), by [partition_breakpoints]
+   ([find_loops_env]) and by [Split_reduce]'s statement lookup ([find_loop ~in_scopes:false]); past
+   that lookup, [enclosing_path] finds a reduction loop in a guarded body, beside another loop in
+   the guard's condition, and [Split_reduce] reaches its guarded-path refusal. The contraction's
+   walkers ([matching_tiles], [lane_extent], [bound_symbols], [fallback_indices], [path_to_lane]): a
+   condition's scope binding a loop of its own does not keep the accumulator from being contracted,
+   and a tensor write inside a condition's scope -- the one way a tile or a write could sit there --
+   is refused at the schedule's entry. The nest-spine walkers: a guard whose only loop is in its
+   condition is no nest in [aligned_chains]' inventory ([is_nest]), and the GPU preset maps a
+   guarded nest's loop while the condition's loop stays [Serial] ([path_loops]).
 
    Values are small integers, compared exactly, through [Ll_test.interpret] (a [Tile_mma] through
    its scalar fallback); [interpret_gather_parity] pins its gather reading to a compiled routine. *)
@@ -336,11 +338,84 @@ let () =
     (Option.exists
        (refusal (fun () -> Sched.apply [ split ] opt))
        ~f:(String.is_substring ~substring:"no For_loop with index"));
+  (* [find_loops_env] on its own: [Split] above goes through [rewrite_loop]. *)
+  p "partition_breakpoints finds no loop bound only inside a guard condition's scope"
+    (Option.exists
+       (refusal (fun () -> Sched.partition_breakpoints ~axis:t opt.LL.llc))
+       ~f:(String.is_substring ~substring:"no For_loop with index"));
   let split_reduce, _, _, _ = Sched.split_reduce ~axis:t ~target:out ~num_blocks:2 in
   p "Split_reduce's statement lookup refuses a loop bound only inside a guard condition's scope"
     (Option.exists
        (refusal (fun () -> Sched.apply [ split_reduce ] opt))
        ~f:(String.is_substring ~substring:"no statement-level For_loop with index"))
+
+(* [Split_reduce]'s [enclosing_path] past the statement lookup: [if (scope { local = 0; for t: local
+   += t } < 5) for k: acc[0] = acc[0] + x[k]], a static reduction over [k] in the guarded body with
+   another loop in the condition. The path to [k] runs through the guard, so the op reaches its
+   guarded-path refusal. *)
+let () =
+  let acc = node ~dims:[| 1 |] "path_acc" and x = node "path_x" and tmp = node "path_scope" in
+  List.iter [ acc; x ] ~f:materialize;
+  virtualize tmp;
+  let k = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (embed t)))))
+  in
+  let program cond =
+    if_
+      (cmp_at Ops.single Ops.Cmplt cond (c 5.))
+      (loop_n k 2 (set acc [| fixed 0 |] (add (get acc [| fixed 0 |]) (get x [| iter k |]))))
+  in
+  let opt = optimize_scoped ~name:"scw_path" ~raw:(program (c 1.)) (program sum) in
+  let split_reduce, _, _, _ = Sched.split_reduce ~axis:k ~target:acc ~num_blocks:2 in
+  p "Split_reduce finds the guarded reduction loop and refuses its guard"
+    (Option.exists
+       (refusal (fun () -> Sched.apply [ split_reduce ] opt))
+       ~f:(String.is_substring ~substring:"the reduction loop sits under an If guard"))
+
+(* [is_nest] on its own: [if (scope { local = 0; for t: local += a[t] } > 2.5) flag = 1; for r:
+   out[r] = a[r]]. The guard's only loop is in its condition, so the kernel's nest inventory
+   ({!Sched.aligned_chains}) holds the loop over [r] alone. *)
+let () =
+  let a = node "inventory_a"
+  and out = node "inventory_out"
+  and flag = node ~dims:[| 1 |] "inventory_flag" in
+  (* The guard's body is a bare local statement: a write of a local, not of a tensor. *)
+  let tmp = node "inventory_scope" in
+  List.iter [ a; out ] ~f:materialize;
+  List.iter [ tmp; flag ] ~f:virtualize;
+  let r = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (get a [| iter t |])))))
+  in
+  let program cond =
+    seq
+      (if_ (cmp_at Ops.single Ops.Cmplt (c 2.5) cond) (LL.Set_local (LL.get_scope flag, c 1.)))
+      (loop_n r 2 (set out [| iter r |] (get a [| iter r |])))
+  in
+  let opt =
+    optimize_scoped ~name:"scw_inventory"
+      ~raw:(program (add (get a [| fixed 0 |]) (get a [| fixed 1 |])))
+      (program sum)
+  in
+  match Sched.aligned_chains opt with
+  | None -> fail "aligned_chains bailed on the kernel"
+  | Some nests ->
+      let heads =
+        List.map nests ~f:(fun (stmt, _) ->
+            match stmt with LL.For_loop { index; _ } -> Some index | _ -> None)
+      in
+      pf "the nest inventory holds one nest (%d)" (List.length nests) (List.length nests = 1);
+      p_all "the inventory's nest is the loop over r" heads
+        ~f:(Option.exists ~f:(Ir.Indexing.equal_symbol r))
 
 (* The nest-spine walkers: [if (scope { local = 0; for t: local += a[t] } > 2.5) for r: out[r] =
    a[r]], with [a = [1; 2]]: neither iteration of [t] alone passes the guard. The GPU preset maps

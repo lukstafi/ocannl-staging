@@ -24,7 +24,11 @@ the original sums the scope's loop and takes the guard: true
 the contracted scoped-guard program matches the original: true
 a schedule refuses at its entry a write inside a guard condition's scope: true
 Split refuses a loop bound only inside a guard condition's scope: true
+partition_breakpoints finds no loop bound only inside a guard condition's scope: true
 Split_reduce's statement lookup refuses a loop bound only inside a guard condition's scope: true
+Split_reduce finds the guarded reduction loop and refuses its guard: true
+the nest inventory holds one nest (1): true
+the inventory's nest is the loop over r: true
 the GPU preset maps a loop of the guarded nest: true
 the condition's loop stays Serial: true
 the original takes the guard: true
