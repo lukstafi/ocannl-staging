@@ -73,4 +73,6 @@ r^o = 2_rgb, 1_rgb bounds r: r = 1_bcast_if_1, o = 1_rgb
 Stage1 holds a size claim on each of o and k: true
 the window with o and k sized by their own totals: solves: true
 window: o = 1_bcast_if_1, k = 1_default
+r^o = a plain 2 under 1_rgb bounds, beside the window: solves: true
+joint: r = 1_bcast_if_1, o = 1_bcast_if_1; window: o = 1_bcast_if_1, k = 1_default
 set_equal refuses a closed broadcast top against a plain 1: true

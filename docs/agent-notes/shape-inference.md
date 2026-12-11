@@ -549,8 +549,9 @@ files.
   top), which a `default` spent in the same fold refuses, and a pending window or concatenation
   names what the top leaves (`2*o<+k` over a plain 1 needs one of `o`, `k` plain; `r^o = 2_rgb`
   needs one `rgb`). Each commitment is vetted against the ordinary worklist; where that refuses
-  (`r^o = 2_default` under `1_rgb` bounds on both, whose residual would be plain), the remaining
-  tops commit together, as the quotient always gave them. Thus
+  (`r^o = 2_default` under `1_rgb` bounds on both, whose residual would be plain), the tops its
+  pending equations connect to commit together, as the quotient always gave them, and an unrelated
+  window keeps its turn. Thus
   `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1 both take the broadcast
   top, and a bound `r ⊑ o` carries it to a setter-sized `o` (all pinned in
   `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`. A held row total no

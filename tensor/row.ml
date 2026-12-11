@@ -7747,8 +7747,27 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
          commit one at a time, so that a pending equation names what the top leaves: a window's
          input or a named concatenation can need the other factor plain or named. Each commitment
          is vetted against the ordinary worklist alone. Where that refuses (a concatenation naming
-         a plain residual that a bound refuses), the remaining top claims commit together, as the
-         quotient always gave them. *)
+         a plain residual that a bound refuses), the top claims the pending equations connect to it
+         commit together, as the quotient always gave them; an unrelated window keeps its turn. *)
+      let claim_vars env = function
+        | Dim_size { dim; _ } -> vars_of_dim (subst_dim env dim)
+        | _ -> dim_var_set_empty
+      in
+      let connected env seed =
+        let eq_vars =
+          List.map ineqs' ~f:(fun c ->
+              let dims, _ = constraint_vars c in
+              vars_of_dims (List.map dims ~f:(fun v -> subst_dim env (Var v))))
+        in
+        let rec close vars =
+          let vars' =
+            List.fold eq_vars ~init:vars ~f:(fun vars eq ->
+                if Set.are_disjoint vars eq then vars else Set.union vars eq)
+          in
+          if Set.length vars' = Set.length vars then vars else close vars'
+        in
+        close seed
+      in
       let rec spend_top held env = function
         | [] -> Either.First (List.rev held, env)
         | claim :: rest -> (
@@ -7770,8 +7789,13 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                 if fits then Either.Second (List.rev_append held (emitted @ rest), env')
                 else (
                   restore_globals saved;
-                  let all', env = List.fold (claim :: rest) ~init:([], env) ~f in
-                  Either.Second (List.rev_append held (List.rev all'), env)))
+                  let group = connected env (claim_vars env claim) in
+                  let joint, others =
+                    List.partition_tf (claim :: rest) ~f:(fun c ->
+                        not (Set.are_disjoint group (claim_vars env c)))
+                  in
+                  let joint', env = List.fold joint ~init:([], env) ~f in
+                  Either.Second (List.rev_append held (List.rev joint' @ others), env)))
       in
       match spend_top [] env top_sizes with
       | Either.Second (top_sizes', top_env) ->

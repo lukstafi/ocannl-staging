@@ -340,6 +340,22 @@ let () =
     | Some (Dim { d = 1; basis; _ }) -> basis
     | Some _ | None -> "(not 1)"
   in
+  (* [2*o<+k] reading a plain 1. *)
+  let stride2_window o k : Row.constraint_ =
+    Dim_eq
+      {
+        d1 =
+          Affine
+            {
+              stride = 2;
+              over = Var o;
+              conv = Some { dilation = 1; kernel = Var k; use_padding = false };
+              stride_offset = 0;
+            };
+        d2 = plain 1;
+        origin = [];
+      }
+  in
   case "a product's factors concatenated, under named bounds" (fun () ->
       (* [r * o = 1] and [r^o] equal to a plain or an [rgb] 2, under [1_rgb ⊑ r] (and [⊑ o]). The
          top claims commit one at a time, each vetted against the pending equations, so the
@@ -369,21 +385,7 @@ let () =
          together, the two tops make the window's input a top, which the plain 1 refuses; one at a
          time, the window names the other axis. *)
       let o = Row.get_var () and k = Row.get_var () in
-      let window : Row.constraint_ =
-        Dim_eq
-          {
-            d1 =
-              Affine
-                {
-                  stride = 2;
-                  over = Var o;
-                  conv = Some { dilation = 1; kernel = Var k; use_padding = false };
-                  stride_offset = 0;
-                };
-            d2 = plain 1;
-            origin = [];
-          }
-      in
+      let window = stride2_window o k in
       let pending, _ =
         Row.solve_inequalities ~stage:Stage1
           [ total_1 [ Var o ]; total_1 [ Var k ]; window ]
@@ -397,6 +399,26 @@ let () =
         [ [ total_1 [ Var o ]; total_1 [ Var k ]; window ] ]
         ~f:(fun env ->
           Stdio.printf "window: o = 1_%s, k = 1_%s\n" (basis_of env o) (basis_of env k)));
+  case "a product committed jointly leaves an unrelated window its turn" (fun () ->
+      (* The two cases above in one system, the concatenation's claims first: its vetting refuses,
+         and only the claims its equations connect commit together. *)
+      let r = Row.get_var () and o = Row.get_var () in
+      let wo = Row.get_var () and k = Row.get_var () in
+      solves_with "r^o = a plain 2 under 1_rgb bounds, beside the window"
+        [
+          [
+            unit_product r o;
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] };
+            bound rgb_1 r;
+            bound rgb_1 o;
+            total_1 [ Var wo ];
+            total_1 [ Var k ];
+            stride2_window wo k;
+          ];
+        ]
+        ~f:(fun env ->
+          Stdio.printf "joint: r = 1_%s, o = 1_%s; window: o = 1_%s, k = 1_%s\n" (basis_of env r)
+            (basis_of env o) (basis_of env wo) (basis_of env k)));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));
