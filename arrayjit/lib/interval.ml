@@ -145,8 +145,7 @@ let mod_ a b =
     { lo = 0.; hi; integral = true; exact = endpoint_exact hi }
   else top
 
-(* Max/Min: endpoint selection, no arithmetic error. [top] operands are rejected wholesale because
-   the OCaml interpreter's [Float.max] and C's [fmax] disagree on NaN. *)
+(* The [top] rejection: see [max_] in interval.mli. *)
 let max_ a b =
   if is_top a || is_top b then top
   else

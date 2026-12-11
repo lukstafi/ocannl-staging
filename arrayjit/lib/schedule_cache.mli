@@ -412,7 +412,7 @@ val entry_version : int
 (** Bumped on a decode-incompatible change to the stored payload, and on a search-menu change: a
     stored crown is the best of the menu that searched it, so once the menu offers a candidate the
     search never timed, the entry no longer answers its key. Non-current entries read as misses in
-    {!lookup} and are overwritten by the next search. *)
+    {!lookup}; the next successful store for that key replaces them. *)
 
 val objective_tag : unit -> string
 (** The autotuner's configured timing objective ([autotune_timing]), normalized to the spelling a

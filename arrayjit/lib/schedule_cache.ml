@@ -586,17 +586,10 @@ let of_saved canonical (saved : saved_schedule) : Schedule.schedule * registry =
 
 (** {2 The disk cache} *)
 
-(* gh-ocannl-568: the numerics policy is NOT a property of the code, so it cannot reach the
-   canonical digest — it is chosen by the user and consulted at codegen ([Numerics.get] in the
-   backends' mma and narrow-arithmetic paths) and by the tile-shape choice of the autotune sketches.
-   Two processes differing only in it therefore lower to byte-identical code with an equal digest
-   while generating different kernels, and a winner tuned under one policy would replay under the
-   other: measured at 5.9x SLOWER than not tuning at all when a default-flags run replayed a
-   tf32-tuned tensorized schedule, whose rendering degrades to the scalar fallback under the
-   stricter numerics. It also breaks {!Numerics}'s invariant that the policy is identical across
-   sibling candidates — a replayed winner is a candidate from another policy regime. So the policy
-   enters the disk-cache key (and the entry, below), which is where the hazard lives: within one
-   process the policy is fixed, across processes only the cache carries schedules. *)
+(* gh-ocannl-568. Where the policy is consulted: [Numerics.get] in the backends' mma and
+   narrow-arithmetic paths, and the autotune sketches' tile-shape choice. A winner replayed from
+   another policy would also break [Numerics]'s invariant that sibling candidates share one
+   policy. *)
 let numerics_tag () =
   let policy = Numerics.fingerprint (Numerics.get ()) in
   String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string policy)) 8
@@ -655,10 +648,10 @@ let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.ha
         && Utils.get_global_flag ~default:false ~arg_name:"prefer_backend_uniformity");
       gate "buffer-aliasing" (Utils.get_global_flag ~default:false ~arg_name:"buffer_aliasing");
     ]
-    (* The ON regime is the one hashed, on a GPU backend only: entries crowned before the elision
-       existed (gh-ocannl-1257) -- with every zero kernel intact -- are the off regime's and stop
-       replaying under the default, while the gate switched off finds them again; a CPU backend,
-       where the gate does nothing, keeps every key it had. *)
+    (* The ON regime is the one hashed, on a GPU backend only: the gate switched off contributes
+       nothing, as before the elision existed (gh-ocannl-1257), and a CPU backend, where the gate
+       does nothing, keeps the tag it had. Whether an entry stored under the off regime still
+       replays is [entry_version]'s question, not the tag's. *)
     @ (if
          Backend_intf.binds_hardware_grid facts
          && Utils.get_global_flag ~default:true ~arg_name:"gpu_elide_covered_zeros"
