@@ -1538,9 +1538,10 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
         let full_length =
           match op with
           | Ops.Uint4x32_to_prec_uniform ->
-              (* Force [dims] before reading [storage_prec] so pending [Shape.finish_inference]
-                 precision updates run before precision settles and are not later refused by
-                 [Tnode.Prec_cell.update_prec]'s settled-precision check. *)
+              (* Forces [dims] before this site's own [storage_prec] read. It is not the draw's
+                 first precision read: the [projections] forced above already resolved its shape,
+                 whose closure reads this [storage_prec] for the packing coefficient, so precision
+                 may already be settled here. *)
               ignore (Lazy.force lhs.dims);
               Ops.vec_unop_lanes (Lazy.force lhs.storage_prec)
         in
