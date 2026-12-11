@@ -5890,6 +5890,81 @@ module C_syntax (B : C_syntax_config) = struct
     let hw_slot = match a.ha_kind with `Grid when a.ha_slot >= 2 -> 2 | _ -> a.ha_slot in
     B.hardware_index ~kind:a.ha_kind ~slot:hw_slot
 
+  (* The hardware-axis entry of the loop over [i] in this render, if the loop is
+     hardware-annotated. *)
+  let find_hardware_axis ctx i =
+    List.find !(ctx.current_hardware_axes) ~f:(fun a ->
+        Indexing.equal_symbol a.Low_level.ha_index i)
+
+  (* The entry of a loop the caller knows is hardware-annotated: [create_render_ctx] tabulates every
+     such loop of the kernel ({!Low_level.hardware_axes}), so a miss is an emitter bug. *)
+  let hardware_axis_exn ctx i =
+    match find_hardware_axis ctx i with
+    | Some a -> a
+    | None ->
+        invalid_arg
+          ("C_syntax.pp_ll: hardware-annotated loop " ^ symbol_ident i
+         ^ " missing from this render context's hardware-axis table")
+
+  (* The launch width of the workgroup's [.x] dimension: the largest extent among the slot-0
+     workgroup axes, 1 when there are none. *)
+  let workgroup_x_extent axes =
+    List.fold axes ~init:1 ~f:(fun m a ->
+        match a.Low_level.ha_kind with
+        | `Workgroup when a.Low_level.ha_slot = 0 -> max m a.Low_level.ha_extent
+        | _ -> m)
+
+  (* The two warp-shuffle collectives, the cell-target warp reduce ([try_warp_reduce]) and the
+     scope-local lane all-reduce ([try_lane_all_reduce]), emit the same lane-level C: what follows
+     is that shared text, so the two cannot drift apart. *)
+
+  (* [vname = combine(vname, ocannl_shfl_xor(vname, off))] for each stage of the butterfly over
+     [width] lanes ({!warp_shuffle_stages}). *)
+  let shuffle_stages ~combine ~vname ~width =
+    let open PPrint in
+    separate hardline
+      (List.map (warp_shuffle_stages ~width) ~f:(fun off ->
+           string (vname ^ " = ")
+           ^^ combine (string vname) (string (Printf.sprintf "ocannl_shfl_xor(%s, %d)" vname off))
+           ^^ semi))
+
+  (* A collective's block, opened by the comment line [header]: the loop index [i] bound to the lane
+     register [reg], the contribution's [local_defs], [vname] holding this lane's contribution, the
+     butterfly over one warp, then [tail]. *)
+  let warp_shuffle_block ~header ~i ~reg ~ctyp ~vname ~combine ~local_defs ~contrib_doc tail =
+    let open PPrint in
+    let cast = "(" ^ String.strip B.loop_index_type ^ ")" in
+    string header
+    ^^ nest 2
+         (hardline
+         ^^ string ("const " ^ B.loop_index_type)
+         ^^ pp_symbol i
+         ^^ string (" = " ^ cast ^ reg ^ ";")
+         ^^ hardline
+         ^^ (if PPrint.is_empty local_defs then empty else local_defs ^^ hardline)
+         ^^ string (ctyp ^ " " ^ vname ^ " = ")
+         ^^ contrib_doc ^^ semi ^^ hardline
+         ^^ shuffle_stages ~combine ~vname ~width:B.warp_size
+         ^^ hardline ^^ tail)
+    ^^ hardline ^^ rbrace
+
+  let workgroup_barrier () = PPrint.string (Option.value_exn ~here:[%here] B.barrier_syntax)
+
+  (* Past one warp: the workgroup-shared slots [pname] of the [num_warps] per-warp totals, lane 0 of
+     each warp storing its [vname] there, then the barrier before any lane reads them. *)
+  let stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps =
+    let open PPrint in
+    let warp = B.warp_size in
+    string
+      (Printf.sprintf "%s%s %s[%d];"
+         (Option.value_exn ~here:[%here] B.shared_decl_prefix)
+         ctyp pname num_warps)
+    ^^ hardline
+    ^^ string
+         (Printf.sprintf "if ((%s & %d) == 0) { %s[%s >> %d] = %s; }" ident (warp - 1) pname ident
+            (Int.ceil_log2 warp) vname)
+    ^^ hardline ^^ workgroup_barrier () ^^ hardline
+
   (* The one storage classification this renderer makes: workgroup-shared when [compile_proc] placed
      the node there, else device-resident when the placements materialize it, else a per-thread
      local array. Both the binding-legality query (gh-ocannl-959) and the tile-MMA operand sites
@@ -5959,6 +6034,14 @@ module C_syntax (B : C_syntax_config) = struct
       ident_doc ^^ brackets offset_doc ^^ string " = " ^^ store_cell ctx tn new_var ^^ semi
     in
     decl ^^ hardline ^^ log_doc ^^ hardline ^^ store
+
+  (* After an update to the guarded localized accumulator [id] (gh-ocannl-2500), the line raising
+     its flag, so the closing store knows the guard let at least one update through; nothing for an
+     unguarded one. *)
+  let touched_epilogue ctx (id : Low_level.scope_id) =
+    match Hashtbl.find ctx.touched_flags id.scope_id with
+    | Some (flag, _) -> PPrint.(hardline ^^ string (flag ^ " = 1;"))
+    | None -> PPrint.empty
 
   let refuse_unseparated_thread_write ctx ~site ~(deferred : Indexing.symbol list) =
     let thread s = List.Assoc.find !(ctx.current_thread_axes) s ~equal:Indexing.equal_symbol in
@@ -7565,14 +7648,13 @@ module C_syntax (B : C_syntax_config) = struct
             local_defs
         in
         let assignment = pp_scope_id id ^^ string " = " ^^ value_doc ^^ semi in
+        (* The opening [Set_local] seeds the accumulator and raises no flag. *)
         let with_touched doc =
           match Hashtbl.find ctx.touched_flags id.Low_level.scope_id with
-          | Some (flag, opening_seen) ->
-              if !opening_seen then doc ^^ hardline ^^ string (flag ^ " = 1;")
-              else (
-                opening_seen := true;
-                doc)
-          | None -> doc
+          | Some (_, opening_seen) when not !opening_seen ->
+              opening_seen := true;
+              doc
+          | _ -> doc ^^ touched_epilogue ctx id
         in
         if Utils.debug_log_from_routines () then
           let new_var = string log_set_local_temporary in
@@ -8375,17 +8457,7 @@ module C_syntax (B : C_syntax_config) = struct
   and hardware_binding ctx ({ i; _ } as loop) ?(fallback = serial_loop ctx loop) kind :
       rendered_loop =
     let open PPrint in
-    let axis_info =
-      match
-        List.find !(ctx.current_hardware_axes) ~f:(fun a ->
-            Indexing.equal_symbol a.Low_level.ha_index i)
-      with
-      | Some a -> a
-      | None ->
-          invalid_arg
-            ("C_syntax.pp_ll: hardware-annotated loop " ^ symbol_ident i
-           ^ " missing from this render context's hardware-axis table")
-    in
+    let axis_info = hardware_axis_exn ctx i in
     let slot = axis_info.Low_level.ha_slot in
     (* Grid slots [>= 2] fold onto the hardware [.z] register (gh-ocannl-643, the [Low_level]
        hardware-axis section comment): the loop binds [(z / stride) % cap], with the divisor/modulo
@@ -8518,10 +8590,7 @@ module C_syntax (B : C_syntax_config) = struct
            remaining outer iteration. *)
   and serialized_hardware ctx index = function
     | Low_level.Workgroup_reduce -> (
-        match
-          List.find !(ctx.current_hardware_axes) ~f:(fun a ->
-              Indexing.equal_symbol a.Low_level.ha_index index)
-        with
+        match find_hardware_axis ctx index with
         | Some a -> Option.is_none (bound_register a)
         | None -> false)
     | _ -> false
@@ -9231,15 +9300,13 @@ module C_syntax (B : C_syntax_config) = struct
                     ^^ wrap_conversion narrow
                          (B.binop_syntax prec op (wrap_conversion widen (cell ())) (string total))
                     ^^ semi
-                | `Local id -> (
+                | `Local id ->
                     let update =
                       pp_scope_id id ^^ string " = "
                       ^^ B.binop_syntax prec op (pp_scope_id id) (string total)
                       ^^ semi
                     in
-                    match Hashtbl.find ctx.touched_flags id.Low_level.scope_id with
-                    | Some (flag, _) -> update ^^ hardline ^^ string (flag ^ " = 1;")
-                    | None -> update)
+                    update ^^ touched_epilogue ctx id
               in
               (init_docs, update_docs, folds, tail_body, store)
             in
@@ -9342,14 +9409,8 @@ module C_syntax (B : C_syntax_config) = struct
         | None -> None
         | Some (op, contrib) ->
             let prec = (scope_prec_of ctx) id in
-            let axes = !(ctx.current_hardware_axes) in
-            let axis = List.find axes ~f:(fun a -> Indexing.equal_symbol a.Low_level.ha_index i) in
-            let slot_max =
-              List.fold axes ~init:1 ~f:(fun m a ->
-                  match a.Low_level.ha_kind with
-                  | `Workgroup when a.Low_level.ha_slot = 0 -> max m a.Low_level.ha_extent
-                  | _ -> m)
-            in
+            let axis = find_hardware_axis ctx i in
+            let slot_max = workgroup_x_extent !(ctx.current_hardware_axes) in
             let register =
               match axis with Some a when a.Low_level.ha_slot = 0 -> bound_register a | _ -> None
             in
@@ -9399,41 +9460,19 @@ module C_syntax (B : C_syntax_config) = struct
                     (fun () ->
                       let ident = symbol_ident i in
                       let ctyp = B.typ_of_prec prec in
-                      let cast = "(" ^ String.strip B.loop_index_type ^ ")" in
                       let vname = derived_name (fst lane_reduce_derivations) ident in
                       let combine a b = B.binop_syntax prec op a b in
-                      let shuffle_stage off =
-                        string (vname ^ " = ")
-                        ^^ combine (string vname)
-                             (string (Printf.sprintf "ocannl_shfl_xor(%s, %d)" vname off))
-                        ^^ semi
-                      in
                       let local_defs, contrib_doc = (pp_scalar ctx) prec contrib in
                       let local_defs =
                         pp_local_defs ctx ~check:(None, [ (prec, contrib) ]) local_defs
                       in
-                      let binding =
-                        string ("const " ^ B.loop_index_type)
-                        ^^ pp_symbol i
-                        ^^ string (" = " ^ cast ^ reg ^ ";")
-                      in
-                      let warp = B.warp_size in
                       (* Past one simdgroup: the partials through workgroup-shared memory, between
                          the two barriers every lane reaches (see the comment above). *)
                       let across_simdgroups =
                         if num_warps = 1 then empty
                         else
                           let pname = derived_name (snd lane_reduce_derivations) ident in
-                          let barrier = string (Option.value_exn ~here:[%here] B.barrier_syntax) in
-                          string
-                            (Printf.sprintf "%s%s %s[%d];"
-                               (Option.value_exn ~here:[%here] B.shared_decl_prefix)
-                               ctyp pname num_warps)
-                          ^^ hardline
-                          ^^ string
-                               (Printf.sprintf "if ((%s & %d) == 0) { %s[%s >> %d] = %s; }" ident
-                                  (warp - 1) pname ident (Int.ceil_log2 warp) vname)
-                          ^^ hardline ^^ barrier ^^ hardline
+                          stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps
                           ^^ string (Printf.sprintf "%s = %s[0];" vname pname)
                           ^^ concat
                                (List.map (List.range 1 num_warps) ~f:(fun w ->
@@ -9442,30 +9481,20 @@ module C_syntax (B : C_syntax_config) = struct
                                     ^^ combine (string vname)
                                          (string (Printf.sprintf "%s[%d]" pname w))
                                     ^^ semi))
-                          ^^ hardline ^^ barrier ^^ hardline
+                          ^^ hardline ^^ workgroup_barrier () ^^ hardline
                       in
-                      string
-                        (Printf.sprintf
-                           "{ /* Workgroup_reduce lane all-reduce into a scope local: extent %d = \
-                            %s; the total lands in every lane. */"
-                           extent
-                           (if num_warps = 1 then "one simdgroup"
-                            else Printf.sprintf "%d simdgroups of %d" num_warps warp))
-                      ^^ nest 2
-                           (hardline ^^ binding ^^ hardline
-                           ^^ (if PPrint.is_empty local_defs then empty else local_defs ^^ hardline)
-                           ^^ string (ctyp ^ " " ^ vname ^ " = ")
-                           ^^ contrib_doc ^^ semi ^^ hardline
-                           ^^ separate hardline
-                                (List.map (warp_shuffle_stages ~width:warp) ~f:shuffle_stage)
-                           ^^ hardline ^^ across_simdgroups ^^ pp_scope_id id ^^ string " = "
-                           ^^ combine (pp_scope_id id) (string vname)
-                           ^^ semi
-                           ^^
-                           match Hashtbl.find ctx.touched_flags id.Low_level.scope_id with
-                           | Some (flag, _) -> hardline ^^ string (flag ^ " = 1;")
-                           | None -> empty)
-                      ^^ hardline ^^ rbrace)))
+                      warp_shuffle_block
+                        ~header:
+                          (Printf.sprintf
+                             "{ /* Workgroup_reduce lane all-reduce into a scope local: extent %d \
+                              = %s; the total lands in every lane. */"
+                             extent
+                             (if num_warps = 1 then "one simdgroup"
+                              else Printf.sprintf "%d simdgroups of %d" num_warps B.warp_size))
+                        ~i ~reg ~ctyp ~vname ~combine ~local_defs ~contrib_doc
+                        (across_simdgroups ^^ pp_scope_id id ^^ string " = "
+                        ^^ combine (pp_scope_id id) (string vname)
+                        ^^ semi ^^ touched_epilogue ctx id))))
     | _ -> None
   (* Warp-shuffle rendering of a [Workgroup_reduce] accumulation loop (gh-ocannl-462; llm.c's
      [warpReduceSum] / [blockReduce] idiom, llmc/cuda_utils.cuh). Recognizes a body that is a single
@@ -9540,10 +9569,7 @@ module C_syntax (B : C_syntax_config) = struct
                  legality question is asked here, of this lane alone (the kernel's other bound axes
                  were judged before rendering): does every store under the level separate it
                  ([Low_level.unseparated_thread_write], gh-ocannl-959)? *)
-              (match
-                 List.find !(ctx.current_hardware_axes) ~f:(fun a ->
-                     Indexing.equal_symbol a.Low_level.ha_index i)
-               with
+              (match find_hardware_axis ctx i with
               | Some a when Option.is_some (bound_register a) ->
                   (refuse_unseparated_thread_write ctx)
                     ~site:
@@ -9611,21 +9637,9 @@ module C_syntax (B : C_syntax_config) = struct
               (Printf.sprintf "the extent (%d) to be a multiple of the warp size (%d)" extent warp);
           let num_warps = extent / warp in
           let axes = !(ctx.current_hardware_axes) in
-          (match List.find axes ~f:(fun a -> Indexing.equal_symbol a.Low_level.ha_index i) with
-          | Some a when a.Low_level.ha_slot = 0 -> ()
-          | Some _ ->
-              fail "the reduce axis at workgroup slot 0 (warp lanes are consecutive .x threads)"
-          | None ->
-              invalid_arg
-                ("C_syntax.pp_ll: hardware-annotated loop " ^ symbol_ident i
-               ^ " missing from this render context's hardware-axis table"));
-          let slot_max =
-            List.fold axes ~init:1 ~f:(fun m a ->
-                match a.Low_level.ha_kind with
-                | `Workgroup when a.Low_level.ha_slot = 0 -> max m a.Low_level.ha_extent
-                | _ -> m)
-          in
-          if extent <> slot_max then
+          if (hardware_axis_exn ctx i).Low_level.ha_slot <> 0 then
+            fail "the reduce axis at workgroup slot 0 (warp lanes are consecutive .x threads)";
+          if extent <> workgroup_x_extent axes then
             fail
               "the extent to cover the whole workgroup .x dimension (a smaller sibling extent \
                would diverge the shuffles)";
@@ -9685,14 +9699,8 @@ module C_syntax (B : C_syntax_config) = struct
                        would leave the rest shuffling with inactive lanes"));
           let ident = symbol_ident i in
           let ctyp = B.typ_of_prec prec in
-          let cast = "(" ^ String.strip B.loop_index_type ^ ")" in
           let vname = derived_name (fst warp_reduce_derivations) ident in
           let combine a b = B.binop_syntax prec op a b in
-          let shuffle_stage off =
-            string (vname ^ " = ")
-            ^^ combine (string vname) (string (Printf.sprintf "ocannl_shfl_xor(%s, %d)" vname off))
-            ^^ semi
-          in
           let acc_doc =
             string (get_ident tn) ^^ brackets (pp_array_offset (idcs, Lazy.force tn.Tn.dims))
           in
@@ -9725,16 +9733,7 @@ module C_syntax (B : C_syntax_config) = struct
                        warp_reduce_workgroup_bytes capability the workgroup-memory estimate \
                        charges says %d bytes"
                       ident num_warps (Ops.prec_string prec) charged));
-              let barrier = string (Option.value_exn B.barrier_syntax) in
-              string
-                (Printf.sprintf "%s%s %s[%d];"
-                   (Option.value_exn B.shared_decl_prefix)
-                   ctyp pname num_warps)
-              ^^ hardline
-              ^^ string
-                   (Printf.sprintf "if ((%s & %d) == 0) { %s[%s >> %d] = %s; }" ident (warp - 1)
-                      pname ident (Int.ceil_log2 warp) vname)
-              ^^ hardline ^^ barrier ^^ hardline
+              stage_warp_partials ~ident ~ctyp ~vname ~pname ~num_warps
               ^^ group
                    (string (Printf.sprintf "if (%s < %d) " ident warp)
                    ^^ brace_block
@@ -9742,13 +9741,9 @@ module C_syntax (B : C_syntax_config) = struct
                            (Printf.sprintf "if (%s < %d) { %s = %s[%s]; }" ident num_warps vname
                               pname ident)
                         ^^ hardline
-                        ^^ separate hardline
-                             (List.map (warp_shuffle_stages ~width:num_warps) ~f:shuffle_stage)
+                        ^^ shuffle_stages ~combine ~vname ~width:num_warps
                         ^^ hardline ^^ fold_total))
-              ^^ hardline ^^ barrier
-          in
-          let binding =
-            string ("const " ^ B.loop_index_type) ^^ pp_symbol i ^^ string (" = " ^ cast ^ reg ^ ";")
+              ^^ hardline ^^ workgroup_barrier ()
           in
           (* Past every refusal: the tree renders, and the census says which decision it took its
              width from. *)
@@ -9774,20 +9769,13 @@ module C_syntax (B : C_syntax_config) = struct
                    else []
                  in
                  record_store_render ctx tn ~reads Store_warp_epilogue;
-                 string
-                   (Printf.sprintf
-                      "{ /* Workgroup_reduce warp-shuffle rendering: extent %d = %d simdgroup(s) \
-                       of %d. */"
-                      extent num_warps warp)
-                 ^^ nest 2
-                      (hardline ^^ binding ^^ hardline
-                      ^^ (if PPrint.is_empty local_defs then empty else local_defs ^^ hardline)
-                      ^^ string (ctyp ^ " " ^ vname ^ " = ")
-                      ^^ contrib_doc ^^ semi ^^ hardline
-                      ^^ separate hardline
-                           (List.map (warp_shuffle_stages ~width:warp) ~f:shuffle_stage)
-                      ^^ hardline ^^ tail)
-                 ^^ hardline ^^ rbrace))
+                 warp_shuffle_block
+                   ~header:
+                     (Printf.sprintf
+                        "{ /* Workgroup_reduce warp-shuffle rendering: extent %d = %d simdgroup(s) \
+                         of %d. */"
+                        extent num_warps warp)
+                   ~i ~reg ~ctyp ~vname ~combine ~local_defs ~contrib_doc tail))
   (* gh-ocannl-639 / gh-ocannl-693: the plain-serial fallback of a reduction nest holds its
      accumulator in a scope LOCAL across the whole nest and stores once, after the nest — the same
      residency as [try_vectorize_reduce]'s epilogue, [try_register_tile]'s C-tile and virtual scopes
