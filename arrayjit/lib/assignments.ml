@@ -928,8 +928,7 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
       ~(block_iters : Indexing.symbol array) ~(rev_iters : Indexing.symbol list) =
     let subst_map =
       let loop_iters = Array.of_list_rev rev_iters in
-      Array.map2_exn block_iters loop_iters ~f:(fun block_iter loop_iter ->
-          (block_iter, Indexing.Iterator loop_iter))
+      Array.map2_exn block_iters loop_iters ~f:(fun block_iter loop_iter -> (block_iter, loop_iter))
       |> Array.to_list
       |> Map.of_alist_exn (module Indexing.Symbol)
     in
@@ -957,24 +956,10 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
     let subst_index = function
       | (Indexing.Fixed_idx _ | Indexing.Sub_axis) as idx -> idx
       | Indexing.Iterator s when inactive s -> raise Empty_block
-      | Indexing.Iterator s as idx -> Option.value ~default:idx (Map.find subst_map s)
       | Indexing.Affine { symbols; _ } when List.exists symbols ~f:(fun (_, s) -> inactive s) ->
           raise Empty_block
-      | Indexing.Affine { symbols; offset } ->
-          (* [subst_map] only ever maps to [Iterator], so the two failing branches are unreachable;
-             they are spelled out rather than wildcarded so that widening the map is a build error
-             right here. *)
-          let symbols =
-            List.map symbols ~f:(fun (coeff, s) ->
-                match Map.find subst_map s with
-                | Some (Indexing.Iterator s') -> (coeff, s')
-                | Some (Indexing.Affine _) ->
-                    failwith "Affine substitution in Affine index not supported"
-                | Some (Indexing.Concat _) ->
-                    failwith "Concat substitution in Affine index not supported"
-                | Some (Indexing.Fixed_idx _) | Some Indexing.Sub_axis | None -> (coeff, s))
-          in
-          Indexing.affine ~symbols ~offset
+      | (Indexing.Iterator _ | Indexing.Affine _) as idx ->
+          Indexing.rename_symbols idx ~f:(fun s -> Option.value ~default:s (Map.find subst_map s))
       | Indexing.Concat syms -> (
           match on_concat with
           | `Reject who -> raise @@ Utils.User_error ("Concat indexing not supported in " ^ who)
@@ -998,9 +983,8 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
               let active =
                 List.find_map syms ~f:(fun s ->
                     if Array.mem ~equal:Indexing.equal_symbol block_iters s then
-                      match Map.find subst_map s with
-                      | Some (Indexing.Iterator s') -> Some (s', concat_offset_for syms s)
-                      | _ -> None
+                      Option.map (Map.find subst_map s) ~f:(fun s' ->
+                          (s', concat_offset_for syms s))
                     else None)
               in
               match active with
@@ -1027,9 +1011,7 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
       Map.fold subst_map
         ~init:(Map.empty (module Indexing.Symbol))
         ~f:(fun ~key ~data acc ->
-          match (data, Map.find iter_sizes key) with
-          | Indexing.Iterator s', Some d -> Map.set acc ~key:s' ~data:d
-          | _ -> acc)
+          match Map.find iter_sizes key with Some d -> Map.set acc ~key:data ~data:d | None -> acc)
     in
     (subst_index, fresh_sizes)
   in
