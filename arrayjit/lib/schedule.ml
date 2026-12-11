@@ -6735,6 +6735,14 @@ let lane_preamble_reductions ~lane (nest : Low_level.t) : (Indexing.symbol * int
         | _ -> [])
     | _ -> [])
 
+(* A loop of a nest's parallel chain ({!nest_chain}): its symbol and extent, and the [For_loop]
+   statement itself, which the CPU preset's work gate reads ({!cpu_fork_join_loops}). *)
+type chain_loop = { cl_index : Indexing.symbol; cl_extent : int; cl_stmt : Low_level.t }
+
+(* A chain as its loops' symbols and extents, outermost first: what the lane planner and
+   {!aligned_chains}' callers consume. *)
+let chain_loops chain = List.map chain ~f:(fun l -> (l.cl_index, l.cl_extent))
+
 (* One nest's parallelizable chain, before any cross-nest alignment: the outermost (up to
    [max_chain]) Serial path loops whose index occurs as a plain [Iterator] component in every
    materialized write vector of the nest -- or, under [shared_locals], of every write vector of a
@@ -6748,7 +6756,7 @@ let lane_preamble_reductions ~lane (nest : Low_level.t) : (Indexing.symbol * int
    The C renderer's shared/privatization rule for locals under a pool-parallel [Grid] loop
    ([C_syntax.parallel_grid_safe]) stays the final word on whether the loop renders in parallel. *)
 let nest_chain ~plc ~lanes ~preamble_reductions ~shared_locals ~select_chain ~max_chain
-    (n : nest_info) : Low_level.t list * bool =
+    (n : nest_info) : chain_loop list * bool =
   let open Low_level in
   let mat_writes =
     List.filter n.n_accesses ~f:(fun a ->
@@ -6765,9 +6773,10 @@ let nest_chain ~plc ~lanes ~preamble_reductions ~shared_locals ~select_chain ~ma
         Array.exists a.a_idcs ~f:(fun idx -> Indexing.equal_axis_index idx (Indexing.Iterator s)))
   in
   let chain =
-    List.filter (path_loops ~lanes ~preamble_reductions n.n_loops) ~f:(function
-      | For_loop fc -> fc.from_ = 0 && qualifies fc.index
-      | _ -> false)
+    List.filter_map (path_loops ~lanes ~preamble_reductions n.n_loops) ~f:(function
+      | For_loop fc as stmt when fc.from_ = 0 && qualifies fc.index ->
+          Some { cl_index = fc.index; cl_extent = fc.to_ + 1; cl_stmt = stmt }
+      | _ -> None)
     |> select_chain
     |> fun l -> List.take l max_chain
   in
@@ -6873,7 +6882,7 @@ let nest_hazards ~plc (n : nest_info) (syms : Indexing.symbol list) : unit =
    extension (the GPU preset's lane geometry, see {!lane_geometry}). The CPU preset does not use
    this analysis ({!cpu_fork_join_loops}). *)
 let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = false)
-    ?(preamble_reductions = false) (opt : Low_level.optimized) : Low_level.t list list =
+    ?(preamble_reductions = false) (opt : Low_level.optimized) : chain_loop list list =
   let open Low_level in
   let plc = opt.optimize_ctx.placements in
   let nests, bare = split_nests plc opt.llc in
@@ -6891,9 +6900,7 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
         if List.is_empty chain && has_mat_writes then raise Bail;
         chain)
   in
-  let chain_syms chain =
-    List.filter_map chain ~f:(function For_loop fc -> Some fc.index | _ -> None)
-  in
+  let chain_syms chain = List.map chain ~f:(fun l -> l.cl_index) in
   (* Access groups: the nests plus the bare pseudo-group (executed unconditionally, no chain). *)
   let groups =
     Array.of_list (List.map2_exn nests chains ~f:(fun n c -> (n.n_accesses, c)) @ [ (bare, []) ])
@@ -6908,9 +6915,7 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
   let full_syms = Array.map groups ~f:(fun (_, c) -> chain_syms c) in
   let sym_arr = Array.map full_syms ~f:Array.of_list in
   let extent_arr =
-    Array.map groups ~f:(fun (_, c) ->
-        Array.of_list
-          (List.filter_map c ~f:(function For_loop fc -> Some (fc.to_ + 1) | _ -> None)))
+    Array.map groups ~f:(fun (_, c) -> Array.of_list_map c ~f:(fun l -> l.cl_extent))
   in
   (* Per-group loop-bound environments (the bare pseudo-group binds no loops): the box domains for
      the affine conflict queries below. *)
@@ -7098,16 +7103,14 @@ let analyze_parallel_chains ?(max_chain = 2) ?(select_chain = Fn.id) ?(lanes = f
    constant accept: a raise means an accepted schedule contains a read of per-thread scratch not
    provably covered by the same thread's earlier writes. Nodes with dynamic accesses are skipped
    (scatter into scratch: statically unknown cells). *)
-let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : Low_level.t list list) :
+let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : chain_loop list list) :
     unit =
   if Lazy.force Affine.crosscheck_enabled then (
     let open Low_level in
     let plc = opt.optimize_ctx.placements in
     let nests, _bare = split_nests plc opt.llc in
     let stmts = flat_lines [ opt.llc ] in
-    let chain_syms chain =
-      List.filter_map chain ~f:(function For_loop fc -> Some fc.index | _ -> None)
-    in
+    let chain_syms chain = List.map chain ~f:(fun l -> l.cl_index) in
     (* Canonical thread symbols: per chain position, the first nest's symbol (no fresh symbols —
        allocating here would drift symbol numbering when the crosscheck is enabled). Symbols are
        unique per loop construct, so a canonical symbol cannot occur in another nest already. *)
@@ -7206,10 +7209,7 @@ let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : Low_lev
             ~query_safe ~witness:!witness))
 
 (* Parallel iterations a chain covers. *)
-let chain_size chain =
-  List.fold chain ~init:1 ~f:(fun sz -> function
-    | Low_level.For_loop fc -> sz * (fc.to_ + 1)
-    | _ -> sz)
+let chain_size chain = List.fold chain ~init:1 ~f:(fun sz l -> sz * l.cl_extent)
 
 (* Threshold helper: skip kernels whose largest parallelizable nest is too small to pay for a launch
    (GPU; the CPU preset gates per dispatch on work instead, gh-ocannl-1458). *)
@@ -7250,12 +7250,7 @@ let aligned_chains ?max_chain ?(expanded_zeros = []) (opt : Low_level.optimized)
   | exception Bail -> None
   | chains ->
       let nests, _bare = split_nests opt.optimize_ctx.placements opt.llc in
-      Some
-        (List.map2_exn nests chains ~f:(fun n chain ->
-             ( n.n_loops,
-               List.filter_map chain ~f:(function
-                 | Low_level.For_loop fc -> Some (fc.index, fc.to_ + 1)
-                 | _ -> None) )))
+      Some (List.map2_exn nests chains ~f:(fun n chain -> (n.n_loops, chain_loops chain)))
 
 (** {2 The launch-geometry predicate (gh-ocannl-709)}
 
@@ -7663,11 +7658,6 @@ let plan_chains ~block_size ~fill ~limits (chains : (Indexing.symbol * int) list
   in
   Some (zip chains plans)
 
-let chain_loops chain =
-  List.filter_map chain ~f:(function
-    | Low_level.For_loop fc -> Some (fc.index, fc.to_ + 1)
-    | _ -> None)
-
 (* How the lane geometry treats a preamble reduction ({!preamble_reduction}) -- config
    [gpu_lane_preamble_reduction] (gh-ocannl-1124): refused, the nest keeps its plain plan (the
    stage-1 rule); duplicated, every lane recomputes it serially (summation order unchanged);
@@ -7835,7 +7825,7 @@ let lane_geometry ~block_size ~min_parallel ~(limits : Backend_intf.hardware_lim
     | Preamble_refused -> false
     | Preamble_duplicated | Preamble_cooperative -> true
   in
-  (* A chain loop as its symbol and extent. *)
+  (* A path loop as its symbol and extent. *)
   let loop = function For_loop fc -> Some (fc.index, fc.to_ + 1) | _ -> None in
   if
     not
@@ -7855,7 +7845,7 @@ let lane_geometry ~block_size ~min_parallel ~(limits : Backend_intf.hardware_lim
     | nests, chains -> (
         (* A lane chain ends in a loop the plain path does not reach, with a grid loop above it. *)
         let lane_of nest chain =
-          match List.rev_filter_map chain ~f:loop with
+          match List.rev (chain_loops chain) with
           | ((lane, _) as lane_loop) :: (_ :: _ as rev_grid)
             when not
                    (List.exists (path_loops nest) ~f:(fun l ->
@@ -7990,7 +7980,6 @@ let fold_mma_schedule ~(limits : Backend_intf.hardware_limits) (opt : Low_level.
 let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_reduction
     ?all_reduce_simdgroups ?lanes ?(limits = Backend_intf.no_hardware_limits)
     (opt : Low_level.optimized) : schedule =
-  let open Low_level in
   let block_size, min_parallel = preset_sizes ~limits ?block_size ?min_parallel () in
   let fill = Option.value workgroup_fill ~default:(gpu_schedule_workgroup_fill ()) in
   (* The presets' proved two-loop schedule, the thread count of its launch (1 when it stays serial)
@@ -8000,9 +7989,7 @@ let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_redu
       let selection_changed = ref false in
       let select_chain chain =
         let selected =
-          gpu_parallel_suffix ~block_size ~min_parallel
-            ~extent:(function For_loop fc -> fc.to_ + 1 | _ -> assert false)
-            chain
+          gpu_parallel_suffix ~block_size ~min_parallel ~extent:(fun l -> l.cl_extent) chain
         in
         (* The selector returns the original list or one of its tails. Preserve that fact so
            ordinary rank-two/large-leading nests do not pay for the same affine proof twice. *)
@@ -8127,10 +8114,10 @@ let cpu_fork_join_loops (opt : Low_level.optimized) : Low_level.t list =
               nest_chain ~plc ~lanes:false ~preamble_reductions:false ~shared_locals:true
                 ~select_chain:Fn.id ~max_chain:1 n
             with
-            | [ (For_loop fc as loop) ], _ when fc.to_ >= 1 -> (
-                match nest_hazards ~plc n [ fc.index ] with
+            | [ l ], _ when l.cl_extent > 1 -> (
+                match nest_hazards ~plc n [ l.cl_index ] with
                 | exception Bail -> None
-                | () -> Some loop)
+                | () -> Some l.cl_stmt)
             | _ -> None))
 
 let default_cpu ?min_work (opt : Low_level.optimized) : schedule =
@@ -8484,7 +8471,7 @@ type funit = {
   f_index : int;  (** Position among units, for scope-replication validity ranges. *)
   f_sum : stmt_summary option;
   f_kind : [ `Normal | `Zeros | `Solo ];
-  f_chains : Low_level.t list list;
+  f_chains : chain_loop list list;
       (** The statement's chains analyzed standalone ([[]] for non-[`Normal] units): the
           no-parallelism-loss baseline for aligned segment merging (see {!aligned_merge}). *)
   f_fold : (unit -> funit) option;
@@ -8599,7 +8586,7 @@ type segment = {
   g_kind : [ `Normal | `Zeros | `Solo ];
   g_reads : Set.M(Tn).t;
   g_writes : Set.M(Tn).t;
-  g_chains : Low_level.t list list;
+  g_chains : chain_loop list list;
       (** Concatenation of the units' standalone chains, in statement order (the merged code's nest
           order): the baseline for {!aligned_merge}'s no-parallelism-loss guard. *)
 }
@@ -8676,11 +8663,7 @@ let aligned_merge ?max_chain ?(uniform_shapes = false) (opt : Low_level.optimize
       match uniform_shapes with
       | false -> true
       | true -> (
-          let extents chain =
-            List.filter_map chain ~f:(function
-              | Low_level.For_loop fc -> Some (fc.to_ + 1)
-              | _ -> None)
-          in
+          let extents chain = List.map chain ~f:(fun l -> l.cl_extent) in
           let nonempty c = if List.is_empty c then None else Some (extents c) in
           match List.filter_map merged ~f:nonempty with
           | [] -> true
