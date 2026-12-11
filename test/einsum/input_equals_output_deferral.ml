@@ -34,7 +34,7 @@ let close ?(is_param = false) ~spec ~output () =
       Shape.propagate_shapes
         (Shape.make_update_step ~shape:sh
            ~logic:(Shape.Terminal { is_param; logic = Fetch (Constant 0.) })
-           ~neutral_elem:None);
+           ~neutral_elem:None ~result_prec:None);
       Shape.to_dims sh
     with
     | ds -> Closed (Array.to_list ds)

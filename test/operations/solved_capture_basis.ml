@@ -143,7 +143,7 @@ let () =
           ~logic:(Transpose (Permute (Shape.einsum_spec "n => n", [ n ]), y.Tensor.shape))
       in
       Shape.propagate_shapes
-        (Shape.make_update_step ~shape:proxy ~neutral_elem:None
+        (Shape.make_update_step ~shape:proxy ~neutral_elem:None ~result_prec:None
            ~logic:(Terminal { is_param = false; logic = Fetch (Constant 2.) }));
       p "a solved symbolic reference survives the proxy"
         (Array.equal Int.equal (Shape.to_dims proxy) [| 6 |]

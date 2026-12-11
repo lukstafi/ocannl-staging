@@ -13689,6 +13689,17 @@
  (libraries base arrayjit.ir arrayjit.utils arrayjit.verdict ll_test))
 
 (test
+ ; ocannl-backend: none -- builds shapes and update steps and closes one tensor's shape; nothing is
+ ; lowered or run.
+ (name packed_step_precision)
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules packed_step_precision)
+ (libraries base ocannl stdio arrayjit.verdict)
+ (preprocess
+  (pps ppx_ocannl)))
+
+(test
  ; cc-vector-width: independent -- claims are cache-key completeness and search/replay outcomes,
  ; gradients within 1e-4.
  (name padded_conv_cache)

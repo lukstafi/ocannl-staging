@@ -473,23 +473,40 @@ type optop =
           must be the first real statement after the last statement writing [target]: a perfect
           Serial nest over exactly [target]'s dims, assigning a different node at the identity index
           tuple, elementwise, with every read of [target] at that tuple, and no later statement
-          mentioning [target]. At the fragment and whole-K sites the store-back must complete
-          [target]: one under an enclosing loop of extent > 1 that does not index it, or followed by
-          another write of [target] (a later segment of a [Partition]ed block loop, gh-ocannl-1670),
-          is refused, and the site is the last one: a site a later sibling writes [target] after is
-          passed over. A later segment that is itself the last writer — the edge segment of a
-          k-split, batched or not — is judged: its store-back completes [target] and takes the tail
-          (gh-ocannl-1733), unless it runs more than once or its own index covers only part of the
-          output. Every enclosing loop of extent > 1 must separate the site from [target]'s other
-          writes inside it (gh-ocannl-1844): {!Affine.pair_conflict} proves that no such write, in
-          another iteration of the loop, touches a cell the relocated tail read — a write textually
-          before the site runs again after it in the next iteration. An undecided write (whole-node,
-          opaque staged code, an index the engine cannot separate) refuses. A routine holding an
-          impure scope body ({!Low_level.scope_purity_violation}, e.g. a tensor write inside a
-          [Local_scope], which only an as-written routine brings past [optimize]'s entry gate) is
-          refused before any write is read (gh-ocannl-2266). The store-back of [target] itself is
-          kept. Elementwise tails never reorder the reduction, so on the C backends the fused values
-          are bitwise equal to the two-kernel form. Apply after [Tensorize]/[Privatize].
+          mentioning [target]. Elementwise means the assigned value is built only from constants,
+          embedded indices, plain reads of nodes and unary, binary or ternary ops: a local scope, a
+          dynamic read or a merge-buffer read refuses. The tail must read [target]; the reduction
+          statement must not mention the tail's output, nor write any other node the tail reads.
+          Sole consumption is judged by node identity: nodes related through buffer aliasing
+          ([Tnode.alias_of]) are not analyzed.
+
+          At every site the relocated tail is to write each output element exactly once, from the
+          completed accumulation. The check is per axis: each axis of the site's index must be an
+          exact mixed radix over the loops enclosing the site (an axis a pad mask guards may
+          over-cover, the guard trimming it to the dimension). Axes are not checked against each
+          other: an index that shares a symbol across axes (a diagonal write [d[i, i]]) passes every
+          per-axis check while covering only part of [target], and the relocated tail then writes
+          only those cells — a known gap of v1. At the plain sites the per-axis cover is the whole
+          check, since no loop that does not index the write encloses the tail: the [Privatize]
+          store-back has none on its path, and in the accumulation nest the tail follows the
+          outermost one, the serial reduction loop. At the fragment and whole-K sites the store-back
+          must complete [target]: one under an enclosing loop of extent > 1 that does not index it,
+          or followed by another write of [target] (a later segment of a [Partition]ed block loop,
+          gh-ocannl-1670), is refused, and the site is the last one: a site a later sibling writes
+          [target] after is passed over. A later segment that is itself the last writer — the edge
+          segment of a k-split, batched or not — is judged: its store-back completes [target] and
+          takes the tail (gh-ocannl-1733), unless it runs more than once or its own index covers
+          only part of the output. Every enclosing loop of extent > 1 must separate the site from
+          [target]'s other writes inside it (gh-ocannl-1844): {!Affine.pair_conflict} proves that no
+          such write, in another iteration of the loop, touches a cell the relocated tail read — a
+          write textually before the site runs again after it in the next iteration. An undecided
+          write (whole-node, opaque staged code, an index the engine cannot separate) refuses. A
+          routine holding an impure scope body ({!Low_level.scope_purity_violation}, e.g. a tensor
+          write inside a [Local_scope], which only an as-written routine brings past [optimize]'s
+          entry gate) is refused before any write is read (gh-ocannl-2266). The store-back of
+          [target] itself is kept. Elementwise tails never reorder the reduction, so on the C
+          backends the fused values are bitwise equal to the two-kernel form. Apply after
+          [Tensorize]/[Privatize].
 
           [shared] (GPU only, requires the fragment site): the fused tail is often [target]'s last
           consumer, so placement makes [target] routine-local — a per-thread array the fragment

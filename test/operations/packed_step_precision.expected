@@ -1,0 +1,3 @@
+make_update_step refuses a packed step without its result precision: true
+the refusal leaves the shape session untainted: true
+an unrelated operation then closes its shape, with no rewind: true

@@ -231,6 +231,8 @@ let find_loops_env ?(in_scopes = true) axis ~(init : 'a) ~(f : 'a -> floop -> 'a
     | Seq (a, b) ->
         go env a;
         go env b
+    (* Not the condition: [rewrite_loop] skips it too, so a loop bound only in a condition's scope
+       is no schedule target for the probe or the op (pinned in schedule_condition_walkers). *)
     | If { body; _ } -> go env body
     | Set { llsc; _ } | Set_local (_, llsc) -> scalar env llsc
     | Set_dynamic { dyn_value = v, _; llsc; _ } ->
@@ -3348,6 +3350,9 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
         match enclosing_path path guarded a with
         | Some _ as r -> r
         | None -> enclosing_path path guarded b)
+    (* The reach of [find_loop ~in_scopes:false], which found the axis loop on this statement's
+       spine: a condition's scope is no part of it (that lookup's refusal is pinned in
+       schedule_condition_walkers). *)
     | If { body; _ } -> enclosing_path path true body
     | _ -> None
   in
@@ -3713,6 +3718,13 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
   let mentions = Indexing.axis_index_mentions_symbol in
   let idcs_mention sym = Array.exists ~f:(mentions sym) in
   let same_lane s = Indexing.equal_symbol s lane in
+  (* [matching_tiles], [lane_extent], [bound_symbols], [fallback_indices] and [full_block_split]'s
+     [path_to_lane] walk statement bodies, not [If] conditions. Scope purity bans tensor writes and
+     [Tile_mma] from scope bodies, the only statements a condition holds, so the tile, its lane loop
+     (minted around the tile) and the target's fallback write are never in one; a symbol a
+     condition's scope binds is in scope only inside it, so the tile's indices cannot mention it.
+     Pinned in schedule_condition_walkers: a contraction around a guard whose condition scope binds
+     a loop, and the entry refusal of a write inside a condition's scope. *)
   let rec matching_tiles acc = function
     | Tile_mma { lane = l; _ } as tm when same_lane l -> tm :: acc
     | Seq (a, b) -> matching_tiles (matching_tiles acc a) b
@@ -3995,6 +4007,7 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
       | For_loop { index; from_; to_; body; axis } ->
           path_to_lane (({ index; from_; to_; body; axis } : floop) :: acc) body
       | Seq (a, b) -> Option.first_some (path_to_lane acc a) (path_to_lane acc b)
+      (* Not the condition, which holds no lane loop: see [matching_tiles]. *)
       | If { body; _ } -> path_to_lane acc body
       | _ -> None
     in
@@ -4144,18 +4157,14 @@ let settled_on_device plc tn =
     thread loops (the GPU block-tiling pipeline's register-tiled store, gh-ocannl-1325), or the
     plain accumulation nest.
 
-    Checks the interface leaves implicit: "elementwise" means no local scopes, dynamic or
-    merge-buffer reads in the tail; the tail's other operands must not be written by the reduction
-    statement; and the store-back tiles must cover [target]'s index space bijectively, with no
-    surplus enclosing loop (extent > 1, not indexing the site) re-executing the store-back per
-    iteration, so the relocated tail writes each output element exactly once, from the completed
-    accumulation. A Serial loop starting above 0 (a [Partition]'s later segment) is descended, its
-    trip count counted for the surplus check. The dependence check (gh-ocannl-1844) reads [target]'s
-    writes from [affine_relations] (scalar-scope bodies and [Tile_mma] fallbacks included). The
-    plain-write sites' scanners do not look inside scope bodies, hence the purity refusal first
-    (gh-ocannl-2266). Nodes related by buffer aliasing ([Tnode.alias_of]) are not analyzed —
-    sole-consumption is judged by node identity. The store-back of [target] itself is kept (v1):
-    [target] may be observable, and eliding it is a separate dead-store concern. *)
+    The checks themselves (what "elementwise" admits, the tail's operands, the exactly-once cover at
+    every site, buffer aliasing left unanalyzed) are stated in schedule.mli's contract, their one
+    owner. Implementation notes: a Serial loop starting above 0 (a [Partition]'s later segment) is
+    descended, its trip count counted for the surplus check. The dependence check (gh-ocannl-1844)
+    reads [target]'s writes from [affine_relations] (scalar-scope bodies and [Tile_mma] fallbacks
+    included). The plain-write sites' scanners do not look inside scope bodies, hence the purity
+    refusal first (gh-ocannl-2266). The store-back of [target] is kept (v1) because [target] may be
+    observable; eliding it is a separate dead-store concern. *)
 let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.optimized =
   let open Low_level in
   let fail msg = refuse ("Schedule.Fuse_epilogue: " ^ msg) in
@@ -6529,7 +6538,9 @@ type nest_info = {
   n_accesses : access list;
 }
 
-(* A loop nest: a [For_loop], possibly under [If]s. *)
+(* A loop nest: a [For_loop], possibly under [If]s. The nest's loops are its statement spine, here
+   and in {!path_loops}: a loop in a condition's scope is a scalar's per-thread computation, never
+   retyped (pinned in schedule_condition_walkers). *)
 let rec is_nest : Low_level.t -> bool = function
   | For_loop _ -> true
   | If { body; _ } -> is_nest body
@@ -6632,6 +6643,7 @@ let path_loops ?(lanes = false) ?(preamble_reductions = false) (nest : Low_level
                 go inner acc
             | _ -> List.rev acc)
         | _ -> List.rev acc)
+    (* The spine, not the condition: see [is_nest]. *)
     | If { body; _ } -> go body acc
     | _ -> List.rev acc
   in

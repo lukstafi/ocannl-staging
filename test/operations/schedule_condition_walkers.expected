@@ -18,3 +18,18 @@ Tensorize applies to the gathering program: true
 the accumulator is not contracted around a loop whose gather's dyn_value reads it: true
 the original gathers rows 0 and 1: true
 the tensorized gathering program matches the original: true
+Tensorize applies to the program whose guard condition's scope binds a loop: true
+the accumulator is contracted around a loop whose guard condition's scope binds a loop: true
+the original sums the scope's loop and takes the guard: true
+the contracted scoped-guard program matches the original: true
+a schedule refuses at its entry a write inside a guard condition's scope: true
+Split refuses a loop bound only inside a guard condition's scope: true
+partition_breakpoints finds no loop bound only inside a guard condition's scope: true
+Split_reduce's statement lookup refuses a loop bound only inside a guard condition's scope: true
+Split_reduce finds the guarded reduction loop and refuses its guard: true
+the nest inventory holds one nest (1): true
+the inventory's nest is the loop over r: true
+the GPU preset maps a loop of the guarded nest: true
+the condition's loop stays Serial: true
+the original takes the guard: true
+the mapped program matches the original: true

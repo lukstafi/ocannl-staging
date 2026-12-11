@@ -46,6 +46,8 @@ let write_checkpoint ~len ~text ~padded_to =
   Stdlib.close_out oc;
   path
 
+let mentions msg substring = String.is_substring msg ~substring
+
 let read_metadata path =
   Exn.protect
     ~finally:(fun () -> Stdlib.Sys.remove path)
@@ -67,17 +69,19 @@ let () =
     (reads_back (read_metadata (write_checkpoint ~len:size ~text ~padded_to:size)));
 
   Stdio.printf "=== A length field one byte past the end of the file ===\n";
-  (match read_metadata (write_checkpoint ~len:(size + 1) ~text ~padded_to:size) with
+  let path = write_checkpoint ~len:(size + 1) ~text ~padded_to:size in
+  (match read_metadata path with
   | Ok _ -> fail "a header one byte longer than the file was accepted"
   | Error msg ->
       p "is refused, naming the remaining byte count"
-        (String.is_substring msg
-           ~substring:[%string "the file has %{size#Int} bytes after the length field"]));
+        (mentions msg [%string "the file has %{size#Int} bytes after the length field"]);
+      p "names the checkpoint file" (mentions msg path));
 
   (* Under the old cap, this length allocated a 50 MB buffer and then hit the end of the file; it is
      now refused before any allocation, with a message saying why the length is wrong. *)
   Stdio.printf "=== A corrupt length field far past the end of the file ===\n";
-  (match read_metadata (write_checkpoint ~len:50_000_000 ~text ~padded_to:size) with
+  let path = write_checkpoint ~len:50_000_000 ~text ~padded_to:size in
+  (match read_metadata path with
   | Ok _ -> fail "a 50,000,000-byte header length in a small file was accepted"
   | Error msg ->
       (* The byte count is the fixture's own, measured above, not the writer's serialization. *)
@@ -89,14 +93,16 @@ let () =
                field"]
       in
       if not names_both then Stdio.eprintf "refused with: %s\n" msg;
-      p "is refused, naming the claimed length and the remaining byte count" names_both);
+      p "is refused, naming the claimed length and the remaining byte count" names_both;
+      p "names the checkpoint file" (mentions msg path));
 
   Stdio.printf "=== A negative length field ===\n";
-  (match read_metadata (write_checkpoint ~len:(-1) ~text ~padded_to:size) with
+  let path = write_checkpoint ~len:(-1) ~text ~padded_to:size in
+  (match read_metadata path with
   | Ok _ -> fail "a negative header length was accepted"
   | Error msg ->
-      p "is refused, naming the negative length"
-        (String.is_substring msg ~substring:"invalid header length -1"));
+      p "is refused, naming the negative length" (mentions msg "invalid header length -1");
+      p "names the checkpoint file" (mentions msg path));
 
   (* One byte past the 100,000,000-byte limit the reader used to impose: the file is written for
      real, about 100 MB of space padding behind the saved header text. *)

@@ -255,7 +255,7 @@ let deferred_window_product ~fixed_extent ~composite ~part_first ~row_first_forc
           Shape.propagate_shapes
             (Shape.make_update_step ~shape:sh
                ~logic:(Shape.Terminal { is_param = false; logic = Fetch (Constant 0.) })
-               ~neutral_elem:None);
+               ~neutral_elem:None ~result_prec:None);
           a
       in
       let row () =

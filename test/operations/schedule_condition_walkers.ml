@@ -26,6 +26,19 @@
    the base both reads went unseen and the loop was contracted, computing different values. The
    control guards on another node: it is contracted, and its values match.
 
+   The walkers that still enter only an [If]'s body state why beside it; these cases pin those
+   invariants, each walker on its own route. The loop locators: a loop bound only in a condition's
+   scope is no schedule target, refused by [Split] ([rewrite_loop]), by [partition_breakpoints]
+   ([find_loops_env]) and by [Split_reduce]'s statement lookup ([find_loop ~in_scopes:false]); past
+   that lookup, [enclosing_path] finds a reduction loop in a guarded body, beside another loop in
+   the guard's condition, and [Split_reduce] reaches its guarded-path refusal. The contraction's
+   walkers ([matching_tiles], [lane_extent], [bound_symbols], [fallback_indices], [path_to_lane]): a
+   condition's scope binding a loop of its own does not keep the accumulator from being contracted,
+   and a tensor write inside a condition's scope -- the one way a tile or a write could sit there --
+   is refused at the schedule's entry. The nest-spine walkers: a guard whose only loop is in its
+   condition is no nest in [aligned_chains]' inventory ([is_nest]), and the GPU preset maps a
+   guarded nest's loop while the condition's loop stays [Serial] ([path_loops]).
+
    Values are small integers, compared exactly, through [Ll_test.interpret] (a [Tile_mma] through
    its scalar fallback); [interpret_gather_parity] pins its gather reading to a compiled routine. *)
 
@@ -140,7 +153,7 @@ let () =
    [i, j, k]. The read of [d] between the nest's runs is either a guard's condition or a gather's
    [dyn_value]. *)
 let () =
-  let tensorized ~name ~read_of_d =
+  let tensorized ?scoped_read ~name ~read_of_d () =
     let d = node ~dims:[| 2; 2 |] (name ^ "_d") and a = node ~dims:[| 2; 2 |] (name ^ "_a") in
     let b = node ~dims:[| 2; 2 |] (name ^ "_b") and obs = node (name ^ "_obs") in
     List.iter [ d; a; b; obs ] ~f:materialize;
@@ -155,8 +168,12 @@ let () =
                     (get d [| iter i; iter j |])
                     (mul (get a [| iter i; iter k |]) (get b [| iter k; iter j |]))))))
     in
-    let llc = loop_n r 2 (seq nest (read_of_d ~d ~a ~obs ~r)) in
-    let opt = optimize ~name llc in
+    let program read = loop_n r 2 (seq nest (read ~d ~a ~obs ~r)) in
+    let opt =
+      match scoped_read with
+      | None -> optimize ~name (program read_of_d)
+      | Some scoped -> optimize_scoped ~name ~raw:(program read_of_d) (program scoped)
+    in
     let lane = sym () in
     let refused = ref None in
     let result =
@@ -182,8 +199,9 @@ let () =
     [ (d, [| 0.; 0.; 0.; 0. |]); (a, [| 1.; 2.; 3.; 4. |]); (b, [| 5.; 6.; 7.; 8. |]) ]
   in
   let opt, result, refused, d, a, b, obs =
-    tensorized ~name:"scw_guard" ~read_of_d:(fun ~d ~a:_ ~obs ~r ->
-        guard_read ~limit:20. ~src:d ~obs ~r)
+    tensorized ~name:"scw_guard"
+      ~read_of_d:(fun ~d ~a:_ ~obs ~r -> guard_read ~limit:20. ~src:d ~obs ~r)
+      ()
   in
   p "Tensorize applies to the guarded program" (Option.is_none refused);
   p "the accumulator is not contracted around a loop whose guard condition reads it"
@@ -198,8 +216,9 @@ let () =
     want ~f:Float.equal;
   (* The control: the same guard reading [a] instead, which the contraction may hold [d] across. *)
   let opt, result, refused, d, a, b, obs =
-    tensorized ~name:"scw_guard_control" ~read_of_d:(fun ~d:_ ~a ~obs ~r ->
-        guard_read ~limit:0.5 ~src:a ~obs ~r)
+    tensorized ~name:"scw_guard_control"
+      ~read_of_d:(fun ~d:_ ~a ~obs ~r -> guard_read ~limit:0.5 ~src:a ~obs ~r)
+      ()
   in
   p "control: Tensorize applies to the program guarded on another node" (Option.is_none refused);
   p "control: the accumulator is contracted around a loop whose guard reads another node"
@@ -221,7 +240,9 @@ let () =
          ~dyn_axis:0
          ~dyn_value:(cmp_at Ops.single Ops.Cmplt (c 20.) (get d [| fixed 0; fixed 0 |]), Ops.single))
   in
-  let opt, result, refused, d, a, b, obs = tensorized ~name:"scw_gather" ~read_of_d:gather_read in
+  let opt, result, refused, d, a, b, obs =
+    tensorized ~name:"scw_gather" ~read_of_d:gather_read ()
+  in
   p "Tensorize applies to the gathering program" (Option.is_none refused);
   p "the accumulator is not contracted around a loop whose gather's dyn_value reads it"
     (not (contracted result));
@@ -230,4 +251,211 @@ let () =
   p_all2 "the original gathers rows 0 and 1" want [| 38.; 44.; 86.; 100.; 1.; 3. |] ~f:Float.equal;
   p_all2 "the tensorized gathering program matches the original"
     (interpreted ~inputs ~read:[ d; obs ] result.LL.llc)
+    want ~f:Float.equal;
+  (* The guard's condition is a scope summing row 0 of [a] over a loop of its own: [1 + 2 > 2.5],
+     which neither iteration alone passes. The unscoped twin [optimize] sees sums it inline. *)
+  let scoped_guard ~d:_ ~a ~obs ~r =
+    let tmp = node "scoped_guard_scope" in
+    virtualize tmp;
+    let s = sym () in
+    let id = LL.get_scope tmp in
+    let sum =
+      scope_of id
+        (seq
+           (LL.Set_local (id, c 0.))
+           (loop_n s 2 (LL.Set_local (id, add (LL.Get_local id) (get a [| fixed 0; iter s |])))))
+    in
+    seq
+      (set obs [| iter r |] (c 0.))
+      (if_ (cmp_at Ops.single Ops.Cmplt (c 2.5) sum) (set obs [| iter r |] (c 1.)))
+  in
+  let inline_guard ~d:_ ~a ~obs ~r =
+    let sum = add (get a [| fixed 0; fixed 0 |]) (get a [| fixed 0; fixed 1 |]) in
+    seq
+      (set obs [| iter r |] (c 0.))
+      (if_ (cmp_at Ops.single Ops.Cmplt (c 2.5) sum) (set obs [| iter r |] (c 1.)))
+  in
+  let opt, result, refused, d, a, b, obs =
+    tensorized ~name:"scw_scoped_guard" ~scoped_read:scoped_guard ~read_of_d:inline_guard ()
+  in
+  p "Tensorize applies to the program whose guard condition's scope binds a loop"
+    (Option.is_none refused);
+  p "the accumulator is contracted around a loop whose guard condition's scope binds a loop"
+    (contracted result);
+  let inputs = seeds ~d ~a ~b in
+  let want = interpreted ~inputs ~read:[ d; obs ] opt.LL.llc in
+  p_all2 "the original sums the scope's loop and takes the guard" want
+    [| 38.; 44.; 86.; 100.; 1.; 1. |] ~f:Float.equal;
+  p_all2 "the contracted scoped-guard program matches the original"
+    (interpreted ~inputs ~read:[ d; obs ] result.LL.llc)
+    want ~f:Float.equal
+
+(* The premise of the contraction's walkers: a write inside a condition's scope -- where a tile or
+   the target's write would have to sit for those walkers to miss it -- is refused at the schedule's
+   entry, before any op runs. *)
+let () =
+  let w = node "entry_written" and out = node "entry_out" and tmp = node "entry_scope" in
+  List.iter [ w; out ] ~f:materialize;
+  virtualize tmp;
+  let r = sym () in
+  let id = LL.get_scope tmp in
+  let cond = scope_of id (seq (set w [| fixed 0 |] (c 1.)) (LL.Set_local (id, c 1.))) in
+  let raw = loop_n r 2 (set out [| iter r |] (c 1.)) in
+  let opt =
+    optimize_scoped ~name:"scw_entry" ~raw (loop_n r 2 (if_ cond (set out [| iter r |] (c 1.))))
+  in
+  let split, _, _ = Sched.split ~axis:r ~factor:2 ~outer:LL.Serial ~inner:LL.Serial in
+  p "a schedule refuses at its entry a write inside a guard condition's scope"
+    (Option.exists
+       (refusal (fun () -> Sched.apply [ split ] opt))
+       ~f:(String.is_substring ~substring:"impure scope body"))
+
+(* The loop locators: [out[r] = 2; if (scope { local = 0; for t: local += r + t } < 2) out[r] = 1]
+   over [r < 2], the loop over [t] bound only inside the condition. *)
+let () =
+  let out = node "locator_out" and tmp = node "locator_scope" in
+  materialize out;
+  virtualize tmp;
+  let r = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (add (embed r) (embed t))))))
+  in
+  let program cond =
+    loop_n r 2
+      (seq
+         (set out [| iter r |] (c 2.))
+         (if_ (cmp_at Ops.single Ops.Cmplt cond (c 2.)) (set out [| iter r |] (c 1.))))
+  in
+  let opt =
+    optimize_scoped ~name:"scw_locator" ~raw:(program (add (embed r) (embed r))) (program sum)
+  in
+  let split, _, _ = Sched.split ~axis:t ~factor:2 ~outer:LL.Serial ~inner:LL.Serial in
+  p "Split refuses a loop bound only inside a guard condition's scope"
+    (Option.exists
+       (refusal (fun () -> Sched.apply [ split ] opt))
+       ~f:(String.is_substring ~substring:"no For_loop with index"));
+  (* [find_loops_env] on its own: [Split] above goes through [rewrite_loop]. *)
+  p "partition_breakpoints finds no loop bound only inside a guard condition's scope"
+    (Option.exists
+       (refusal (fun () -> Sched.partition_breakpoints ~axis:t opt.LL.llc))
+       ~f:(String.is_substring ~substring:"no For_loop with index"));
+  let split_reduce, _, _, _ = Sched.split_reduce ~axis:t ~target:out ~num_blocks:2 in
+  p "Split_reduce's statement lookup refuses a loop bound only inside a guard condition's scope"
+    (Option.exists
+       (refusal (fun () -> Sched.apply [ split_reduce ] opt))
+       ~f:(String.is_substring ~substring:"no statement-level For_loop with index"))
+
+(* [Split_reduce]'s [enclosing_path] past the statement lookup: [if (scope { local = 0; for t: local
+   += t } < 5) for k: acc[0] = acc[0] + x[k]], a static reduction over [k] in the guarded body with
+   another loop in the condition. The path to [k] runs through the guard, so the op reaches its
+   guarded-path refusal. *)
+let () =
+  let acc = node ~dims:[| 1 |] "path_acc" and x = node "path_x" and tmp = node "path_scope" in
+  List.iter [ acc; x ] ~f:materialize;
+  virtualize tmp;
+  let k = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (embed t)))))
+  in
+  let program cond =
+    if_
+      (cmp_at Ops.single Ops.Cmplt cond (c 5.))
+      (loop_n k 2 (set acc [| fixed 0 |] (add (get acc [| fixed 0 |]) (get x [| iter k |]))))
+  in
+  let opt = optimize_scoped ~name:"scw_path" ~raw:(program (c 1.)) (program sum) in
+  let split_reduce, _, _, _ = Sched.split_reduce ~axis:k ~target:acc ~num_blocks:2 in
+  p "Split_reduce finds the guarded reduction loop and refuses its guard"
+    (Option.exists
+       (refusal (fun () -> Sched.apply [ split_reduce ] opt))
+       ~f:(String.is_substring ~substring:"the reduction loop sits under an If guard"))
+
+(* [is_nest] on its own: [if (scope { local = 0; for t: local += a[t] } > 2.5) flag = 1; for r:
+   out[r] = a[r]]. The guard's only loop is in its condition, so the kernel's nest inventory
+   ({!Sched.aligned_chains}) holds the loop over [r] alone. *)
+let () =
+  let a = node "inventory_a"
+  and out = node "inventory_out"
+  and flag = node ~dims:[| 1 |] "inventory_flag" in
+  (* The guard's body is a bare local statement: a write of a local, not of a tensor. *)
+  let tmp = node "inventory_scope" in
+  List.iter [ a; out ] ~f:materialize;
+  List.iter [ tmp; flag ] ~f:virtualize;
+  let r = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (get a [| iter t |])))))
+  in
+  let program cond =
+    seq
+      (if_ (cmp_at Ops.single Ops.Cmplt (c 2.5) cond) (LL.Set_local (LL.get_scope flag, c 1.)))
+      (loop_n r 2 (set out [| iter r |] (get a [| iter r |])))
+  in
+  let opt =
+    optimize_scoped ~name:"scw_inventory"
+      ~raw:(program (add (get a [| fixed 0 |]) (get a [| fixed 1 |])))
+      (program sum)
+  in
+  match Sched.aligned_chains opt with
+  | None -> fail "aligned_chains bailed on the kernel"
+  | Some nests ->
+      let heads =
+        List.map nests ~f:(fun (stmt, _) ->
+            match stmt with LL.For_loop { index; _ } -> Some index | _ -> None)
+      in
+      pf "the nest inventory holds one nest (%d)" (List.length nests) (List.length nests = 1);
+      p_all "the inventory's nest is the loop over r" heads
+        ~f:(Option.exists ~f:(Ir.Indexing.equal_symbol r))
+
+(* The nest-spine walkers: [if (scope { local = 0; for t: local += a[t] } > 2.5) for r: out[r] =
+   a[r]], with [a = [1; 2]]: neither iteration of [t] alone passes the guard. The GPU preset maps
+   the nest's loop over [r]; the condition's loop over [t] stays [Serial], and the values match. *)
+let () =
+  let a = node "spine_a" and out = node "spine_out" and tmp = node "spine_scope" in
+  List.iter [ a; out ] ~f:materialize;
+  virtualize tmp;
+  let r = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (get a [| iter t |])))))
+  in
+  let program cond =
+    if_
+      (cmp_at Ops.single Ops.Cmplt (c 2.5) cond)
+      (loop_n r 2 (set out [| iter r |] (get a [| iter r |])))
+  in
+  let opt =
+    optimize_scoped ~name:"scw_spine"
+      ~raw:(program (add (get a [| fixed 0 |]) (get a [| fixed 1 |])))
+      (program sum)
+  in
+  let sched = Sched.default_gpu ~min_parallel:1 ~limits:Ir.Backend_intf.no_hardware_limits opt in
+  let result = Sched.apply sched opt in
+  let loop_axes = ref [] in
+  walk result.LL.llc ~on_stmt:(function
+    | LL.For_loop { index; axis; _ } -> loop_axes := (index, axis) :: !loop_axes
+    | _ -> ());
+  let axis_of s = List.Assoc.find !loop_axes s ~equal:Ir.Indexing.equal_symbol in
+  p "the GPU preset maps a loop of the guarded nest"
+    (List.exists !loop_axes ~f:(fun (_, axis) -> not (LL.equal_axis_type axis LL.Serial)));
+  p "the condition's loop stays Serial"
+    (Option.exists (axis_of t) ~f:(LL.equal_axis_type LL.Serial));
+  let inputs = [ (a, [| 1.; 2. |]) ] in
+  let want = interpreted ~inputs ~read:[ out ] opt.LL.llc in
+  p_all2 "the original takes the guard" want [| 1.; 2. |] ~f:Float.equal;
+  p_all2 "the mapped program matches the original"
+    (interpreted ~inputs ~read:[ out ] result.LL.llc)
     want ~f:Float.equal

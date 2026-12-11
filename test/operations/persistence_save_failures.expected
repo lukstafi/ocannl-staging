@@ -7,7 +7,7 @@ is not reported as an absent node: true
 is wrapped with the node's id and its cause: true
 is printed with both the id and the cause's reason: true
 === Appending onto a truncated checkpoint, repeatedly ===
-every attempt is refused by the header reader: true
+every attempt is refused by the header reader, naming the file: true
 no attempt leaves a descriptor open: true
 the truncated file is left as it was: true
 === Appending onto a checkpoint with a truncated payload ===
