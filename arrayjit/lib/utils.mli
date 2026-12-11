@@ -659,19 +659,27 @@ val open_build_file : ?suffix:String.t -> extension:String.t -> String.t -> buil
     file with a bounded prefix and [extension]. *)
 
 val captured_log_prefix : string ref
-(** The prefix marking a routine log line on stdout for {!capture_stdout_logs} to collect. *)
+(** The prefix marking a routine log line on stdout for {!capture_stdout_logs} to collect; never
+    empty, which {!capture_stdout_logs} refuses. *)
 
 type captured_log_processor = { log_processor_prefix : string; process_logs : string list -> unit }
 (** A handler of the captured log lines carrying its prefix. *)
 
 val add_log_processor : prefix:string -> (string list -> unit) -> unit
-(** Registers a handler of the captured lines carrying [prefix] (prefix removed). *)
+(** Registers a handler of the captured lines carrying [prefix] (prefix removed) with the innermost
+    open {!capture_stdout_logs} window of the calling domain; with none live, the registration is
+    dropped, and beside another domain's live window it raises [Failure]. *)
 
 external flush_c_streams : unit -> unit = "ocannl_flush_c_streams"
 (** Flushes the C runtime's stdio streams. *)
 
 val capture_stdout_logs : (unit -> 'a) -> 'a
-(** Runs [f], handing stdout's log lines to the registered processors, then clearing them. *)
+(** Runs [f], handing the log lines printed while it runs to the processors registered with this
+    window, then restoring the enclosing window. A nested window hands its lines on to the enclosing
+    window too, in their place in stdout order. Program output passes through byte for byte. One
+    window is live per process at a time, and it belongs to the domain that opened it: another
+    domain opening a window, registering a log processor or making a logged launch beside it raises
+    [Failure] naming both domains. *)
 
 val routine_log_window : drain:(unit -> unit) -> (unit -> unit) -> unit
 (** Runs a logged GPU [launch] (then [drain]) in a capture window when stream-file logs need one. *)

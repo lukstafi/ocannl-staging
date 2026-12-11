@@ -12,8 +12,36 @@ arg failed: the backtrace header is a line of its own: true
 arg failed: the join's report starts a line: true
 arg failed: no report line holds a literal backslash-n: true
 arg failed: a processor registered before reader failure never runs: true
+a held possible log prefix, unwritable at end of file: the window raises: true
+a held possible log prefix, unwritable at end of file: the processor never runs: true
+a held possible marker, unwritable at end of file: the window raises: true
+a held possible marker, unwritable at end of file: the processor never runs: true
 the processor raises while the window unwinds: true
 the next window runs without the failed processor: true
+the outer processor receives the lines before, inside and after the inner window, in one call: true
+the inner processor has received only the line inside its window when that window returns: true
+the inner processor runs only at its own window's close: true
+after a failed inner window, the outer processor receives the lines inside and after it: true
+a failed inner window serves its processor its line before it unwinds: true
+an inner processor's failure reaches the caller of the inner window: true
+the outer processor is still served the lines inside and after that window: true
+a window whose processor fails raises that failure: true
+a processor registered after the failing one is still served its line: true
+the log lines written around the program's lines reach the outer processor, in order: true
+the program's output reaches stdout byte for byte: true
+a processor registered with no window open is never called, though the next window prints its prefix: true
+a window refuses an empty log prefix, which would leave a line's start undecidable: true
+a processor registered in an open window while capture is turned off is still served: true
+a window a processor opens receives its own line: true
+a logged launch from a processor is drained inside a window of its own: true
+that window serves the launch's processor its line: true
+none of their log lines reaches the process's stdout: true
+a nested window refused its pipe leaves the enclosing window to close, restore stdout and serve its line: true
+a nested window refused its reader's descriptor leaves the enclosing window the same: true
+a window opened beside another domain's live window is refused, naming both domains: true
+a processor joining another domain's logged launch, which opens a window of its own, returns: true
+a logged launch beside another domain's live window is refused, naming both domains: true
+a log processor registered beside another domain's live window is refused, likewise: true
 the log directory is log_files/<prefix>: true
 a missing log directory is created, with its parent: true
 a writer's log directory, once created, is required without error: true
