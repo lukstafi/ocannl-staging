@@ -6038,7 +6038,9 @@
 
 (test
  ; ocannl-backend: none -- links no backend: it reads embedded OCaml snippets through Config_key_scan as
- ; text, and runs the two scanners, which link none either, over a synthetic tree.
+ ; text, and runs the two scanners, which link none either, over a synthetic tree, and
+ ; test_config_consistency over the repository's own inputs (its rule's file list, whose rule
+ ; brings each listed file into the build) and a drifted copy of the reference.
  (name config_scan_lexing)
  (package neural_nets_lib)
  (deps ocannl_config digest_completeness.ml test_config_consistency.ml)
@@ -6047,7 +6049,9 @@
   (run
    %{test}
    %{dep:digest_completeness.exe}
-   %{dep:test_config_consistency.exe}))
+   %{dep:test_config_consistency.exe}
+   %{dep:../../ocannl_config.reference}
+   @%{dep:test_config_consistency.filelist}))
  (libraries base stdio unix fresh_process test_scan arrayjit.verdict))
 
 ; gh-ocannl-2354: a key a test states in process (Utils.state_config) is the value it reads,

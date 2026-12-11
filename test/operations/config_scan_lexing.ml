@@ -679,32 +679,54 @@ let scanner_refusal_controls ~digest_exe ~consistency_exe =
            ~claim:"test_config_consistency refuses the malformed tree, exiting 1"
            ~exe:consistency_exe (in_tree "reference" :: sources)))
 
-(* Check 10 of test_config_consistency, against a wrong value: a reference showing a default its
-   key's one read does not pass. Exiting 1 is not enough -- a synthetic tree trips other checks too
-   -- so the child's output must name the drifted key beside both values. *)
-let drifted_default_tree =
+(* Check 10 of test_config_consistency, against a wrong value: over the repository's own reference
+   and sources, which pass (exit 0), and then over a copy of that reference showing a wrong default
+   in each way the check reads one -- a literal default, and the exact match of a forwarded one,
+   through a case change and through a leading blank, both of which [Tnode.get_style] refuses. Every
+   other check sees the same input both times, so only check 10 can turn the second run to exit 1,
+   and its output must name each drifted key. *)
+let drifts =
   [
-    ("a/x.ml", {ocaml|let v = get ~arg_name:"refusal_control_drifted_default" ~default:"2"|ocaml});
-    ("reference", "#refusal_control_drifted_default=1\n");
+    ("default_prec", "single", "double");
+    ("cd_ident_style", "heuristic", "HEURISTIC");
+    ("ll_ident_style", "heuristic", " heuristic");
   ]
 
-let drifted_default_control ~consistency_exe =
-  Test_scan.Refusal_control_manifest.with_tree drifted_default_tree (fun root ->
-      let in_tree = Stdlib.Filename.concat root in
-      let ((status, _, _) as run) =
-        Fresh_process.run ~exe:consistency_exe [ in_tree "reference"; in_tree "a/x.ml" ]
-      in
-      let named =
-        String.is_substring (Fresh_process.output run)
-          ~substring:
-            "shows refusal_control_drifted_default=1, but the code reads \
-             refusal_control_drifted_default under the default \"2\""
-      in
-      if not named then Fresh_process.report ~label:"drifted default" run;
-      Verdict.p
-        "test_config_consistency refuses a reference default that drifted from the code's, naming \
-         the key"
-        (Poly.equal status (Unix.WEXITED 1) && named))
+let drifted_default_control ~consistency_exe ~reference ~sources =
+  let run reference = Fresh_process.run ~exe:consistency_exe [ reference; sources ] in
+  let ((baseline_status, _, _) as baseline) = run reference in
+  let baseline_passes = Poly.equal baseline_status (Unix.WEXITED 0) in
+  if not baseline_passes then Fresh_process.report ~label:"drift control baseline" baseline;
+  let text = Stdio.In_channel.read_all reference in
+  let drifted =
+    List.fold drifts ~init:(Some text) ~f:(fun text (key, value, wrong) ->
+        Option.bind text ~f:(fun text ->
+            let row = Printf.sprintf "\n#%s=%s\n" key value in
+            Option.some_if
+              (String.is_substring text ~substring:row)
+              (String.substr_replace_first text ~pattern:row
+                 ~with_:(Printf.sprintf "\n#%s=%s\n" key wrong))))
+  in
+  Verdict.p "the drift control finds each row it drifts in the reference file"
+    (Option.is_some drifted);
+  Option.iter drifted ~f:(fun drifted ->
+      Test_scan.Refusal_control_manifest.with_tree
+        [ ("reference", drifted) ]
+        (fun root ->
+          let ((status, _, _) as refused) = run (Stdlib.Filename.concat root "reference") in
+          let output = Fresh_process.output refused in
+          let names (key, _, wrong) =
+            String.is_substring output
+              ~substring:(Printf.sprintf "shows %s=%s, but the code reads %s under" key wrong key)
+          in
+          if not (List.for_all drifts ~f:names) then
+            Fresh_process.report ~label:"drift control" refused;
+          Verdict.p
+            "test_config_consistency passes the repository's reference and refuses it with \
+             defaults drifted"
+            (baseline_passes && Poly.equal status (Unix.WEXITED 1));
+          Verdict.p_all "the refusal of the drifted reference names every drifted key" drifts
+            ~f:names))
 
 let () =
   List.iter cases ~f:(fun (name, source, expected) ->
@@ -814,11 +836,12 @@ let () =
           (String.concat ~sep:"; " expected)
           (String.concat ~sep:"; " found));
   (match Stdlib.Sys.argv with
-  | [| _; digest_exe; consistency_exe |] ->
+  | [| _; digest_exe; consistency_exe; reference; sources |] ->
       scanner_refusal_controls ~digest_exe ~consistency_exe;
-      drifted_default_control ~consistency_exe
+      drifted_default_control ~consistency_exe ~reference ~sources
   | _ ->
       Verdict.fail
-        "usage: config_scan_lexing <digest_completeness.exe> <test_config_consistency.exe>");
+        "usage: config_scan_lexing <digest_completeness.exe> <test_config_consistency.exe> \
+         <ocannl_config.reference> @<test_config_consistency.filelist>");
   List.iter [ "digest_completeness.ml"; "test_config_consistency.ml" ] ~f:(fun source ->
       Test_scan.Refusal_control_manifest.print source)

@@ -386,20 +386,24 @@ let () =
      value; else the one literal default its reads pass (check 9 refuses a second), the empty one --
      unset, shown as [#key=] -- included; else, for a default the scan cannot read at the read site,
      the constant that owns it, named below. *)
+  (* Each with the parse its reader applies to a value, so two spellings are equal here exactly when
+     the reader cannot tell them apart. *)
   let code_owned_defaults =
+    let integer = Utils.canonical_config_value Utils.Integer in
+    let float = Utils.canonical_config_value Utils.Float_number in
     [
-      (* [C_syntax] passes these to the getter through [Int.to_string]. *)
-      ("cc_grid_min_updates", (Utils.Integer, Int.to_string Ir.C_syntax.default_grid_min_updates));
-      ( "cc_grid_private_bytes_cap",
-        (Utils.Integer, Int.to_string Ir.C_syntax.chunk_stack_locals_bytes) );
-      (* [Utils] passes these through [Float.to_string]. *)
-      ( "device_init_deadline",
-        (Utils.Float_number, Float.to_string Utils.default_device_init_deadline) );
+      (* [C_syntax] passes these to the getter through [Int.to_string] and reads the value through
+         [Int.of_string] of the stripped text. *)
+      ("cc_grid_min_updates", (integer, Int.to_string Ir.C_syntax.default_grid_min_updates));
+      ("cc_grid_private_bytes_cap", (integer, Int.to_string Ir.C_syntax.chunk_stack_locals_bytes));
+      (* [Utils] passes these through [Float.to_string] and reads the value through
+         [Float.of_string] of the stripped text. *)
+      ("device_init_deadline", (float, Float.to_string Utils.default_device_init_deadline));
       ( "exit_stream_teardown_timeout",
-        (Utils.Float_number, Float.to_string Utils.default_exit_stream_teardown_timeout) );
-      (* [Tnode.get_style] reads the key its caller forwards. *)
-      ("cd_ident_style", (Utils.Keyword, Ir.Tnode.default_ident_style));
-      ("ll_ident_style", (Utils.Keyword, Ir.Tnode.default_ident_style));
+        (float, Float.to_string Utils.default_exit_stream_teardown_timeout) );
+      (* [Tnode.get_style] reads the key its caller forwards and matches the value exactly. *)
+      ("cd_ident_style", (Option.some, Ir.Tnode.default_ident_style));
+      ("ll_ident_style", (Option.some, Ir.Tnode.default_ident_style));
     ]
   in
   let reference_rows = reference_settings reference_file in
@@ -412,7 +416,7 @@ let () =
     match (Utils.registered_config_default key, literal, owned) with
     | Some (kind, default), None, None -> Ok (default, Utils.canonical_config_value kind)
     | None, Some [ default ], None -> Ok (default, Option.some)
-    | None, None, Some (kind, default) -> Ok (default, Utils.canonical_config_value kind)
+    | None, None, Some (canonical, default) -> Ok (default, canonical)
     | None, Some (_ :: _ :: _), _ -> Error "is read under several literal defaults (check 9)"
     | None, None, None ->
         Error
