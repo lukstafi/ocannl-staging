@@ -2433,6 +2433,25 @@ val axis_index_total :
     unary negation rendering). [Sub_axis] and [Concat] return [false]. Single owner shared by
     [index_comparisons_total] and [Schedule.Privatize]. *)
 
+val eval_axis_index :
+  prec:Ops.prec -> env:(Indexing.symbol * int64) list -> Indexing.axis_index -> int64 option
+(** The concrete-value twin of {!axis_index_total}: the value of [idx] with each symbol at its value
+    in [env], computed in {!Indexing.Doc_helpers.pp_axis_index} order with every symbol value,
+    coefficient, product, left-associated partial sum and offset (and [-offset] for a negative one)
+    checked to fit the signed [prec]. [None] when one does not, when a symbol is unbound, when
+    [prec] is not [Int32]/[Int64], or for [Sub_axis] and [Concat]. On singleton symbol intervals
+    within [±2^53] and an [Int32]/[Int64] [prec] it is [Some] exactly when {!axis_index_total}
+    holds. *)
+
+val eval_index_condition :
+  prec:Ops.prec -> env:(Indexing.symbol * int64) list -> scalar_t -> bool option
+(** The value of an index condition at the signed integer [prec] (comparisons of index expressions
+    and integral constants under [And]/[Or], with [Neg], [Add], [Sub] and [Mul] arithmetic), each
+    embedded index evaluated by {!eval_axis_index} at [Ops.index_prec ()] and then checked to fit
+    [prec]. [None] when any step overflows, a constant is not an exact integer, [prec] is not
+    [Int32]/[Int64], or the expression has another form; an [And] with a false conjunct, or an [Or]
+    with a true disjunct, is decided regardless of the other. *)
+
 val canonicalize_sub_accumulations : t -> t
 (** gh-ocannl-2542: rewrite float subtractive self-accumulations [tn[idcs] := tn[idcs] - b] inside a
     live enclosing [For_loop] whose index does not appear in [idcs] (and with [b] free of [tn]) to

@@ -6605,6 +6605,124 @@ let axis_index_total ~prec ~sym_interval = function
           | _ -> offset = 0 || interval_safe_at prec (Interval.add sum off))
   | Sub_axis | Concat _ -> false
 
+(* The concrete-value twin of {!axis_index_total}: the checked signed 64-bit arithmetic below
+   evaluates in the same order and declines exactly where it does, so a transform proving a guard
+   true on one iteration ([Schedule.Privatize]'s touched-flag elision) and the totality check that
+   lets it hoist a bounds test outside that guard cannot drift apart. *)
+let signed_index_bounds = function
+  | Ops.Int32_prec _ -> Some (Int64.of_int32 Int32.min_value, Int64.of_int32 Int32.max_value)
+  | Ops.Int64_prec _ -> Some (Int64.min_value, Int64.max_value)
+  | _ -> None
+
+let check_range64 ~lo ~hi v = if Int64.(v >= lo && v <= hi) then Some v else None
+
+let add64 ~lo ~hi a b =
+  let r = Int64.(a + b) in
+  if Int64.((b > 0L && r < a) || (b < 0L && r > a)) then None else check_range64 ~lo ~hi r
+
+let neg64 ~lo ~hi a = if Int64.(a = min_value) then None else check_range64 ~lo ~hi (Int64.neg a)
+
+let sub64 ~lo ~hi a b =
+  Option.bind (neg64 ~lo:Int64.min_value ~hi:Int64.max_value b) ~f:(add64 ~lo ~hi a)
+
+let mul64 ~lo ~hi a b =
+  if Int64.(a = 0L || b = 0L) then Some 0L
+  else if Int64.((a = -1L && b = min_value) || (b = -1L && a = min_value)) then None
+  else
+    let r = Int64.(a * b) in
+    if Int64.(r / a = b) then check_range64 ~lo ~hi r else None
+
+let int64_of_float ~lo ~hi x =
+  if
+    Float.is_finite x
+    && Float.equal x (Float.round_towards_zero x)
+    && Float.(x >= -0x1p53 && x <= 0x1p53)
+  then check_range64 ~lo ~hi (Int64.of_float x)
+  else None
+
+let eval_axis_index ~prec ~env idx =
+  Option.bind (signed_index_bounds prec) ~f:(fun (lo, hi) ->
+      let value s = List.Assoc.find env ~equal:Indexing.equal_symbol s in
+      match idx with
+      | Indexing.Fixed_idx n -> check_range64 ~lo ~hi (Int64.of_int n)
+      | Indexing.Iterator s -> Option.bind (value s) ~f:(check_range64 ~lo ~hi)
+      | Indexing.Affine { symbols; offset } ->
+          let term (c, s) =
+            Option.bind (value s) ~f:(fun v ->
+                Option.bind (check_range64 ~lo ~hi v) ~f:(fun v ->
+                    if c = 1 then Some v
+                    else
+                      Option.bind
+                        (check_range64 ~lo ~hi (Int64.of_int c))
+                        ~f:(fun c -> mul64 ~lo ~hi c v)))
+          in
+          let sum =
+            match symbols with
+            | [] -> Some 0L
+            | first :: rest ->
+                List.fold_until rest ~init:(term first)
+                  ~f:(fun acc item ->
+                    match Option.both acc (term item) with
+                    | None -> Stop None
+                    | Some (a, b) -> (
+                        match add64 ~lo ~hi a b with
+                        | Some s -> Continue (Some s)
+                        | None -> Stop None))
+                  ~finish:Fn.id
+          in
+          Option.bind sum ~f:(fun sum ->
+              if offset = 0 then Some sum
+              else
+                let off64 = Int64.of_int offset in
+                let off_ok =
+                  if offset > 0 then check_range64 ~lo ~hi off64
+                  else Option.bind (neg64 ~lo ~hi off64) ~f:(fun _ -> check_range64 ~lo ~hi off64)
+                in
+                Option.bind off_ok ~f:(fun off ->
+                    match symbols with [] -> Some off | _ -> add64 ~lo ~hi sum off))
+      | Indexing.Sub_axis | Indexing.Concat _ -> None)
+
+let eval_index_condition ~prec ~env (cond : scalar_t) =
+  let ip = Ops.index_prec () in
+  Option.bind (signed_index_bounds prec) ~f:(fun (lo, hi) ->
+      let rec int_value (llsc : scalar_t) =
+        match llsc with
+        | Constant x -> int64_of_float ~lo ~hi x
+        | Embed_index idx ->
+            Option.bind (eval_axis_index ~prec:ip ~env idx) ~f:(check_range64 ~lo ~hi)
+        | Unop (Ops.Identity, (a, _)) -> int_value a
+        | Unop (Ops.Neg, (a, _)) -> Option.bind (int_value a) ~f:(neg64 ~lo ~hi)
+        | Binop (Ops.Add, (a, _), (b, _)) -> binop add64 a b
+        | Binop (Ops.Sub, (a, _), (b, _)) -> binop sub64 a b
+        | Binop (Ops.Mul, (a, _), (b, _)) -> binop mul64 a b
+        | _ -> None
+      and binop op a b =
+        Option.bind (Option.both (int_value a) (int_value b)) ~f:(fun (x, y) -> op ~lo ~hi x y)
+      in
+      let compare cmp a b =
+        Option.map (Option.both (int_value a) (int_value b)) ~f:(fun (x, y) -> cmp x y)
+      in
+      let rec bool_value (llsc : scalar_t) =
+        match llsc with
+        | Binop (Ops.Cmplt, (a, _), (b, _)) -> compare Int64.( < ) a b
+        | Binop (Ops.Cmple, (a, _), (b, _)) -> compare Int64.( <= ) a b
+        | Binop (Ops.Cmpeq, (a, _), (b, _)) -> compare Int64.( = ) a b
+        | Binop (Ops.Cmpne, (a, _), (b, _)) -> compare Int64.( <> ) a b
+        | Binop (Ops.And, (a, _), (b, _)) -> (
+            match (bool_value a, bool_value b) with
+            | Some true, Some true -> Some true
+            | Some false, _ | _, Some false -> Some false
+            | _ -> None)
+        | Binop (Ops.Or, (a, _), (b, _)) -> (
+            match (bool_value a, bool_value b) with
+            | Some true, _ | _, Some true -> Some true
+            | Some false, Some false -> Some false
+            | _ -> None)
+        | Constant x -> Option.map (int64_of_float ~lo ~hi x) ~f:(fun n -> Int64.(n <> 0L))
+        | _ -> None
+      in
+      bool_value cond)
+
 (* Eager comparison evaluation must be total, not merely free of reads/effects. Delegates each
    embedded index's arithmetic to {!axis_index_total} at [Ops.index_prec ()] and additionally checks
    that the resulting value survives conversion to [prec]. No non-negativity assumption is needed,

@@ -3221,143 +3221,6 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
              (if Option.is_some zero_pos then true
               else if fc.to_ < fc.from_ then false
               else
-                let signed_bounds = function
-                  | Ops.Int32_prec _ ->
-                      Some (Int64.of_int32 Int32.min_value, Int64.of_int32 Int32.max_value)
-                  | Ops.Int64_prec _ -> Some (Int64.min_value, Int64.max_value)
-                  | _ -> None
-                in
-                let check_range ~lo ~hi v = if Int64.(v >= lo && v <= hi) then Some v else None in
-                let add64 ~lo ~hi a b =
-                  let r = Int64.(a + b) in
-                  if Int64.((b > 0L && r < a) || (b < 0L && r > a)) then None
-                  else check_range ~lo ~hi r
-                in
-                let neg64 ~lo ~hi a =
-                  if Int64.(a = min_value) then None else check_range ~lo ~hi (Int64.neg a)
-                in
-                let sub64 ~lo ~hi a b =
-                  Option.bind (neg64 ~lo:Int64.min_value ~hi:Int64.max_value b) ~f:(add64 ~lo ~hi a)
-                in
-                let mul64 ~lo ~hi a b =
-                  if Int64.(a = 0L || b = 0L) then Some 0L
-                  else if Int64.((a = -1L && b = min_value) || (b = -1L && a = min_value)) then None
-                  else
-                    let r = Int64.(a * b) in
-                    if Int64.(r / a = b) then check_range ~lo ~hi r else None
-                in
-                let int64_of_float ~lo ~hi x =
-                  if
-                    Float.is_finite x
-                    && Float.equal x (Float.round_towards_zero x)
-                    && Float.(x >= -0x1p53 && x <= 0x1p53)
-                  then check_range ~lo ~hi (Int64.of_float x)
-                  else None
-                in
-                let ip_bounds = signed_bounds iprec in
-                let eval_index ~lo ~hi ~env idx =
-                  Option.bind ip_bounds ~f:(fun (ip_lo, ip_hi) ->
-                      let at_ip =
-                        match idx with
-                        | Indexing.Fixed_idx n -> check_range ~lo:ip_lo ~hi:ip_hi (Int64.of_int n)
-                        | Indexing.Iterator s ->
-                            Option.bind
-                              (List.Assoc.find env ~equal:Indexing.equal_symbol s)
-                              ~f:(check_range ~lo:ip_lo ~hi:ip_hi)
-                        | Indexing.Affine { symbols; offset } ->
-                            (* Match [Indexing.Doc_helpers.pp_axis_index] width and order (mirroring
-                               [Low_level.axis_index_total]): each [coeff * sym] product and
-                               left-associated partial sum runs at [Ops.index_prec ()], then [+
-                               offset] is added last at [Ops.index_prec ()], and only the final
-                               index converts to the condition's precision. *)
-                            let term (c, s) =
-                              Option.bind (List.Assoc.find env ~equal:Indexing.equal_symbol s)
-                                ~f:(fun v ->
-                                  Option.bind (check_range ~lo:ip_lo ~hi:ip_hi v) ~f:(fun v ->
-                                      if c = 1 then Some v
-                                      else
-                                        Option.bind
-                                          (check_range ~lo:ip_lo ~hi:ip_hi (Int64.of_int c))
-                                          ~f:(fun c -> mul64 ~lo:ip_lo ~hi:ip_hi c v)))
-                            in
-                            let sum =
-                              match symbols with
-                              | [] -> Some 0L
-                              | first :: rest ->
-                                  List.fold_until rest ~init:(term first)
-                                    ~f:(fun acc item ->
-                                      match Option.both acc (term item) with
-                                      | None -> Stop None
-                                      | Some (a, b) -> (
-                                          match add64 ~lo:ip_lo ~hi:ip_hi a b with
-                                          | Some s -> Continue (Some s)
-                                          | None -> Stop None))
-                                    ~finish:Fn.id
-                            in
-                            Option.bind sum ~f:(fun sum ->
-                                if offset = 0 then Some sum
-                                else
-                                  let off64 = Int64.of_int offset in
-                                  let off_ok =
-                                    if offset > 0 then check_range ~lo:ip_lo ~hi:ip_hi off64
-                                    else
-                                      Option.bind (neg64 ~lo:ip_lo ~hi:ip_hi off64) ~f:(fun _ ->
-                                          check_range ~lo:ip_lo ~hi:ip_hi off64)
-                                  in
-                                  Option.bind off_ok ~f:(fun off ->
-                                      match symbols with
-                                      | [] -> Some off
-                                      | _ -> add64 ~lo:ip_lo ~hi:ip_hi sum off))
-                        | Indexing.Sub_axis | Indexing.Concat _ -> None
-                      in
-                      Option.bind at_ip ~f:(check_range ~lo ~hi))
-                in
-                let rec eval_const_int ~lo ~hi ~env (llsc : scalar_t) =
-                  match llsc with
-                  | Constant x -> int64_of_float ~lo ~hi x
-                  | Embed_index idx -> eval_index ~lo ~hi ~env idx
-                  | Unop (Ops.Identity, (a, _)) -> eval_const_int ~lo ~hi ~env a
-                  | Unop (Ops.Neg, (a, _)) ->
-                      Option.bind (eval_const_int ~lo ~hi ~env a) ~f:(neg64 ~lo ~hi)
-                  | Binop (Ops.Add, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.bind ~f:(fun (x, y) -> add64 ~lo ~hi x y)
-                  | Binop (Ops.Sub, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.bind ~f:(fun (x, y) -> sub64 ~lo ~hi x y)
-                  | Binop (Ops.Mul, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.bind ~f:(fun (x, y) -> mul64 ~lo ~hi x y)
-                  | _ -> None
-                in
-                let rec eval_const_bool ~lo ~hi ~env (llsc : scalar_t) =
-                  match llsc with
-                  | Binop (Ops.Cmplt, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.map ~f:(fun (x, y) -> Int64.(x < y))
-                  | Binop (Ops.Cmple, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.map ~f:(fun (x, y) -> Int64.(x <= y))
-                  | Binop (Ops.Cmpeq, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.map ~f:(fun (x, y) -> Int64.(x = y))
-                  | Binop (Ops.Cmpne, (a, _), (b, _)) ->
-                      Option.both (eval_const_int ~lo ~hi ~env a) (eval_const_int ~lo ~hi ~env b)
-                      |> Option.map ~f:(fun (x, y) -> Int64.(x <> y))
-                  | Binop (Ops.And, (a, _), (b, _)) -> (
-                      match (eval_const_bool ~lo ~hi ~env a, eval_const_bool ~lo ~hi ~env b) with
-                      | Some true, Some true -> Some true
-                      | Some false, _ | _, Some false -> Some false
-                      | _ -> None)
-                  | Binop (Ops.Or, (a, _), (b, _)) -> (
-                      match (eval_const_bool ~lo ~hi ~env a, eval_const_bool ~lo ~hi ~env b) with
-                      | Some true, _ | _, Some true -> Some true
-                      | Some false, Some false -> Some false
-                      | _ -> None)
-                  | Constant x ->
-                      Option.map (int64_of_float ~lo ~hi x) ~f:(fun n -> Int64.(n <> 0L))
-                  | _ -> None
-                in
                 let tile_syms =
                   Array.fold tile_axes
                     ~init:(Set.empty (module Indexing.Symbol))
@@ -3390,12 +3253,9 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
                         else Some (fl.index, Int64.of_int fl.from_))
                   in
                   List.for_all remaining_conds ~f:(fun (c, cprec) ->
-                      match signed_bounds cprec with
-                      | None -> false
-                      | Some (lo, hi) ->
-                          Option.equal Bool.equal
-                            (eval_const_bool ~lo ~hi ~env:red_env c)
-                            (Some true))
+                      Option.equal Bool.equal
+                        (Low_level.eval_index_condition ~prec:cprec ~env:red_env c)
+                        (Some true))
                 in
                 List.exists !write_sites ~f:write_site_guaranteed)
       in
