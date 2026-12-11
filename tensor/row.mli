@@ -278,10 +278,11 @@ type row_group = One_row of t | Two_rows of t * t | Three_rows of t * t * t
 
 val row_group_to_list : row_group -> t list
 
-(** The basis a {!constraint_.Dim_size} claim takes when neither the dimension's own solution nor a
-    GLB of the same size supplies one: [default] for a setter's number, the claim-free broadcast top
-    [1_(bcast_if_1)] for a total's unit quotient, a size fact whose basis an ordinary equation may
-    still supply (gh-ocannl-2677). [Fallback_broadcast_top]'s site is trace provenance. *)
+(** The basis a {!constraint_.Dim_size} claim takes when an ordinary equation has not solved its
+    dimension first: for a setter's number, a use-site GLB's basis of its size, else [default]; for
+    a total's unit quotient, a size fact only, the claim-free broadcast top [1_(bcast_if_1)] it has
+    always produced, which every size-1 bound admits (gh-ocannl-2677). [Fallback_broadcast_top]'s
+    site is trace provenance. *)
 type size_fallback = Fallback_default | Fallback_broadcast_top of site_tag
 [@@deriving compare, equal, sexp_of]
 
@@ -289,7 +290,7 @@ type constraint_ =
   | Dim_eq of { d1 : dim; d2 : dim; origin : constraint_origin list }
   | Dim_size of { dim : dim; size : int; fallback : size_fallback; origin : constraint_origin list }
       (** A numeric size without a basis claim. Stage1 checks solved axes and defers open ones;
-          closure sizes an axis still open using its matching use-site basis, or else [fallback]. *)
+          closure sizes an axis still open as [fallback] says. *)
   | Row_eq of { r1 : t; r2 : t; origin : constraint_origin list }
   | Dim_ineq of { res : dim; opnd : dim; from_ : Sexp.t; origin : constraint_origin list }
   | Row_ineq of { res : t; opnd : t; origin : constraint_origin list }

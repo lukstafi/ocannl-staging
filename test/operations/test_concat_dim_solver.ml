@@ -1076,23 +1076,33 @@ let test_plain_concat_bounds () =
         ]
       in
       settles ~reverse ~k_size:5 ~u_expected:(3, Row.default_basis) ~bound_u:3 ~before ());
-  (* A held row total can also supply the tag, when the fixed minimum gives its other axis a
-     size. *)
-  Verdict.Claims.p_all ~min:2 "  held row totals supply the components at the minimum"
+  (* A held row total sizes a component, when the fixed minimum gives its other axis a size, but
+     names no tag: a factor it leaves at 1 is a size fact (gh-ocannl-2677). The concatenation's
+     residual then takes the shared claim, as it does with [k] sized directly. The total's eager
+     [1_default] gave [u] that tag only when it reached [u] before [k] was sized. *)
+  (* [k_sized]: [k] is sized directly, ahead of the totals, rather than by its own total. *)
+  let totals ?(k_sized = false) u k =
+    let w = Row.get_var () in
+    let total v n : Row.constraint_ =
+      Row.Rows_constr
+        {
+          r = One_row (closed [ Row.Var v; Row.Var w ]);
+          constr = Total_elems { numerator = Num_elems n; divided_by = []; keep_axis = false };
+          origin = dummy_origin;
+        }
+    in
+    (if k_sized then [ eq (Row.Var k) (dim 3) ] else [ total k 6 ]) @ [ total u 2; fixed_min w 2 ]
+  in
+  Verdict.Claims.p_all ~min:2
+    "  held row totals size the components at the minimum, the residual takes the shared claim"
     [ false; true ] ~f:(fun reverse ->
-      let before u k =
-        let w = Row.get_var () in
-        let total v n : Row.constraint_ =
-          Row.Rows_constr
-            {
-              r = One_row (closed [ Row.Var v; Row.Var w ]);
-              constr = Total_elems { numerator = Num_elems n; divided_by = []; keep_axis = false };
-              origin = dummy_origin;
-            }
-        in
-        [ total u 2; total k 6; fixed_min w 2 ]
-      in
-      settles ~reverse ~k_size:3 ~u_expected:(1, Row.default_basis) ~before ())
+      settles ~reverse ~k_size:3 ~u_expected:(1, "a") ~before:(totals ~k_sized:false) ());
+  Verdict.Claims.p_all ~min:2 "  the same with the totals after the equation" [ false; true ]
+    ~f:(fun reverse ->
+      settles ~reverse ~k_size:3 ~u_expected:(1, "a") ~after:(totals ~k_sized:false) ());
+  Verdict.Claims.p_all ~min:2 "  the same with k sized ahead of the totals" [ false; true ]
+    ~f:(fun reverse ->
+      settles ~reverse ~k_size:3 ~u_expected:(1, "a") ~before:(totals ~k_sized:true) ())
 
 let () =
   Stdio.printf "=== Concat dim-solver hardening (solver-level) ===\n";

@@ -56,4 +56,14 @@ the bound and both claims solve: true
 the product's axes and the bounded setter axis take the broadcast top: true
 the bounds and the product's claims solve: true
 both product axes take the broadcast top: true
+data first: solves: true
+data first: a takes the data's 1_default, b the broadcast top: true
+product first: solves: true
+product first: a takes the data's 1_default, b the broadcast top: true
+[a; b] then [b] with total 1, 2_default ⊑ b: solves: true
+both factors take the broadcast top: true
+1_rgb bounds both: solves: true
+1_rgb bounds both: both factors take the broadcast top: true
+1_rgb bounds r: solves: true
+1_rgb bounds r: both factors take the broadcast top: true
 set_equal refuses a closed broadcast top against a plain 1: true

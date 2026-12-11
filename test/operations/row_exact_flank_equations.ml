@@ -418,7 +418,7 @@ let quotient_cases stage =
 
 (* Alone, the quotient keeps the broadcast top it has always given a flank axis: the held claim
    survives Stage1 with [a] open, whichever of the total and [v]'s [Exact] comes first, and resolves
-   to [1_(bcast_if_1)] at Stage2. A use-site GLB of size 1 supplies its basis instead. *)
+   to [1_(bcast_if_1)] at Stage2. A use-site bound of size 1 does not name it: the top admits it. *)
 let lone_quotient_cases () =
   let total_c v a =
     Row.Rows_constr { r = One_row (row ~dims:[ Var a ] v); constr = total_3; origin }
@@ -468,7 +468,7 @@ let lone_quotient_cases () =
     total_c;
   run "{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a"
     ~glb:(Some (rgb 1))
-    ~want:"rgb" total_c
+    ~want:Row.bcast_if_1 total_c
     (fun v _ -> exact_3 v)
 
 (* The shape program: [wrap] with the batch row open stores the array's dims, reduced by the output

@@ -1223,9 +1223,11 @@ let row_group_map ~f = function
       let r3 = f r3 in
       Three_rows (r1, r2, r3)
 
-(* The basis a size claim takes when, at resolution, neither the dimension's own solution nor a GLB
-   of the same size supplies one. A setter's number defaults. A total's unit quotient is a size fact
-   only, and alone keeps the claim-free broadcast top it has always produced (gh-ocannl-2677). *)
+(* The basis a size claim on a dimension still open at resolution takes. A setter's number takes a
+   use-site GLB's basis of its size, else [default]. A total's unit quotient is a size fact only: an
+   ordinary equation solving the axis first supplies its basis, and otherwise it keeps the
+   claim-free broadcast top it has always produced, which every size-1 bound admits
+   (gh-ocannl-2677). *)
 type size_fallback = Fallback_default | Fallback_broadcast_top of site_tag
 [@@deriving compare, equal, sexp_of]
 
@@ -1333,6 +1335,12 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
    it resolves after ordinary equations, and alone keeps the broadcast top. *)
 let unit_quotient ~site ~origin v =
   Dim_size { dim = Var v; size = 1; fallback = Fallback_broadcast_top (Site site); origin }
+
+(* A total's quotient [n] for its one remaining factor: a size fact at 1 ([unit_quotient]), also
+   when substitution left the factor alone; the [default] atom above 1. *)
+let single_factor_quotient ~site ~origin v n =
+  if n = 1 then unit_quotient ~site ~origin v
+  else Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
    their bounds and the constraints settle, and no operation result closes. In [Stage6b] the results
@@ -2774,10 +2782,7 @@ let%track5_sexp rec apply_row_constraint stage origin (r : row) (constr : row_co
                      ( "apply_row_constraint: Total_elems slack window failed, shape is too " ^ size,
                        [ Row_mismatch [ r ] ] )
           | Num_elems n, [ v ], [] | Num_elems n, [], [ v ] ->
-              Settled
-                (Env_result.make
-                   (Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin } :: extras)
-                   env)
+              Settled (Env_result.make (single_factor_quotient ~site:46 ~origin v n :: extras) env)
           | Num_elems 1, vs1, vs2 ->
               Settled
                 (Env_result.make
@@ -6411,8 +6416,7 @@ let%track5_sexp rec eliminate_row_constraint ~deferred_dims stage origin ~(glb :
               Env_result.make [ Row_eq { r1; r2 = flank; origin } ] env
           | Num_elems d, [ dv ], None when is_stage4_up stage ->
               Env_result.make
-                (no_further_axes ~guess:true ()
-                :: [ Dim_eq { d1 = Var dv; d2 = get_default_dim ~d (); origin } ])
+                (no_further_axes ~guess:true () :: [ single_factor_quotient ~site:65 ~origin dv d ])
                 env
           | Num_elems d, [ v ], Some ({ dims; _ } as r2)
             when last_dim_is dims (fun d2 -> d % d2 = 0) ->
@@ -6421,9 +6425,7 @@ let%track5_sexp rec eliminate_row_constraint ~deferred_dims stage origin ~(glb :
                 if d = d2 && is_stage5_up stage then no_further_axes ~guess:false ()
                 else Row_eq { r1; r2; origin }
               in
-              Env_result.make
-                (row_eq :: [ Dim_eq { d1 = Var v; d2 = get_default_dim ~d:(d / d2) (); origin } ])
-                env
+              Env_result.make (row_eq :: [ single_factor_quotient ~site:66 ~origin v (d / d2) ]) env
           | Strided_var { round_up = true; _ }, [], _ when glb_pending && not (is_stage7 stage) ->
               (* gh-509 task 5: the row variable has registered bounds that have not resolved yet
                  (e.g. a composite parameter initializer over an inferred shape, where the bounds
@@ -7345,12 +7347,6 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
         let ineqs, env = solve_inequalities ~stage:Stage6a (fixed @ ineqs) env in
         solve_inequalities ~stage:Stage6b ineqs env
   in
-  (* The basis an open size claim on [v] takes from a use-site GLB of its own size. *)
-  let size_glb_basis env v ~size =
-    match find_dim env.dim_env v with
-    | Some (Bounds_dim { glb = Some (Dim { d; basis; _ }); _ }) when d = size -> Some basis
-    | _ -> None
-  in
   let rec solve ?(extra_total_vars = lazy dim_var_set_empty) ?(unblocked_dims = dim_var_set_empty)
       ineqs (env : environment) : constraint_ list * _ =
     let sizes, ineqs = List.partition_tf ineqs ~f:(function Dim_size _ -> true | _ -> false) in
@@ -7589,19 +7585,19 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           | Dim { d; _ } when d = size -> ([], env)
           | (Var _ | Affine _ | Concat _) when not (is_stage2_up stage) -> ([ ineq ], env)
           | _ -> (
-              let fallback () =
-                match fallback with
-                | Fallback_default -> get_default_dim ~d:size ()
-                | Fallback_broadcast_top (Site site) -> get_bcast_dim ~d:size ~site ()
-              in
+              (* A quotient's top satisfies every use-site bound of its size ([glb ⊑ top]), and it
+                 is what the quotient always gave: naming the axis after a GLB could refuse a
+                 concatenation or a bound the top meets (review of gh-ocannl-2677). *)
               let sized =
-                match dim with
-                | Dim { basis; _ } -> get_dim ~d:size ~basis ()
-                | Var v -> (
-                    match size_glb_basis env v ~size with
-                    | Some basis -> get_dim ~d:size ~basis ()
-                    | None -> fallback ())
-                | Sym _ | Affine _ | Concat _ -> fallback ()
+                match (dim, fallback) with
+                | Dim { basis; _ }, _ -> get_dim ~d:size ~basis ()
+                | _, Fallback_broadcast_top (Site site) -> get_bcast_dim ~d:size ~site ()
+                | Var v, Fallback_default -> (
+                    match find_dim env.dim_env v with
+                    | Some (Bounds_dim { glb = Some (Dim { d; basis; _ }); _ }) when d = size ->
+                        get_dim ~d:size ~basis ()
+                    | _ -> get_default_dim ~d:size ())
+                | (Sym _ | Affine _ | Concat _), Fallback_default -> get_default_dim ~d:size ()
               in
               (* A setter's 0 arrives here when its reference has no basis: it meets the statement
                  rule as the [Dim_eq] a basis would make it (gh-ocannl-2368). *)
@@ -7745,59 +7741,41 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     let finish_pass () =
       (* Give held sizes their turn once the ordinary worklist stops changing. A size can select its
          use-site basis before a retry of an arithmetic total would choose a default. *)
-      (* gh-ocannl-2677: the top claims go first, those taking the top itself before those a
-         use-site GLB names. The top forces whatever it bounds ([top ⊑ o] only by [o] = top), which
-         a named basis committed in the same fold would refuse; a GLB admits the top. A tier that
-         binds anything returns to the ordinary worklist before the next one is spent. *)
-      let names_basis = function
-        | Dim_size { dim; size; _ } -> (
-            match subst_dim env dim with
-            | Var v -> Option.is_some (size_glb_basis env v ~size)
-            | _ -> false)
-        | _ -> false
-      in
-      let to_top, to_named = List.partition_tf top_sizes ~f:(Fn.non names_basis) in
-      let rec spend_top kept env = function
-        | [] -> Either.First (kept, env)
-        | tier :: tiers ->
-            let tier', env = List.fold tier ~init:([], env) ~f in
-            let tier' = List.rev tier' in
-            if List.equal equal_constraint_up_to_origin tier' tier then
-              spend_top (kept @ tier') env tiers
-            else Either.Second (kept @ tier' @ List.concat tiers, env)
-      in
-      match spend_top [] env [ to_top; to_named ] with
-      | Either.Second (top_sizes', top_env) ->
-          solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
-      | Either.First (top_sizes', top_env) -> (
-          let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
-          let sizes' = top_sizes' @ List.rev sizes' in
-          (* An unchanged constraint can still gain information from a binding solved later in the
-             pass. Retry it before spending any window or closing choice. *)
-          if
-            (not (List.equal equal_constraint_up_to_origin sizes' sizes))
-            || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
-          then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
-          else
-            match if is_stage2_up stage then settle () else None with
-            | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
-            | None -> (
-                (* Only at the final fixpoint, when nothing else can close, let one waiting
-                   dimension use ordinary closing and retry. Prefer a kernel, but a cycle with no
-                   fixed extent has only first-arm dependencies. Keep the choice even if it emits no
-                   guess. *)
-                let next_guess =
-                  if not (is_stage7 stage) then None
-                  else
-                    match Set.min_elt deferred_kernels with
-                    | Some _ as kernel -> kernel
-                    | None -> Set.min_elt deferred_dims
-                in
-                match next_guess with
-                | Some dim ->
-                    solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
-                      (ineqs' @ sizes) env
-                | None -> (ineqs' @ sizes, env)))
+      (* gh-ocannl-2677: the top claims go first. The top forces whatever it bounds ([top ⊑ o] only
+         by [o] = top), which a [default] spent in the same fold would refuse, so a top tier that
+         binds anything returns to the ordinary worklist before the [default] claims are spent. *)
+      let top_sizes', top_env = List.fold top_sizes ~init:([], env) ~f in
+      let top_sizes' = List.rev top_sizes' in
+      if not (List.equal equal_constraint_up_to_origin top_sizes' top_sizes) then
+        solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
+      else
+        let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
+        let sizes' = top_sizes' @ List.rev sizes' in
+        (* An unchanged constraint can still gain information from a binding solved later in the
+           pass. Retry it before spending any window or closing choice. *)
+        if
+          (not (List.equal equal_constraint_up_to_origin sizes' sizes))
+          || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
+        then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
+        else
+          match if is_stage2_up stage then settle () else None with
+          | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
+          | None -> (
+              (* Only at the final fixpoint, when nothing else can close, let one waiting dimension
+                 use ordinary closing and retry. Prefer a kernel, but a cycle with no fixed extent
+                 has only first-arm dependencies. Keep the choice even if it emits no guess. *)
+              let next_guess =
+                if not (is_stage7 stage) then None
+                else
+                  match Set.min_elt deferred_kernels with
+                  | Some _ as kernel -> kernel
+                  | None -> Set.min_elt deferred_dims
+              in
+              match next_guess with
+              | Some dim ->
+                  solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
+                    (ineqs' @ sizes) env
+              | None -> (ineqs' @ sizes, env))
     in
     if List.is_empty ineqs' || List.equal equal_constraint_up_to_origin ineqs' ineqs then
       finish_pass ()

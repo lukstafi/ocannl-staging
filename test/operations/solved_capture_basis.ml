@@ -283,6 +283,75 @@ let () =
       | pending, env ->
           p_empty "the bounds and the product's claims solve" ~over:constraints pending;
           p_all ~min:2 "both product axes take the broadcast top" [ r; o ] ~f:(top env));
+  (* Each batch is a Stage1 call, the worklist carried, then Stage2. *)
+  let staged batches =
+    let pending, env =
+      List.fold batches ~init:([], Row.empty_env) ~f:(fun (pending, env) batch ->
+          Row.solve_inequalities ~stage:Stage1 (pending @ batch) env)
+    in
+    Row.solve_inequalities ~stage:Stage2 pending env
+  in
+  let solves_with label batches ~f =
+    match staged batches with
+    | exception Row.Shape_error (msg, _) ->
+        Stdio.printf "%s: refused: %s\n" label msg;
+        p (label ^ ": solves") false
+    | pending, env ->
+        p_empty (label ^ ": solves") ~over:(List.concat batches) pending;
+        f env
+  in
+  let total_1 dims : Row.constraint_ =
+    Rows_constr
+      {
+        r = One_row { beg_dims = []; dims; bcast = Broadcastable; prov = Row.empty_provenance };
+        constr = Total_elems { numerator = Num_elems 1; divided_by = []; keep_axis = false };
+        origin = [];
+      }
+  in
+  let bound d v : Row.constraint_ =
+    Dim_ineq { res = d; opnd = Var v; from_ = Sexp.Atom "use site"; origin = [] }
+  in
+  let plain d = Row.get_default_dim ~d () and rgb_1 = Row.get_dim ~d:1 ~basis:"rgb" () in
+  case "a product's last factor is a size fact whichever factor the data sizes first" (fun () ->
+      (* [a * b = 1], the data's [a = 1_default] and a consumer's [2_default ⊑ b], which only the
+         top meets at size 1. Data first, substitution leaves [b] the product's only factor. *)
+      List.iter [ true; false ] ~f:(fun data_first ->
+          let a = Row.get_var () and b = Row.get_var () in
+          let data : Row.constraint_ = Dim_eq { d1 = Var a; d2 = plain 1; origin = [] } in
+          let product = total_1 [ Var a; Var b ] in
+          let label = if data_first then "data first" else "product first" in
+          solves_with label
+            (if data_first then [ [ data ]; [ product; bound (plain 2) b ] ]
+             else [ [ product ]; [ data; bound (plain 2) b ] ])
+            ~f:(fun env ->
+              p
+                (label ^ ": a takes the data's 1_default, b the broadcast top")
+                ((match Row.get_dim_from_env env a with
+                   | Some (Dim { d = 1; basis; _ }) -> String.equal basis Row.default_basis
+                   | _ -> false)
+                && top env b))));
+  case "a second total over one factor keeps the first total's top" (fun () ->
+      let a = Row.get_var () and b = Row.get_var () in
+      solves_with "[a; b] then [b] with total 1, 2_default ⊑ b"
+        [ [ total_1 [ Var a; Var b ] ]; [ total_1 [ Var b ]; bound (plain 2) b ] ]
+        ~f:(fun env -> p_all ~min:2 "both factors take the broadcast top" [ a; b ] ~f:(top env)));
+  case "a product's factors concatenated to a plain 2 keep the top under named bounds" (fun () ->
+      (* [r * o = 1] and [r^o = 2_default]: two tops concatenate to the plain 2. Naming a factor
+         after its [1_rgb] bound would make the concatenation [rgb], or leave the other factor a
+         plain residual its bound refuses. *)
+      List.iter [ true; false ] ~f:(fun both_named ->
+          let r = Row.get_var () and o = Row.get_var () in
+          let label = if both_named then "1_rgb bounds both" else "1_rgb bounds r" in
+          let concat : Row.constraint_ =
+            Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] }
+          in
+          solves_with label
+            [
+              unit_product r o :: concat :: bound rgb_1 r
+              :: (if both_named then [ bound rgb_1 o ] else []);
+            ]
+            ~f:(fun env ->
+              p_all ~min:2 (label ^ ": both factors take the broadcast top") [ r; o ] ~f:(top env))));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));

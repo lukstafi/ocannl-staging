@@ -374,4 +374,4 @@ v holds Exact [3], then { ..v.., a } gets Total_elems 3: solved
 v holds Exact [3], then { ..v.., a } gets Total_elems 3: a = 1_bcast_if_1 through Stage7: true
 { ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: after Stage1 a is open, its size claim held: true
 { ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: solved
-{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: a = 1_rgb through Stage7: true
+{ ..v.., a } holds Total_elems 3, then v gets Exact [3], 1_rgb a use-site bound of a: a = 1_bcast_if_1 through Stage7: true
