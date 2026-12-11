@@ -2406,30 +2406,11 @@ let gpu_sketch_schedule ~accum_prec ~(opt : LL.optimized) (site : matmul_site)
   hoists_before @ pads @ zops @ [ sp_i ] @ hoists_after @ [ sp_i2; sp_j; sp_j2 ] @ sp_j_wg
   @ [ sp_k ] @ swaps
   @ [
-      Sched.Stage
-        {
-          source = site.m_a;
-          tile_loops = [ i_w; i_t; k_i ];
-          shared = true;
-          cooperative = None;
-          hoisted = false;
-          swizzle = None;
-          pad_stride = a_pad_stride;
-          pipeline_depth = 1;
-          tile_prec = None;
-        };
-      Sched.Stage
-        {
-          source = site.m_b;
-          tile_loops = (k_i :: j_wg_syms) @ [ j_t ];
-          shared = true;
-          cooperative = None;
-          hoisted = false;
-          swizzle = None;
-          pad_stride = b_pad_stride;
-          pipeline_depth = 1;
-          tile_prec = None;
-        };
+      Sched.stage ~source:site.m_a ~tile_loops:[ i_w; i_t; k_i ] ~shared:true
+        ?pad_stride:a_pad_stride ();
+      Sched.stage ~source:site.m_b
+        ~tile_loops:((k_i :: j_wg_syms) @ [ j_t ])
+        ~shared:true ?pad_stride:b_pad_stride ();
       Sched.privatize ~accum_prec ~target:site.m_d ~over:(List.hd_exn kb);
       Sched.Unroll { axis = i_t; materialize = true };
       Sched.Unroll { axis = j_t; materialize = true };
@@ -2485,30 +2466,12 @@ let cpu_sketch_schedule ~accum_prec (site : matmul_site)
   @ sink i_i ([ j_o; j_i ] @ kb @ [ k_i ])
   @ sink j_i (kb @ [ k_i; i_i ])
   @ [
-      Sched.Stage
-        {
-          source = site.m_a;
-          tile_loops = [ i_i; k_i ];
-          shared = false;
-          cooperative = None;
-          hoisted = sk_hoist && site_hoistable site site.m_a;
-          swizzle = None;
-          pad_stride = None;
-          pipeline_depth = 1;
-          tile_prec = None;
-        };
-      Sched.Stage
-        {
-          source = site.m_b;
-          tile_loops = [ k_i; j_i ];
-          shared = false;
-          cooperative = None;
-          hoisted = sk_hoist && site_hoistable site site.m_b;
-          swizzle = None;
-          pad_stride = None;
-          pipeline_depth = 1;
-          tile_prec = None;
-        };
+      Sched.stage ~source:site.m_a ~tile_loops:[ i_i; k_i ]
+        ~hoisted:(sk_hoist && site_hoistable site site.m_a)
+        ();
+      Sched.stage ~source:site.m_b ~tile_loops:[ k_i; j_i ]
+        ~hoisted:(sk_hoist && site_hoistable site site.m_b)
+        ();
       Sched.privatize ~accum_prec ~target:site.m_d ~over:(List.hd_exn kb);
     ]
 
@@ -2609,30 +2572,10 @@ let gpu_mma_sketch_schedule ~(opt : LL.optimized) (site : matmul_site)
         (* The swizzled twin (gh-ocannl-481 item 3, D3) marks BOTH operand tiles: the tile sizes and
            the whole rest of the pipeline are identical to its plain sibling, so a timing difference
            between the two is the layout's, and nothing else's. *)
-        Sched.Stage
-          {
-            source = site.m_a;
-            tile_loops = [ i_i; k_i ];
-            shared = true;
-            cooperative = Some w;
-            hoisted = false;
-            swizzle = sk_swizzle;
-            pad_stride = None;
-            pipeline_depth = sk_depth;
-            tile_prec = None;
-          };
-        Sched.Stage
-          {
-            source = site.m_b;
-            tile_loops = [ k_i; j_i ];
-            shared = true;
-            cooperative = Some w;
-            hoisted = false;
-            swizzle = sk_swizzle;
-            pad_stride = None;
-            pipeline_depth = sk_depth;
-            tile_prec = None;
-          };
+        Sched.stage ~source:site.m_a ~tile_loops:[ i_i; k_i ] ~shared:true ~cooperative:w
+          ?swizzle:sk_swizzle ~pipeline_depth:sk_depth ();
+        Sched.stage ~source:site.m_b ~tile_loops:[ k_i; j_i ] ~shared:true ~cooperative:w
+          ?swizzle:sk_swizzle ~pipeline_depth:sk_depth ();
         tz;
       ]
 
@@ -3078,18 +3021,7 @@ let cpu_mma_pack_sketch_schedule (site : matmul_site)
       Option.bind sk_pack_prec ~f:(fun p ->
           if Ir.Ops.equal_prec p (operand_prec site source) then None else Some p)
     in
-    Sched.Stage
-      {
-        source;
-        tile_loops;
-        shared = false;
-        cooperative = None;
-        hoisted;
-        swizzle = None;
-        pad_stride = None;
-        pipeline_depth = 1;
-        tile_prec;
-      }
+    Sched.stage ~source ~tile_loops ~hoisted ?tile_prec ()
   in
   let stages =
     List.filter_map
@@ -3295,18 +3227,7 @@ let cpu_conv_sketch_schedule ~(opt : LL.optimized) (site : conv_site)
       Option.bind sk_pack_prec ~f:(fun p ->
           if Ir.Ops.equal_prec p (conv_operand_prec site source) then None else Some p)
     in
-    Sched.Stage
-      {
-        source;
-        tile_loops;
-        shared = false;
-        cooperative = None;
-        hoisted = false;
-        swizzle = None;
-        pad_stride = None;
-        pipeline_depth = 1;
-        tile_prec;
-      }
+    Sched.stage ~source ~tile_loops ?tile_prec ()
   in
   (* Fuse-before-annotate (gh-ocannl-501): the fused twin of an aligned-merged seed omits the preset
      [Retype] on the tail nest [Fuse_epilogue] consumes — see [conv_tail_loop_syms]. *)
@@ -3438,18 +3359,7 @@ let gpu_conv_sketch_schedule ~(opt : LL.optimized) (site : conv_site)
   (* Both operands use an in-kernel Stage. A new in-place or hoisted flavor must refute [c_*_round]
      sites at seeding, as matmul's [reads_rounded] gates do. *)
   let stage source tile_loops =
-    Sched.Stage
-      {
-        source;
-        tile_loops;
-        shared = true;
-        cooperative = Some w;
-        hoisted = false;
-        swizzle = None;
-        pad_stride = None;
-        pipeline_depth = sk_depth;
-        tile_prec = None;
-      }
+    Sched.stage ~source ~tile_loops ~shared:true ~cooperative:w ~pipeline_depth:sk_depth ()
   in
   (* The expanded zero and other companions use the site's output chain. Tensorize adds one
      workgroup lane but no column Grid slot: distribute companion columns over that same lane width,
@@ -3912,30 +3822,24 @@ let decided_choice (children : (Family_decision.t * family_child) list) : family
 (* CPU Grid shapes render on the pool only when the configuration allows it: an explicit
    [cc_parallel_grid=none] or [cc_parallel_chunks=1] makes [C_syntax.collect_parallel_grid]
    deterministically collect nothing, so the candidate runs serially under a Grid label. Only the
-   explicit settings are mirrored here — [auto] resolves through the backend's compiler probe and
-   pool sizing, which stay render-settled (the same seeding-vs-builder boundary as companion
-   coverage). *)
+   explicit settings are mirrored here, read through the renderer's own parse — [auto] resolves
+   through the backend's compiler probe and pool sizing, which stay render-settled (the same
+   seeding-vs-builder boundary as companion coverage). A setting the renderer refuses refutes
+   nothing here: the compile reports it. *)
 let cpu_grid_rendering_disabled =
   lazy
-    (let mode =
-       String.lowercase
-         (String.strip (Utils.get_global_arg ~arg_name:"cc_parallel_grid" ~default:"auto"))
-     in
-     if String.equal mode "none" then
-       Some
-         "cc_parallel_grid=none: Grid loops render serially, the shape would time under a Grid \
-          label"
-     else
-       match
-         Int.of_string
-           (String.strip (Utils.get_global_arg ~arg_name:"cc_parallel_chunks" ~default:"0"))
-       with
-       | 1 ->
-           Some
-             "cc_parallel_chunks=1: a single chunk renders serially, the shape would time under a \
-              Grid label"
-       | _ -> None
-       | exception _ -> None)
+    (match Context.Cc_backend.explicit_parallel_grid () with
+    | Some `None ->
+        Some
+          "cc_parallel_grid=none: Grid loops render serially, the shape would time under a Grid \
+           label"
+    | Some (`Dispatch | `Openmp) | None | (exception Invalid_argument _) -> (
+        match Context.Cc_backend.explicit_parallel_chunks () with
+        | Some 1 ->
+            Some
+              "cc_parallel_chunks=1: a single chunk renders serially, the shape would time under a \
+               Grid label"
+        | Some _ | None | (exception Failure _) -> None))
 
 (* gh-ocannl-514 phase 5: the witness marking the tile-size lattice branches beyond the curated
    geometry menus. [leaves] (the tuner's seed lists) never enumerate an [Excluded] branch, so the
@@ -4553,7 +4457,7 @@ let matmul_flavor_tree ?(coalesced : coalesce_layout option)
                                   else
                                     List.map mma.Ir.Backend_intf.mma_pipeline_depths ~f:(fun d ->
                                         ( Family_decision.Twin (`Depth d),
-                                          if d < 1 || d > 2 then
+                                          if d < 1 || d > Sched.max_pipeline_depth then
                                             (* The capability list is advisory; the implemented
                                                range is [Schedule.apply_stage]'s — the wait-all
                                                emission has single-step lookahead, deeper pipelines
@@ -4561,8 +4465,8 @@ let matmul_flavor_tree ?(coalesced : coalesce_layout option)
                                             Sspace.Refuted
                                               (Printf.sprintf
                                                  "pipeline depth %d is outside the implemented \
-                                                  range 1..2 (Schedule.apply_stage)"
-                                                 d)
+                                                  range 1..%d (Schedule.apply_stage)"
+                                                 d Sched.max_pipeline_depth)
                                           else
                                             match staged_tiles_exceed ~bm ~bn ~bk ~depth:d () with
                                             | Some w ->
@@ -5593,14 +5497,14 @@ let conv_family_tree ?(capabilities = Ir.Backend_intf.no_codegen_capabilities) ~
                                 (List.map mma.Ir.Backend_intf.mma_pipeline_depths ~f:(fun d ->
                                      ( Family_decision.Twin (`Depth d),
                                        let twin = leaf { p0 with sk_depth = d } in
-                                       if d < 1 || d > 2 then
+                                       if d < 1 || d > Sched.max_pipeline_depth then
                                          (* The capability list is advisory; the implemented range
                                             is [Schedule.apply_stage]'s. *)
                                          Sspace.Refuted
                                            (Printf.sprintf
                                               "pipeline depth %d is outside the implemented range \
-                                               1..2 (Schedule.apply_stage)"
-                                              d)
+                                               1..%d (Schedule.apply_stage)"
+                                              d Sched.max_pipeline_depth)
                                        else
                                          match
                                            ( memory_witness ~copies:d ~acc_masked:(acc_masked p0)

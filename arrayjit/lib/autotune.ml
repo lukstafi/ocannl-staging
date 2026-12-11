@@ -149,20 +149,7 @@ let timing_of_setting s =
   | other ->
       invalid_arg ("ocannl_autotune_timing setting should be isolated or queued; found: " ^ other)
 
-(* The spellings the benchmark trace and result line use, one per constructor. *)
-let batch_settle_name = function
-  | Isolated_objective -> "isolated"
-  | Single_estimate -> "single_estimate"
-  | Singles_reach_target -> "singles_reach_target"
-  | Singles_far_over_target -> "singles_far_over_target"
-  | Prior_depth -> "prior_depth"
-  | Measured_batch -> "measured_batch"
-  | Affine_projection -> "affine_projection"
-  | Wall_scaled -> "wall_scaled"
-  | Cap_measured -> "cap_measured"
-  | Cap_unresolved -> "cap_unresolved"
-  | Budget_exhausted -> "budget_exhausted"
-
+let batch_settle_name = Ir.Cost_model.Calibration.settle_name
 let batch_admission_name = Ir.Cost_model.Calibration.admission_name
 
 (* The one admission verdict for a timing window, naming the cause of a refusal (gh-ocannl-1517). An
@@ -2882,6 +2869,35 @@ let workgroup_capacity_override =
        ~what:"workgroup byte count per multiprocessor"
        (Utils.get_global_arg ~arg_name:"model_workgroup_bytes_per_multiprocessor" ~default:""))
 
+(* Every ranking-score override's parse, forced: each is a lazy that a malformed value makes raise
+   on first use, deep inside a sweep. *)
+let ranking_config_refusal () =
+  let force l = ignore (Lazy.force l : _) in
+  match
+    force peak_flops_override;
+    force peak_bandwidth_override;
+    force cache_capacity_override;
+    force cache_bandwidth_override;
+    force issue_rate_override;
+    force dram_bandwidth_override;
+    force mma_rate_override;
+    force device_gather_rate_override;
+    force transaction_rate_override;
+    force staged_copy_rate_override;
+    force staged_idle_rate_override;
+    force shared_load_rate_override;
+    force barrier_rate_override;
+    force multiprocessors_override;
+    force fill_threads_override;
+    force fill_chains_override;
+    force fill_lane_width_override;
+    force workgroup_capacity_override
+  with
+  | () -> None
+  | exception Utils.User_error message -> Some message
+  | exception Utils.Invalid_config_value { key; value; expected } ->
+      Some (Printf.sprintf "Autotune: ocannl_%s should be %s; found: %s" key expected value)
+
 let ranking_capacity ~limits =
   let (u : Ir.Backend_intf.untimed_limits) = Ir.Backend_intf.untimed_limits limits in
   (resolve cache_capacity_override u.cache_capacity, u.resident_threads)
@@ -3038,9 +3054,9 @@ type kernel_legs = {
   kl_transactions : float;
   kl_transactions_uncovered : int;
       (** gh-ocannl-1600: the excess memory transactions as the compute leg divides them by the
-          transaction rate ({!Ir.Cost_model.filled_transactions}), and how many global accesses were
-          estimated rather than counted; 0 where they were not counted (no rate and no request, or
-          no lane width). *)
+          transaction rate ({!Ir.Cost_model.filled} over its [tx_excess]), and how many global
+          accesses were estimated rather than counted; 0 where they were not counted (no rate and no
+          request, or no lane width). *)
   kl_transactions_by_sector : (int * float) list;
       (** The same fill-weighted excess at the 64- and 128-byte sector sizes, on request only: a
           diagnostic for whether the counting unit changes the ordering. *)
@@ -3136,7 +3152,7 @@ let kernel_counts ?capabilities ~(limits : Ir.Backend_intf.hardware_limits) ~(ra
     kernel_occupancy ~limits ~rates ~threads_per_mp ~workgroup_bytes ~grid_blocks ~block_threads
   in
   let count sector =
-    Option.value_map lane_width ~default:[] ~f:(fun lane_width ->
+    Option.value_map lane_width ~default:CM.no_transactions ~f:(fun lane_width ->
         CM.memory_transactions ?sector ~lane_width ~is_global:(CM.global_in o) o.LL.llc)
   in
   let transactions = count None in
@@ -3190,7 +3206,7 @@ let kernel_counts ?capabilities ~(limits : Ir.Backend_intf.hardware_limits) ~(ra
   let transactions_by_sector =
     if count_transactions && Option.is_some lane_width then
       List.map [ 64; 128 ] ~f:(fun b ->
-          (b, CM.filled_transactions ?fill_model:rates.CM.preset.fill (count (Some b))))
+          (b, CM.filled ?fill_model:rates.CM.preset.fill (count (Some b)).CM.tx_excess))
     else []
   in
   (counts, workgroup_bytes, block_threads, transactions_by_sector)
@@ -3239,9 +3255,8 @@ let segments_legs ?capabilities ?rates ?(count_transactions = false) ?(price_dir
               {
                 kl_mma_work;
                 kl_device_gathers;
-                kl_transactions = CM.filled_transactions ?fill_model counts.CM.transactions;
-                kl_transactions_uncovered =
-                  List.sum (module Int) counts.CM.transactions ~f:(fun t -> t.CM.tx_uncovered);
+                kl_transactions = CM.filled ?fill_model counts.CM.transactions.tx_excess;
+                kl_transactions_uncovered = counts.CM.transactions.tx_uncovered;
                 kl_transactions_by_sector;
                 kl_staged_bytes = CM.filled ?fill_model counts.CM.staged_copies;
                 kl_idle_bytes = CM.filled ?fill_model counts.CM.idle_copies;
@@ -3629,7 +3644,7 @@ let append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms ~admi
       bytes_approx;
       opaque;
       admission;
-      settle = batch_settle_name settle;
+      settle = Some settle;
     }
 
 let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest ~settle ~measured_ms

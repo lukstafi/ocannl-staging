@@ -503,7 +503,9 @@ let () =
   in
   (* A lazy's call into another module of the libraries is followed, through that module's own
      reach, and a field of [Utils.settings] stands for every key [restore_settings] initializes it
-     from (round 2 of PR #1366). *)
+     from (round 2 of PR #1366). [Context] is a wrapper too: the [context] library's main module
+     re-exports its backend modules, so [Context.Cc_backend.f] outside that library is
+     [Cc_backend.f]. *)
   let in_library path =
     List.mem
       [ "arrayjit/lib"; "tensor"; "lib" ]
@@ -520,7 +522,7 @@ let () =
   in
   let { Config_key_scan.external_keys; settings_field_keys } =
     Config_key_scan.library_reach
-      ~wrappers:[ "Ir"; "Ocannl_tensor"; "Ocannl" ]
+      ~wrappers:[ "Ir"; "Ocannl_tensor"; "Ocannl"; "Context" ]
       ~library_modules
       ~opaque:(fun module_name -> opaque_in (String.uncapitalize module_name ^ ".ml"))
       ()

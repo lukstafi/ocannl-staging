@@ -435,10 +435,8 @@ val timing_admission : timing_result -> batch_admission
     {!with_contended_test_windows}). Exposed for tests. *)
 
 val batch_settle_name : batch_settle -> string
-(** The settle's spelling in the benchmarks' timing trace and result line: [isolated],
-    [single_estimate], [singles_reach_target], [singles_far_over_target], [prior_depth],
-    [measured_batch], [affine_projection], [wall_scaled], [cap_measured], [cap_unresolved],
-    [budget_exhausted]. *)
+(** The settle's spelling in the calibration TSV and the benchmarks' timing trace and result line:
+    {!Ir.Cost_model.Calibration.settle_name}. *)
 
 val batch_admission_name : batch_admission -> string
 (** Likewise: {!Ir.Cost_model.Calibration.admission_name}. *)
@@ -723,6 +721,13 @@ val mma_peak_leg :
     {!Ir.Backend_intf.hardware_limits.mma_uses_scalar_peak} is [true] — the scalar {!envelope_legs}
     compute leg. Reporting-only: never consulted by {!model_score}, {!model_default},
     {!seeded_default}, or {!tune} ([test/operations/limits_field_classes] enforces this). *)
+
+val ranking_config_refusal : unit -> string option
+(** Why a ranking-score setting is malformed -- the first of the [model_*] overrides the ranking
+    readings below and the envelope ({!envelope_legs}) resolve -- or [None] when every one parses.
+    Each is otherwise refused only when a sweep first reads it. The calibration tools check it with
+    their own arguments, so a malformed ranking setting on their command line is an argument
+    refusal, not a crash. *)
 
 val ranking_capacity : limits:Ir.Backend_intf.hardware_limits -> int option * int option
 (** The cache capacity (bytes) and device residency (threads) the ranking score

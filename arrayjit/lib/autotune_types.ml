@@ -271,7 +271,7 @@ type timing_result = {
 (** Which exit of the calibration chose the depth, before the post-calibration bounds
     ({!batch_decision}'s [bounded_from], [fallback_from], [rescue]) adjusted it. *)
 
-type batch_settle =
+type batch_settle = Ir.Cost_model.Calibration.settle =
   | Isolated_objective  (** {!Isolated}: no calibration, depth 1. *)
   | Single_estimate  (** The cc/Metal policy: the synchronized singles' estimate alone. *)
   | Singles_reach_target
@@ -1261,9 +1261,9 @@ type explain_kernel = {
   ek_transactions : float;
   ek_transactions_uncovered : int;
       (** gh-ocannl-1600: the kernel's excess memory transactions (32-byte sectors) as the compute
-          leg divides them by the transaction rate ({!Ir.Cost_model.filled_transactions}: over each
-          context's fill), counted whether or not a rate prices them (0 without a lane width), and
-          how many global accesses were estimated rather than counted. *)
+          leg divides them by the transaction rate ({!Ir.Cost_model.filled} over its [tx_excess]:
+          over each context's fill), counted whether or not a rate prices them (0 without a lane
+          width), and how many global accesses were estimated rather than counted. *)
   ek_transactions_by_sector : (int * float) list;
       (** The same at 64- and 128-byte sectors: whether the counting unit changes an ordering. *)
   ek_workgroup_bytes : int;

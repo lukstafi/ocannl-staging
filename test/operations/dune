@@ -7022,6 +7022,28 @@
   arrayjit.context
   stdio))
 
+; The CPU matmul family refutes its Grid shapes exactly when the configuration renders Grid loops
+; serially, read through the renderer's own cc_parallel_grid parse: one fresh child per setting.
+
+(test
+ ; ocannl-backend: cc -- each child compiles on Context.cpu (); the parent reads the cc host probe.
+ (name cpu_grid_refutation)
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules cpu_grid_refutation)
+ (libraries
+  base
+  ocannl
+  stdio
+  unix
+  arrayjit.verdict
+  ll_test
+  fresh_process
+  arrayjit.context
+  arrayjit.autotune)
+ (preprocess
+  (pps ppx_here ppx_ocannl)))
+
 (test
  ; gh-ocannl-1609 (after gh-ocannl-1561): the CPU tensorized flavors binding a hardware dimension are
  ; valid beside a companion nest on the fork-join model, excluded by default and recovered by the lift.

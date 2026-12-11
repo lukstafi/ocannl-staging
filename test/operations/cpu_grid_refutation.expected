@@ -1,0 +1,5 @@
+cc_parallel_grid=false refutes every whole-triple row block, with the serial-rendering witness: true
+cc_parallel_grid=false refutes every packed Grid shape, with the serial-rendering witness: true
+the host-mode probe exits 0 with a recognized parallel-Grid mode: true
+an explicit pool mode with 4 chunks keeps whole-triple row blocks, unwitnessed: true
+an explicit pool mode with 4 chunks keeps packed Grid shapes, unwitnessed: true

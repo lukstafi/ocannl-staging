@@ -1,4 +1,5 @@
 every Autotune admission x settle pair round-trips in 14 columns: true
+of_line refuses a settle cell outside the vocabulary, admitted or refused: true
 calibration TSV received rows from the searches: true
 every emitted TSV line has 14 tab-separated columns: true
 every emitted TSV line parses cleanly via Cost_model.Calibration.of_line: true

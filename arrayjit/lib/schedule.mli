@@ -589,6 +589,10 @@ val max_unroll_copies : int
 (** The most body copies one materializing {!constructor-Unroll} builds (gh-ocannl-2099). A live
     loop with more iterations is refused as a typed [Illegal_schedule] before any copy is built. *)
 
+val max_pipeline_depth : int
+(** The deepest {!constructor-Stage} [pipeline_depth] the transform implements (gh-ocannl-487):
+    depths [1..max_pipeline_depth] apply, a deeper one is refused as a typed [Illegal_schedule]. *)
+
 val split :
   axis:Indexing.symbol ->
   factor:int ->
@@ -679,6 +683,22 @@ val split_reduce :
     combine symbol per axis of [target] (forcing [target]'s dims), and returns them
     ([op, block, inner, combine]) so subsequent ops can annotate the pass-1 block loop and the
     combine nest's loops. *)
+
+val stage :
+  ?shared:bool ->
+  ?cooperative:int ->
+  ?hoisted:bool ->
+  ?swizzle:Low_level.swizzle_kind ->
+  ?pad_stride:int ->
+  ?pipeline_depth:int ->
+  ?tile_prec:Ops.prec ->
+  source:Tnode.t ->
+  tile_loops:Indexing.symbol list ->
+  unit ->
+  optop
+(** Builds a {!constructor-Stage} of [source]'s reads over [tile_loops]. Unless given, the staging
+    is thread-private ([shared = false]), not cooperative, not hoisted, unswizzled, unpadded, of
+    pipeline depth 1, and keeps the source's precision. *)
 
 val tensorize :
   ?tile:Register_tile.t ->

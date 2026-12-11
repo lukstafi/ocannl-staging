@@ -43,14 +43,11 @@ let all_global (_ : Ir.Tnode.t) = true
 let excess ?(is_global = all_global) code =
   List.sum
     (module Float)
-    (CM.memory_transactions ~lane_width:32 ~is_global code)
-    ~f:(fun t -> t.CM.tx_excess)
+    (CM.memory_transactions ~lane_width:32 ~is_global code).CM.tx_excess
+    ~f:(fun c -> c.CM.cx_count)
 
 let uncovered code =
-  List.sum
-    (module Int)
-    (CM.memory_transactions ~lane_width:32 ~is_global:all_global code)
-    ~f:(fun t -> t.CM.tx_uncovered)
+  (CM.memory_transactions ~lane_width:32 ~is_global:all_global code).CM.tx_uncovered
 
 (* A one-slot block of [n] lanes copying [x] at [xi w] into a contiguous [d]. *)
 let lanes ?half ~tag ~n ~xdims xi =
@@ -144,9 +141,25 @@ let () =
     (Float.equal (excess grid) 48.);
   p "and the context is the 4 blocks of 32 threads"
     (List.equal Poly.equal
-       (List.map (CM.memory_transactions ~lane_width:32 ~is_global:all_global grid) ~f:(fun t ->
-            (t.CM.tx_blocks, t.CM.tx_threads)))
-       [ (4, 32) ])
+       (List.map (CM.memory_transactions ~lane_width:32 ~is_global:all_global grid).CM.tx_excess
+          ~f:(fun c -> (c.CM.cx_blocks, c.CM.cx_threads)))
+       [ (4, 32) ]);
+  (* Two contexts of distinct geometry come back in first-access order, either way round. *)
+  let x2 = node "tx_ox" [| 2; 32 |] and d2 = node "tx_od" [| 2; 16 |] in
+  let b2 = Ll_test.sym () and w2 = Ll_test.sym () in
+  let other =
+    Ll_test.loop_n ~axis:LL.Grid b2 2
+      (Ll_test.loop_n ~axis:wg w2 16
+         (copy d2 [| it b2; it w2 |] x2 [| it b2; Ll_test.aff [ (2, w2) ] 0 |]))
+  in
+  let geometries code =
+    List.map (CM.memory_transactions ~lane_width:32 ~is_global:all_global code).CM.tx_excess
+      ~f:(fun c -> (c.CM.cx_blocks, c.CM.cx_threads))
+  in
+  p "the contexts are listed in first-access order: grid nest first"
+    (List.equal Poly.equal (geometries (Ll_test.seq grid other)) [ (4, 32); (2, 16) ]);
+  p "the contexts are listed in first-access order: the other nest first"
+    (List.equal Poly.equal (geometries (Ll_test.seq other grid)) [ (2, 16); (4, 32) ])
 
 let () =
   (* A 4-wide register tile: 8 lanes, each reading 4 consecutive cells. Per instruction the lanes
@@ -286,7 +299,7 @@ let () =
   in
   let s = CM.analyze code in
   let transactions = CM.memory_transactions ~lane_width:32 ~is_global:all_global code in
-  let compute ?launch ?(transactions = []) ?transaction_rate ?occupancy () =
+  let compute ?launch ?(transactions = CM.no_transactions) ?transaction_rate ?occupancy () =
     let rates =
       {
         CM.no_rates with

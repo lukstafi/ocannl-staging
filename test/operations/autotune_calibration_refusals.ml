@@ -3,12 +3,12 @@
    can distinguish a refused candidate from one that was never timed without disturbing [Cal.fit].
 
    Pins: - Every [Autotune.batch_admission] and [Autotune.batch_settle] constructor round-trips
-   through [Ir.Cost_model.Calibration.to_line] / [of_line] in the 14-column schema. - End-to-end
-   [Autotune.tune] on [Context.cpu ()] emits 14-column rows for admitted searches as well as
-   searches whose windows are refused for host contention ([refused_contended]) or a degenerate
-   clock reading ([refused_unreadable]), baseline included, matching each search's report counts and
-   settle exits. - [Cal.fit] over the mixed admitted+refused TSV matches [Cal.fit] over the admitted
-   rows alone. *)
+   through [Ir.Cost_model.Calibration.to_line] / [of_line] in the 14-column schema, and [of_line]
+   refuses a settle cell outside that vocabulary. - End-to-end [Autotune.tune] on [Context.cpu ()]
+   emits 14-column rows for admitted searches as well as searches whose windows are refused for host
+   contention ([refused_contended]) or a degenerate clock reading ([refused_unreadable]), baseline
+   included, matching each search's report counts and settle exits. - [Cal.fit] over the mixed
+   admitted+refused TSV matches [Cal.fit] over the admitted rows alone. *)
 
 open Base
 open Ocannl
@@ -24,30 +24,9 @@ let all_admissions =
     [ Autotune.Admitted; Refused_unbatched; Refused_contended; Refused_unreadable ]
     ~f:check_exhaust
 
-let all_settles =
-  let check_exhaust (s : Autotune.batch_settle) =
-    match s with
-    | Isolated_objective | Single_estimate | Singles_reach_target | Singles_far_over_target
-    | Prior_depth | Measured_batch | Affine_projection | Wall_scaled | Cap_measured | Cap_unresolved
-    | Budget_exhausted ->
-        s
-  in
-  List.map
-    [
-      Autotune.Isolated_objective;
-      Single_estimate;
-      Singles_reach_target;
-      Singles_far_over_target;
-      Prior_depth;
-      Measured_batch;
-      Affine_projection;
-      Wall_scaled;
-      Cap_measured;
-      Cap_unresolved;
-      Budget_exhausted;
-    ]
-    ~f:check_exhaust
-
+(* Every exit Calibration declares, so a new one is round-tripped and counted without an edit
+   here. *)
+let all_settles : Autotune.batch_settle list = Cal.all_of_settle
 let rows_dim = 8
 let cols_dim = 16
 
@@ -87,10 +66,17 @@ let equal_identities a b =
 
 let row_identities rows = List.map rows ~f:(fun r -> (r.Cal.label, r.Cal.digest))
 
-let settle_multiset_of_report (r : Autotune.report) =
-  List.concat_map r.Autotune.timing_decisions ~f:(fun (settle, _adm, count) ->
-      List.init count ~f:(fun _ -> Autotune.batch_settle_name settle))
-  |> List.sort ~compare:String.compare
+(* A settle multiset as its count per possible cell, [None] (no settle recorded) included. *)
+let settle_counts (settles : Autotune.batch_settle option list) =
+  List.map (None :: List.map all_settles ~f:Option.some) ~f:(fun cell ->
+      List.count settles ~f:(Option.equal Cal.equal_settle cell))
+
+let report_settle_counts (r : Autotune.report) =
+  settle_counts
+    (List.concat_map r.Autotune.timing_decisions ~f:(fun (settle, _adm, count) ->
+         List.init count ~f:(fun _ -> Some settle)))
+
+let row_settle_counts rows = settle_counts (List.map rows ~f:(fun r -> r.Cal.settle))
 
 let () =
   (* 1. Schema vocabulary round-trip pin: every admission x settle combination Autotune can emit. *)
@@ -116,7 +102,7 @@ let () =
           bytes_approx = false;
           opaque = false;
           admission = adm;
-          settle = Autotune.batch_settle_name settle;
+          settle = Some settle;
         }
       in
       let line = Cal.to_line row in
@@ -133,9 +119,14 @@ let () =
       | Some parsed ->
           Bool.equal (Cal.is_admitted parsed) admitted
           && Cal.equal_admission parsed.admission row.admission
-          && String.equal parsed.settle row.settle
+          && Option.equal Cal.equal_settle parsed.settle row.settle
           && String.equal (Cal.to_line parsed) line
       | None -> false);
+  p_all "of_line refuses a settle cell outside the vocabulary, admitted or refused"
+    [
+      "cc\td\tr\tl\t1.000000\t\t1\t8\t16\tfalse\tfalse\tfalse\tadmitted\tbogus_settle";
+      "cc\td\tr\tl\t\t\t1\t8\t16\tfalse\tfalse\tfalse\trefused_contended\tbogus_settle";
+    ] ~f:(fun l -> Option.is_none (Cal.of_line l));
 
   (* 2. End-to-end searches appending to a fresh calibration TSV. *)
   let file = Utils.registered_text ~arg_name:"autotune_calibration_file" in
@@ -177,11 +168,9 @@ let () =
   p_all "every row from the admitted search is admitted with a settle exit" adm_rows ~f:(fun r ->
       Cal.is_admitted r
       && Cal.equal_admission r.Cal.admission Admitted
-      && not (String.is_empty r.Cal.settle));
+      && Option.is_some r.Cal.settle);
   p "admitted search TSV settle multiset matches report.timing_decisions"
-    (List.equal String.equal
-       (List.sort (List.map adm_rows ~f:(fun r -> r.Cal.settle)) ~compare:String.compare)
-       (settle_multiset_of_report rep_admitted));
+    (List.equal Int.equal (row_settle_counts adm_rows) (report_settle_counts rep_admitted));
 
   let cont_rows = of_routine "gh2523_contended" in
   p "contended search emitted one row per refused timing and zero admitted timings"
@@ -198,11 +187,9 @@ let () =
       (not (Cal.is_admitted r))
       && Option.is_none r.Cal.measured_ms
       && Cal.equal_admission r.Cal.admission Refused_contended
-      && not (String.is_empty r.Cal.settle));
+      && Option.is_some r.Cal.settle);
   p "contended search TSV settle multiset matches report.timing_decisions"
-    (List.equal String.equal
-       (List.sort (List.map cont_rows ~f:(fun r -> r.Cal.settle)) ~compare:String.compare)
-       (settle_multiset_of_report rep_contended));
+    (List.equal Int.equal (row_settle_counts cont_rows) (report_settle_counts rep_contended));
 
   let unread_rows = of_routine "gh2523_unreadable" in
   p "unreadable search emitted one row per refused timing and zero admitted timings"
@@ -224,11 +211,9 @@ let () =
       (not (Cal.is_admitted r))
       && Option.is_none r.Cal.measured_ms
       && Cal.equal_admission r.Cal.admission Refused_unreadable
-      && not (String.is_empty r.Cal.settle));
+      && Option.is_some r.Cal.settle);
   p "unreadable search TSV settle multiset matches report.timing_decisions"
-    (List.equal String.equal
-       (List.sort (List.map unread_rows ~f:(fun r -> r.Cal.settle)) ~compare:String.compare)
-       (settle_multiset_of_report rep_unreadable));
+    (List.equal Int.equal (row_settle_counts unread_rows) (report_settle_counts rep_unreadable));
 
   (* 3. Cal.fit over the mixed TSV matches Cal.fit over admitted rows alone. *)
   let fit_all = List.map (Cal.fit rows) ~f:Cal.report in

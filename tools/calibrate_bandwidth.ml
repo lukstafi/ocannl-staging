@@ -18,14 +18,15 @@
    workgroup size divides evenly keeps parallelized candidates free of range guards, hence
    bytes-exact. Backend and device follow the ordinary config (--ocannl_backend=...). Linking
    [ocannl] makes this a config consumer like any OCANNL executable; its startup chatter goes to
-   stderr, leaving stdout a clean redirectable data channel. *)
+   stderr, leaving stdout a clean redirectable data channel. Exit 64 (EX_USAGE) on an argument it
+   rejects, a malformed ranking setting ([Autotune.ranking_config_refusal]) or an unset
+   [autotune_calibration_file] ([Usage_refusal]). *)
 
 open Base
 module Cal = Ir.Cost_model.Calibration
 
 let usage () =
-  Stdio.eprintf "usage: calibrate_bandwidth [--elems=N] [--repeats=N] [--ocannl_* flags]\n";
-  Stdlib.exit 2
+  Usage_refusal.refuse "usage: calibrate_bandwidth [--elems=N] [--repeats=N] [--ocannl_* flags]"
 
 let () =
   let args = List.tl_exn (Array.to_list Stdlib.Sys.argv) in
@@ -45,11 +46,11 @@ let () =
                  is a probable typo. *)
               if not (Utils.cmdline_arg_is_config_key a) then usage ()));
   let file = Utils.registered_text ~arg_name:"autotune_calibration_file" in
-  if String.is_empty file then (
-    Stdio.eprintf
+  if String.is_empty file then
+    Usage_refusal.refuse
       "calibrate_bandwidth: config autotune_calibration_file is not set — pass \
-       --ocannl_autotune_calibration_file=PATH (or set it in the config file / environment)\n";
-    Stdlib.exit 2);
+       --ocannl_autotune_calibration_file=PATH (or set it in the config file / environment)";
+  Option.iter (Autotune.ranking_config_refusal ()) ~f:Usage_refusal.refuse;
   let read_lines () =
     if Stdlib.Sys.file_exists file then Stdio.In_channel.read_lines file else []
   in
