@@ -30,9 +30,21 @@ let short_digest s = String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string s
    sequence. A name that was not valid UTF-8 to begin with is not made worse: the cut lands where it
    would have anyway, and the digest keeps the stem unique regardless. *)
 let utf8_prefix s at =
-  let continues i = Char.to_int s.[i] land 0xC0 = 0x80 in
-  let rec back k = if k <= 0 then 0 else if continues k then back (k - 1) else k in
-  String.prefix s (back (Int.min at (String.length s)))
+  if String.length s <= at then s
+  else
+    let continues i = Char.to_int s.[i] land 0xC0 = 0x80 in
+    let rec back k = if k <= 0 then 0 else if continues k then back (k - 1) else k in
+    String.prefix s (back at)
+
+let digest_tailed_prefix ~budget ~separator ~digest name =
+  let at = budget - 1 - String.length digest in
+  if at < 0 then
+    invalid_arg
+      (Printf.sprintf
+         "Atomic_file.digest_tailed_prefix: a budget of %d bytes leaves no room for a separator \
+          and a %d-byte digest"
+         budget (String.length digest));
+  utf8_prefix name at ^ String.of_char separator ^ digest
 
 (* Bounded, and a function of the basename alone — which is what lets the recognizer below rebuild
    it from the target instead of storing it. A long checkpoint name used to fit only because the old
@@ -44,7 +56,9 @@ let staging_stem basename =
     (* The digest is taken over the LOWERCASED name so that the stem stays caseless too: on a
        case-insensitive volume [Model.bin] and [model.bin] are one file, and a case-sensitive digest
        would give their stems different tails that no caseless comparison could reconcile. *)
-    utf8_prefix basename (stem_budget - 9) ^ "~" ^ short_digest (String.lowercase basename)
+    digest_tailed_prefix ~budget:stem_budget ~separator:'~'
+      ~digest:(short_digest (String.lowercase basename))
+      basename
 
 (* [<stem>] ^ [staging_infix] ^ [<pid>] ^ "." ^ [<counter>] ^ "." ^ [<nonce>]. Recognition is the
    whole shape rather than a search for the infix: `report.ocannl-stage.backup` is somebody's file,
@@ -97,10 +111,6 @@ let rec ensure_dir dir =
     (* Concurrent creators race benignly. *)
     try Stdlib.Sys.mkdir dir 0o777 with Stdlib.Sys_error _ -> ())
 
-(* The operating system's id of this process: the same C stub as [Utils.os_process_id], declared
-   again here because [Utils] re-exports this module and so cannot be referenced from it. Not
-   [Unix.getpid], which on Windows answers a process-local handle that need not differ between two
-   processes. *)
 external os_process_id : unit -> int = "ocannl_os_process_id"
 
 (* The counter distinguishes the staging files of two writers inside ONE process; the OS pid

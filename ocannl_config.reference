@@ -235,9 +235,10 @@
 
 # Other configurations:
 
-# The default backend for computations, if `Backends.fresh_backend` isn't passed `backend_name`.
+# The backend computations run on. Unset, `Backends.get_backend` picks cc, while `Context.auto`
+# probes metal, cuda, hip, then cc and takes the first available.
 # Available: cc, multidev_cc, cuda, hip, metal.
-#backend=cc
+#backend=
 
 # The number of devices the multidev_cc backend exposes (each is a worker domain with its own
 # FIFO queue, for debugging multi-device parallel workflows on CPU); 0 means the domain count

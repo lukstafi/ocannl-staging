@@ -341,8 +341,9 @@ val inherited_env_key_sources :
 val get_global_flag : default:bool -> arg_name:String.t -> bool
 (** A boolean setting: {!get_global_arg} parsed by {!bool_of_config_string}. *)
 
-external os_process_id : unit -> int = "ocannl_os_process_id"
-(** The operating system's id of this process (unlike [Unix.getpid] on Windows). *)
+val os_process_id : unit -> int
+(** The operating system's id of this process (unlike [Unix.getpid] on Windows):
+    {!Atomic_file.os_process_id}. *)
 
 (** The advisory lock that keeps a sibling's artifact cleanup off this process's artifacts. *)
 module Artifacts_lock : sig
@@ -549,6 +550,10 @@ type exit_teardown_outcome =
 
 val default_exit_stream_teardown_timeout : float
 (** The [exit_stream_teardown_timeout] used when the setting is absent or not a finite number. *)
+
+val default_device_init_deadline : float
+(** The [device_init_deadline], in seconds, used when the setting is absent or not a finite number.
+*)
 
 type exit_teardown_resource = { what : string; is_idle : unit -> bool; teardown : unit -> unit }
 (** One resource for {!bounded_exit_teardown}; [what] names it in diagnostics. *)

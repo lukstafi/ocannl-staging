@@ -756,11 +756,17 @@ let classify_config_key key =
   List.find_map config_key_classification ~f:(fun (cls, why, keys) ->
       if List.mem keys key ~equal:String.equal then Some (cls, why) else None)
 
-let bool_of_config_string ~arg_name s =
+(* The one boolean spelling: [true]/[1] and [false]/[0], any case, stripped. *)
+let config_flag_of_string s =
   match String.lowercase @@ String.strip s with
-  | "true" | "1" -> true
-  | "false" | "0" -> false
-  | _ -> invalid_arg @@ "ocannl_" ^ arg_name ^ " setting should be a boolean; found: " ^ s
+  | "true" | "1" -> Some true
+  | "false" | "0" -> Some false
+  | _ -> None
+
+let bool_of_config_string ~arg_name s =
+  match config_flag_of_string s with
+  | Some b -> b
+  | None -> invalid_arg @@ "ocannl_" ^ arg_name ^ " setting should be a boolean; found: " ^ s
 
 (** How a configuration key's value parses, for telling two spellings of one value apart from two
     values (gh-ocannl-1272) and a value from text that is none (gh-ocannl-1332). Each kind is THE
@@ -790,11 +796,7 @@ let canonical_config_value kind s =
   let s = String.strip s in
   let number s = Option.filter (Float.of_string_opt s) ~f:(fun f -> not (Float.is_nan f)) in
   match kind with
-  | Flag -> (
-      match String.lowercase s with
-      | "true" | "1" -> Some "true"
-      | "false" | "0" -> Some "false"
-      | _ -> None)
+  | Flag -> Option.map (config_flag_of_string s) ~f:Bool.to_string
   | Integer -> Option.map (Int.of_string_opt s) ~f:Int.to_string
   | Float_number -> Option.map (number s) ~f:Float.to_string
   | Keyword -> Some (String.lowercase s)
@@ -1035,6 +1037,18 @@ let env_var_in_ambient_record ?case_insensitive name =
   | Env_config_key "backend" -> false
   | Env_config_key _ | Env_unknown_key _ | Env_unread_spelling _ | Env_unread_reserved _ -> true
 
+(* The names of this process's environment variables holding a non-empty value, sorted and
+   deduplicated: an empty value counts as unset at every source. A binding with no [=] at all is
+   listed under [~bare:true] as a name of its own. *)
+let nonempty_env_var_names ~bare =
+  Unix.environment () |> Array.to_list
+  |> List.filter_map ~f:(fun binding ->
+      match String.lsplit2 binding ~on:'=' with
+      | Some (_, "") -> None
+      | Some (name, _) -> Some name
+      | None -> Option.some_if bare binding)
+  |> List.dedup_and_sort ~compare:String.compare
+
 (** Every environment variable that addresses OCANNL's configuration and that nothing reads: the
     name, whether it is fatal, and the reason, in the order the names sort.
 
@@ -1056,13 +1070,7 @@ let env_var_in_ambient_record ?case_insensitive name =
     to run under a misconfigured environment -- can also ask for. Sorted so that a stream capturing
     the messages does not depend on the order the C library hands the environment over. *)
 let unread_env_vars () =
-  Unix.environment () |> Array.to_list
-  |> List.filter_map ~f:(fun binding ->
-      match String.lsplit2 binding ~on:'=' with
-      | Some (_, "") -> None
-      | Some (name, _) -> Some name
-      | None -> Some binding)
-  |> List.dedup_and_sort ~compare:String.compare
+  nonempty_env_var_names ~bare:true
   |> List.filter_map ~f:(fun name ->
       match classify_env_var name with
       | Env_not_addressed | Env_reserved _ | Env_config_key _ -> None
@@ -1239,13 +1247,7 @@ let read_env_var n =
     sublevels: the keys stated explicitly at that level, then the payload of a profile {e picked} at
     that level -- so a specific setting always beats an aggregate one of equal immediacy, and a
     profile named on the commandline still overrides an exhaustive config file. *)
-type config_level = Cmdline_level | Env_level | Config_file_level
-
-let equal_config_level l1 l2 =
-  match (l1, l2) with
-  | Cmdline_level, Cmdline_level | Env_level, Env_level | Config_file_level, Config_file_level ->
-      true
-  | (Cmdline_level | Env_level | Config_file_level), _ -> false
+type config_level = Cmdline_level | Env_level | Config_file_level [@@deriving equal]
 
 let describe_config_level = function
   | Cmdline_level -> "the commandline"
@@ -1262,6 +1264,7 @@ type config_source =
   | From_config_file
   | From_profile of config_level * string  (** the level that picked the profile, and its name *)
   | From_default
+[@@deriving equal]
 
 (** A short provenance tag, e.g. ["profile 'reproducible' via the commandline"]. *)
 let config_source_label = function
@@ -1867,24 +1870,11 @@ let record_config_resolution, resolved_config =
   let mutex = Stdlib.Mutex.create () in
   let records_rev : config_record list ref = ref [] in
   let last_record = Hashtbl.create (module String) in
-  let equal_source s1 s2 =
-    match (s1, s2) with
-    | From_cmdline a1, From_cmdline a2 | From_env a1, From_env a2 -> String.equal a1 a2
-    | From_in_process, From_in_process
-    | From_config_file, From_config_file
-    | From_default, From_default ->
-        true
-    | From_profile (l1, n1), From_profile (l2, n2) -> equal_config_level l1 l2 && String.equal n1 n2
-    | ( ( From_in_process | From_cmdline _ | From_env _ | From_config_file | From_profile _
-        | From_default ),
-        _ ) ->
-        false
-  in
   let record ~key (value, source) =
     Stdlib.Mutex.protect mutex (fun () ->
         match Hashtbl.find last_record key with
         | Some (last : config_record)
-          when String.equal last.value value && equal_source last.source source ->
+          when String.equal last.value value && equal_config_source last.source source ->
             ()
         | _ ->
             let r = { key; value; source } in
@@ -2178,12 +2168,7 @@ let profile_payload_sources name =
     spelling of a key never gets here, being fatal at startup. Not logged and not recorded as an
     access, like [profile_key_source]. *)
 let inherited_env_key_sources () =
-  Unix.environment () |> Array.to_list
-  |> List.filter_map ~f:(fun binding ->
-      match String.lsplit2 binding ~on:'=' with
-      | Some (_, "") | None -> None
-      | Some (name, _) -> Some name)
-  |> List.dedup_and_sort ~compare:String.compare
+  nonempty_env_var_names ~bare:false
   |> List.filter_map ~f:(fun name ->
       match classify_env_var name with
       | Env_config_key key -> Some (name, key, profile_key_source key)
@@ -2305,9 +2290,7 @@ let require_artifact_dir file =
          ("cannot create the artifacts directory " ^ dir ^ " that " ^ file
         ^ " is to be written in: a path along it is not a directory, or not writable"))
 
-external os_process_id : unit -> int = "ocannl_os_process_id"
-(** The operating system's id of this process. Not [Unix.getpid], which on Windows answers a
-    process-local handle that need not differ between two processes. *)
+let os_process_id = Atomic_file.os_process_id
 
 (* Concurrently running processes of one executable share its artifact subdirectories, and each
    process empties them just before it first writes there ([remove_scoped_artifacts_dir] below,
@@ -2409,13 +2392,7 @@ let library_kernel_name_limit = 64
 
 let shortened_kernel_name ~separator ~digest_length ~original name =
   let digest = String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string original)) digest_length in
-  (* Back off from a UTF-8 continuation byte, so no character is split. *)
-  let rec cut i = if i > 0 && Char.to_int name.[i] land 0xC0 = 0x80 then cut (i - 1) else i in
-  let prefix_budget = library_kernel_name_limit - 1 - digest_length in
-  let prefix =
-    if String.length name <= prefix_budget then name else String.prefix name (cut prefix_budget)
-  in
-  Printf.sprintf "%s%c%s" prefix separator digest
+  Atomic_file.digest_tailed_prefix ~budget:library_kernel_name_limit ~separator ~digest name
 
 (** [library_kernel_name base_name] is the kernel name such a file name carries:
     {!clean_filename}[ base_name] when it fits in {!library_kernel_name_limit} bytes; otherwise a
@@ -2952,12 +2929,14 @@ let get_local_debug_runtime =
     Option.map2 prefix file_stem ~f:(fun prefix stem -> log_file_lookup @@ prefix ^ stem ^ ".raw")
   in
   let toc_entry_minimal_depth =
-    let arg = get_global_arg ~default:"" ~arg_name:"toc_entry_minimal_depth" in
-    if String.is_empty arg then [] else [ Minidebug_runtime.Minimal_depth (Int.of_string arg) ]
+    Option.to_list
+    @@ str_nonempty ~f:(fun arg -> Minidebug_runtime.Minimal_depth (Int.of_string arg))
+    @@ get_global_arg ~default:"" ~arg_name:"toc_entry_minimal_depth"
   in
   let toc_entry_minimal_size =
-    let arg = get_global_arg ~default:"" ~arg_name:"toc_entry_minimal_size" in
-    if String.is_empty arg then [] else [ Minidebug_runtime.Minimal_size (Int.of_string arg) ]
+    Option.to_list
+    @@ str_nonempty ~f:(fun arg -> Minidebug_runtime.Minimal_size (Int.of_string arg))
+    @@ get_global_arg ~default:"" ~arg_name:"toc_entry_minimal_size"
   in
   let toc_entry_minimal_span =
     let arg = get_global_arg ~default:"" ~arg_name:"toc_entry_minimal_span" in
@@ -3007,12 +2986,11 @@ let get_local_debug_runtime =
           | _ -> None)
   in
   let truncate_children =
-    let arg = get_global_arg ~default:"" ~arg_name:"debug_log_truncate_children" in
-    if String.is_empty arg then None else Some (Int.of_string arg)
+    str_nonempty ~f:Int.of_string
+    @@ get_global_arg ~default:"" ~arg_name:"debug_log_truncate_children"
   in
   let prune_upto =
-    let arg = get_global_arg ~default:"" ~arg_name:"debug_log_prune_upto" in
-    if String.is_empty arg then None else Some (Int.of_string arg)
+    str_nonempty ~f:Int.of_string @@ get_global_arg ~default:"" ~arg_name:"debug_log_prune_upto"
   in
   let name = get_global_arg ~default:"debug" ~arg_name:"log_file_stem" in
   (* The log a file-backed runtime writes: the database backend writes one even when the main domain
@@ -3269,6 +3247,11 @@ type exit_teardown_resource = { what : string; is_idle : unit -> bool; teardown 
 
 let exit_teardown_observer : (what:string -> exit_teardown_outcome -> unit) option ref = ref None
 
+(* A setting giving a number of seconds, stripped, when it is finite: [inf] would make a bound wait
+   forever. Its readers fall back to their default, saying so, on [None]. *)
+let finite_seconds_of_string setting =
+  Option.filter (Float.of_string_opt (String.strip setting)) ~f:Float.is_finite
+
 (** Process-exit teardown of device resources (a GPU backend's streams), under ONE bound shared by
     all of them (gh-ocannl-1036). Meant to run from [Stdlib.at_exit]: polls every resource's
     [is_idle] in turn, calls a resource's [teardown] as soon as it is idle, and stops at
@@ -3297,9 +3280,9 @@ let bounded_exit_teardown_unobserved (resources : exit_teardown_resource list) :
   (* A value that is not a finite number would break the bound ([inf] polls forever) or raise
      outside the handlers below; it falls back to the default instead. *)
   let timeout =
-    match Option.bind setting ~f:(fun s -> Float.of_string_opt (String.strip s)) with
-    | Some t when Float.is_finite t -> t
-    | _ ->
+    match Option.bind setting ~f:finite_seconds_of_string with
+    | Some t -> t
+    | None ->
         note "exit_stream_teardown_timeout=%s is not a finite number of seconds; using %g"
           (Option.value setting ~default:"<unreadable>")
           default;
@@ -3372,6 +3355,8 @@ let device_init_test_stall : (unit -> unit) option ref = ref None
     (gh-ocannl-1446). *)
 let driver_init_test_stall : (unit -> unit) option ref = ref None
 
+let default_device_init_deadline = 120.0
+
 (** The pieces of {!with_device_init_deadline}: its C stubs ([utils_stubs.c]) and its setting. *)
 module Device_init_deadline_internals = struct
   external arm : float -> string -> int = "ocannl_device_init_deadline_arm"
@@ -3380,7 +3365,7 @@ module Device_init_deadline_internals = struct
   external disarm : int -> unit = "ocannl_device_init_deadline_disarm"
   (** Takes back the deadline of the arm that returned this generation, and no other. *)
 
-  let default = 120.0
+  let default = default_device_init_deadline
 
   (* Read once, at module initialization, while the process has one domain: the configuration reader
      records every access in a table no two domains may touch at once, and a guarded call can come
@@ -3389,9 +3374,9 @@ module Device_init_deadline_internals = struct
     let setting =
       get_global_arg ~default:(Float.to_string default) ~arg_name:"device_init_deadline"
     in
-    match Float.of_string_opt (String.strip setting) with
-    | Some t when Float.is_finite t -> t
-    | _ ->
+    match finite_seconds_of_string setting with
+    | Some t -> t
+    | None ->
         Stdio.eprintf
           "OCANNL: device_init_deadline=%s is not a finite number of seconds; using %g\n%!" setting
           default;

@@ -116,6 +116,15 @@ let fp16_mode_of_profile name =
       names, which is how that profile kept the narrow side when auto moved. *)
 type bf16_mode = Bf16_auto | Bf16_narrow | Bf16_wide [@@deriving sexp, compare, equal, enumerate]
 
+(* The parse of the [bf16_arithmetic] setting: [auto] or a boolean ([true] is [Bf16_narrow], [false]
+   [Bf16_wide]), case and surrounding blanks ignored, as {!fp16_mode_of_string}. Anything else is
+   refused as a boolean would be. *)
+let bf16_mode_of_string s =
+  match String.lowercase (String.strip s) with
+  | "auto" -> Bf16_auto
+  | s ->
+      if Utils.bool_of_config_string ~arg_name:"bf16_arithmetic" s then Bf16_narrow else Bf16_wide
+
 type t = {
   tf32_matmuls : bool;
       (** Allow tensor-core matmuls over uniform-f32 operands to compute in tf32 on backends with a
@@ -188,13 +197,7 @@ let default () =
     fp16_arithmetic =
       fp16_mode_of_string (Utils.get_global_arg ~default:"auto" ~arg_name:"fp16_arithmetic");
     bf16_arithmetic =
-      (let s =
-         String.lowercase
-           (String.strip (Utils.get_global_arg ~default:"auto" ~arg_name:"bf16_arithmetic"))
-       in
-       if String.equal s "auto" then Bf16_auto
-       else if Utils.bool_of_config_string ~arg_name:"bf16_arithmetic" s then Bf16_narrow
-       else Bf16_wide);
+      bf16_mode_of_string (Utils.get_global_arg ~default:"auto" ~arg_name:"bf16_arithmetic");
   }
 
 (** A stable, exhaustive rendering of a policy, for cache keys and digests (gh-ocannl-568). Derived

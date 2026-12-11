@@ -433,27 +433,30 @@ let is_slice tn = Option.is_some tn.slice_of
 let slice_of tn = tn.slice_of
 let set_slice_of tn ~parent ~batch_idx = tn.slice_of <- Some (parent, batch_idx)
 
-let known_constant tn =
-  match tn.memory_mode_intent with Some (Effectively_constant, _) -> true | _ -> false
+(* The memory-mode predicates, stated once over a decision: a node's declared intent below, a
+   lineage's settled placement in [Placements]. *)
+let decision_constant = function Some (Effectively_constant, _) -> true | _ -> false
 
+let decision_non_virtual = function
+  | None | Some ((Virtual | Effectively_constant), _) -> false
+  | _ -> true
+
+let decision_virtual = function Some (Virtual, _) -> true | _ -> false
+
+let decision_unspecified = function
+  | None | Some ((Never_virtual | Effectively_constant), _) -> true
+  | _ -> false
+
+let known_constant tn = decision_constant tn.memory_mode_intent
 let known_host_constant tn = tn.host_constant || known_constant tn
 let set_context_owned tn = tn.context_owned <- true
 let set_host_constant tn = tn.host_constant <- true
 let clear_host_constant tn = tn.host_constant <- false
 let mark_zero_valid tn = tn.zero_valid <- true
 let is_zero_valid tn = tn.zero_valid
-
-let known_non_virtual tn =
-  match tn.memory_mode_intent with
-  | None | Some ((Virtual | Effectively_constant), _) -> false
-  | _ -> true
-
-let known_virtual tn = match tn.memory_mode_intent with Some (Virtual, _) -> true | _ -> false
-
-let mode_is_unspecified tn =
-  match tn.memory_mode_intent with
-  | None | Some ((Never_virtual | Effectively_constant), _) -> true
-  | _ -> false
+let known_non_virtual tn = decision_non_virtual tn.memory_mode_intent
+let known_virtual tn = decision_virtual tn.memory_mode_intent
+let mode_is_unspecified tn = decision_unspecified tn.memory_mode_intent
 
 (* Pure memory-mode lattice transition shared between [update_memory_mode] and
    [Placements.update]. *)
@@ -889,18 +892,10 @@ module Placements = struct
   let known_not_materialized p tn =
     match get p tn with Some ((Virtual | Local), _) -> true | _ -> false
 
-  let known_constant p tn =
-    match get p tn with Some (Effectively_constant, _) -> true | _ -> false
-
-  let known_non_virtual p tn =
-    match get p tn with None | Some ((Virtual | Effectively_constant), _) -> false | _ -> true
-
-  let known_virtual p tn = match get p tn with Some (Virtual, _) -> true | _ -> false
-
-  let mode_is_unspecified p tn =
-    match get p tn with
-    | None | Some ((Never_virtual | Effectively_constant), _) -> true
-    | _ -> false
+  let known_constant p tn = decision_constant (get p tn)
+  let known_non_virtual p tn = decision_non_virtual (get p tn)
+  let known_virtual p tn = decision_virtual (get p tn)
+  let mode_is_unspecified p tn = decision_unspecified (get p tn)
 end
 
 type t_set = Set.M(Comp).t
@@ -960,8 +955,10 @@ let update_code_name tn ident =
         || String.is_prefix ~prefix:(id tn) ident
       then tn.code_name <- Some ident
 
+let default_ident_style = "heuristic"
+
 let get_style ?(arg_name = "ll_ident_style") ?(no_dots = false) () =
-  match Utils.get_global_arg ~arg_name ~default:"heuristic" with
+  match Utils.get_global_arg ~arg_name ~default:default_ident_style with
   | "heuristic" -> `Heuristic_ocannl (if no_dots then `Under_grad else `Dot_grad)
   | "name_and_label" -> `Name_and_label
   | "name_only" -> `Name_only
@@ -1021,56 +1018,72 @@ let validate_padded_numel_contract ~id ~label (dims : int array) =
              "Tensor node %{get_debug_name ~id ~label ()}: padded element count %{n#Int} exceeds \
               the int32 index range; set large_models=true to use 64-bit indices"]
 
+(* The one construction of a node record: every mutable field starts at its fresh-node value. [uid]
+   is a parameter rather than minted here: each public creator calls [fresh_uid ()] itself, which is
+   how [test/support/open_node_scan.ml] derives the creators, and [find_namespaced]'s lookup probe
+   takes no uid at all. [size_in_bytes] defaults to the element count times the storage width. *)
+let make ?size_in_bytes ~prec_cell ~dims ~padding ~precision_from_data ~layout_at_creation
+    ~memory_mode_intent ~id ~namespace ~uid ~label () =
+  let storage_prec = Prec_cell.storage prec_cell in
+  let size_in_bytes =
+    match size_in_bytes with
+    | Some size_in_bytes -> size_in_bytes
+    | None ->
+        lazy
+          (let n = Array.fold (Lazy.force dims) ~init:1 ~f:( * ) in
+           n * Ops.prec_in_bytes (Lazy.force storage_prec))
+  in
+  {
+    delayed_prec_unsafe = prec_cell;
+    bounds = Bounds_unknown;
+    storage_prec;
+    dims;
+    padding;
+    precision_from_data;
+    layout_at_creation;
+    size_in_bytes;
+    id;
+    namespace;
+    uid;
+    label;
+    memory_mode_intent;
+    observable = false;
+    context_owned = false;
+    host_constant = false;
+    zero_valid = false;
+    alias_of = None;
+    slice_of = None;
+    backend_info = Sexp.List [];
+    code_name = None;
+  }
+
+let namespace_or_current = function
+  | Some ns ->
+      validate_namespace ns;
+      ns
+  | None -> !current_namespace
+
+(* tn.dims stores buffer-inclusive (padded) dimensions. *)
+let padded_dims ~id ~label ~unpadded_dims ~padding =
+  lazy
+    (let unpadded = Lazy.force unpadded_dims in
+     let padded =
+       match Lazy.force padding with
+       | None -> unpadded
+       | Some (padding_arr, _) ->
+           Array.map2_exn unpadded padding_arr ~f:(fun d Ops.{ left; right } -> d + left + right)
+     in
+     validate_padded_numel_contract ~id ~label padded;
+     padded)
+
 let create ?namespace ?stated delayed_prec ~id ~label ~unpadded_dims ~padding () =
-  let namespace =
-    match namespace with
-    | Some ns ->
-        validate_namespace ns;
-        ns
-    | None -> !current_namespace
-  in
-  (* Compute padded dimensions: tn.dims stores buffer-inclusive (padded) dimensions *)
-  let dims =
-    lazy
-      (let unpadded = Lazy.force unpadded_dims in
-       let padded =
-         match Lazy.force padding with
-         | None -> unpadded
-         | Some (padding_arr, _) ->
-             Array.map2_exn unpadded padding_arr ~f:(fun d Ops.{ left; right } -> d + left + right)
-       in
-       validate_padded_numel_contract ~id ~label padded;
-       padded)
-  in
-  let prec_cell = Prec_cell.make ?stated delayed_prec in
-  let rec size_in_bytes =
-    lazy
-      (let n = num_elems tn in
-       n * Ops.prec_in_bytes (Lazy.force tn.storage_prec))
-  and tn =
-    {
-      delayed_prec_unsafe = prec_cell;
-      bounds = Bounds_unknown;
-      storage_prec = Prec_cell.storage prec_cell;
-      dims;
-      padding;
-      precision_from_data = false;
-      layout_at_creation = false;
-      size_in_bytes;
-      id;
-      namespace;
-      uid = fresh_uid ();
-      label;
-      memory_mode_intent = None;
-      observable = false;
-      context_owned = false;
-      host_constant = false;
-      zero_valid = false;
-      alias_of = None;
-      slice_of = None;
-      backend_info = Sexp.List [];
-      code_name = None;
-    }
+  let namespace = namespace_or_current namespace in
+  let tn =
+    make
+      ~prec_cell:(Prec_cell.make ?stated delayed_prec)
+      ~dims:(padded_dims ~id ~label ~unpadded_dims ~padding)
+      ~padding ~precision_from_data:false ~layout_at_creation:false ~memory_mode_intent:None ~id
+      ~namespace ~uid:(fresh_uid ()) ~label ()
   in
   (* Note: if tensor nodes get non-trivial finalizers, remember to either add an is_finalized flag
      that is checked in the find function, or to convert it to a find_exn function that should never
@@ -1084,42 +1097,18 @@ let create ?namespace ?stated delayed_prec ~id ~label ~unpadded_dims ~padding ()
    so each [Context.compile] can upload it into its own context. The laziness is preserved so the
    buffer is shaped only after shape inference completes. *)
 let create_from_padded ?namespace ~id ~label ~ndarray ~padding () =
-  let namespace =
-    match namespace with
-    | Some ns ->
-        validate_namespace ns;
-        ns
-    | None -> !current_namespace
-  in
+  let namespace = namespace_or_current namespace in
   let dims_val = Nd.dims ndarray in
   validate_padded_numel_contract ~id ~label dims_val;
-  let prec_val = Nd.get_prec ndarray in
-  let size_in_bytes = lazy (Nd.size_in_bytes ndarray) in
-  let prec_cell = Prec_cell.make (Specified prec_val) in
   let tn =
-    {
-      delayed_prec_unsafe = prec_cell;
-      bounds = Bounds_unknown;
-      storage_prec = Prec_cell.storage prec_cell;
-      dims = lazy dims_val;
-      padding = lazy padding;
-      precision_from_data = true;
-      layout_at_creation = true;
-      size_in_bytes;
-      id;
-      namespace;
-      uid = fresh_uid ();
-      label;
-      memory_mode_intent = Some (On_device, Site "49:ndarray-backed");
-      observable = false;
-      context_owned = false;
-      host_constant = false;
-      zero_valid = false;
-      alias_of = None;
-      slice_of = None;
-      backend_info = Sexp.List [];
-      code_name = None;
-    }
+    make
+      ~size_in_bytes:(lazy (Nd.size_in_bytes ndarray))
+      ~prec_cell:(Prec_cell.make (Specified (Nd.get_prec ndarray)))
+      ~dims:(lazy dims_val)
+      ~padding:(lazy padding)
+      ~precision_from_data:true ~layout_at_creation:true
+      ~memory_mode_intent:(Some (On_device, Site "49:ndarray-backed"))
+      ~id ~namespace ~uid:(fresh_uid ()) ~label ()
   in
   Registry.add registry tn;
   (tn, lazy ndarray)
@@ -1128,21 +1117,8 @@ let create_with_reshape ~id ~label ~base_ndarray ~unpadded_dims ~padding ~from_p
   let namespace = !current_namespace in
   let debug = "Host array for " ^ get_debug_name ~namespace ~id ~label () in
   let prec_val = Nd.get_prec base_ndarray in
-  (* Compute padded dimensions: tn.dims stores buffer-inclusive (padded) dimensions *)
-  let dims =
-    lazy
-      (let unpadded = Lazy.force unpadded_dims in
-       let padded =
-         match Lazy.force padding with
-         | None -> unpadded
-         | Some (padding_arr, _) ->
-             Array.map2_exn unpadded padding_arr ~f:(fun d Ops.{ left; right } -> d + left + right)
-       in
-       validate_padded_numel_contract ~id ~label padded;
-       padded)
-  in
-  let prec_cell = Prec_cell.make (Specified prec_val) in
-  let rec init_buffer =
+  let dims = padded_dims ~id ~label ~unpadded_dims ~padding in
+  let init_buffer =
     lazy
       (let semantic_dims = Lazy.force unpadded_dims in
        let padded_dims = Lazy.force dims in
@@ -1180,34 +1156,13 @@ let create_with_reshape ~id ~label ~base_ndarray ~unpadded_dims ~padding ~from_p
            let source = Nd.reshape base_ndarray semantic_dims in
            Nd.copy_with_padding ~source ~target ~padding:(Option.value_exn target_padding |> fst);
            target)
-  and size_in_bytes =
-    lazy
-      (let n = num_elems tn in
-       n * Ops.prec_in_bytes (Lazy.force tn.storage_prec))
-  and tn =
-    {
-      delayed_prec_unsafe = prec_cell;
-      bounds = Bounds_unknown;
-      storage_prec = Prec_cell.storage prec_cell;
-      dims;
-      padding;
-      precision_from_data = true;
-      layout_at_creation = false;
-      size_in_bytes;
-      id;
-      namespace;
-      uid = fresh_uid ();
-      label;
-      memory_mode_intent = Some (On_device, Site "49:ndarray-backed");
-      observable = false;
-      context_owned = false;
-      host_constant = false;
-      zero_valid = false;
-      alias_of = None;
-      slice_of = None;
-      backend_info = Sexp.List [];
-      code_name = None;
-    }
+  in
+  let tn =
+    make
+      ~prec_cell:(Prec_cell.make (Specified prec_val))
+      ~dims ~padding ~precision_from_data:true ~layout_at_creation:false
+      ~memory_mode_intent:(Some (On_device, Site "49:ndarray-backed"))
+      ~id ~namespace ~uid:(fresh_uid ()) ~label ()
   in
   Registry.add registry tn;
   (tn, init_buffer)
@@ -1217,30 +1172,13 @@ let initial_default_prec =
 
 let find_namespaced =
   let mock =
-    {
-      (* A lookup probe, never handed out or written: its storage need not be its cell's. *)
-      storage_prec = lazy initial_default_prec;
-      delayed_prec_unsafe = Prec_cell.make (Specified initial_default_prec);
-      bounds = Bounds_unknown;
-      dims = lazy [||];
-      padding = lazy None;
-      precision_from_data = false;
-      layout_at_creation = false;
-      size_in_bytes = lazy 0;
-      id = -1;
-      namespace = default_namespace;
-      uid = -1;
-      label = [];
-      memory_mode_intent = None;
-      observable = false;
-      context_owned = false;
-      host_constant = false;
-      zero_valid = false;
-      alias_of = None;
-      slice_of = None;
-      backend_info = Sexp.List [];
-      code_name = None;
-    }
+    make
+      ~size_in_bytes:(lazy 0)
+      ~prec_cell:(Prec_cell.make (Specified initial_default_prec))
+      ~dims:(lazy [||])
+      ~padding:(lazy None)
+      ~precision_from_data:false ~layout_at_creation:false ~memory_mode_intent:None ~id:(-1)
+      ~namespace:default_namespace ~uid:(-1) ~label:[] ()
   in
   (* Caveat: ([namespace], [id]) pairs are reused across a [Tensor.unsafe_reinitialize] into the
      same namespace, so if a pre-reinitialization node with this pair is still reachable, lookups

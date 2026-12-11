@@ -35,9 +35,12 @@ let uncomment line =
       | _ -> line)
   | None -> line
 
-let extract_keys filename =
-  In_channel.read_lines filename
-  |> List.map ~f:(fun line -> uncomment (String.strip line))
+(* Each setting [lines] state or document, as [(key, value)]: the key as the configuration reader
+   spells it, the value the text after its first [=] as written, blanks included -- a row copied
+   into an [ocannl_config] keeps them, and which are significant is each reader's to say. *)
+let settings_of_lines lines =
+  lines
+  |> List.map ~f:(fun line -> uncomment (String.lstrip line))
   |> List.filter_map ~f:(fun line ->
       if
         String.is_empty line || String.is_prefix ~prefix:"#" line
@@ -45,7 +48,7 @@ let extract_keys filename =
       then None
       else
         match String.lsplit2 line ~on:'=' with
-        | Some (key, _) ->
+        | Some (key, value) ->
             let key =
               String.lowercase
               @@ String.strip ~drop:(fun c -> Char.equal '-' c || Char.equal ' ' c) key
@@ -55,13 +58,37 @@ let extract_keys filename =
                 String.drop_prefix key 6 |> String.strip ~drop:(Char.equal '_')
               else key
             in
-            if String.is_empty key then None else Some key
+            if String.is_empty key then None else Some (key, value)
         | None -> None)
-  |> Set.of_list (module String)
+
+let reference_settings filename = settings_of_lines (In_channel.read_lines filename)
+
+let extract_keys filename =
+  reference_settings filename |> List.map ~f:fst |> Set.of_list (module String)
+
+(* The wrong-value control of check 10 (its rule runs it beside the plain run and requires exit 1):
+   every check runs over the same inputs, but check 10 reads the reference's lines followed by these
+   raw rows, through the same [settings_of_lines], so each must be refused by name -- which
+   [test_config_consistency_drifted.expected] pins. One wrong value per way a row can differ from
+   its default: another literal, a case change, a trailing blank, a leading blank, and the unset
+   default given a blank. *)
+let drift_lines =
+  [
+    "#default_prec=double";
+    "#cd_ident_style=HEURISTIC";
+    "#cd_ident_style=heuristic ";
+    "#ll_ident_style= heuristic";
+    "#backend= ";
+  ]
+
+let drifted, argv =
+  if Array.length argv > 1 && String.equal argv.(1) "--drifted" then
+    (true, Array.append [| argv.(0) |] (Array.subo argv ~pos:2))
+  else (false, argv)
 
 let () =
   if Array.length argv < 3 then (
-    eprintf "Usage: %s <reference_file> <source_file...>\n" argv.(0);
+    eprintf "Usage: %s [--drifted] <reference_file> <source_file...>\n" argv.(0);
     Stdlib.exit 1);
   let reference_file = argv.(1) in
   (* The rest is the rule's whole dependency set, globbed over the library directories rather than
@@ -375,6 +402,93 @@ let () =
         List.iter reads ~f:(fun (default, site) ->
             eprintf "%s is read under the default %S at %s\n" key default site);
       one);
+  (* 10. Every value the reference file shows for a key is the default the code reads the key under.
+     The reference is the only owner of a default no program reads, so nothing else would notice it
+     drift; hence every row is compared or fails naming its key. The code's default is the key's
+     [Utils.config_key_defaults] row, compared through its kind as the typed getters canonicalize a
+     value; else the one literal default its reads pass (check 9 refuses a second), the empty one --
+     unset, shown as [#key=] -- included; else, for a default the scan cannot read at the read site,
+     the constant that owns it, named below. *)
+  (* Each with the parse its reader applies to a value, so two spellings are equal here exactly when
+     the reader cannot tell them apart. *)
+  let code_owned_defaults =
+    let integer = Utils.canonical_config_value Utils.Integer in
+    let float = Utils.canonical_config_value Utils.Float_number in
+    [
+      (* [C_syntax] passes these to the getter through [Int.to_string] and reads the value through
+         [Int.of_string] of the stripped text. *)
+      ("cc_grid_min_updates", (integer, Int.to_string Ir.C_syntax.default_grid_min_updates));
+      ("cc_grid_private_bytes_cap", (integer, Int.to_string Ir.C_syntax.chunk_stack_locals_bytes));
+      (* [Utils] passes these through [Float.to_string] and reads the value through
+         [Float.of_string] of the stripped text. *)
+      ("device_init_deadline", (float, Float.to_string Utils.default_device_init_deadline));
+      ( "exit_stream_teardown_timeout",
+        (float, Float.to_string Utils.default_exit_stream_teardown_timeout) );
+      (* [Tnode.get_style] reads the key its caller forwards and matches the value exactly. *)
+      ("cd_ident_style", (Option.some, Ir.Tnode.default_ident_style));
+      ("ll_ident_style", (Option.some, Ir.Tnode.default_ident_style));
+    ]
+  in
+  let reference_rows =
+    let drifts = if drifted then drift_lines else [] in
+    List.iter drifts ~f:(printf "drift %S\n");
+    settings_of_lines (In_channel.read_lines reference_file @ drifts)
+  in
+  let code_default key =
+    let literal =
+      Option.map (Map.find literal_defaults key) ~f:(fun reads ->
+          List.dedup_and_sort ~compare:String.compare (List.map reads ~f:fst))
+    in
+    let owned = List.Assoc.find code_owned_defaults key ~equal:String.equal in
+    match (Utils.registered_config_default key, literal, owned) with
+    | Some (kind, default), None, None -> Ok (default, Utils.canonical_config_value kind)
+    | None, Some [ default ], None -> Ok (default, Option.some)
+    | None, None, Some (canonical, default) -> Ok (default, canonical)
+    | None, Some (_ :: _ :: _), _ -> Error "is read under several literal defaults (check 9)"
+    | None, None, None ->
+        Error
+          "has no default this check can read: no registered row, no literal default, no owning \
+           constant listed in check 10"
+    | _ ->
+        Error
+          "has its default stated twice to this check: a registered row or a literal default, and \
+           an owning constant listed in check 10; drop the listing"
+  in
+  let reference_keys = Set.of_list (module String) (List.map reference_rows ~f:fst) in
+  let rows =
+    List.map reference_rows ~f:(fun (key, shown) -> (key, Some shown))
+    @ List.filter_map code_owned_defaults ~f:(fun (key, _) ->
+        Option.some_if (not (Set.mem reference_keys key)) (key, None))
+  in
+  (* Each row is judged, and a disagreement named, before the claim counts them: below its floor the
+     claim reports the shortfall without asking about the rows. *)
+  (* The drifted run's refusals are its golden; a plain run's go to stderr beside its claims. *)
+  let reference_name = Stdlib.Filename.basename reference_file in
+  let report fmt = (if drifted then printf else eprintf) fmt in
+  let judged =
+    List.map rows ~f:(fun (key, shown) ->
+        match (shown, code_default key) with
+        | None, _ ->
+            report "check 10 lists an owning constant for %s, which %s shows no row of\n" key
+              reference_name;
+            false
+        | Some shown, Error why ->
+            report "%s shows %s=%s, but %s %s\n" reference_name key shown key why;
+            false
+        | Some shown, Ok (default, canonical) ->
+            let agree =
+              match (canonical shown, canonical default) with
+              | Some shown, Some default -> String.equal shown default
+              | _ -> false
+            in
+            if not agree then
+              report "%s shows %s=%s, but the code reads %s under the default %S\n" reference_name
+                key shown key default;
+            agree)
+  in
+  p_all ~min:100
+    "every default the reference file shows is the default the code reads its key under" judged
+    ~f:Fn.id;
   (* 8. gh-ocannl-1535: the settings a process keeps from their first read. A lazy created at module
      initialization is forced once, and its value -- or the exception a refused value raised, which
      every later force re-raises -- answers for the rest of the process, so a test that states one
@@ -488,4 +602,5 @@ let () =
       Printf.sprintf "scanned %s."
         (String.concat ~sep:", " (Config_key_scan.scan_roots source_files));
     ];
-  Test_scan.Refusal_control_manifest.print "test_config_consistency.ml"
+  (* The drifted run refuses check 10 on purpose; its manifest section would only say so again. *)
+  if not drifted then Test_scan.Refusal_control_manifest.print "test_config_consistency.ml"

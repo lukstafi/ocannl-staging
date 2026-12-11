@@ -382,6 +382,7 @@ Ambient environment gates, by dune file and every alias whose build runs one:
   test/operations/dune                     @runtest-sweep_owner_scan_refusal_control
   test/operations/dune                     @runtest-tensorized_census_ratchet
   test/operations/dune                     @runtest-test_config_consistency
+  test/operations/dune                     @runtest-test_config_consistency_drifted
   test/operations/dune                     @runtest-test_log_stmt_format
   test/operations/dune                     @runtest-test_param_shape_error-origins_cap_0
   test/operations/dune                     @runtest-test_threefry4x32
