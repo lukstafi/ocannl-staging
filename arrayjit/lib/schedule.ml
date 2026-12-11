@@ -175,6 +175,31 @@ type floop = {
 let for_loop { index; from_; to_; body; axis } =
   Low_level.For_loop { index; from_; to_; body; axis }
 
+(* The range guard [idx < bound] at index precision [iprec]: the form of every constant upper-bound
+   check this module builds, and the one {!range_guard_view} recognizes, where Tensorize reads pad
+   masks and Privatize and Fuse_epilogue judge output masks per axis. *)
+let range_guard ~iprec idx bound : Low_level.scalar_t =
+  Binop (Ops.Cmplt, (Embed_index idx, iprec), (Constant (Float.of_int bound), iprec))
+
+let range_guard_view : Low_level.scalar_t -> (Indexing.axis_index * float) option = function
+  | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) -> Some (idx, bound)
+  | _ -> None
+
+(* [for lane < width (Workgroup) { if lane == 0 { body } }]: [body] run by the workgroup's first
+   lane only. *)
+let lane0_loop ~iprec ~lane ~width body : Low_level.t =
+  let cond =
+    Low_level.Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator lane), iprec), (Constant 0., iprec))
+  in
+  For_loop
+    {
+      index = lane;
+      from_ = 0;
+      to_ = width - 1;
+      body = If { cond = (cond, iprec); body };
+      axis = Workgroup;
+    }
+
 (* EVERY [For_loop] binding [axis] (in preorder), each paired with an environment [~f] threaded over
    its enclosing loops (outermost first) — e.g. the loop ranges {!partition_breakpoints} needs to
    bound the non-axis symbols of a guard. Like [rewrite_loop] this does not descend into a match's
@@ -685,9 +710,8 @@ let tensorize_llc ~(zero_fringe : Tn.t -> bool) ~i ~j ~k ~lane ~simd_width ~tile
               "Schedule.Tensorize: unrecognized guard around the micro-kernel (expected a pad or \
                remainder guard [affine(one micro symbol, unit coefficient) < constant])"
           in
-          match c with
-          | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) when Float.is_integer bound
-            -> (
+          match range_guard_view c with
+          | Some (idx, bound) when Float.is_integer bound -> (
               (* A [Fixed_idx] has no micro term, so the match below rejects it too. *)
               let terms, offset =
                 match Indexing.affine_terms idx with Some form -> form | None -> reject ()
@@ -890,12 +914,7 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
                  enclosing loop can still change the environment, so we keep the uniform discipline
                  of always folding rather than special-casing). *)
               let iprec = Ops.index_prec () in
-              let cond =
-                Binop
-                  ( Ops.Cmplt,
-                    (Embed_index (Indexing.affine ~symbols:terms ~offset:0), iprec),
-                    (Constant (Float.of_int n), iprec) )
-              in
+              let cond = range_guard ~iprec (Indexing.affine ~symbols:terms ~offset:0) n in
               If { cond = (cond, iprec); body }
           in
           For_loop
@@ -1033,12 +1052,7 @@ let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
           if m = n then for_loop fc
           else
             let iprec = Ops.index_prec () in
-            let cond =
-              Binop
-                ( Ops.Cmplt,
-                  (Embed_index (Indexing.Iterator axis), iprec),
-                  (Constant (Float.of_int n), iprec) )
-            in
+            let cond = range_guard ~iprec (Indexing.Iterator axis) n in
             let guard body = If { cond = (cond, iprec); body } in
             let rec mask stmt =
               match stmt with
@@ -2124,12 +2138,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
     in
     let guarded_get =
       Array.fold tile_axes ~init:load ~f:(fun rhs (a, _) ->
-          let cond =
-            Binop
-              ( Ops.Cmplt,
-                (Embed_index load_src_idcs.(a), iprec),
-                (Constant (Float.of_int src_dims.(a)), iprec) )
-          in
+          let cond = range_guard ~iprec load_src_idcs.(a) src_dims.(a) in
           Ternop (Ops.Where, (cond, iprec), (rhs, prec), (Constant 0., prec)))
     in
     let load_stmt = Set { tn = tile; idcs = tile_store_idcs; llsc = guarded_get; debug = "" } in
@@ -2162,12 +2171,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
               ~fidx:(subst_axis_index ~sym:s_inner ~by:{ terms = [ (1, w_sym) ]; offset = 0 })
               load_stmt
           in
-          let cond =
-            Binop
-              ( Ops.Cmplt,
-                (Embed_index (Indexing.Iterator w_sym), iprec),
-                (Constant (Float.of_int e), iprec) )
-          in
+          let cond = range_guard ~iprec (Indexing.Iterator w_sym) e in
           If { cond = (cond, iprec); body = stmt }
       | `Divide_inner (s_inner, _, w_sym, w) ->
           (* [s_inner := w * s_inner + w_sym]: per copy step, the [w] lanes cover a contiguous chunk
@@ -2347,12 +2351,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
                       ~f:(fun cbody ->
                         If
                           {
-                            cond =
-                              ( Binop
-                                  ( Ops.Cmplt,
-                                    (Embed_index (Indexing.Iterator t), iprec),
-                                    (Constant (Float.of_int e), iprec) ),
-                                iprec );
+                            cond = (range_guard ~iprec (Indexing.Iterator t) e, iprec);
                             body =
                               map_code
                                 ~fidx:
@@ -2496,12 +2495,7 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
       let subst by = map_code ~fidx:(subst_axis_index ~sym:rotor ~by) load_nest in
       let prologue = subst { terms = []; offset = fc.from_ } in
       let prefetch = subst { terms = [ (1, rotor) ]; offset = 1 } in
-      let guard =
-        Binop
-          ( Ops.Cmplt,
-            (Embed_index (Indexing.Iterator rotor), iprec),
-            (Constant (Float.of_int fc.to_), iprec) )
-      in
+      let guard = range_guard ~iprec (Indexing.Iterator rotor) fc.to_ in
       let guarded_prefetch = If { cond = (guard, iprec); body = prefetch } in
       (* Same-anchor composition (Codex P2 on PR #303): a previous pipelined stage at this rotor
          already restructured the body to [barrier; prefetches...; compute] and appended the
@@ -2934,11 +2928,11 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
             | Some (Grid | Workgroup | Workgroup_reduce | Vectorized) -> false)
       in
       let output_mask (c : scalar_t) =
-        match c with
-        | Binop (Ops.Cmplt, (Embed_index e, _), (Constant n, _)) ->
+        match range_guard_view c with
+        | Some (e, n) ->
             Array.existsi idcs0 ~f:(fun a idx ->
                 Indexing.equal_axis_index idx e && Float.(n <= of_int tgt_dims.(a)))
-        | _ -> false
+        | None -> false
       in
       (* Only the invariant conditions gate the transfers; the masks stay on the update, and
          [dropped_conds] records them so we can decide whether untouched cells need a per-cell
@@ -3174,12 +3168,12 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
                 let exact_output_mask (c, cprec) =
                   Ops.equal_prec cprec iprec
                   &&
-                  match c with
-                  | Binop (Ops.Cmplt, (Embed_index e, _), (Constant n, _)) ->
+                  match range_guard_view c with
+                  | Some (e, n) ->
                       Array.exists tile_axes ~f:(fun (a, _) ->
                           Indexing.equal_axis_index idcs0.(a) e
                           && Float.equal n (Float.of_int tgt_dims.(a)))
-                  | _ -> false
+                  | None -> false
                 in
                 let remaining_conds =
                   List.filter dropped_conds ~f:(fun cond -> not (exact_output_mask cond))
@@ -3281,24 +3275,14 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
         let stmt =
           if List.is_empty dropped_conds then
             Array.fold tile_axes ~init:stmt ~f:(fun stmt (a, _) ->
-                let cond =
-                  Binop
-                    ( Ops.Cmplt,
-                      (Embed_index src_idcs.(a), iprec),
-                      (Constant (Float.of_int tgt_dims.(a)), iprec) )
-                in
+                let cond = range_guard ~iprec src_idcs.(a) tgt_dims.(a) in
                 If { cond = (cond, iprec); body = stmt })
           else
             Array.foldi src_idcs ~init:stmt ~f:(fun a stmt idx ->
                 match idx with
                 | Indexing.Sub_axis -> stmt
                 | _ ->
-                    let upper =
-                      Binop
-                        ( Ops.Cmplt,
-                          (Embed_index idx, iprec),
-                          (Constant (Float.of_int tgt_dims.(a)), iprec) )
-                    in
+                    let upper = range_guard ~iprec idx tgt_dims.(a) in
                     let lower = Binop (Ops.Cmple, (Constant 0., iprec), (Embed_index idx, iprec)) in
                     If { cond = (lower, iprec); body = If { cond = (upper, iprec); body = stmt } })
         in
@@ -3539,14 +3523,9 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
           if chunk * num_blocks = n then body
           else
             let cond =
-              Binop
-                ( Ops.Cmplt,
-                  ( Embed_index
-                      (Indexing.affine
-                         ~symbols:[ (chunk, block_index); (1, inner_index) ]
-                         ~offset:0),
-                    iprec ),
-                  (Constant (Float.of_int n), iprec) )
+              range_guard ~iprec
+                (Indexing.affine ~symbols:[ (chunk, block_index); (1, inner_index) ] ~offset:0)
+                n
             in
             If { cond = (cond, iprec); body }
         in
@@ -3858,19 +3837,7 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
         refuse
           "Schedule.Tensorize: Concat and flattened (Sub_axis) accumulator indices are unsupported"
   in
-  let lane0 p body =
-    let cond =
-      Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator lane), iprec), (Constant 0., iprec))
-    in
-    For_loop
-      {
-        index = lane;
-        from_ = 0;
-        to_ = p - 1;
-        body = If { cond = (cond, iprec); body };
-        axis = Workgroup;
-      }
-  in
+  let lane0 width body = lane0_loop ~iprec ~lane ~width body in
   (* The shared core of the two contraction sites: mint the fragment, retarget the [Tile_mma] (and
      its fallback's writes) inside [body] via [replace], and assemble [init-load; (barrier;) reloop
      body'; (barrier;) store-back] — the transfers guarded by the pad masks over the fresh fragment
@@ -3936,7 +3903,7 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
         let mask_cond pm =
           let role = if pm.pm_row then fi else fj in
           let idx = normalize_affine ~terms:((1, role) :: pm.pm_terms) ~offset:pm.pm_offset in
-          Binop (Ops.Cmplt, (Embed_index idx, iprec), (Constant (Float.of_int pm.pm_bound), iprec))
+          range_guard ~iprec idx pm.pm_bound
         in
         (* The masked transfers between [target] and [tile]: the padded block's valid region
            round-trips, its out-of-range slots load as 0 and are never stored. [tile] is the
@@ -4490,19 +4457,6 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
                 radix 1 sorted))
   in
   let iprec = Ops.index_prec () in
-  let lane0 ~lane ~width body =
-    let cond =
-      Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator lane), iprec), (Constant 0., iprec))
-    in
-    For_loop
-      {
-        index = lane;
-        from_ = 0;
-        to_ = width - 1;
-        body = If { cond = (cond, iprec); body };
-        axis = Workgroup;
-      }
-  in
   let is_lane0_guard lane = function
     | Binop (Ops.Cmpeq, (Embed_index (Indexing.Iterator s), _), (Constant z, _))
     | Binop (Ops.Cmpeq, (Constant z, _), (Embed_index (Indexing.Iterator s), _)) ->
@@ -4552,12 +4506,10 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
      [contract_tensorized_accumulator] builds exactly this form). Guards in any other shape are not
      understood and keep the fusion rejected. *)
   let guard_axis ~(st_idcs : Indexing.axis_index array) cond : int option =
-    match cond with
-    | Binop (Ops.Cmplt, (Embed_index idx, _), (Constant bound, _)) ->
+    Option.bind (range_guard_view cond) ~f:(fun (idx, bound) ->
         Array.findi st_idcs ~f:(fun ax site_idx ->
             Indexing.equal_axis_index idx site_idx && Float.equal bound (Float.of_int dims.(ax)))
-        |> Option.map ~f:fst
-    | _ -> None
+        |> Option.map ~f:fst)
   in
   (* --- Site 1b: the whole-K [Tile_mma] writing [target] directly (the unstaged tensorized
      pipelines, gh-ocannl-521): there is no store-back statement — the intrinsic block itself
@@ -4744,7 +4696,7 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
                 List.fold_right loops ~init:tail_leaf ~f:(fun (s, e) body ->
                     For_loop { index = s; from_ = 0; to_ = e - 1; body; axis = Serial })
               in
-              Seq (For_loop fc, lane0 ~lane ~width body)
+              Seq (For_loop fc, lane0_loop ~iprec ~lane ~width body)
           | None -> (
               match match_wholek (For_loop fc) with
               | Some (lane, width, d_base, m, n) ->
@@ -4788,7 +4740,7 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
                             };
                       }
                   in
-                  Seq (For_loop fc, lane0 ~lane ~width body)
+                  Seq (For_loop fc, lane0_loop ~iprec ~lane ~width body)
               | None -> (
                   match fc.axis with
                   | Workgroup | Workgroup_reduce -> For_loop fc
@@ -4848,13 +4800,12 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
         | If { cond = cond, _; body } -> (
             if not (writes_tn target body) then None
             else
-              match cond with
+              match range_guard_view cond with
               (* A pad mask (gh-ocannl-485, gh-ocannl-730: the padded GPU block-tiling pipeline's
                  [Privatize] store-back, gh-ocannl-1325) is a range guard judged per axis below, in
                  [guard_axis]'s form. *)
-              | Binop (Ops.Cmplt, (Embed_index _, _), (Constant _, _)) ->
-                  find_write path (cond :: guards) body
-              | _ -> fail "guarded writes of the reduction output are unsupported")
+              | Some _ -> find_write path (cond :: guards) body
+              | None -> fail "guarded writes of the reduction output are unsupported")
         | _ -> None
       in
       match find_write [] [] red_stmt with
