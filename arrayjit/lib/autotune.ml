@@ -1460,6 +1460,38 @@ module Seam = struct
     Exn.protect ~f:body ~finally:(fun () -> set seam previous)
 end
 
+(* Trace-only observers, per domain (gh-ocannl-1263): a search in another domain neither reaches nor
+   disturbs this domain's observers, and observing changes nothing a search measures or ranks.
+   Unlike a {!Seam}, observers compose, each installation calling the enclosing observer first. Each
+   is contained on its own (gh-ocannl-2246): one that raises is reported on stderr and dropped for
+   this event, and the observers after it still see the event. *)
+module Observer = struct
+  type 'a t = { key : ('a -> unit) Stdlib.Domain.DLS.key; what : string }
+
+  (* [what] names the observer in the stderr report of one that raised. *)
+  let make ~what = { key = Stdlib.Domain.DLS.new_key (fun () _ -> ()); what }
+  let notify t event = Stdlib.Domain.DLS.get t.key event
+
+  (* Returns the enclosing chain, for a caller that restores it. *)
+  let chain t f =
+    let enclosing = Stdlib.Domain.DLS.get t.key in
+    let contained event =
+      try f event
+      with exn when not (process_fatal_exn exn) ->
+        Stdio.eprintf "autotune: a %s observer raised (ignored): %s\n%!" t.what (Exn.to_string exn)
+    in
+    Stdlib.Domain.DLS.set t.key (fun event ->
+        enclosing event;
+        contained event);
+    enclosing
+
+  let install t f = ignore (chain t f : _ -> unit)
+
+  let with_observer t f body =
+    let enclosing = chain t f in
+    Exn.protect ~f:body ~finally:(fun () -> Stdlib.Domain.DLS.set t.key enclosing)
+end
+
 (* gh-ocannl-1352: one search at a time, process-wide. The compile path a search drives was never
    made safe for two domains at once -- [Tnode]'s uid counter, [Low_level]'s analysis cache and
    pricing counter, [Context]'s print proxies, a device's constant buffer cache, Base hash tables
@@ -1692,36 +1724,15 @@ type timing_call = {
   timing_phase : Ir.Hip_timing_phase.probe_event option;
 }
 
-(* Trace-only observation of every timing call, per domain (gh-ocannl-1263) -- the treatment
-   [autotune_log] got for searches in different domains: a search in another domain neither reaches
-   nor disturbs this domain's observers. Observers compose, each installation calling the enclosing
-   observer first. Observing changes nothing a search measures or ranks. Default a no-op; no
-   configuration selects it. A search's own accounting goes through [time_routine]'s per-call
-   [on_call] instead, so it never depends on who else observes. *)
-let timing_call_observer : (timing_call -> unit) Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () _ -> ())
+(* Trace-only observation of every timing call (gh-ocannl-1263). Default a no-op; no configuration
+   selects it. A search's own accounting goes through [time_routine]'s per-call [on_call] instead,
+   so it never depends on who else observes. *)
+let timing_call_observer : timing_call Observer.t = Observer.make ~what:"timing-call"
 
-(* gh-ocannl-2246: each observer is contained on its own, as [install_compile_observer]'s are: one
-   that raises is reported and dropped for this record, the observers after it still see it, and the
-   call it observes returns its reading -- so a call whose record was published never also reaches
-   the raised-call observers below. *)
-let chain_timing_call_observer f =
-  let enclosing = Stdlib.Domain.DLS.get timing_call_observer in
-  let contained call =
-    try f call
-    with exn when not (process_fatal_exn exn) ->
-      Stdio.eprintf "autotune: a timing-call observer raised (ignored): %s\n%!" (Exn.to_string exn)
-  in
-  Stdlib.Domain.DLS.set timing_call_observer (fun call ->
-      enclosing call;
-      contained call);
-  enclosing
-
-let install_timing_call_observer f = ignore (chain_timing_call_observer f : timing_call -> unit)
-
-let with_timing_call_observer f body =
-  let enclosing = chain_timing_call_observer f in
-  Exn.protect ~f:body ~finally:(fun () -> Stdlib.Domain.DLS.set timing_call_observer enclosing)
+(* gh-ocannl-2246: a timing call whose record was published returns its reading, so it never also
+   reaches the raised-call observers below. *)
+let install_timing_call_observer f = Observer.install timing_call_observer f
+let with_timing_call_observer f body = Observer.with_observer timing_call_observer f body
 
 (* gh-ocannl-2246: the sibling of [timing_call_observer] for the tagged calls that return no record
    because they raised after their pre-dispatch validation began. See the interface. *)
@@ -1732,32 +1743,14 @@ type timing_call_raised = {
   raised_timing_phase : Ir.Hip_timing_phase.probe_event option;
 }
 
-let timing_call_raised_observer : (timing_call_raised -> unit) Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () _ -> ())
+(* The call's own exception is the one that propagates, past every observer. *)
+let timing_call_raised_observer : timing_call_raised Observer.t =
+  Observer.make ~what:"raised-timing-call"
 
-(* Contained per observer like the timing-call observers: one that raises is reported and dropped,
-   the observers after it still see the call, and the call's own exception is the one that
-   propagates. *)
-let chain_timing_call_raised_observer f =
-  let enclosing = Stdlib.Domain.DLS.get timing_call_raised_observer in
-  let contained raised =
-    try f raised
-    with exn when not (process_fatal_exn exn) ->
-      Stdio.eprintf "autotune: a raised-timing-call observer raised (ignored): %s\n%!"
-        (Exn.to_string exn)
-  in
-  Stdlib.Domain.DLS.set timing_call_raised_observer (fun raised ->
-      enclosing raised;
-      contained raised);
-  enclosing
-
-let install_timing_call_raised_observer f =
-  ignore (chain_timing_call_raised_observer f : timing_call_raised -> unit)
+let install_timing_call_raised_observer f = Observer.install timing_call_raised_observer f
 
 let with_timing_call_raised_observer f body =
-  let enclosing = chain_timing_call_raised_observer f in
-  Exn.protect ~f:body ~finally:(fun () ->
-      Stdlib.Domain.DLS.set timing_call_raised_observer enclosing)
+  Observer.with_observer timing_call_raised_observer f body
 
 (* Reports [exn] as it leaves a tagged call, unwrapping the phase tag [Outcome.tag] put on it; the
    caller re-raises it, with its backtrace, to the boundary that classifies it. *)
@@ -1768,7 +1761,7 @@ let report_timing_call_raised ~label ~timing_phase exn =
     | Outcome.Cause_at (phase, _) -> (Some phase, exn)
     | _ -> (None, exn)
   in
-  Stdlib.Domain.DLS.get timing_call_raised_observer
+  Observer.notify timing_call_raised_observer
     { raised_label = label; raised_phase; raised_exn; raised_timing_phase = timing_phase }
 
 (* gh-ocannl-1314: what one compile of a [tune] call cost, by phase. See the interface. *)
@@ -1782,21 +1775,8 @@ type compile_record = {
 }
 
 (* Trace-only, per domain, composed like [timing_call_observer]. *)
-let compile_observer : (compile_record -> unit) Stdlib.Domain.DLS.key =
-  Stdlib.Domain.DLS.new_key (fun () _ -> ())
-
-let install_compile_observer f =
-  let enclosing = Stdlib.Domain.DLS.get compile_observer in
-  (* Each observer is contained on its own: one that raises is reported and dropped for this record,
-     and the observers after it still see it. *)
-  let contained r =
-    try f r
-    with exn when not (process_fatal_exn exn) ->
-      Stdio.eprintf "autotune: a compile observer raised (ignored): %s\n%!" (Exn.to_string exn)
-  in
-  Stdlib.Domain.DLS.set compile_observer (fun r ->
-      enclosing r;
-      contained r)
+let compile_observer : compile_record Observer.t = Observer.make ~what:"compile"
+let install_compile_observer f = Observer.install compile_observer f
 
 (* The measurement proper, after the warmup: the calibration and the timed loop, with the device
    reduced to [batch depth], which dispatches [depth] launches back to back, synchronizes once and
@@ -2441,7 +2421,7 @@ let calibrate_and_time_from ~window_bound_ms ~hopeless_against ~hopeless_ratio:r
     }
   in
   on_call call;
-  Stdlib.Domain.DLS.get timing_call_observer call;
+  Observer.notify timing_call_observer call;
   result
 
 (* Exposed for tests with an injected clock: the per-call observers [time_routine] gives a search,
@@ -2478,10 +2458,6 @@ let binds_hardware_dims (opt : LL.optimized) = not (List.is_empty (LL.hardware_a
 let dispatchable ~is_gpu (opts : LL.optimized list) =
   (not is_gpu) || List.exists opts ~f:binds_hardware_dims
 
-let axis_type_is_hardware = function
-  | LL.Grid | LL.Workgroup | LL.Workgroup_reduce -> true
-  | LL.Serial | LL.Unrolled | LL.Vectorized -> false
-
 (* Whether a menu move could turn a form that binds no hardware dimension into one that does. Only
    two families can: a placement retype (or a [Split] whose halves are hardware-typed), and
    [Tensorize], whose lane loop is a fresh [Workgroup] axis — which is exactly the move the seeding
@@ -2493,8 +2469,10 @@ let axis_type_is_hardware = function
    silently dropped. *)
 let optop_can_bind_hardware (op : SC.saved_optop) =
   match op with
-  | SC.Split { outer; inner; _ } -> axis_type_is_hardware outer || axis_type_is_hardware inner
-  | SC.Retype { ty; _ } -> axis_type_is_hardware ty
+  | SC.Split { outer; inner; _ } ->
+      Option.is_some (LL.hardware_kind_of_axis outer)
+      || Option.is_some (LL.hardware_kind_of_axis inner)
+  | SC.Retype { ty; _ } -> Option.is_some (LL.hardware_kind_of_axis ty)
   | SC.Swap _ | SC.Unroll _ -> false
   | SC.Tensorize _ | SC.Partition _ | SC.Pad _ | SC.Coalesce _ | SC.Stage _ | SC.Privatize _
   | SC.Expand_zero _ | SC.Fuse_epilogue _ | SC.Split_reduce _ | SC.Fold_mma _ ->
@@ -2788,6 +2766,13 @@ let sr_block_hoist ~static_indices (opt : LL.optimized) ~axis ~tn ~swaps ~coales
           then cells
           else [])
 
+(* [schedule ()] applied to a hermetic copy of [opt], so a refusal leaves [opt] untouched: [None]
+   where building the schedule or applying it refuses. *)
+let apply_on_copy ~static_indices schedule opt =
+  match Sched.apply_classified ~static_indices (schedule ()) (LL.hermetic_copy opt) with
+  | exception Outcome.Cause_at _ -> None
+  | post -> Some post
+
 (* [coalesce_reduction_pair] (gh-ocannl-1414) lives in {!Sketch_families}, which this module
    includes: the contraction layout of the coalesced sketch branch (gh-ocannl-1279) prepares its
    pair through it too, so a split of the merged loop and a tile of it start from one
@@ -2808,10 +2793,7 @@ let split_reduce_sites ?(static_indices = []) (opt : LL.optimized) : sr_site lis
       List.length verdicts <> List.length ops
       || not (List.for_all verdicts ~f:(fun (_, v) -> Sched.equal_op_verdict v Sched.Op_legal))
     then None
-    else
-      match Sched.apply_classified ~static_indices ops (LL.hermetic_copy opt) with
-      | opt' -> Some opt'
-      | exception Outcome.Cause_at _ -> None
+    else apply_on_copy ~static_indices (fun () -> ops) opt
   in
   let splittable o ~axis ~tn =
     let op, _, _, _ = Sched.split_reduce ~axis ~target:tn ~num_blocks:2 in
@@ -3194,6 +3176,22 @@ let summaries_roofline ~peak_flops ~peak_memory_bandwidth (summaries : CM.summar
              ~bytes:(CM.total_bytes s) ())
         |> Option.map ~f:(fun (a, b) -> a +. b))
 
+(* A rate override's grammar: empty defers to the backend's advisory figure, [none] switches the
+   term off, anything else must be a positive finite rate. *)
+let parse_rate ~key ~what raw =
+  let raw = String.strip raw in
+  match String.lowercase raw with
+  | "" -> `Advisory
+  | "none" -> `Off
+  | _ -> (
+      match Float.of_string raw with
+      | f when Float.is_finite f && Float.(f > 0.) -> `Value f
+      | _ | (exception _) ->
+          raise
+          @@ Utils.User_error
+               (Printf.sprintf "Autotune: ocannl_%s should be a positive %s, or none; found: %s" key
+                  what raw))
+
 (* gh-ocannl-1253: the ranking score's cache capacity — config [model_cache_capacity] (bytes;
    [none]: no capacity, so no DRAM tier) beats the backend's advisory [cache_capacity_bytes], and
    its cache bandwidth — config [model_cache_bandwidth] (bytes/s; [none]: re-reads within capacity
@@ -3218,36 +3216,12 @@ let cache_capacity_override =
 
 let cache_bandwidth_override =
   lazy
-    (let raw = String.strip (Utils.get_global_arg ~arg_name:"model_cache_bandwidth" ~default:"") in
-     match String.lowercase raw with
-     | "" -> `Advisory
-     | "none" -> `Off
-     | _ -> (
-         match Float.of_string raw with
-         | f when Float.is_finite f && Float.(f > 0.) -> `Value f
-         | _ | (exception _) ->
-             raise
-             @@ Utils.User_error
-                  ("Autotune: ocannl_model_cache_bandwidth should be a positive rate in bytes/s, \
-                    or none; found: " ^ raw)))
+    (parse_rate ~key:"model_cache_bandwidth" ~what:"rate in bytes/s"
+       (Utils.get_global_arg ~arg_name:"model_cache_bandwidth" ~default:""))
 
 (* gh-ocannl-1442: the ranking score's own rates -- config [model_issue_rate] (operations/s) and
    [model_dram_bandwidth] (bytes/s), each [none]: priced at the envelope's ceiling -- beat the
    backend's advisory [issue_rate] / [dram_bandwidth]. Same readers and class as the two above. *)
-let parse_rate ~key ~what raw =
-  let raw = String.strip raw in
-  match String.lowercase raw with
-  | "" -> `Advisory
-  | "none" -> `Off
-  | _ -> (
-      match Float.of_string raw with
-      | f when Float.is_finite f && Float.(f > 0.) -> `Value f
-      | _ | (exception _) ->
-          raise
-          @@ Utils.User_error
-               (Printf.sprintf "Autotune: ocannl_%s should be a positive %s, or none; found: %s" key
-                  what raw))
-
 let issue_rate_override =
   lazy
     (parse_rate ~key:"model_issue_rate" ~what:"rate in operations/s"
@@ -3776,9 +3750,10 @@ let ranking_legs_ms ?capabilities ~limits segs =
 let model_score ~static_indices ~limits (opt : LL.optimized) (sched : Sched.schedule) : float option
     =
   let peak_flops, peak_memory_bandwidth = envelope ~limits in
-  match Sched.apply_classified ~static_indices sched (LL.hermetic_copy opt) with
-  | exception Outcome.Cause_at _ -> None
-  | post -> summaries_roofline ~peak_flops ~peak_memory_bandwidth [ CM.analyze post.LL.llc ]
+  Option.bind
+    (apply_on_copy ~static_indices (fun () -> sched) opt)
+    ~f:(fun post ->
+      summaries_roofline ~peak_flops ~peak_memory_bandwidth [ CM.analyze post.LL.llc ])
 
 let model_prefilter ~keep_fraction (scored : ('a * float option) list) : ('a * float option) list =
   let scores = List.filter_map scored ~f:snd in
@@ -4140,6 +4115,28 @@ let append_calibration_row file row =
          %!"
         file msg
 
+(* [measured_ms] is [None] for a refused candidate, whose row still carries its admission and settle
+   status (gh-ocannl-2523). *)
+let append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms ~admission ~settle
+    (flops, bytes, opaque, flops_approx, bytes_approx, model_ms, kernels) =
+  append_calibration_row file
+    {
+      CM.Calibration.backend;
+      digest = dshort digest;
+      routine;
+      label;
+      measured_ms;
+      model_ms;
+      kernels;
+      flops;
+      bytes;
+      flops_approx;
+      bytes_approx;
+      opaque;
+      admission;
+      settle = batch_settle_name settle;
+    }
+
 let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest ~settle ~measured_ms
     (opts : LL.optimized list) =
   let file = Lazy.force calibration_file in
@@ -4150,9 +4147,8 @@ let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest 
   let peak_flops, peak_memory_bandwidth = envelope ~limits in
   let have_envelope = Option.is_some peak_flops || Option.is_some peak_memory_bandwidth in
   if log_enabled () || (not (String.is_empty file)) || have_envelope then (
-    let flops, bytes, opaque, flops_approx, bytes_approx, model_ms, n_kernels =
-      analyze_calibration ~peak_flops ~peak_memory_bandwidth opts
-    in
+    let analysis = analyze_calibration ~peak_flops ~peak_memory_bandwidth opts in
+    let flops, bytes, opaque, flops_approx, bytes_approx, model_ms, n_kernels = analysis in
     let dtag = dshort digest in
     (let seconds = Float.max 1e-12 (measured_ms *. 1e-3) in
      (* Per-leg audit: an exact aggregate leg exceeding the measurement indicts the envelope no
@@ -4213,23 +4209,8 @@ let emit_calibration_unchecked ~backend ~device ~limits ~routine ~label ~digest 
       flops bytes
       (if opaque then " (opaque: counts may under-estimate)" else "");
     if not (String.is_empty file) then
-      append_calibration_row file
-        {
-          CM.Calibration.backend;
-          digest = dtag;
-          routine;
-          label;
-          measured_ms = Some measured_ms;
-          model_ms;
-          kernels = n_kernels;
-          flops;
-          bytes;
-          flops_approx;
-          bytes_approx;
-          opaque;
-          admission = Admitted;
-          settle = batch_settle_name settle;
-        })
+      append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms:(Some measured_ms)
+        ~admission:Admitted ~settle analysis)
 
 let emit_calibration ~backend ~device ~limits ~routine ~label ~digest ~settle ~timing_result opts =
   match admitted_timing_ms timing_result with
@@ -4244,26 +4225,9 @@ let emit_calibration ~backend ~device ~limits ~routine ~label ~digest ~settle ~t
       let file = Lazy.force calibration_file in
       if not (String.is_empty file) then
         let peak_flops, peak_memory_bandwidth = envelope ~limits in
-        let flops, bytes, opaque, flops_approx, bytes_approx, model_ms, n_kernels =
-          analyze_calibration ~peak_flops ~peak_memory_bandwidth opts
-        in
-        append_calibration_row file
-          {
-            CM.Calibration.backend;
-            digest = dshort digest;
-            routine;
-            label;
-            measured_ms = None;
-            model_ms;
-            kernels = n_kernels;
-            flops;
-            bytes;
-            flops_approx;
-            bytes_approx;
-            opaque;
-            admission = timing_admission timing_result;
-            settle = batch_settle_name settle;
-          }
+        append_calibration ~file ~backend ~routine ~label ~digest ~measured_ms:None
+          ~admission:(timing_admission timing_result) ~settle
+          (analyze_calibration ~peak_flops ~peak_memory_bandwidth opts)
 
 (* Whether the spec's label promises a tensorized pipeline — used to flag "no Tile_mma emitted"
    census anomalies (gh-ocannl-479). *)
@@ -4656,16 +4620,24 @@ let validate_segments_for_model ?(fork_join = false) ~(limits : Ir.Backend_intf.
 
 let seeded_preset ~limits seg = Sched.default_gpu ~limits seg
 
+(* The seeded pipeline's fission: locals promoted, the seeded preset on each segment a [replay] does
+   not schedule, and its zero expansion. *)
+let seeded_fission ?arity_cuts ?keep_mapping ?replay ~scatter_packets ~limits ~static_indices opt =
+  Sched.fission_segmented ~scatter_packets ~promote_locals:true ?arity_cuts ?keep_mapping ?replay
+    ~preset:(seeded_preset ~limits)
+    ~zero_sched:(fun tns -> Sched.zero_expansion ~limits tns)
+    ~static_indices opt
+
 (* gh-ocannl-1348: a segment no sketch takes gets its accumulations' reduction loops sunk below
    their write loops, then the default preset of the interchanged code: the number of [Swap]s and
    the schedule, or [None] where nothing sinks. *)
 let seeded_sunk_schedule ~limits ~accum_prec ~admit_narrow ~static_indices seg =
   match reduction_sink ~admit_narrow ~accum_prec seg with
   | [] -> None
-  | swaps -> (
-      match Sched.apply_classified ~static_indices swaps (LL.hermetic_copy seg) with
-      | exception Outcome.Cause_at _ -> None
-      | swapped -> Some (List.length swaps, swaps @ seeded_preset ~limits swapped))
+  | swaps ->
+      Option.map
+        (apply_on_copy ~static_indices (fun () -> swaps) seg)
+        ~f:(fun swapped -> (List.length swaps, swaps @ seeded_preset ~limits swapped))
 
 (* The seeded plan's segments of [opt], the routine its split (if any) has been applied to: the
    segmentation and [Sched.fission_segmented]'s tuples, and whether the plan's segments applied.
@@ -4678,12 +4650,10 @@ let seeded_sunk_schedule ~limits ~accum_prec ~admit_narrow ~static_indices seg =
    second timing of the default pipeline under the single's label. *)
 let seeded_replay ?(fallback = true) ~scatter_packets ~limits ~accum_prec ~admit_narrow
     ~static_indices segments (opt : LL.optimized) =
-  let preset = seeded_preset ~limits in
-  let zero_sched tns = Sched.zero_expansion ~limits tns in
   let default () =
-    Sched.fission_segmented ~scatter_packets ~promote_locals:true
+    seeded_fission
       ?keep_mapping:(Sched.fission_keep_mapping ~is_gpu:true ~limits)
-      ~preset ~zero_sched ~static_indices opt
+      ~scatter_packets ~limits ~static_indices opt
   in
   match segments with
   | None -> (default (), false)
@@ -4701,8 +4671,7 @@ let seeded_replay ?(fallback = true) ~scatter_packets ~limits ~accum_prec ~admit
         | Seeded_preset | Seeded_sketch _ | Seeded_sunk _ -> None
       in
       match
-        Sched.fission_segmented ~scatter_packets ~promote_locals:true ~replay:(plan, schedule)
-          ~preset ~zero_sched ~static_indices opt
+        seeded_fission ~replay:(plan, schedule) ~scatter_packets ~limits ~static_indices opt
       with
       | (_, tuples) as segmented ->
           ignore
@@ -4748,11 +4717,9 @@ let seeded_single_seeds ?census ?(scatter_packets = false) ~capabilities ~is_gpu
             (split_reduce_prelude plan.sp_split)
             (LL.hermetic_copy opt)
         in
-        Sched.fission_segmented ~scatter_packets ~promote_locals:true
+        seeded_fission
           ~replay:(segmentation, fun _ _ -> None)
-          ~preset:(seeded_preset ~limits)
-          ~zero_sched:(fun tns -> Sched.zero_expansion ~limits tns)
-          ~static_indices opt
+          ~scatter_packets ~limits ~static_indices opt
       with
       | exception Outcome.Cause_at _ -> []
       | _, tuples ->
@@ -5684,13 +5651,7 @@ let model_family_search ?(on_rejected = fun () -> ()) ?(admit = fun _ -> true)
           ~bytes:(f.CM.fr_bytes + inc) ()
       in
       let applied p =
-        match
-          Sched.apply_classified ~static_indices
-            (sketch_schedule ~accum_prec ~p base_opt)
-            (LL.hermetic_copy base_opt)
-        with
-        | exception Outcome.Cause_at _ -> None
-        | post -> Some post
+        apply_on_copy ~static_indices (fun () -> sketch_schedule ~accum_prec ~p base_opt) base_opt
       in
       let score_sketch p =
         if not (admit p) then (
@@ -6262,12 +6223,15 @@ let seeded_split_min_serial () =
    hence the summation order, hence the result -- depends on the routine alone. *)
 let seeded_split_threads = 32768
 
+(* The split-reduce block counts a search times on a GPU, smallest first. *)
+let gpu_split_blocks = [ 32; 128; 512 ]
+
 (* The untuned plan's split reductions (gh-ocannl-1325): the {!split_reduce_sites} -- so the split's
    own legality and the gh-537 enabling interchange are the search's -- whose serial chain per
    output cell (the accumulation's trip count over its cell count) is at least [min_serial], each at
-   the block count of the search's menu ([32; 128; 512], at most half the split loop) that comes
-   closest to {!seeded_split_threads} first-pass threads without exceeding it, else the smallest. A
-   scatter site ([Set_dynamic]) is left to the search.
+   the block count of the search's menu ({!gpu_split_blocks}, at most half the split loop) that
+   comes closest to {!seeded_split_threads} first-pass threads without exceeding it, else the
+   smallest. A scatter site ([Set_dynamic]) is left to the search.
 
    The block count also stays within the square root of the chain (gh-ocannl-1414): the combine
    reads one partial per block, so beyond it the combine's serial chain outgrows the first pass's. A
@@ -6284,7 +6248,8 @@ let seeded_split_sites ~facts ~min_serial ~static_indices (opt : LL.optimized) :
         if s.sr_dynamic || chain < min_serial then None
         else
           let fitting =
-            List.filter [ 512; 128; 32 ] ~f:(fun b -> 2 * b <= s.sr_red && b * b <= chain)
+            List.filter (List.rev gpu_split_blocks) ~f:(fun b ->
+                2 * b <= s.sr_red && b * b <= chain)
           in
           match List.find fitting ~f:(fun b -> s.sr_out * b <= seeded_split_threads) with
           | Some b -> Some (s, b)
@@ -6442,12 +6407,9 @@ let seeded_ranker ~capabilities ~limits ~static_indices (gate : CM.preset_rates)
   let plain =
     lazy
       (Ir.Indexing.discarding_symbols (fun () ->
-           match
-             Sched.apply_classified ~static_indices (seeded_preset ~limits pre)
-               (LL.hermetic_copy pre)
-           with
-           | exception Outcome.Cause_at _ -> None
-           | preset_post -> score preset_post))
+           Option.bind
+             (apply_on_copy ~static_indices (fun () -> seeded_preset ~limits pre) pre)
+             ~f:score))
   in
   fun post ->
     match (score post, Lazy.force plain) with
@@ -6534,11 +6496,9 @@ let seeded_segment_params ~capabilities ~limits ~accum_prec ~static_indices ~gat
     (seeded_segment_judgment ~capabilities ~limits ~accum_prec ~static_indices ~gate ~ranked_below
        pre)
 
-let seeded_decisions ?memo ?(census = true) ~facts ~scatter_packets ~capabilities ~limits
+let seeded_decisions ?memo ?(print_census = true) ~facts ~scatter_packets ~capabilities ~limits
     ~accum_prec ~admit_narrow ~static_indices ~gate ~ranked_below ~sink_enabled (opt : LL.optimized)
     =
-  let preset = seeded_preset ~limits in
-  let zero_sched tns = Sched.zero_expansion ~limits tns in
   let keep_mapping = Sched.fission_keep_mapping ~is_gpu:true ~limits in
   let digest ~with_placements seg =
     SC.digest (SC.canonicalize ~static_indices ~with_placements seg)
@@ -6546,10 +6506,10 @@ let seeded_decisions ?memo ?(census = true) ~facts ~scatter_packets ~capabilitie
   (* One decision per distinct segment code — a model's repeated layers decide once. Probed on the
      segment alone: a sketch that does not apply or validate there leaves the segment to the default
      preset rather than costing the routine its other seeds. A search's derivations share its [memo]
-     (gh-ocannl-1697), and only the plan's own prints the census ([census]): a seeded split single's
-     derivation is not the untuned plan. *)
+     (gh-ocannl-1697), and only the plan's own prints the census ([print_census]): a seeded split
+     single's derivation is not the untuned plan. *)
   let decided = match memo with Some m -> m.sm_seed | None -> Hashtbl.create (module String) in
-  let census_on () = census && log_seeding_enabled () in
+  let census_on () = print_census && log_seeding_enabled () in
   (* Each segment code's census verdict, every kind of segment included (gh-ocannl-1407). Recorded
      as decided and printed once the plan's segmentation is chosen ([census_plan]), so a segment of
      the segmentation the refinement discards prints nothing. *)
@@ -6614,8 +6574,8 @@ let seeded_decisions ?memo ?(census = true) ~facts ~scatter_packets ~capabilitie
      per segment. *)
   let derive ~arity_cuts =
     match
-      Sched.fission_segmented ~scatter_packets ~promote_locals:true ?keep_mapping ~arity_cuts
-        ~preset ~zero_sched ~static_indices (LL.hermetic_copy opt)
+      seeded_fission ?keep_mapping ~arity_cuts ~scatter_packets ~limits ~static_indices
+        (LL.hermetic_copy opt)
     with
     | exception Outcome.Cause_at _ -> None
     | plan, tuples ->
@@ -6688,28 +6648,29 @@ let seeded_plan_choice (plan : seeded_plan) =
         sd_refined = plan.sp_refined;
       }
 
+(* The splits alone: the plan before any per-segment decision, and where none is taken. *)
+let unsegmented_plan ~admit_narrow split =
+  {
+    sp_split = split;
+    sp_segments = None;
+    sp_refined = 0;
+    sp_start = None;
+    sp_admit_narrow = admit_narrow;
+  }
+
 (* The plan on [opt], the routine [split] was applied to. *)
-let seeded_plan_on ?memo ?census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
+let seeded_plan_on ?memo ?print_census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
     ~admit_narrow ~static_indices ~gate ~ranked_below ~sink_enabled ~split opt =
   match
-    seeded_decisions ?memo ?census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
+    seeded_decisions ?memo ?print_census ~facts ~scatter_packets ~capabilities ~limits ~accum_prec
       ~admit_narrow ~static_indices ~gate ~ranked_below ~sink_enabled opt
   with
-  | None ->
-      {
-        sp_split = split;
-        sp_segments = None;
-        sp_refined = 0;
-        sp_start = None;
-        sp_admit_narrow = admit_narrow;
-      }
+  | None -> unsegmented_plan ~admit_narrow split
   | Some (segmentation, segs, refined) ->
       {
-        sp_split = split;
+        (unsegmented_plan ~admit_narrow split) with
         sp_segments = Some (segmentation, segs);
         sp_refined = refined;
-        sp_start = None;
-        sp_admit_narrow = admit_narrow;
       }
 
 let seeded_plan ?min_reduction ?seed_gate ?min_serial ?reduction_sink ?seed_narrow ?memo
@@ -6770,9 +6731,9 @@ let seeded_plan ?min_reduction ?seed_gate ?min_serial ?reduction_sink ?seed_narr
                   | split_opt ->
                       Some
                         {
-                          (seeded_plan_on ~memo ~census:false ~facts ~scatter_packets ~capabilities
-                             ~limits ~accum_prec ~admit_narrow ~static_indices ~gate ~ranked_below
-                             ~sink_enabled ~split split_opt)
+                          (seeded_plan_on ~memo ~print_census:false ~facts ~scatter_packets
+                             ~capabilities ~limits ~accum_prec ~admit_narrow ~static_indices ~gate
+                             ~ranked_below ~sink_enabled ~split split_opt)
                           with
                           sp_start = Some start;
                         });
@@ -6800,15 +6761,7 @@ let seeded_apply ?(on_choice = fun (_ : seeded_choice) -> ()) ~capabilities ~fac
   let t0 = Unix.gettimeofday () in
   let scatter_packets = Sched.scatter_packets_enabled ~facts in
   let opt, split = seeded_split ~facts ~min_serial ~static_indices opt in
-  on_choice
-    (seeded_plan_choice
-       {
-         sp_split = split;
-         sp_segments = None;
-         sp_refined = 0;
-         sp_start = None;
-         sp_admit_narrow = admit_narrow;
-       });
+  on_choice (seeded_plan_choice (unsegmented_plan ~admit_narrow split));
   let plan =
     seeded_plan_on ~facts ~scatter_packets ~capabilities ~limits ~accum_prec ~admit_narrow
       ~static_indices ~gate
@@ -9118,7 +9071,7 @@ module Make (D : Driver) = struct
         cost.link_s cost.kernels_compiled cost.kernels cost.kernels_reused;
       (* Trace-only: each observer is contained where it is installed ([install_compile_observer]),
          so an observer that raises cannot fail a compiled candidate nor strand its context. *)
-      Stdlib.Domain.DLS.get compile_observer
+      Observer.notify compile_observer
         {
           compile_routine = Lazy.force routine_name;
           compile_stage = stage;
@@ -11701,7 +11654,7 @@ module Make (D : Driver) = struct
                     cause = Outcome.Seed_evicted { family = "split_reduce"; detail };
                     execution_effect = Outcome.No_device_writes;
                   });
-            let sr_num_blocks = if is_gpu then [ 32; 128; 512 ] else [ 8; 32; 128 ] in
+            let sr_num_blocks = if is_gpu then gpu_split_blocks else [ 8; 32; 128 ] in
             (* gh-ocannl-1697: with the seeded sweep, the split singles are the seeded plan's own
                ([F_resplit], the seeded split sweep below), so none is timed around presets. *)
             let sr_specs =
