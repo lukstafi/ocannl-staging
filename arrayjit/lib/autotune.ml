@@ -4,8 +4,10 @@ open Base
    parameterize, and the refinement trees whose leaves are the seed lists — live in their own module
    (gh-ocannl-580). Included rather than opened: the search harness below refers to the family types
    and helpers unqualified, and {!sketch_params} and the site types are part of this module's public
-   interface. The harness keeps its own aliases for the IR modules. *)
+   interface. The harness keeps its own aliases for the IR modules. The concrete types of the
+   interface and the [Driver] signature are declared once, with their docs, in {!Autotune_types}. *)
 include Sketch_families
+include Autotune_types
 module Sched = Ir.Schedule
 module Sspace = Ir.Schedule_space
 module LL = Ir.Low_level
@@ -13,99 +15,6 @@ module Idx = Ir.Indexing
 module Outcome = Ir.Schedule_outcome
 module Host_load = Utils.Host_load
 module SC = Ir.Schedule_cache
-
-type decline_summary = { key : Outcome.rejection_key; count : int; sample_details : string list }
-type terminal_failure = { phase : Outcome.phase; candidate : string option; detail : string }
-
-(* gh-ocannl-1110: why a search stopped early by its caller's rule. See the interface. *)
-type abandonment = { ab_timed : int; ab_best_ms : float; ab_incumbent_ms : float; ab_ratio : float }
-
-(* gh-ocannl-677: the one thing a [tune] call did about searching, as a state rather than as
-   independent flags. The states are mutually exclusive and each carries exactly its own data, so
-   "replayed a cached winner AND ran a search" and "died mid-search but carries no failure" are not
-   expressible, and a consumer that forgets a state stops compiling instead of answering [false].
-   The counters below describe how much work the state got through; they never identify it. *)
-type outcome =
-  | Searched  (** A search ran and completed, and timed what it ships or crowned. *)
-  | Searched_untimed
-      (** A search ran and completed but timed nothing (gh-ocannl-2310): the untuned default ships,
-          never measured. *)
-  | Searched_budget_fallback
-      (** The budget cut a search that admitted a timing before it measured the untuned floor. The
-          untuned default ships unmeasured. *)
-  | Searched_replay_fallback
-      (** A search crowned a timed winner, then its replay compile failed classified or degenerated
-          and the untuned default shipped unmeasured in its place (gh-ocannl-2416). *)
-  | Search_died of terminal_failure
-      (** A search ran and terminated on a fatal failure. The counters hold what it had reached. *)
-  | Cache_replay  (** A cached winner replayed; nothing was searched in this process. *)
-  | Abandonment_replay of abandonment
-      (** Cached timings justify abandoning this call; nothing was searched or returned. *)
-  | Search_disabled
-      (** [autotune_search=false] with nothing to replay: the untuned default ships. *)
-  | Pre_search_failure of terminal_failure
-      (** A failure before (or instead of) the search proper: the base compile, the baseline link or
-          timing, a fatal cache replay, an untuned fallback compile. *)
-  | Abandoned of abandonment
-      (** A search its caller's [?abandon] rule stopped after its first timed candidates
-          (gh-ocannl-1110). Not a failure: nothing was compiled for the caller. *)
-  | Lineage_refused of { caller_digest : string; timing_digest : string }
-      (** The [timing_ctx] lowers the routine to another program than the caller's context does
-          (gh-ocannl-1421): no schedule tuned there applies to the caller, so nothing is searched or
-          replayed and the untuned default ships. *)
-
-(* gh-ocannl-755: what a timed candidate's number is a measurement OF. [Isolated] times one launch
-   followed by a host synchronization, so the number is the latency of a lone dispatch — the kernel
-   plus one submit/sync round trip. [Queued] dispatches a calibrated number of launches back to back
-   and synchronizes once, dividing by the count, so the round trip is amortized and what is left is
-   what the kernel sustains inside a stream that already has work in it.
-
-   They are not the same objective and they do not crown the same candidate. On gfx1151 the round
-   trip is ~50-60 us; at the gpt2_mini out-projection shape (134 MFLOP) the fastest candidates run
-   in 60-70 us, so [Isolated] reads about 2x their steady-state cost — and the offset is not a
-   constant the ranking could ignore: measured per candidate over that site's ten seeded geometries
-   it spans 39-86 us, varying with the block count and the per-launch queue work, and within a
-   single run it spans up to 45 us across candidates that are 5-8 us apart in steady state. Two such
-   candidates therefore swap places once each has its own round trip added to it, and at that site
-   they do -- in 2 of 8 measured runs, against 0 of 8 for [Queued] against an independent batched
-   instrument. See the tables in gh-ocannl-755. Re-measured there on 2026-09-27 (gh-ocannl-833) the
-   offset had shrunk to 0-6 us (at most 1.08x), and the crown still moved in 3 of 4 site-runs
-   against 0 of 4 for [Queued]: the offset's variation between candidates, not its size, reorders a
-   close pair. The same site-runs on M4 Max Metal (offset 42-143 us) moved the isolated crown in 3
-   of 4 too, and on CUDA sm_120 (a uniform 3.8-5.6 us against a 10-18% gap between the top two) in 0
-   of 4; [Queued] crowned the batched winner in every site-run on all three backends.
-
-   [Queued] is the default because it is the objective the workload presents: a training step queues
-   every kernel of a layer into one stream and synchronizes at the end, so no kernel in it pays a
-   round trip of its own. [Isolated] remains selectable for a workload that really does dispatch one
-   kernel and wait — and because it is what every schedule crowned before gh-ocannl-755 was ranked
-   by. *)
-type timing_mode = Isolated | Queued
-type timing_sample = { per_launch_ms : float; contention_ms : float }
-
-(* A timing can produce a numeric minimum and still fail to establish that the minimum is
-   representative: under host contention most samples can be orders of magnitude above the one clean
-   sample the min-of-N eventually finds. Keep that fact beside the number so calibration and ranking
-   cannot silently consume it as an ordinary measurement (gh-ocannl-855). [unbatched] is the other
-   refusal, kept apart from contention so a report can tell them apart (gh-ocannl-1098): a queued
-   calibration that measured no batch within its target for a candidate its single launch said
-   should batch.
-
-   [dispersed] and [spread] describe the window apart from its verdict (gh-ocannl-1558). [dispersed]
-   is the 2x-majority rule of [window_result]: at least half of the window's raw batch walls exceed
-   twice its fastest. [spread] is the window's median raw batch wall over that fastest one -- the
-   statistic the rule reads, recorded so a reader can see how noisy an admitted reading was. On a
-   GPU backend a dispersed window is a contended one; on a CPU backend it is refused only when the
-   host-load signal shows a co-tenant ([attribute_dispersion]), so a routine's own variance on a
-   quiet many-core host is admitted with its spread kept. *)
-type timing_result = {
-  ms : float;
-  contended : bool;
-  unbatched : bool;
-  dispersed : bool;
-  spread : float;
-  samples : int;
-}
 
 (* A diagnostic stream's switch: a config flag read once per process, which one {!tune} or
    [Train.tune_placements] call can override for its own duration through its argument. The override
@@ -240,28 +149,6 @@ let timing_of_setting s =
   | other ->
       invalid_arg ("ocannl_autotune_timing setting should be isolated or queued; found: " ^ other)
 
-(* Which exit of the calibration chose the depth before the post-calibration bounds
-   (gh-ocannl-1199). Each branch of [calibrate_and_time_from] returns its own, so the trace reports
-   the decision taken rather than a reconstruction of it. *)
-type batch_settle =
-  | Isolated_objective
-  | Single_estimate
-  | Singles_reach_target
-  | Singles_far_over_target
-  | Prior_depth
-  | Measured_batch
-  | Affine_projection
-  | Wall_scaled
-  | Cap_measured
-  | Cap_unresolved
-  | Budget_exhausted
-
-type batch_admission = Ir.Cost_model.Calibration.admission =
-  | Admitted
-  | Refused_unbatched
-  | Refused_contended
-  | Refused_unreadable
-
 (* The spellings the benchmark trace and result line use, one per constructor. *)
 let batch_settle_name = function
   | Isolated_objective -> "isolated"
@@ -311,48 +198,11 @@ let refusal_reason = function
   | Refused_contended -> "host contention made the sample window unusable"
   | Admitted -> "admitted"
 
-(* gh-ocannl-1360: what each beam-expansion round offered, per beam entry and per unit. See the
-   interface. *)
-type round_unit_moves = { unit_segment : int option; unit_expanded : bool; unit_moves : int }
-
-type round_entry_moves = {
-  entry_digest_tag : string;
-  entry_segments_differing : int list option;
-  entry_units : round_unit_moves list;
-}
-
-type round_moves = {
-  round_index : int;
-  round_expansion_rule : string;
-  round_entries : round_entry_moves list;
-}
-
-(* gh-ocannl-1635: how the beam finals decided the crown. See the interface. *)
-type finals_outcome = SC.finals_outcome =
-  | Finals_not_run
-  | Finals_kept
-  | Finals_swapped
-  | Finals_inconclusive
-
 let finals_outcome_name = function
   | Finals_not_run -> "not run"
   | Finals_kept -> "kept"
   | Finals_swapped -> "swapped"
   | Finals_inconclusive -> "inconclusive"
-
-type finals_contender = SC.finals_contender = {
-  contender_label : string;
-  contender_search_ms : float;
-  contender_finals_ms : float option;
-}
-
-(* gh-ocannl-1702: a ranked candidate whose schedule asks for a Grid loop and whose routine kept one
-   serial. See the interface. *)
-type grid_serial_candidate = {
-  grid_label : string;
-  grid_ms : float;
-  grid_record : Ir.C_syntax.grid_summary;
-}
 
 (* Structural, like [saved_is_tensorized] in [tune]: what the schedule asked, not what its label
    promises. See the interface. *)
@@ -371,139 +221,6 @@ let grid_timing_note (grid : Ir.C_syntax.grid_summary) =
     let note = if grid_rendered_serially grid then "NOTE grid-serial, " else "" in
     " " ^ note ^ Ir.C_syntax.grid_summary_string grid
   else ""
-
-type report = {
-  outcome : outcome;
-  candidates_timed : int;
-  timings_contended : int;
-  timings_retried : int;
-  timings_unbatched : int;
-  timings_unreadable : int;
-      (** Of [timings_contended], the windows refused for a degenerate clock reading
-          (gh-ocannl-1517). See the interface. *)
-  timings_dispersed : int;
-      (** Admitted windows that were dispersed (gh-ocannl-1558). See the interface. *)
-  timings_hopeless : int;
-      (** Windows cut as hopeless, their candidates unranked (gh-ocannl-1527). See the interface. *)
-  timings_retimed : int;
-      (** Timing attempts on a digest an earlier window of this search let leave the dedup set
-          (gh-ocannl-1632). See the interface. *)
-  timing_decisions : (batch_settle * batch_admission * int) list;
-      (** How this call's search timing calls settled and were admitted (gh-ocannl-1263). See the
-          interface. *)
-  candidates_contended : int;
-  default_refused : bool;
-  candidates_failed : int;
-  baseline_declined : bool;
-  baseline_refusal : batch_admission option;
-      (** Why the baseline's own timing window was refused, if it was (gh-ocannl-1423,
-          gh-ocannl-1517). See the interface. *)
-  declines : decline_summary list;
-  privatize_drops : decline_summary list;
-      (** The privatized presets' dropped [Privatize] proposals, by cause (gh-ocannl-1438). See the
-          interface. *)
-  cache_replay_refusal : Outcome.classified_cause option;
-  rounds_run : int;
-  round_moves : round_moves list;
-  finals : finals_contender list;
-      (** The beam finals' contenders and readings (gh-ocannl-1635). See the interface. *)
-  finals_timed : int;
-  finals_admitted : int;
-  finals_outcome : finals_outcome;
-  budget_cut : bool;
-  budget_s : float option;
-      (** The wall-clock budget this call resolved (gh-ocannl-1438). See the interface. *)
-  call_budget_s : float option;
-      (** The enclosing [Train.tune_placements] call's budget (gh-ocannl-1440). See the interface.
-      *)
-  call_share_s : float option;
-      (** This search's share of [call_budget_s] (gh-ocannl-1440). See the interface. *)
-  compiles : int;
-      (** Backend compiles this call completed before it reported (gh-ocannl-1440). See the
-          interface. *)
-  replay_compiles : int;
-      (** Compiles of a cached schedule's replay among [compiles] (gh-ocannl-1440). See the
-          interface. *)
-  beam_width : int;
-  sketch_candidates : int;
-  epilogue_sketch_candidates : int;
-  fiss_sketch_candidates : int;
-  fiss_sketch_timed : int;
-  fiss_sketch_composite : [ `Ineligible | `Singles_refused | `Proposed | `Refused | `Timed ];
-  fiss_sketch_playoff_timed : int;
-  fiss_sketch_playoff_swaps : int;
-  fiss_sketch_playoff_finals : int;
-  fiss_sketch_playoff_finals_timed : int;
-  fiss_sketch_playoff_finals_admitted : int;
-  fiss_sketch_staffed_timed : int;
-  fiss_sketch_backdrop_fallbacks : int;
-  staffed_finals : int;
-  staffed_finals_timed : int;
-  staffed_finals_admitted : int;
-  seeded_single_candidates : int;
-  seeded_single_timed : int;
-  seeded_single_joins : int;
-  seeded_split_candidates : int;
-  seeded_split_timed : int;
-  seeded_split_joins : int;
-  seeded_hopeless : int;
-  split_reduce_candidates : int;
-  split_reduce_timed : int;
-  split_reduce_composite_eligible : bool;
-  split_reduce_composite_timed : bool;
-  mma_candidates : int;
-      (** Candidates whose label promises a tensorized pipeline ([spec_expects_mma]) that the search
-          put through candidate compile: whole-routine and per-fission-segment seeds, the
-          cross-segment recombination composite, and beam-expansion candidates. *)
-  fiss_mma_candidates : int;
-      (** Of [mma_candidates], candidates built from per-fission-segment MMA sketches. *)
-  mma_timed : int;
-      (** How many of [mma_candidates] survived candidate compile far enough to be TIMED. A search
-          with [mma_candidates > 0] and [mma_timed = 0] never measured a tensorized pipeline at all
-          — the state gh-ocannl-521 records for every GPU backend. Dedup'd candidates do not count:
-          a duplicate digest means an identical candidate was already timed. *)
-  model_scored : int;
-  model_pruned : int;
-  bound_pruned : int;
-      (** Candidates the measured-incumbent bound pruning skipped before compile (gh-ocannl-514
-          phase 4b, config [autotune_bound_pruning]): their schedule-invariant roofline floor met
-          the best measured time so far. Counted apart from [model_pruned] (the keep-fraction
-          pre-filter) so the fathomed-vs-timed ledger attributes each mechanism. *)
-  fissioned : bool;
-  baseline_ms : float;
-  default_ms : float option;
-  seeded_ms : float option;
-  best_ms : float;
-  best_spread : float option;
-      (** The winning window's spread (gh-ocannl-1558). See the interface. *)
-  timing : timing_mode;
-  best_label : string;
-  best_tensorized : bool;
-  best_tensorization : Ir.C_syntax.tensorization option;
-  best_mma_statements : int;
-  best_mma_scalar_fallbacks : int;
-  mma_best_ms : float;
-      (** The best timed tensorized candidate's time (gh-ocannl-546), [infinity] when none was
-          timed. Its margin against [best_ms] is what tells a crowned tensorization apart from one
-          that lost by 1% and one that lost by 40%. Structural, not label-keyed (see its set site),
-          and on a [Cache_replay] report it is the storing search's measurement, like [best_ms] —
-          the counters describe this call, the times describe the program. *)
-  best_grid : Ir.C_syntax.grid_summary option;
-      (** The crowned candidate's Grid census (gh-ocannl-1702). See the interface. *)
-  grid_serial_timed : grid_serial_candidate list;
-      (** Ranked Grid-asking candidates that rendered a Grid loop serially (gh-ocannl-1702). See the
-          interface. *)
-  best_schedule : SC.saved_schedule;
-  source_digest : string;
-      (** The digest of the base lowering this call tuned (gh-ocannl-1022), [""] when it never
-          reached one. See the interface. *)
-  best_steps : (int * float) list;
-      (** The best-so-far as a step function of the admitted timings (gh-ocannl-1110). See the
-          interface. *)
-  compile_cost : Ir.Compile_cost.t;
-      (** The compiles this call made before delivering the report, summed by phase
-          (gh-ocannl-1314). See the interface. *)
-}
 
 (* The refused windows the report puts down to host contention alone: what [timings_contended]
    counts minus its two named subsets (gh-ocannl-1517). See the interface. *)
@@ -673,8 +390,6 @@ let log_crown ~routine (r : report) =
 
 (* gh-ocannl-1110: the flip chain's early abandonment. *)
 exception Search_abandoned of abandonment
-
-type abandon_rule = { incumbent_steps : (int * float) list; trailing_ratio : float }
 
 let best_after steps k =
   List.fold steps ~init:Float.infinity ~f:(fun acc (n, ms) ->
@@ -885,6 +600,8 @@ let max_timing_runs = 64
    batch, while a consistently slow routine has no dispersion and remains valid. *)
 let contention_ratio = 2.
 
+exception Timing_hopeless of hopeless
+
 (* The policy seam shared by calibration and the timed loop. The budget accumulates [per_launch_ms],
    the quantity being ranked; contention is detected independently on [contention_ms], the raw batch
    wall before queued mode divides it by depth. A deep queue therefore neither spends the budget on
@@ -906,10 +623,6 @@ let contention_ratio = 2.
    caller's [repeats]; when it answers [true] the window ends there, ADMITTED -- unlike [hopeless],
    whose window is unranked. Checked before each fresh sample, so a resumed window that already
    satisfies it takes none. *)
-type hopeless = { hopeless_ms : float; hopeless_threshold_ms : float; hopeless_samples : int }
-
-exception Timing_hopeless of hopeless
-
 let sample_window ?(prior = []) ?(hopeless = fun _ -> None) ?(bounded = fun _ -> false) ~repeats
     ~sample () =
   let samples = ref (List.rev prior) in
@@ -1071,15 +784,6 @@ let window_bounded ?(at_least_ms = 0.) ~bound_ms samples =
   (not r.dispersed) && Float.is_finite r.ms && Float.is_positive r.ms
   && Float.(r.ms >= at_least_ms)
   && Float.(List.sum (module Float) samples ~f:(fun s -> s.per_launch_ms) >= bound_ms)
-
-(* How a timing call turns a dispersed window into a verdict (gh-ocannl-1558). [Refuse_dispersed] is
-   the dispersion-only rule, kept on GPU backends: host CPU accounting cannot see a device
-   co-tenant, and Metal's queued retry is for a transient device-scheduler burst.
-   [Attribute_dispersion] is the CPU backends' rule: a dispersed window is refused only when the
-   host-load signal over it shows a co-tenant. A many-thread cc routine's own run-to-run spread
-   meets the 2x-majority rule on a quiet 32-thread host (step p90 1.7-4.9x p10 on minix,
-   gh-ocannl-1482), and refusing it made every search there uncacheable. *)
-type dispersion_policy = Refuse_dispersed | Attribute_dispersion
 
 let dispersion_policy_for_backend (facts : Ir.Backend_intf.backend_facts) =
   if facts.host_load_attributable then Attribute_dispersion else Refuse_dispersed
@@ -1274,25 +978,6 @@ let prior_depth_agrees ~prior_depth single_estimate =
    The third component is what the fit concluded, the decision metadata the timing trace reports
    (gh-ocannl-1199): each verdict names the branch below that produced the depth, so a consumer
    reads the policy's own conclusion rather than re-deriving it from the probe readings. *)
-type fit_verdict =
-  | Fit_unordered
-  | Fit_unreadable
-  | Fit_nonpositive_marginal
-  | Fit_negative_fixed
-  | Fit_fixed_dominated
-  | Fit_base_crossing
-  | Fit_boundary_floor
-  | Fit_shallower_crossing
-  | Fit_deeper_crossing
-
-type affine_fit = {
-  base_depth : int;
-  probe_depth : int;
-  fixed_ms : float;
-  marginal_ms : float;
-  verdict : fit_verdict;
-}
-
 let fit_queued_batch_depth_between_with_cap ~keep_depth2_base ~max_depth ~base_depth ~base_ms
     ~probe_depth ~probe_ms =
   let retry_depth =
@@ -1640,90 +1325,6 @@ let apply_measurement_seam ~label ~digest timing_result =
   | None -> timing_result
   | Some ms -> { timing_result with ms = Seam.get on_candidate_measured ~label ~digest ms }
 
-(* Which of the calibration's branches dispatched a batch probe. *)
-type calibration_probe_role =
-  | Provisional_probe
-  | Validation_probe
-  | Confirmation_probe
-  | Stall_retry_probe
-  | Crossing_probe
-  | Rescue_probe
-
-(* One CUDA/HIP calibration batch probe as it ended (gh-ocannl-1119): the branch that started it,
-   how many minima it took, the wall it charged to [queue_calibration_wall_ms] and its minimum. A
-   test that saw only the [batch] calls had to reconstruct probes from runs of same-depth batches,
-   which merged a stall retry into the confirmation it repeats and counted probes only as a lower
-   bound. *)
-type calibration_probe = {
-  role : calibration_probe_role;
-  depth : int;
-  runs : int;
-  wall_ms : float;
-  min_ms : float;
-}
-
-type batch_decision = {
-  phase : string option;
-  timing : timing_mode;
-  depth : int;
-  cap : int;
-  target_ms : float;
-  estimated_wall_ms : float option;
-  settle : batch_settle;
-  fit : affine_fit option;
-  cap_directed_probes : int;
-  bounded_from : int option;
-  fallback_from : int option;
-  rescue : (int * float) option;
-  probes : int;
-  probe_wall_ms : float;
-  budget_spent : bool;
-  admission : batch_admission;
-  retried : bool;
-  host_load : Host_load.verdict option;
-}
-
-(* A window of the timed loop (gh-ocannl-994): how many batches it ran, counted by the loop itself
-   rather than restated from its result, and their summed and median wall. A bound written on the
-   reading needs THAT window, not the whole call: the call's wall also holds the warmup and the
-   calibration's synchronized singles, and on a backend whose host round trip is two orders of
-   magnitude above an amortized launch (Linux multidev_cc: ~57 us against ~0.44 us) those few dozen
-   singles are a comparable share of the call to the tens of thousands of timed dispatches -- about
-   40% of it -- so the whole-call mean is diluted by construction, and a host stall landing in the
-   untimed part moves it without moving the reading. The MEDIAN accompanies the sum because the
-   window's mean is still a stalled minority's to move: [contended] is declared on a MAJORITY of the
-   window's batches exceeding twice its floor, so a bound meant to hold whenever the claim is not
-   bypassed belongs on a statistic a minority cannot move. [reused] says how many of [samples] the
-   loop did NOT dispatch (gh-ocannl-1074): a queued call that settles at depth 1 resumes the
-   calibration's synchronized singles as its window, and those launches are already counted as
-   calibration -- so the launches the loop itself dispatched are [depth * (samples - reused)].
-   [spread] is the window's [timing_result.spread], from the same samples (gh-ocannl-1558). *)
-type timed_window = {
-  samples : int;
-  reused : int;
-  wall_ms : float;
-  median_wall_ms : float;
-  spread : float;
-}
-
-(* Everything one timing call did, reported once, as it returns (gh-ocannl-1263). It replaces four
-   seams fired at different moments of the call -- the depth decision (gh-ocannl-851), each
-   calibration probe (gh-ocannl-1119), a discarded contention window (gh-ocannl-1060) and the
-   returned window (gh-ocannl-994) -- beside the decision record (gh-ocannl-1199), which their
-   consumers had to stitch together by arrival order. *)
-type timing_call = {
-  decision : batch_decision;
-  tagged : bool;
-  calibration_singles : int;
-  calibration_launches : int;
-  calibration_probes : calibration_probe list;
-  discarded_window : timed_window option;
-  window : timed_window;
-  setup_ms : float;
-  timed_ms : float;
-  timing_phase : Ir.Hip_timing_phase.probe_event option;
-}
-
 (* Trace-only observation of every timing call (gh-ocannl-1263). Default a no-op; no configuration
    selects it. A search's own accounting goes through [time_routine]'s per-call [on_call] instead,
    so it never depends on who else observes. *)
@@ -1733,15 +1334,6 @@ let timing_call_observer : timing_call Observer.t = Observer.make ~what:"timing-
    reaches the raised-call observers below. *)
 let install_timing_call_observer f = Observer.install timing_call_observer f
 let with_timing_call_observer f body = Observer.with_observer timing_call_observer f body
-
-(* gh-ocannl-2246: the sibling of [timing_call_observer] for the tagged calls that return no record
-   because they raised after their pre-dispatch validation began. See the interface. *)
-type timing_call_raised = {
-  raised_label : string;
-  raised_phase : Outcome.phase option;
-  raised_exn : exn;
-  raised_timing_phase : Ir.Hip_timing_phase.probe_event option;
-}
 
 (* The call's own exception is the one that propagates, past every observer. *)
 let timing_call_raised_observer : timing_call_raised Observer.t =
@@ -1763,16 +1355,6 @@ let report_timing_call_raised ~label ~timing_phase exn =
   in
   Observer.notify timing_call_raised_observer
     { raised_label = label; raised_phase; raised_exn; raised_timing_phase = timing_phase }
-
-(* gh-ocannl-1314: what one compile of a [tune] call cost, by phase. See the interface. *)
-type compile_record = {
-  compile_routine : string;
-  compile_stage : string;
-  compile_attempt : string;
-  compile_verdict : string;
-  compile_wall_s : float;
-  compile_cost : Ir.Compile_cost.t;
-}
 
 (* Trace-only, per domain, composed like [timing_call_observer]. *)
 let compile_observer : compile_record Observer.t = Observer.make ~what:"compile"
@@ -2547,8 +2129,6 @@ let privatize_proposals (post : LL.optimized) : (Ir.Tnode.t * Idx.symbol) list =
   walk [] post.LL.llc;
   List.rev !proposals
 
-type privatize_drop = { pd_target : Ir.Tnode.t; pd_over : Idx.symbol; pd_cause : Outcome.cause }
-
 (* gh-ocannl-1438: called with each proposal just before {!privatize_extension} validates it, inside
    the validation's refusal boundary, so a typed refusal raised here drops the proposal exactly as
    the op's own would. No workload in the tuning corpus reaches a real refusal on cc
@@ -2625,35 +2205,6 @@ let privatize_extension ~accum_prec ~static_indices sched (seg : LL.optimized) :
     [Swap] in the chain, and the inner loop is split with the outer one running inside each block. A
     site that one loop already splits keeps that split, so every site detected before is proposed
     unchanged. *)
-
-type sr_site = {
-  sr_axis : Idx.symbol;  (** The reduction loop to split: the largest-extent legal candidate. *)
-  sr_target : Ir.Tnode.t;  (** The accumulated node. *)
-  sr_red : int;  (** The [sr_axis] loop's extent. *)
-  sr_out : int;  (** The target's cell count — the site's whole output parallelism. *)
-  sr_cost : int;
-      (** Estimated segment cost: the accumulation statement's trip count — the product of every
-          enclosing loop extent, i.e. how many accumulate steps the serial nest spends on this site.
-          Ranks the sites (gh-ocannl-541): the earlier [sr_red / sr_out] integer-division ratio sent
-          every large-output site to 0, silently excluding the very sites (conv weight gradients)
-          with the most serial work to recover. *)
-  sr_dynamic : bool;  (** The gh-466 scatter form ([Set_dynamic]). *)
-  sr_swaps : (Idx.symbol * Idx.symbol) list;
-      (** The enabling interchange (gh-ocannl-537), as [(outer, inner)] pairs applied {e in order}
-          before the [Split_reduce]: each hoists an accumulation-cell loop outside [sr_axis]. Empty
-          when the site is splittable as lowered. *)
-  sr_coalesce : (Idx.symbol * Idx.symbol) option;
-      (** The reduction pair [(outer, inner)] that a [Coalesce], applied after [sr_swaps] and before
-          the split, merges into the loop [sr_axis] names (gh-ocannl-1414,
-          {!coalesce_reduction_pair}). [None] when [sr_axis] is a loop of the lowering. *)
-  sr_block_hoist : Idx.symbol list;
-      (** The accumulation-cell loops enclosing [sr_axis] once [sr_swaps] and [sr_coalesce] are
-          applied, outermost first, which the prelude interchanges the split's block loop above
-          (gh-ocannl-1412): the first pass then iterates [for block: for cells: ..], and the presets
-          give its lanes the cell axes rather than the blocks. Empty for a scatter site and where
-          that interchange is not [Op_legal]. *)
-}
-[@@deriving sexp_of]
 
 (* gh-ocannl-1697: whether two enumerations' sites are one site. By the split loop where it is a
    loop of the lowering; a coalesced site's [sr_axis] is the merged loop, which each enumeration
@@ -3080,15 +2631,6 @@ let peak_mma_fp8_override =
   lazy
     (parse_mma_peak_override ~key:"model_peak_mma_fp8"
        (Utils.get_global_arg ~arg_name:"model_peak_mma_fp8" ~default:""))
-
-type mma_peak_source =
-  | Mma_peak_config of string
-  | Mma_peak_backend of Ir.Backend_intf.mma_peak_provenance
-  | Mma_peak_scalar_alu of [ `Config | `Backend ]
-[@@deriving sexp_of]
-
-type mma_peak_result = Mma_peak_found of float * mma_peak_source | Mma_peak_unavailable of string
-[@@deriving sexp_of]
 
 let mma_peak_leg ~(limits : Ir.Backend_intf.hardware_limits) ~(accum_prec : Ir.Ops.prec)
     (format : Ir.Backend_intf.mma_input_format) =
@@ -3791,14 +3333,6 @@ type whole_flavor =
   | W_preset of { block_size : int option }
   | W_sketch of sketch_params
 
-(* Which segments of a recorded segmentation a per-segment sketch is for (gh-ocannl-1243): each
-   one's first unit in the segmentation, and their common structural pre-schedule digest. The digest
-   leaves placements out, so it cannot name a segment on its own: two segments of one structure can
-   differ in placements and want different sketches. Segments share a key only when their
-   placement-aware digests agree too ({!keyed_segments}) -- one code, one sketch, as for a model's
-   repeated layers. *)
-type seg_key = { key_units : int list; key_digest : string }
-
 let equal_seg_key a b =
   List.equal Int.equal a.key_units b.key_units && String.equal a.key_digest b.key_digest
 
@@ -3870,46 +3404,7 @@ let sketch_replay ~static_indices ~sketch plan entries =
   in
   (plan, schedule)
 
-(* gh-ocannl-1388: the seeded untuned plan as a value, so the search can seed it, name it and (in
-   gh-ocannl-1138) extend it. Deciding it and replaying it are separate steps: the untuned compile
-   does both inside one transform, the search decides once on its base lowering and replays the plan
-   in a candidate compile, and both replay through {!seeded_replay}, so the candidate compiles the
-   code the untuned compile ships. *)
-type seeded_segment =
-  | Seeded_preset
-  | Seeded_sketch of { digest : string; params : sketch_params }
-  | Seeded_sunk of { digest : string; swaps : int }
-
-(* gh-ocannl-1697: the per-segment decisions several derivations of one search share -- each
-   distinct segment code's seed and sink, keyed as {!seeded_decisions} keys them. Sound across
-   derivations under one gate, limits and settings, which a search's are: a decision is a function
-   of the segment's code alone. *)
-type seeded_memo = {
-  sm_seed : (string, sketch_params option) Hashtbl.t;
-  sm_sink : (string, int option) Hashtbl.t;
-}
-
-let seeded_memo () =
-  { sm_seed = Hashtbl.create (module String); sm_sink = Hashtbl.create (module String) }
-
-(* gh-ocannl-1138: the plan's per-segment decision rule, for the staffed search's start, which
-   applies it to the search's own segments; and a rendering of the gate it reads, which joins the
-   search shape when that start is used. Carried in the plan so that the device readings the gate
-   rests on reach [tune] only through it (gh-ocannl-1253's [limits_field_classes]). So is the plan's
-   whole derivation over another split (gh-ocannl-1697, {!seeded_resplit}), for the same reason. *)
-type seeded_start = {
-  decide : LL.optimized -> sketch_params option;
-  gate_tag : string;
-  rederive : seeded_memo -> (sr_site * int) list -> LL.optimized -> seeded_plan option;
-}
-
-and seeded_plan = {
-  sp_split : (sr_site * int) list;
-  sp_segments : (Sched.segmentation * seeded_segment list) option;
-  sp_refined : int;
-  sp_start : seeded_start option;
-  sp_admit_narrow : bool;
-}
+let seeded_memo = Seeded_memo.create
 
 type fiss_flavor =
   | F_preset of {
@@ -4408,17 +3903,6 @@ let search_segment_entries ?census ~capabilities ~arity_cuts ~scatter_packets ~i
               match search_seed_params ?census ~capabilities ~is_gpu ~is_cpu ~limits ~where pre with
               | [] -> None
               | params -> Some (key, pre, params)) )
-
-type segment_seeds = seg_key * LL.optimized * sketch_params list
-
-type search_seeding = {
-  ss_whole : sketch_params list;
-  ss_coarse_plan : Sched.segmentation;
-  ss_coarse : segment_seeds list;
-  ss_fine_plan : Sched.segmentation;
-  ss_fine : segment_seeds list;
-  ss_fine_new : segment_seeds list;
-}
 
 let search_seeding ?census ?(scatter_packets = false) ~capabilities ~is_gpu ~is_cpu ~limits
     ~static_indices base_opt =
@@ -5228,8 +4712,6 @@ let placement_enablement ~is_gpu ~limits ~static_indices ~(base : LL.optimized)
    ([mma_best_ms] against [best_ms], same device, same computation, same session, already paid
    for). *)
 
-type family_profit = Unmeasured | Pays of float | Loses of float
-
 (* Most favourable evidence wins: the prior is deleted only by evidence that contradicts it, never
    by the mere absence of a confirmation, and a single arm that measured a competitive family
    outranks another that measured a losing one (the arms search different placements; the promotion
@@ -5388,21 +4870,6 @@ let placement_floor_withheld candidates =
   List.exists candidates ~f:(fun (fc : LL.flip_candidate) ->
       (not (LL.equal_reading fc.LL.fc_default `Materialize)) && not (offers_materialize fc))
 
-type placement_surface = {
-  ps_candidates : LL.flip_candidate list;
-  ps_ordering : [ `Cost | `Enablement ];
-  ps_profit : family_profit option;
-  ps_enablement : Set.M(Ir.Tnode).t;
-  ps_disablement : Set.M(Ir.Tnode).t;
-  ps_floor_ms : materialized:Ir.Tnode.t list -> float option;
-  ps_twin_identity :
-    node_tag:(Ir.Tnode.t -> string option) ->
-    chain:(Ir.Tnode.t -> LL.reading option) ->
-    LL.flip_candidate ->
-    LL.flip_alternative ->
-    string option;
-}
-
 (* gh-ocannl-1274: the flip chain's structural-twin identity of one alternative. The neighbourhood
    is every top-level statement of the raw program ([base.source], where a node the default policy
    inlines is still present) that sets or reads the flipped node: its producers and its consumers,
@@ -5538,38 +5005,6 @@ let flip_twin_identity ~static_indices ~lineage ~inherited ~enablement ~disablem
     candidate without model coverage is never picked over the default, ties go to the default, and
     any scoring or application failure falls back to the ordinary default pipeline. *)
 
-type model_choice = {
-  mc_label : string;
-      (** ["default"] or the winning candidate's spec label (matching {!tune}'s [autotune_log]
-          labels). *)
-  mc_model_ms : float option;
-      (** The winner's roofline lower bound in ms — not a runtime prediction; [None] when selection
-          did not run (no envelope constants, automatic scheduling disabled, or the default itself
-          had no model coverage). *)
-  mc_rank_ms : float option;
-      (** The winner's ranking score in ms ({!Ir.Cost_model.ranking_seconds_of}, gh-ocannl-1253),
-          the quantity the pick minimized; at least [mc_model_ms]. [None] exactly when [mc_model_ms]
-          is. *)
-  mc_scored : int;
-      (** Model evaluations that produced a score (the default pipeline included; the fissioned flow
-          also scores per segment). *)
-  mc_skipped : int;  (** Model evaluations without coverage, excluded from ranking. *)
-  mc_rejected : int;
-      (** Candidates excluded from the ranking because their scheduled form fails
-          {!Ir.Low_level.validate_parallel} — it could not have compiled (gh-ocannl-522). *)
-  mc_excluded : int;
-  mc_placement_rank_ms : float option;
-      (** Sketch candidates kept out of the ranking on a GPU backend as not numerics-preserving
-          (gh-ocannl-1253). *)
-}
-
-(* gh-ocannl-1780: the target a decision-only reader of the model judges for (see the .mli). *)
-type model_target = {
-  mt_facts : Ir.Backend_intf.backend_facts;
-  mt_limits : Ir.Backend_intf.hardware_limits;
-  mt_capabilities : Ir.Backend_intf.codegen_capabilities;
-}
-
 (* What the model reports where it ranks nothing: the default pipeline, unscored. *)
 let no_selection =
   {
@@ -5700,14 +5135,6 @@ let model_family_search ?(on_rejected = fun () -> ()) ?(admit = fun _ -> true)
 
 (** {2 The seeded untuned default (gh-ocannl-1324)} *)
 
-type seeded_choice = {
-  sd_seeded : (int * sketch_params) list;
-  sd_sunk : (int * int) list;
-  sd_refined : int;
-  sd_split : (Ir.Tnode.t * int) list;
-  sd_fell_back : bool;
-}
-
 let seeded_choice_changed c =
   not (List.is_empty c.sd_seeded && List.is_empty c.sd_split && List.is_empty c.sd_sunk)
 
@@ -5722,8 +5149,6 @@ let reduction_sink_backend (facts : Ir.Backend_intf.backend_facts) = facts.sinks
 
 let uses_seeded_incumbent ~facts choice =
   seeded_default_backend facts || seeded_choice_changed choice
-
-type seed_gate = Min_reduction of int | Ranked of CM.preset_rates
 
 (* The threshold [auto] falls back to where the device publishes no capacity (gh-ocannl-1253):
    gh-ocannl-1324's measured value. *)
@@ -6508,7 +5933,9 @@ let seeded_decisions ?memo ?(print_census = true) ~facts ~scatter_packets ~capab
      preset rather than costing the routine its other seeds. A search's derivations share its [memo]
      (gh-ocannl-1697), and only the plan's own prints the census ([print_census]): a seeded split
      single's derivation is not the untuned plan. *)
-  let decided = match memo with Some m -> m.sm_seed | None -> Hashtbl.create (module String) in
+  let decided =
+    match memo with Some m -> Seeded_memo.seeds m | None -> Hashtbl.create (module String)
+  in
   let census_on () = print_census && log_seeding_enabled () in
   (* Each segment code's census verdict, every kind of segment included (gh-ocannl-1407). Recorded
      as decided and printed once the plan's segmentation is chosen ([census_plan]), so a segment of
@@ -6609,7 +6036,7 @@ let seeded_decisions ?memo ?(print_census = true) ~facts ~scatter_packets ~capab
       census_plan hybrid;
       (* The segments no sketch takes, one decision per distinct segment code like the seeds. *)
       let sink_decided =
-        match memo with Some m -> m.sm_sink | None -> Hashtbl.create (module String)
+        match memo with Some m -> Seeded_memo.sinks m | None -> Hashtbl.create (module String)
       in
       let segments =
         List.map hybrid ~f:(fun (_, k, _, s, pre) ->
@@ -6905,49 +6332,6 @@ let seeded_record_for_key ~(plan : Sched.segmentation) ~record (key : seg_key) =
              List.mem key.key_units start ~equal:Int.equal && start <= u && u < start + n))
         p)
 
-(* gh-ocannl-1254, the #1269 interface: what the model sees of each candidate [model_default] ranks
-   for one computation — its incumbent (the seeded plan where it starts from one, else the default
-   pipeline) and every whole-routine sketch leaf of the program it searches (the seeded plan's split
-   prelude included), each marked with whether the numerics restriction admits it — without
-   choosing. *)
-type explain_kernel = {
-  ek_compute_ms : float option;
-  ek_memory_ms : float option;
-  ek_transactions : float;
-  ek_transactions_uncovered : int;
-  ek_transactions_by_sector : (int * float) list;
-  ek_workgroup_bytes : int;
-  ek_block_threads : int;
-  ek_occupancy : float;
-  ek_staged_bytes : float;
-  ek_idle_bytes : float;
-  ek_shared_loads : float;
-  ek_barriers : float;
-}
-
-type explain = {
-  ex_floor_ms : float option;
-  ex_rank_ms : float option;
-  ex_compute_ms : float option;
-  ex_memory_ms : float option;
-  ex_spilled : bool option;
-  ex_fills : float list option;
-  ex_mma_work : float list option;
-  ex_device_gathers : float list option;
-  ex_kernels : explain_kernel list option;
-  ex_operand_loads : CM.load_count;
-  ex_admitted : bool;
-  ex_anchor : bool;
-}
-
-type segment_explain = {
-  xs_segment : string;
-  xs_candidates : (string * explain) list;
-  xs_configured : explain option;
-}
-
-type explanation = { x_routine : (string * explain) list; x_segments : segment_explain list }
-
 (** {2 The search} *)
 
 (* gh-ocannl-550: the containment properties of the search — a failed candidate costs that
@@ -6968,11 +6352,6 @@ let on_candidate_attempt : (string -> unit) Seam.t = Seam.make (fun _label -> ()
    crowns and stores needs exactly that: it substitutes a virtual clock (the attempts so far, say).
    Not a production seam: default the identity, and no config key selects it. *)
 let budget_elapsed : (float -> float) Seam.t = Seam.make Fn.id
-
-(* gh-ocannl-1440: a search's share of an enclosing call's budget ([Train.tune_placements]'
-   [tune_call_budget_seconds]). [cb_share_s] may be zero or negative, a call budget already spent:
-   the search then attempts only its untuned floors. *)
-type call_budget = { cb_total_s : float; cb_share_s : float }
 
 (* gh-ocannl-1440: the elapsed seconds a call budget's split reads, given the call's real elapsed
    seconds -- [budget_elapsed]'s counterpart one level up, read by [Train.tune_placements]. Not a
@@ -7102,125 +6481,6 @@ let with_timing_state_restored f =
       Stdlib.Printexc.raise_with_backtrace exn backtrace
 
 (** {2 The context driver (gh-ocannl-1754)} *)
-
-module type Driver = sig
-  type ctx
-  type routine
-  type program
-  type lowering
-  type code
-
-  val routine_name : routine -> string
-  val routine_id : routine -> int
-  val routine_bindings : routine -> Ir.Indexing.lowered_bindings
-  val routine_grid : routine -> Ir.C_syntax.grid_summary
-  val routine_segments : routine -> Ir.Low_level.optimized list
-  val routine_mma : routine -> Ir.C_syntax.mma_summary
-  val program_name : program -> string option
-  val program_nodes : program -> Set.M(Ir.Tnode).t
-
-  val compile :
-    ?name:string ->
-    ?lowered_transform:(Ir.Low_level.optimized -> Ir.Low_level.optimized list) ->
-    ctx ->
-    program ->
-    Ir.Indexing.unit_bindings ->
-    ctx * routine
-
-  val compile_outcome :
-    ?name:string ->
-    ?lowered_transform:(Ir.Low_level.optimized -> Ir.Low_level.optimized list) ->
-    provenance:Ir.Schedule_outcome.provenance ->
-    ?candidate:string ->
-    ctx ->
-    program ->
-    Ir.Indexing.unit_bindings ->
-    (ctx * routine) Ir.Schedule_outcome.outcome
-
-  val lower_outcome :
-    ?name:string ->
-    provenance:Ir.Schedule_outcome.provenance ->
-    ?candidate:string ->
-    ctx ->
-    program ->
-    Ir.Indexing.unit_bindings ->
-    lowering Ir.Schedule_outcome.outcome
-
-  val copy_lowering : lowering -> lowering
-  val lowered : lowering -> Ir.Low_level.optimized
-
-  val compile_lowered_outcome :
-    ?lowered_transform:(Ir.Low_level.optimized -> Ir.Low_level.optimized list) ->
-    provenance:Ir.Schedule_outcome.provenance ->
-    ?candidate:string ->
-    ctx ->
-    lowering ->
-    code Ir.Schedule_outcome.outcome
-
-  val link_outcome :
-    provenance:Ir.Schedule_outcome.provenance ->
-    ?candidate:string ->
-    code ->
-    (ctx * routine) Ir.Schedule_outcome.outcome
-
-  val backend_compiles : unit -> int
-
-  val lowered_for_decisions :
-    ?name:string ->
-    ?materialized:Ir.Tnode.t list ->
-    ?inline:Ir.Tnode.t list ->
-    ?footprint:Ir.Tnode.t list ->
-    ?facts:Ir.Backend_intf.backend_facts ->
-    ?limits:Ir.Backend_intf.hardware_limits ->
-    ?accum_prec:(Ir.Ops.prec -> Ir.Ops.prec) ->
-    ctx ->
-    program ->
-    Ir.Indexing.unit_bindings ->
-    Ir.Low_level.optimized
-
-  val lowered_transform_input : Ir.Low_level.optimized -> Ir.Low_level.optimized
-
-  val probe_link_floor :
-    ?name:string ->
-    ?as_written:bool ->
-    ?domain:Ir.Backend_intf.link_floor_domain ->
-    ctx ->
-    Ir.Low_level.optimized ->
-    Ir.Backend_intf.link_floor
-
-  val run : ?timing:bool -> ctx -> routine -> ctx
-  val await_within : ctx -> seconds:float -> bool
-  val align_timing_queue : ctx -> await:(unit -> unit) -> Ir.Hip_timing_phase.probe_event option
-  val release : ctx -> unit
-  val adopt_ancestor : ctx -> ancestor:ctx -> unit
-  val check_lineage_runnable : ctx -> routine -> unit
-  val check_launch_bindings : routine -> unit
-
-  val failure_classifier :
-    ctx -> Ir.Schedule_outcome.phase -> exn -> Ir.Schedule_outcome.classified_cause option
-
-  val rollback_execution : ctx -> int -> unit
-  val poison_lineage : ctx -> routine_name:string -> exn -> unit
-  val poisoned_failure : ctx -> exn option
-  val save_accumulation_history : ctx -> unit -> unit
-  val timing_identity : ctx -> Ir.Backend_intf.timing_identity option
-  val hardware_limits : ctx -> Ir.Backend_intf.hardware_limits
-  val codegen_capabilities : ctx -> Ir.Backend_intf.codegen_capabilities
-  val backend_facts : ctx -> Ir.Backend_intf.backend_facts
-  val same_backend : ctx -> ctx -> bool
-  val backend_name : ctx -> string
-  val ordinal : ctx -> int
-  val get_used_memory : ctx -> int
-  val placements : ctx -> Ir.Tnode.Placements.t
-  val inherits_computation : ctx -> Ir.Tnode.t -> bool
-
-  val decide_readings :
-    ?skip_empty:bool -> ctx -> Ir.Tnode.t list * Ir.Tnode.t list * Ir.Tnode.t list -> ctx
-
-  val mem : ctx -> Ir.Tnode.t -> bool
-  val to_host : ctx -> Ir.Tnode.t -> Ir.Ndarray.t
-  val from_host : ctx -> Ir.Tnode.t -> Ir.Ndarray.t -> ctx
-end
 
 module Make (D : Driver) = struct
   (** {2 Timing} *)
