@@ -1303,6 +1303,9 @@ val fission_keep_mapping :
     replicating the default segmentation (the autotuner's fissioned candidates) passes the same, so
     its segments are the untuned pipeline's. *)
 
+type segment_class = [ `Normal | `Zeros | `Solo ]
+(** A fissioned segment's kind ({!fission_scheduled} states what each one is scheduled with). *)
+
 val fission_scheduled :
   ?promote_locals:bool ->
   ?arity_cuts:bool ->
@@ -1312,7 +1315,7 @@ val fission_scheduled :
   zero_sched:(Tnode.t list -> schedule) ->
   static_indices:Indexing.static_symbol list ->
   Low_level.optimized ->
-  ([ `Normal | `Zeros | `Solo ] * Low_level.optimized * schedule * Low_level.optimized) list
+  (segment_class * Low_level.optimized * schedule * Low_level.optimized) list
 (** The kernel-fission pipeline underlying {!maybe_default_schedules}, with caller-supplied
     per-segment schedules and a per-segment result: the routine's top-level statements are
     partitioned at cross-workgroup dependency edges exactly as described there (edges the aligned
@@ -1380,7 +1383,7 @@ val fission_scheduled :
     coalescing) are restored. {!maybe_default_schedules} passes [true] on GPU backends, where a
     serial nest costs orders of magnitude more than on CPU. *)
 
-type segment_kind = [ `Normal | `Zeros | `Solo | `Unfolded ] [@@deriving sexp, equal]
+type segment_kind = [ segment_class | `Unfolded ] [@@deriving sexp, equal]
 (** A recorded segment's kind: a derived segment's ([`Normal], [`Zeros], [`Solo]), or [`Unfolded]
     (gh-ocannl-1480) -- the unfissioned routine's one segment whose head is a whole-node zero left
     whole although its fold is provable. A [`Normal] segment opening with such a zero is a folded
@@ -1395,7 +1398,7 @@ type segmentation = (segment_kind * int) list [@@deriving sexp, equal]
     cache persists it with a fissioned winner, so a replay cuts where the winner was cut instead of
     re-deriving the cuts under the current policy. *)
 
-val segment_class : segment_kind -> [ `Normal | `Zeros | `Solo ]
+val segment_class : segment_kind -> segment_class
 (** The kind a recorded segment is replayed as: [`Unfolded] is a [`Normal] segment. *)
 
 val fission_segmented :
@@ -1409,8 +1412,7 @@ val fission_segmented :
   zero_sched:(Tnode.t list -> schedule) ->
   static_indices:Indexing.static_symbol list ->
   Low_level.optimized ->
-  segmentation
-  * ([ `Normal | `Zeros | `Solo ] * Low_level.optimized * schedule * Low_level.optimized) list
+  segmentation * (segment_class * Low_level.optimized * schedule * Low_level.optimized) list
 (** {!fission_scheduled}, also returning the segmentation of its result (one element per tuple), or
     — given [replay = (segmentation, schedule)] — applying that recorded segmentation instead of
     deriving one. [scatter_packets] prepares the same row-owned scatter statements before deriving

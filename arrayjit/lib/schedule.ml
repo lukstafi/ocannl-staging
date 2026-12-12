@@ -8701,11 +8701,14 @@ let summarize_stmt plc (stmt : Low_level.t) : stmt_summary option =
           s_scope_declares = List.dedup_and_sort !declares ~compare:Low_level.compare_scope_id;
         }
 
+(* A fissioned segment's kind; a recorded segmentation's [segment_kind] adds [`Unfolded]. *)
+type segment_class = [ `Normal | `Zeros | `Solo ] [@@deriving sexp, equal]
+
 type funit = {
   f_stmts : Low_level.t list;  (** Leading comments/noops + the statement, original order. *)
   f_index : int;  (** Position among units, for scope-replication validity ranges. *)
   f_sum : stmt_summary option;
-  f_kind : [ `Normal | `Zeros | `Solo ];
+  f_kind : segment_class;
   f_chains : chain_loop list list;
       (** The statement's chains analyzed standalone ([[]] for non-[`Normal] units): the
           no-parallelism-loss baseline for aligned segment merging (see {!aligned_merge}). *)
@@ -8818,7 +8821,7 @@ let collect_units ?max_chain ~fold plc (opt : Low_level.optimized) (stmts : Low_
 
 type segment = {
   g_units : funit list;
-  g_kind : [ `Normal | `Zeros | `Solo ];
+  g_kind : segment_class;
   g_reads : Set.M(Tn).t;
   g_writes : Set.M(Tn).t;
   g_chains : chain_loop list list;
@@ -9571,12 +9574,12 @@ let reduction_zero_fold ~zero_sched (opt : Low_level.optimized) (zero : Low_leve
    a whole-node zero left as it is although its fold is provable. Without it a replay could not tell
    that segment from a folded one -- a [`Normal] segment opening with a [`Zeros] unit, which it
    rebuilds expanded -- and replayed every such single-kernel winner as code it was not timed as. *)
-type segment_kind = [ `Normal | `Zeros | `Solo | `Unfolded ] [@@deriving sexp, equal]
+type segment_kind = [ segment_class | `Unfolded ] [@@deriving sexp, equal]
 type segmentation = (segment_kind * int) list [@@deriving sexp, equal]
 
-let segment_class : segment_kind -> [ `Normal | `Zeros | `Solo ] = function
+let segment_class : segment_kind -> segment_class = function
   | `Unfolded -> `Normal
-  | (`Normal | `Zeros | `Solo) as k -> k
+  | #segment_class as k -> k
 
 let misfit_segmentation what =
   raise
@@ -9848,8 +9851,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
 let fission_segmented ?(scatter_packets = false) ?(promote_locals = false) ?(arity_cuts = false)
     ?(fold_zeros = false) ?keep_mapping ?replay ~(preset : Low_level.optimized -> schedule)
     ~(zero_sched : Tn.t list -> schedule) ~static_indices (opt : Low_level.optimized) :
-    segmentation
-    * ([ `Normal | `Zeros | `Solo ] * Low_level.optimized * schedule * Low_level.optimized) list =
+    segmentation * (segment_class * Low_level.optimized * schedule * Low_level.optimized) list =
   let opt = if scatter_packets then packetize_scatter opt else opt in
   let plc = opt.Low_level.optimize_ctx.placements in
   let stmts = Low_level.flat_lines [ opt.Low_level.llc ] in
