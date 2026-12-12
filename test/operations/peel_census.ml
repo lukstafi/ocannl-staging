@@ -431,14 +431,12 @@ let () =
               };
         }
     in
-    let report = ref None in
-    let peeled =
-      LL.peel_accum_nest
-        ~report:(fun r -> report := Some r)
+    let peeled, report =
+      LL.peel_accum_nest_reported
         ~loop_ranges:(Ir.Affine.Loop_ranges.of_bindings [ (w, (0, 3)) ])
         ~free_of:[] nest
     in
-    (Option.is_some peeled, Option.value_exn !report)
+    (Option.is_some peeled, report)
   in
   let peeled_lane, lane_report = report_of ~cell:`Per_lane in
   let peeled_shared, shared_report = report_of ~cell:`Shared in

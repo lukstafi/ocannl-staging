@@ -10594,14 +10594,15 @@ let within_accum_box ~loop_ranges ~dominating_guards coords =
    can diverge on it; and a multi-accumulator hoist could not be a [Local_scope] value at all (scope
    purity forbids a sibling [Set] inside a scope body) — it would need the [Declare_local] statement
    form. A transform that starts minting fused reduction bodies must extend this peel alongside. *)
-let peel_accum_nest ?(extra_level = fun _ _ -> false) ?report ?(dominating_guards = []) ~loop_ranges
-    ~free_of body :
+let peel_accum_nest_reported ?(extra_level = fun _ _ -> false) ?(dominating_guards = [])
+    ~loop_ranges ~free_of body :
     (Tn.t
     * Indexing.axis_index array
     * [ `Update of scalar_t | `Scope of scope_id * t list ]
     * string
     * (t -> t))
-    option =
+    option
+    * peel_report =
   let idx_mentions sym (idx : Indexing.axis_index) =
     match idx with
     | Indexing.Iterator s -> Indexing.equal_symbol s sym
@@ -10744,9 +10745,10 @@ let peel_accum_nest ?(extra_level = fun _ _ -> false) ?report ?(dominating_guard
             else reached (tn, idcs, base, debug, rebuild))
     | _ -> refuse Refused_not_a_nest
   in
-  let result, rep = peel ~free_of ~pending:[] ~levels:0 ~guards:[] ~rebuild:(fun b -> b) body in
-  Option.iter report ~f:(fun f -> f rep);
-  result
+  peel ~free_of ~pending:[] ~levels:0 ~guards:[] ~rebuild:(fun b -> b) body
+
+let peel_accum_nest ?extra_level ?dominating_guards ~loop_ranges ~free_of body =
+  fst (peel_accum_nest_reported ?extra_level ?dominating_guards ~loop_ranges ~free_of body)
 
 (* gh-ocannl-1151: the accumulator-width decision of one reduction level, extracted from code
    generation's [decide_accum_width] (c_syntax.ml, gh-ocannl-754) so that code generation and
@@ -10768,21 +10770,18 @@ type accum_decision =
     }
 
 let decide_accum_width ?dominating_guards ~extra_level ~loop_ranges ~index ~from_ ~to_ body =
-  let report = ref None in
   match
-    peel_accum_nest ~extra_level ?dominating_guards
-      ~report:(fun r -> report := Some r)
-      ~loop_ranges ~free_of:[ index ] body
+    peel_accum_nest_reported ~extra_level ?dominating_guards ~loop_ranges ~free_of:[ index ] body
   with
-  | None ->
+  | None, report ->
       Accum_not_a_nest
-        (match !report with
-        | Some { refusal = Some refusal; _ } -> refusal
-        | _ ->
-            (* [peel_accum_nest] reports exactly once, and a [None] result carries a refusal; this
-               arm exists only so a census cannot invent a verdict. *)
+        (match report.refusal with
+        | Some refusal -> refusal
+        | None ->
+            (* A [None] result carries a refusal; this arm exists only so a census cannot invent a
+               verdict. *)
             Refused_not_a_nest)
-  | Some (tn, idcs, base, debug, rebuild) ->
+  | Some (tn, idcs, base, debug, rebuild), report ->
       (* The declines, in the order the serial rendering has always applied them: routine logging
          keeps the node-addressed per-step [Set] trace (C_syntax.try_localize_serial_reduce says
          why, gh-ocannl-2111); a dead level performs no accesses (the peel's own refusal covers the
@@ -10797,7 +10796,7 @@ let decide_accum_width ?dominating_guards ~extra_level ~loop_ranges ~index ~from
           | `Update llsc when mentions_rng_conversion llsc -> Some Skip_accum_pinned
           | `Update _ | `Scope _ -> None
       in
-      Accum_base { tn; idcs; base; debug; rebuild; report = !report; pinned }
+      Accum_base { tn; idcs; base; debug; rebuild; report = Some report; pinned }
 
 (** Whether the decision holds the accumulator at the backend's residency: a base the level
     localizes ([pinned = None]) that {!accum_base_widens}. A scope-form base whose scope local an

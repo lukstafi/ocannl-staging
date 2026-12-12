@@ -1047,14 +1047,13 @@ type peel_report = {
           returned [Some]. *)
 }
 [@@deriving sexp_of]
-(** What one {!peel_accum_nest} call decided, beyond whether it succeeded (gh-ocannl-733). Reported
-    to the optional [~report] callback on every call, success or refusal; [C_syntax] turns it into
-    the per-routine peel census, so that a test can pin which DECISION produced a kernel and not
-    only which form was rendered. *)
+(** What one {!peel_accum_nest} call decided, beyond whether it succeeded (gh-ocannl-733).
+    {!peel_accum_nest_reported} returns it beside the result, success or refusal; [C_syntax] turns
+    it (through {!decide_accum_width}) into the per-routine peel census, so that a test can pin
+    which DECISION produced a kernel and not only which form was rendered. *)
 
 val peel_accum_nest :
   ?extra_level:(Indexing.symbol -> axis_type -> bool) ->
-  ?report:(peel_report -> unit) ->
   ?dominating_guards:scalar_arg list ->
   loop_ranges:Affine.Loop_ranges.t ->
   free_of:Indexing.symbol list ->
@@ -1109,12 +1108,27 @@ val peel_accum_nest :
     [Schedule] need it as much as codegen does, since a refused mint there turns segment seams into
     narrowing points instead of merely declining an optimization.
 
-    [report], when given, is called EXACTLY ONCE per call with the {!peel_report} of what was
-    decided — how many levels were peeled, which verdict each peeled guard earned, and the refusal
-    where there was one (gh-ocannl-733). The result alone cannot answer that: two nests differing
-    only in whether the accumulated cell mentions the enclosing index peel a different number of
-    levels under a different guard verdict and render the same localized kernel. Codegen passes a
-    reporter that accumulates the per-routine peel census; the schedule mints pass none. *)
+    {!peel_accum_nest_reported} also returns what was decided. *)
+
+val peel_accum_nest_reported :
+  ?extra_level:(Indexing.symbol -> axis_type -> bool) ->
+  ?dominating_guards:scalar_arg list ->
+  loop_ranges:Affine.Loop_ranges.t ->
+  free_of:Indexing.symbol list ->
+  t ->
+  (Tnode.t
+  * Indexing.axis_index array
+  * [ `Update of scalar_t | `Scope of scope_id * t list ]
+  * string
+  * (t -> t))
+  option
+  * peel_report
+(** {!peel_accum_nest}, with the {!peel_report} of what it decided beside the result — how many
+    levels were peeled, which verdict each peeled guard earned, and the refusal where there was one
+    (gh-ocannl-733). The result alone cannot answer that: two nests differing only in whether the
+    accumulated cell mentions the enclosing index peel a different number of levels under a
+    different guard verdict and render the same localized kernel. {!decide_accum_width} carries it
+    to codegen's per-routine peel census. *)
 
 (** Why {!decide_accum_width} declined a base {!peel_accum_nest} reached. *)
 type accum_skip =
