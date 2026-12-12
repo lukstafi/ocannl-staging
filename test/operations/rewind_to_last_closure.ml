@@ -476,17 +476,19 @@ let exact_allocated_nodes () =
   p_all2 "and its values read back" !read_back [| 0.5; -2. |] ~f:Float.equal
 
 (* gh-ocannl-2846: the frontend creates every node through one recording constructor, whatever
-   initializes it. Each node a rewound window created -- a computed value and its gradient, a scalar
-   fill, a reshaped, a kept-shape and a padded host array -- is refused afterwards, checked node by
-   node (a tensor's own check reads its value first, which would hide an unrecorded gradient), while
-   a node created in the same window outside the frontend stays valid. *)
+   initializes it. Each node a rewound window created -- a fetch-defined leaf and an operation's
+   result with their gradients, a scalar fill, a reshaped, a kept-shape and a padded host array --
+   is refused afterwards, checked node by node (a tensor's own check reads its value first, which
+   would hide an unrecorded gradient), while a node created in the same window outside the frontend
+   stays valid. *)
 let every_creation_path () =
   Tensor.rewind_to_last_closure ();
   let host values =
     Ir.Ndarray.as_array Ir.Ops.Single
       (Bigarray.genarray_of_array1 (Bigarray.Array1.of_array Float32 C_layout values))
   in
-  let computed = leaf ~grad_spec:Require_grad "rw_path_computed" [| 1.; 2. |] in
+  let fetched = leaf ~grad_spec:Require_grad "rw_path_fetched" [| 1.; 2. |] in
+  let%op computed = relu fetched in
   let filled =
     Tensor.term ~init_data:(Broadcast 0.5) ~label:[ "rw_path_fill" ] ~output_dims:[ 2 ] ()
   in
@@ -510,7 +512,7 @@ let every_creation_path () =
       ~label:[ "rw_path_padded" ] ()
   in
   let standalone =
-    Ir.Tnode.create (Ir.Tnode.Default Ir.Ops.single) ~id:computed.Tensor.value.Ir.Tnode.id
+    Ir.Tnode.create (Ir.Tnode.Default Ir.Ops.single) ~id:fetched.Tensor.value.Ir.Tnode.id
       ~label:[ "rw_path_standalone" ]
       ~unpadded_dims:(lazy [| 2 |])
       ~padding:(lazy None)
@@ -521,8 +523,10 @@ let every_creation_path () =
   let check tn () = Option.iter !Ir.Tnode.validity_check ~f:(fun check -> check tn) in
   let frontend =
     [
-      ("a computed value", computed.Tensor.value);
-      ("its gradient", (Option.value_exn computed.Tensor.diff).grad);
+      ("a fetch-defined leaf", fetched.Tensor.value);
+      ("the leaf's gradient", (Option.value_exn fetched.Tensor.diff).grad);
+      ("a computed result", computed.Tensor.value);
+      ("the result's gradient", (Option.value_exn computed.Tensor.diff).grad);
       ("a scalar fill", filled.Tensor.value);
       ("a reshaped host array", reshaped.Tensor.value);
       ("a kept-shape host array", kept.Tensor.value);

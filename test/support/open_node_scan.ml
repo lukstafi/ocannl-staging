@@ -23,7 +23,8 @@
       payload, a tuple pattern, module initialization), since the scan would not know what to call
       it.
     - {b The exports} are [arrayjit/lib/tnode.mli]'s [val] declarations at its top level, a literal
-      [include sig ... end] read as its items. A creator declared there must carry an
+      [include sig ... end] read as its items; where a name is declared more than once, the last
+      declaration is the export, as the compiler reads it. A creator declared there must carry an
       [[\@\@alert frontend_unrecorded]] attribute (also spelled [ocaml.alert]) in a payload form the
       compiler reads: the name alone or applied to one string literal. A derived creator declared
       nowhere the scan reads is internal to [tnode.ml] and reported as such -- unless the interface
@@ -202,7 +203,9 @@ let check_exports ~file ~(creators : creators) source =
             []
         | _ -> [])
   in
-  let declared = declarations signature in
+  (* A later declaration of a name shadows an earlier one: the interface exports the last, so the
+     lookups below read the declarations last first. *)
+  let declared = List.rev (declarations signature) in
   let findings = ref [] in
   let exported =
     List.filter_map creators.names ~f:(fun creator ->

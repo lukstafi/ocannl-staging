@@ -91,6 +91,13 @@ let () =
     (refused (alerted "create" ^ "include sig " ^ bare "create_pair" ^ "end\n") "create_pair");
   reads_create ~alerted:true "a creator declared with its alert inside include sig is read"
     ("include sig " ^ alerted "create" ^ "end\n" ^ alerted "create_pair");
+  p "an alerted declaration in include sig shadowed by a later bare one is refused"
+    (refused
+       ("include sig " ^ alerted "create_pair" ^ "end\n" ^ alerted "create" ^ bare "create_pair")
+       "create_pair");
+  reads_create ~alerted:true
+    "a bare declaration in include sig shadowed by a later alerted one is read as alerted"
+    ("include sig " ^ bare "create" ^ "end\n" ^ alerted "create" ^ alerted "create_pair");
   p "an undeclared creator beside an include of a named module type is refused, fail-closed"
     (List.exists (exports (alerted "create" ^ "include Comparator.S with type t := t\n")).findings
        ~f:(String.is_substring ~substring:"Tnode.create_pair creates a node"));
