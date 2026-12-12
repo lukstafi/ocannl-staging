@@ -75,11 +75,12 @@ let find (type a) snapshot (cell : a cell) : a =
 
 let replace snapshot cell value =
   check_layer snapshot cell ~what:"replace";
+  let same (Entry (c, _)) = Stdlib.Type.Id.uid c.id = Stdlib.Type.Id.uid cell.id in
+  if not (List.exists snapshot.values ~f:same) then
+    invalid_arg [%string "Session.replace: %{cell.name} was made after the snapshot"];
   {
     snapshot with
-    values =
-      List.map snapshot.values ~f:(fun (Entry (c, _) as e) ->
-          if Stdlib.Type.Id.uid c.id = Stdlib.Type.Id.uid cell.id then Entry (cell, value) else e);
+    values = List.map snapshot.values ~f:(fun e -> if same e then Entry (cell, value) else e);
   }
 
 let differences snapshot =

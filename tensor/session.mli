@@ -63,10 +63,11 @@ val capture : layer -> snapshot
 
 val find : snapshot -> 'a cell -> 'a
 (** The value the snapshot holds for the cell. Raises [Invalid_argument] for a cell of another
-    layer. *)
+    layer, or one made after the snapshot. *)
 
 val replace : snapshot -> 'a cell -> 'a -> snapshot
-(** The snapshot holding [v] for the cell. Raises [Invalid_argument] for a cell of another layer. *)
+(** [replace snapshot cell v] is the snapshot holding [v] for the cell. Raises [Invalid_argument]
+    for a cell of another layer, or one made after the snapshot. *)
 
 val differences : snapshot -> string list
 (** The names of the snapshot's cells whose current value is not physically the captured one: a

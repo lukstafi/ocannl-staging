@@ -2025,38 +2025,41 @@ let restore_checkpoint ?omit ~provenance ck =
         Weak_discards.replace (discarded_nodes ()) tn provenance;
         if !id_neutral_depth > 0 then window_discarded_nodes := tn :: !window_discarded_nodes);
     install_validity_check ());
-  if not (skip "roots") then (
-    (* The checkpoint's roots, wholesale: a root a discarded construction embedded (via [Tensor.op]
-       or [%cd]'s [embed_forward_code]) is a root again, with its handout marker reset -- only a
-       root is ever taken, so these are all the markers the window could have set. External handouts
-       are not taken back. *)
-    let fwd =
-      Map.filter_keys (Session.find g_session forward_roots) ~f:(fun id ->
-          not (Set.mem handouts.fwd_out id))
-    in
-    (* The surviving backprop roots (gh-ocannl-1745): a root the GC reclaimed since the checkpoint
-       had no holder, so no one can name it again, and its leaves go back (gh-ocannl-1804) -- unless
-       its code was handed out, which a routine outlives the tensor with. So the handouts are
-       filtered first, and again for a leaf handed out after an earlier hand-back. *)
-    let not_handed_out =
-      Map.filter ~f:(fun e ->
-          not (Option.exists (Weak_root.grad_uid e) ~f:(Set.mem handouts.bprop_out)))
-    in
-    let bprop =
-      not_handed_out (Weak_root.prune (not_handed_out (Session.find g_session backprop_roots)))
-    in
-    (* The owner cells follow (gh-ocannl-1796), a reclaimed root's included: its entry holds its
-       cell, so whether the GC got to it changes nothing about its readers. *)
-    restore_root_cells ~restored:fwd;
-    Session.set_at_boundary forward_roots fwd;
-    Session.set_at_boundary backprop_roots bprop;
-    List.iter (Weak_root.live fwd) ~f:(fun t -> t.consumption.fwd <- Not_handed_out);
-    List.iter (Weak_root.live bprop) ~f:(fun t -> t.consumption.bprop <- Not_handed_out));
+  (* The layer's cells as the checkpoint captured them, every one, but for what a negative control
+     omits ([keep]) and the roots, which come back filtered. *)
+  let keep cell snapshot = Session.replace snapshot cell (Session.get cell) in
+  let restored = ref g_session in
+  (if skip "roots" then restored := keep forward_roots (keep backprop_roots !restored)
+   else
+     (* The checkpoint's roots, wholesale: a root a discarded construction embedded (via [Tensor.op]
+        or [%cd]'s [embed_forward_code]) is a root again, with its handout marker reset -- only a
+        root is ever taken, so these are all the markers the window could have set. External
+        handouts are not taken back. *)
+     let fwd =
+       Map.filter_keys (Session.find g_session forward_roots) ~f:(fun id ->
+           not (Set.mem handouts.fwd_out id))
+     in
+     (* The surviving backprop roots (gh-ocannl-1745): a root the GC reclaimed since the checkpoint
+        had no holder, so no one can name it again, and its leaves go back (gh-ocannl-1804) --
+        unless its code was handed out, which a routine outlives the tensor with. So the handouts
+        are filtered first, and again for a leaf handed out after an earlier hand-back. *)
+     let not_handed_out =
+       Map.filter ~f:(fun e ->
+           not (Option.exists (Weak_root.grad_uid e) ~f:(Set.mem handouts.bprop_out)))
+     in
+     let bprop =
+       not_handed_out (Weak_root.prune (not_handed_out (Session.find g_session backprop_roots)))
+     in
+     (* The owner cells follow (gh-ocannl-1796), a reclaimed root's included: its entry holds its
+        cell, so whether the GC got to it changes nothing about its readers. *)
+     restore_root_cells ~restored:fwd;
+     restored := Session.replace (Session.replace !restored forward_roots fwd) backprop_roots bprop;
+     List.iter (Weak_root.live fwd) ~f:(fun t -> t.consumption.fwd <- Not_handed_out);
+     List.iter (Weak_root.live bprop) ~f:(fun t -> t.consumption.bprop <- Not_handed_out));
   (* The seed singleton as it was at the checkpoint: one created since is dropped, one replaced
      since ([set_random_seed]) comes back. *)
-  if not (skip "seed") then (
-    Session.set_at_boundary random_seed (Session.find g_session random_seed);
-    Session.set_at_boundary random_seeds_created (Session.find g_session random_seeds_created));
+  if skip "seed" then restored := keep random_seed (keep random_seeds_created !restored);
+  Session.restore !restored;
   open_nodes := g_open_nodes;
   if not (skip "nodes") then List.iter ck.ck_nodes ~f:Tn.restore_open;
   Shape.Checkpoint.rewind ?omit ck.ck_shape ~provenance

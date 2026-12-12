@@ -48,4 +48,11 @@ let () =
   p "a replaced capture restores the replacement, and the original keeps its value"
     (Session.get counted = 9 && Session.find snapshot counted = 1);
   p "a capture refuses a cell of another layer"
-    (match Session.find snapshot other with _ -> false | exception Invalid_argument _ -> true)
+    (match Session.find snapshot other with _ -> false | exception Invalid_argument _ -> true);
+  let later = Session.counted layer "later" 0 in
+  p "a capture refuses a cell its layer made after it, to read or to replace"
+    ((match Session.find snapshot later with _ -> false | exception Invalid_argument _ -> true)
+    &&
+    match Session.replace snapshot later 1 with
+    | _ -> false
+    | exception Invalid_argument _ -> true)
