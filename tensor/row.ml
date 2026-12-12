@@ -8611,13 +8611,13 @@ let%track4_sexp get_proj_equations ?spec (inequalities : constraint_ list) proj_
             Concat proj_dims)
   in
   let rec expand_dims = function
-    | { beg_dims; dims; bcast = Row_var v; _ } when Option.is_some (find_row env.row_env v) -> (
+    | { beg_dims; dims; bcast = Row_var v; _ } -> (
         match find_row env.row_env v with
         | Some (Solved_row r) ->
             let more_dims = expand_dims r in
             beg_dims @ more_dims @ dims
-        | _ -> beg_dims @ dims)
-    | { beg_dims; dims; _ } -> beg_dims @ dims
+        | Some (Bounds_row _) | None -> beg_dims @ dims)
+    | { beg_dims; dims; bcast = Broadcastable; _ } -> beg_dims @ dims
   in
   let match_rows ~(with_broadcasting : bool) (r1 : row) (r2 : row) : proj_equation list =
     let dims1 : dim list = expand_dims r1 in
