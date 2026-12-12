@@ -621,6 +621,533 @@ let lookup_ternary_op ~loc tern_op =
         @@ Location.error_extensionf ~loc "ppx_ocannl %%cd: expected a ternary operator, one of: %s"
              (table_keys ternary_ops) ))
 
+let shape_infer loc (lhs : result) =
+  match (lhs.slot, lhs.typ) with
+  | LHS, No_grad_tensor_intro _ ->
+      [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t.Tensor.shape]
+  | RHS1, No_grad_tensor_intro _ ->
+      [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t1.Tensor.shape]
+  | RHS2, No_grad_tensor_intro _ ->
+      [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t2.Tensor.shape]
+  | RHS3, No_grad_tensor_intro _ ->
+      [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t3.Tensor.shape]
+  | Prod, No_grad_tensor_intro _ ->
+      (* Product-space intermediate (gh-512): its shape is the operation's product-space proxy —
+         result axes then contracted axes; see [Shape.product_space_shape]. *)
+      [%expr
+        Shape.infer_equal [%e lhs.expr].Tensor.shape (Lazy.force projections.Tensor.product_shape)]
+  | _ -> [%expr ()]
+
+(* An assignment's operation over its right-hand-side operands, with the operator ['op] as written
+   ([string]) or as translated ([expression]). *)
+type 'op operation =
+  | Unary of { op : 'op; rhs : expression }
+  | Binary of { op : 'op; rhs1 : expression; rhs2 : expression }
+  | Ternary of { op : 'op; rhs1 : expression; rhs2 : expression; rhs3 : expression }
+
+let operands = function
+  | Unary { rhs; _ } -> [ rhs ]
+  | Binary { rhs1; rhs2; _ } -> [ rhs1; rhs2 ]
+  | Ternary { rhs1; rhs2; rhs3; _ } -> [ rhs1; rhs2; rhs3 ]
+
+(* What an assignment with explicit projections writes into its left-hand side. *)
+type assign_kind =
+  | Accum_op of { initialize_neutral : bool; accum : expression; operation : expression operation }
+  | Set_vec_unop of { op : expression; rhs : expression }
+      (** Vector unary operations do not accumulate: they set the values directly. *)
+
+(* An assignment whose projections are [projections] if given, else the enclosing definition's
+   [projections] re-slotted by the operands' slots; [trace] is the string the projections' debug
+   trace records for it. *)
+let process_assign ~punned ~bad_pun_hints ~loop ~loc ~kind ~trace ~lhs ?projections ~proj_in_scope
+    () =
+  let lhs_result = loop ~proj_in_scope:true lhs in
+  let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS lhs_result in
+  let rhses =
+    match kind with
+    | Accum_op { operation; _ } -> operands operation
+    | Set_vec_unop { rhs; _ } -> [ rhs ]
+  in
+  let rhses =
+    List.zip_exn
+      (List.take [ (RHS1, "RHS1"); (RHS2, "RHS2"); (RHS3, "RHS3") ] (List.length rhses))
+      rhses
+  in
+  let setup_rs =
+    List.map rhses ~f:(fun ((slot, _), rhs) ->
+        setup_array ~punned ~bad_pun_hints ~for_slot:slot @@ loop ~proj_in_scope rhs)
+  in
+  let projections_lazy, projections_debug =
+    match projections with
+    | Some prjs -> ([%expr [%e prjs].Tensor.projections], [%expr [%e prjs].Tensor.projections_debug])
+    | None ->
+        let lhs_dims = project_p_dims "LHS" lhs.pexp_loc setup_l in
+        let rhs_dims =
+          List.map2_exn rhses setup_rs ~f:(fun ((_, debug), _) setup ->
+              project_p_dims debug lhs.pexp_loc setup)
+        in
+        let project_lhs = project_p_slot "LHS" lhs.pexp_loc setup_l in
+        let project_rhs =
+          List.map2_exn rhses setup_rs ~f:(fun ((_, debug), rhs) setup ->
+              project_p_slot debug rhs.pexp_loc setup)
+        in
+        let proj_lazy =
+          [%expr
+            lazy
+              (let p = Lazy.force projections.Tensor.projections in
+               Ir.Indexing.
+                 {
+                   components = p.components;
+                   extent_syms = p.extent_syms;
+                   lhs_dims = [%e lhs_dims];
+                   rhs_dims = [%e Ast_builder.Default.pexp_array ~loc rhs_dims];
+                   project_lhs = [%e project_lhs];
+                   project_rhs = [%e Ast_builder.Default.pexp_array ~loc project_rhs];
+                   debug_info =
+                     {
+                       p.debug_info with
+                       trace = ([%e trace], Ir.Indexing.unique_debug_id ()) :: p.debug_info.trace;
+                     };
+                 })]
+        in
+        let proj_debug =
+          match kind with
+          | Set_vec_unop _ -> [%expr projections.Tensor.projections_debug]
+          | Accum_op _ ->
+              let slot_suffix =
+                slot_permutation_suffix ~lhs_slot:setup_l.slot
+                  ~rhs_slots:
+                    (Array.of_list_map setup_rs ~f:(fun (setup : array_setup) -> setup.slot))
+              in
+              if String.is_empty slot_suffix then [%expr projections.Tensor.projections_debug]
+              else
+                let suffix_expr = Ast_builder.Default.estring ~loc slot_suffix in
+                [%expr projections.Tensor.projections_debug ^ [%e suffix_expr]]
+        in
+        (proj_lazy, proj_debug)
+  in
+  let write =
+    match kind with
+    | Accum_op { initialize_neutral; accum; operation } ->
+        let initialize_neutral = if initialize_neutral then [%expr true] else [%expr false] in
+        let rhs =
+          match operation with
+          | Unary { op; _ } -> [%expr Unop { op = [%e op]; rhs }]
+          | Binary { op; _ } -> [%expr Binop { op = [%e op]; rhs1; rhs2 }]
+          | Ternary { op; _ } -> [%expr Ternop { op = [%e op]; rhs1; rhs2; rhs3 }]
+        in
+        [%expr
+          Ir.Assignments.Accum_op
+            {
+              initialize_neutral = [%e initialize_neutral];
+              accum = [%e accum];
+              lhs;
+              rhs = [%e rhs];
+              projections = [%e projections_lazy];
+              projections_debug = [%e projections_debug];
+            }]
+    | Set_vec_unop { op; _ } ->
+        [%expr
+          Ir.Assignments.Set_vec_unop
+            {
+              lhs;
+              op = [%e op];
+              rhs;
+              projections = [%e projections_lazy];
+              projections_debug = [%e projections_debug];
+            }]
+  in
+  (* FIXME: might be better to treat missing operands as zeros or errors rather than eliding the
+     code, only lhs should decide whether to elide the code. *)
+  let write_if_present =
+    match setup_rs with
+    | [ r ] -> [%expr Option.map [%e r.array_opt] ~f:(fun rhs -> [%e write])]
+    | [ r1; r2 ] ->
+        [%expr Option.map2 [%e r1.array_opt] [%e r2.array_opt] ~f:(fun rhs1 rhs2 -> [%e write])]
+    | [ r1; r2; r3 ] ->
+        [%expr
+          Option.map3 [%e r1.array_opt] [%e r2.array_opt] [%e r3.array_opt]
+            ~f:(fun rhs1 rhs2 rhs3 -> [%e write])]
+    | _ -> assert false (* One setup per operand, and an operation has one to three. *)
+  in
+  let body_for_lhs =
+    [%expr
+      [%e shape_infer loc lhs_result];
+      [%e write_if_present]]
+  in
+  assignment ~punned ~lhs:setup_l ~rhses:setup_rs ~body_for_lhs ()
+
+(* [accu_op] accumulating [operation] with explicit projections (see [process_assign]). The
+   projections' trace names a unary operation's operators as written, the others' as translated. *)
+let process_accum_op ~punned ~bad_pun_hints ~loop ~loc ~accu_op ~lhs ~operation ?projections
+    ~proj_in_scope () =
+  let initialize_neutral, accum = lookup_assignment_op ~loc accu_op in
+  let operation, trace =
+    match operation with
+    | Unary { op = un_op; rhs } ->
+        let _, op = lookup_unary_op ~loc un_op in
+        ( Unary { op; rhs },
+          [%expr "ppx_cd " ^ [%e string_expr ~loc accu_op] ^ " " ^ [%e string_expr ~loc un_op]] )
+    | Binary { op = bin_op; rhs1; rhs2 } ->
+        let _, op = lookup_binary_op ~loc bin_op in
+        ( Binary { op; rhs1; rhs2 },
+          [%expr "ppx_cd " ^ [%e expr2string_or_empty accum] ^ " " ^ [%e expr2string_or_empty op]]
+        )
+    | Ternary { op = tern_op; rhs1; rhs2; rhs3 } ->
+        let _, op = lookup_ternary_op ~loc tern_op in
+        ( Ternary { op; rhs1; rhs2; rhs3 },
+          [%expr "ppx_cd " ^ [%e expr2string_or_empty accum] ^ " " ^ [%e expr2string_or_empty op]]
+        )
+  in
+  process_assign ~punned ~bad_pun_hints ~loop ~loc
+    ~kind:(Accum_op { initialize_neutral; accum; operation })
+    ~trace ~lhs ?projections ~proj_in_scope ()
+
+let process_vec_unop ~punned ~bad_pun_hints ~loop ~loc ~lhs ~vec_un_op ~rhs ?projections
+    ~proj_in_scope () =
+  let _, op = lookup_vec_unary_op ~loc vec_un_op in
+  process_assign ~punned ~bad_pun_hints ~loop ~loc
+    ~kind:(Set_vec_unop { op; rhs })
+    ~trace:[%expr "ppx_cd vec " ^ [%e string_expr ~loc vec_un_op]]
+    ~lhs ?projections ~proj_in_scope ()
+
+let unop_of_buffers ~loc op = function
+  | [ rhs ] -> [%expr Ir.Assignments.Unop { op = [%e op]; rhs = [%e rhs] }]
+  | _ -> assert false
+
+let binop_of_buffers ~loc op = function
+  | [ rhs1; rhs2 ] ->
+      [%expr Ir.Assignments.Binop { op = [%e op]; rhs1 = [%e rhs1]; rhs2 = [%e rhs2] }]
+  | _ -> assert false
+
+let ternop_of_buffers ~loc op = function
+  | [ rhs1; rhs2; rhs3 ] ->
+      [%expr
+        Ir.Assignments.Ternop { op = [%e op]; rhs1 = [%e rhs1]; rhs2 = [%e rhs2]; rhs3 = [%e rhs3] }]
+  | _ -> assert false
+
+let transpose_of_tensors ~loc logic = function
+  | [ t1 ] -> [%expr Shape.Transpose ([%e logic], [%e t1].Tensor.shape)]
+  | _ -> assert false
+
+let broadcast_of_tensors ~loc logic = function
+  | [ t1; t2 ] -> [%expr Shape.Broadcast ([%e logic], [%e t1].Tensor.shape, [%e t2].Tensor.shape)]
+  | _ -> assert false
+
+let broadcast_tern_of_tensors ~loc logic = function
+  | [ t1; t2; t3 ] ->
+      [%expr
+        Shape.Broadcast_tern
+          ([%e logic], [%e t1].Tensor.shape, [%e t2].Tensor.shape, [%e t3].Tensor.shape)]
+  | _ -> assert false
+
+let collect_logic_captures ~loc ~spec = function
+  | None -> ([], [%expr []])
+  | Some (head, _) when is_shortcut_logic spec ->
+      let loc = head.pexp_loc in
+      let error =
+        Ast_builder.Default.pexp_extension ~loc
+        @@ Location.error_extensionf ~loc
+             "ppx_ocannl %%cd: captures apply to einsum specs only; ~logic:%S has no einsum labels"
+             spec
+      in
+      (* Shortcut logic ignores capture_dims, so keep the diagnostic in a binding. *)
+      ([ Ast_builder.Default.value_binding ~loc ~pat:[%pat? _] ~expr:error ], [%expr []])
+  | Some (head, rest) -> collect_capture_labels ~loc ~spec head rest
+
+let process_raw_accum ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope ~accu_op ~lhs ~rhses
+    ~rhs_of_buffers ~logic =
+  let initialize_neutral, accu_op = lookup_assignment_op ~loc accu_op in
+  let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS @@ loop ~proj_in_scope lhs in
+  let setup_rs =
+    List.map rhses ~f:(fun (slot, rhs) ->
+        setup_array ~punned ~bad_pun_hints ~for_slot:slot @@ loop ~proj_in_scope rhs)
+  in
+  let initialize_neutral = if initialize_neutral then [%expr true] else [%expr false] in
+  let t_expr, lhs_is_grad, _ = args_for ~loc setup_l in
+  let rhs_tensors, rhs_buffers =
+    List.unzip
+    @@ List.map setup_rs ~f:(fun setup ->
+        let t, is_grad, is_merge = args_for ~loc setup in
+        (t, [%expr Tensor.buffer_of ~is_grad:[%e is_grad] ~is_merge:[%e is_merge] [%e t]]))
+  in
+  let raw_body =
+    [%expr
+      Tensor.raw_accum ~initialize_neutral:[%e initialize_neutral] ~accum:[%e accu_op]
+        ~t:[%e t_expr] ~lhs_is_grad:[%e lhs_is_grad] ~shape_logic:[%e logic rhs_tensors]
+        ~rhs:[%e rhs_of_buffers rhs_buffers]]
+  in
+  assignment ~punned ~lhs:setup_l ~rhses:setup_rs ~raw_body ()
+
+(* [accu_op] accumulating [operation] through [Tensor.raw_accum], with the shape logic of
+   [logic_annot] (a [~logic] annotation read by [logic_spec]) or else of the operator. *)
+let process_logic_accum ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope ~accu_op ~lhs ~operation
+    logic_annot =
+  let capture_vbs, spec_logic =
+    match logic_annot with
+    | None -> (no_vbs, None)
+    | Some (spec, s_loc, logic, captures) ->
+        let capture_vbs, capture_dims = collect_logic_captures ~loc ~spec captures in
+        (capture_vbs, Some (spec, s_loc, logic, capture_dims))
+  in
+  let with_spec_logic ~arity ~default spec_logic_of =
+    match spec_logic with
+    | None -> default
+    | Some (spec, s_loc, logic, capture_dims) ->
+        check_logic_arity ~loc:s_loc ~arity ~spec
+          (spec_logic_of ~loc:s_loc ~spec ~logic ~capture_dims)
+  in
+  let rhses, rhs_of_buffers, logic =
+    match operation with
+    | Unary { op = un_op; rhs } ->
+        let default, op = lookup_unary_op ~loc un_op in
+        let logic =
+          with_spec_logic ~arity:1 ~default (fun ~loc ~spec ~logic ~capture_dims ->
+              if String.equal spec "." then [%expr Shape.Pointwise_un]
+              else if String.equal spec "T" then [%expr Shape.Transpose]
+              else [%expr Shape.Permute (Shape.einsum_spec [%e logic], [%e capture_dims])])
+        in
+        ([ (RHS1, rhs) ], unop_of_buffers ~loc op, transpose_of_tensors ~loc logic)
+    | Binary { op = bin_op; rhs1; rhs2 } ->
+        let default, op = lookup_binary_op ~loc bin_op in
+        let logic =
+          with_spec_logic ~arity:2 ~default (fun ~loc ~spec ~logic ~capture_dims ->
+              if String.equal spec "." then [%expr Shape.Pointwise_bin]
+              else if String.equal spec "@" then
+                match bin_op with
+                | "/" | "div" | "**" | "pow" ->
+                    Ast_builder.Default.pexp_extension ~loc
+                    @@ Location.error_extensionf ~loc
+                         "ppx_ocannl %%cd: `~logic:\"@\"` (Compose) with `%s` looks like matrix \
+                          inverse/power but computes neither; use `~logic:\".\"` for pointwise \
+                          `%s`, or einsum notation for a custom contraction"
+                         bin_op bin_op
+                | _ -> [%expr Shape.Compose]
+              else [%expr Shape.Einsum (Shape.einsum_spec [%e logic], [%e capture_dims])])
+        in
+        ([ (RHS1, rhs1); (RHS2, rhs2) ], binop_of_buffers ~loc op, broadcast_of_tensors ~loc logic)
+    | Ternary { op = tern_op; rhs1; rhs2; rhs3 } ->
+        let default, op = lookup_ternary_op ~loc tern_op in
+        let logic =
+          with_spec_logic ~arity:3 ~default (fun ~loc ~spec ~logic ~capture_dims ->
+              if String.equal spec "." then [%expr Shape.Pointwise_tern]
+              else if String.equal spec "@" then [%expr Shape.Compose_accumulate]
+              else if String.equal tern_op "fma" then
+                Ast_builder.Default.pexp_extension ~loc
+                @@ Location.error_extensionf ~loc
+                     "ppx_ocannl %%cd: fma with einsum spec <%s> is not supported -- FMA \
+                      accumulation semantics (the +c term is re-added on every reduction \
+                      iteration) are ambiguous under contraction; use '.' or '@' for fma"
+                     spec
+              else [%expr Shape.Einsum_tern (Shape.einsum_spec [%e logic], [%e capture_dims])])
+        in
+        ( [ (RHS1, rhs1); (RHS2, rhs2); (RHS3, rhs3) ],
+          ternop_of_buffers ~loc op,
+          broadcast_tern_of_tensors ~loc logic )
+  in
+  let res =
+    process_raw_accum ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope ~accu_op ~lhs ~rhses
+      ~rhs_of_buffers ~logic
+  in
+  { res with vbs = reduce_vbss [ res.vbs; capture_vbs ] }
+
+(* How an assignment states its projections. *)
+type annotation =
+  | Projections of expression option
+      (** [~projections:p], or with [None] the enclosing definition's [projections]. *)
+  | Logic of (string * location * expression * (expression * expression) option)
+      (** [~logic:spec], read by {!logic_spec}. *)
+  | Derived  (** Neither: [Tensor.raw_accum] derives them from the shape logic of the operator. *)
+
+type assignment_form =
+  | Accum of {
+      accu_op : string;
+      lhs : expression;
+      operation : string operation;
+      annotation : annotation;
+    }
+  | Set_vec of { lhs : expression; op : string; rhs : expression; projections : expression option }
+
+(* The assignment surface forms in priority order: an earlier form wins over a later one matching
+   the same expression. Recognition has no effects, so a guard can call it. *)
+let recognize_assignment ~proj_in_scope expr =
+  match expr with
+  | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }] [%e? lhs] [%e? rhs]] -> (
+      let accum operation annotation = Some (Accum { accu_op; lhs; operation; annotation }) in
+      let is_assignment = is_assignment accu_op in
+      let is_vec_assignment op = String.equal accu_op "=:" && Hashtbl.mem vec_unary_ops op in
+      let logic_annotation logic = Logic (Option.value_exn (logic_spec logic)) in
+      let unannotated = if proj_in_scope then Projections None else Derived in
+      match rhs with
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            ([%e? rhs1], [%e? rhs2])
+            ~projections:[%e? projections]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            [%e? rhs2]
+            ~projections:[%e? projections]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            ([%e? rhs2] ~projections:[%e? projections])] ->
+          accum (Binary { op; rhs1; rhs2 }) (Projections (Some projections))
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            ([%e? rhs1], [%e? rhs2], [%e? rhs3])
+            ~projections:[%e? projections]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            [%e? rhs2]
+            [%e? rhs3]
+            ~projections:[%e? projections]] ->
+          accum (Ternary { op; rhs1; rhs2; rhs3 }) (Projections (Some projections))
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs]
+            ~projections:[%e? projections]]
+      | [%expr
+          (* FIXME: this was never needed as prefix operators bind tighter? *)
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            ([%e? rhs] ~projections:[%e? projections])]
+        when Hashtbl.mem unary_ops op ->
+          accum (Unary { op; rhs }) (Projections (Some projections))
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs]
+            ~projections:[%e? projections]]
+        when is_vec_assignment op ->
+          Some (Set_vec { lhs; op; rhs; projections = Some projections })
+      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs]]
+        when is_vec_assignment op && proj_in_scope ->
+          Some (Set_vec { lhs; op; rhs; projections = None })
+      | [%expr [%e? rhs] ~projections:[%e? projections]] ->
+          accum (Unary { op = "id"; rhs }) (Projections (Some projections))
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            ([%e? rhs1], [%e? rhs2])
+            ~logic:[%e? logic]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            [%e? rhs2]
+            ~logic:[%e? logic]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            ([%e? rhs2] ~logic:[%e? logic])]
+        when Option.is_some (logic_spec logic) ->
+          accum (Binary { op; rhs1; rhs2 }) (logic_annotation logic)
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            ([%e? rhs1], [%e? rhs2], [%e? rhs3])
+            ~logic:[%e? logic]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            [%e? rhs2]
+            [%e? rhs3]
+            ~logic:[%e? logic]]
+        when Option.is_some (logic_spec logic) ->
+          accum (Ternary { op; rhs1; rhs2; rhs3 }) (logic_annotation logic)
+      (* Both priority levels of a unary operator: application binding tighter and less tight. *)
+      | [%expr
+          ([%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs]) ~logic:[%e? logic]]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs] ~logic:[%e? logic]]
+      | [%expr
+          (* FIXME: this was never needed as prefix operators bind tighter? *)
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] ([%e? rhs] ~logic:[%e? logic])]
+        when Hashtbl.mem unary_ops op && Option.is_some (logic_spec logic) ->
+          accum (Unary { op; rhs }) (logic_annotation logic)
+      (* Unannotated: the enclosing definition's projections when it binds [projections], else the
+         ones [Tensor.raw_accum] derives. *)
+      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] ([%e? rhs1], [%e? rhs2])]
+      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs1] [%e? rhs2]]
+        when is_assignment && Hashtbl.mem binary_ops op ->
+          accum (Binary { op; rhs1; rhs2 }) unannotated
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            ([%e? rhs1], [%e? rhs2], [%e? rhs3])]
+      | [%expr
+          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
+            [%e? rhs1]
+            [%e? rhs2]
+            [%e? rhs3]]
+        when is_assignment && Hashtbl.mem ternary_ops op ->
+          accum (Ternary { op; rhs1; rhs2; rhs3 }) unannotated
+      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs]]
+        when is_assignment && Hashtbl.mem unary_ops op ->
+          accum (Unary { op; rhs }) unannotated
+      | _ when is_assignment -> accum (Unary { op = "id"; rhs }) unannotated
+      | _ -> None)
+  | _ -> None
+
+let process_assignment ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope = function
+  | Set_vec { lhs; op; rhs; projections } ->
+      process_vec_unop ~punned ~bad_pun_hints ~loop ~loc ~lhs ~vec_un_op:op ~rhs ?projections
+        ~proj_in_scope:true ()
+  | Accum { accu_op; lhs; operation; annotation = Projections projections } ->
+      process_accum_op ~punned ~bad_pun_hints ~loop ~loc ~accu_op ~lhs ~operation ?projections
+        ~proj_in_scope:true ()
+  | Accum { accu_op; lhs; operation; annotation = Logic logic } ->
+      process_logic_accum ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope ~accu_op ~lhs ~operation
+        (Some logic)
+  | Accum { accu_op; lhs; operation; annotation = Derived } ->
+      process_logic_accum ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope ~accu_op ~lhs ~operation
+        None
+
+(* OCaml parses the trailing list as a positional argument of the RHS application, rather than an
+   argument of the labelled spec. Move it onto the literal for [recognize_assignment]'s logic forms.
+   Only inspect the application spine those forms use. *)
+let attach_logic_captures rhs =
+  let attach rhs =
+    match rhs.pexp_desc with
+    | Pexp_apply (fn, args) -> (
+        match List.last args with
+        | Some (Nolabel, (([%expr [%e? _] :: [%e? _]] | [%expr []]) as captures))
+          when List.exists args ~f:(function
+                 | Labelled "logic", { pexp_desc = Pexp_constant (Pconst_string _); _ } -> true
+                 | _ -> false) ->
+            let args = List.drop_last_exn args in
+            Some
+              {
+                rhs with
+                pexp_desc =
+                  Pexp_apply
+                    ( fn,
+                      List.map args ~f:(function
+                        | Labelled "logic", literal ->
+                            ( Labelled "logic",
+                              A.Exp.apply ~loc:literal.pexp_loc literal [ (Nolabel, captures) ] )
+                        | arg -> arg) );
+              }
+        | _ -> None)
+    | _ -> None
+  in
+  match rhs.pexp_desc with
+  | Pexp_apply (({ pexp_desc = Pexp_ident { txt = Lident op; _ }; _ } as fn), args)
+  | Pexp_apply
+      ( ({ pexp_desc = Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }, _); _ } as
+         fn),
+        args )
+    when Hashtbl.mem unary_ops op || Hashtbl.mem binary_ops op || Hashtbl.mem ternary_ops op -> (
+      match attach rhs with
+      | Some _ as result -> result
+      | None -> (
+          (* Infix precedence can put ~logic on the final operand. *)
+          match List.last args with
+          | None -> None
+          | Some (label, arg) ->
+              Option.map (attach arg) ~f:(fun arg ->
+                  {
+                    rhs with
+                    pexp_desc = Pexp_apply (fn, List.drop_last_exn args @ [ (label, arg) ]);
+                  })))
+  | _ -> None
+
 let translate ?ident_label (expr : expression) : result =
   let punned = Hashtbl.create (module String) in
   let rec transl ~bad_pun_hints ~proj_in_scope (expr : expression) : result =
@@ -629,435 +1156,7 @@ let translate ?ident_label (expr : expression) : result =
       { vbs = no_vbs; typ = Tensor; slot = Undet; expr; array_opt_of_code = None }
     in
     let loop = transl ~bad_pun_hints in
-    let assignment_op accu_op = lookup_assignment_op ~loc accu_op in
-    let unary_op un_op = lookup_unary_op ~loc un_op in
-    let vec_unary_op vec_un_op = lookup_vec_unary_op ~loc vec_un_op in
-    let binary_op bin_op = lookup_binary_op ~loc bin_op in
-    let ternary_op tern_op = lookup_ternary_op ~loc tern_op in
-    let shape_infer loc (lhs : result) =
-      match (lhs.slot, lhs.typ) with
-      | LHS, No_grad_tensor_intro _ ->
-          [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t.Tensor.shape]
-      | RHS1, No_grad_tensor_intro _ ->
-          [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t1.Tensor.shape]
-      | RHS2, No_grad_tensor_intro _ ->
-          [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t2.Tensor.shape]
-      | RHS3, No_grad_tensor_intro _ ->
-          [%expr Shape.infer_equal [%e lhs.expr].Tensor.shape t3.Tensor.shape]
-      | Prod, No_grad_tensor_intro _ ->
-          (* Product-space intermediate (gh-512): its shape is the operation's product-space proxy —
-             result axes then contracted axes; see [Shape.product_space_shape]. *)
-          [%expr
-            Shape.infer_equal [%e lhs.expr].Tensor.shape
-              (Lazy.force projections.Tensor.product_shape)]
-      | _ -> [%expr ()]
-    in
-    (* TODO: collapse these (code reuse) *)
-    let process_assign_ternop ~accu_op ~lhs ~tern_op ~rhs1 ~rhs2 ~rhs3 ?projections ~proj_in_scope
-        () =
-      let initialize_neutral, accu_op = assignment_op accu_op in
-      let lhs_result = loop ~proj_in_scope:true lhs in
-      let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS lhs_result in
-      let _, tern_op = ternary_op tern_op in
-      let setup_r1 =
-        setup_array ~punned ~bad_pun_hints ~for_slot:RHS1 @@ loop ~proj_in_scope rhs1
-      in
-      let setup_r2 =
-        setup_array ~punned ~bad_pun_hints ~for_slot:RHS2 @@ loop ~proj_in_scope rhs2
-      in
-      let setup_r3 =
-        setup_array ~punned ~bad_pun_hints ~for_slot:RHS3 @@ loop ~proj_in_scope rhs3
-      in
-      let initialize_neutral = if initialize_neutral then [%expr true] else [%expr false] in
-      let projections_lazy, projections_debug =
-        match projections with
-        | Some prjs ->
-            ([%expr [%e prjs].Tensor.projections], [%expr [%e prjs].Tensor.projections_debug])
-        | None ->
-            let lhs_dims = project_p_dims "LHS" lhs.pexp_loc setup_l in
-            let rhs1_dims = project_p_dims "RHS1" lhs.pexp_loc setup_r1 in
-            let rhs2_dims = project_p_dims "RHS2" lhs.pexp_loc setup_r2 in
-            let rhs3_dims = project_p_dims "RHS3" lhs.pexp_loc setup_r3 in
-            let project_lhs = project_p_slot "LHS" lhs.pexp_loc setup_l in
-            let project_rhs1 = project_p_slot "RHS1" rhs1.pexp_loc setup_r1 in
-            let project_rhs2 = project_p_slot "RHS2" rhs2.pexp_loc setup_r2 in
-            let project_rhs3 = project_p_slot "RHS3" rhs3.pexp_loc setup_r3 in
-            let proj_lazy =
-              [%expr
-                lazy
-                  (let p = Lazy.force projections.Tensor.projections in
-                   Ir.Indexing.
-                     {
-                       components = p.components;
-                       extent_syms = p.extent_syms;
-                       lhs_dims = [%e lhs_dims];
-                       rhs_dims = [| [%e rhs1_dims]; [%e rhs2_dims]; [%e rhs3_dims] |];
-                       project_lhs = [%e project_lhs];
-                       project_rhs = [| [%e project_rhs1]; [%e project_rhs2]; [%e project_rhs3] |];
-                       debug_info =
-                         {
-                           p.debug_info with
-                           trace =
-                             ( "ppx_cd " ^ [%e expr2string_or_empty accu_op] ^ " "
-                               ^ [%e expr2string_or_empty tern_op],
-                               Ir.Indexing.unique_debug_id () )
-                             :: p.debug_info.trace;
-                         };
-                     })]
-            in
-            let slot_suffix =
-              slot_permutation_suffix ~lhs_slot:setup_l.slot
-                ~rhs_slots:[| setup_r1.slot; setup_r2.slot; setup_r3.slot |]
-            in
-            let proj_debug =
-              if String.is_empty slot_suffix then [%expr projections.Tensor.projections_debug]
-              else
-                let suffix_expr = Ast_builder.Default.estring ~loc slot_suffix in
-                [%expr projections.Tensor.projections_debug ^ [%e suffix_expr]]
-            in
-            (proj_lazy, proj_debug)
-      in
-      (* FIXME: might be better to treat missing [rhs1, rhs2, rhs3] as zeros or errors rather than
-         eliding the code, only lhs should decide whether to elide the code. *)
-      let body_for_lhs =
-        [%expr
-          [%e shape_infer loc lhs_result];
-          Option.map3 [%e setup_r1.array_opt] [%e setup_r2.array_opt] [%e setup_r3.array_opt]
-            ~f:(fun rhs1 rhs2 rhs3 ->
-              Ir.Assignments.Accum_op
-                {
-                  initialize_neutral = [%e initialize_neutral];
-                  accum = [%e accu_op];
-                  lhs;
-                  rhs = Ternop { op = [%e tern_op]; rhs1; rhs2; rhs3 };
-                  projections = [%e projections_lazy];
-                  projections_debug = [%e projections_debug];
-                })]
-      in
-      assignment ~punned ~lhs:setup_l ~rhses:[ setup_r1; setup_r2; setup_r3 ] ~body_for_lhs ()
-    in
-    let process_assign_binop ~accu_op ~lhs ~bin_op ~rhs1 ~rhs2 ?projections ~proj_in_scope () =
-      let initialize_neutral, accu_op = assignment_op accu_op in
-      let lhs_result = loop ~proj_in_scope:true lhs in
-      let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS lhs_result in
-      let _, bin_op = binary_op bin_op in
-      let setup_r1 =
-        setup_array ~punned ~bad_pun_hints ~for_slot:RHS1 @@ loop ~proj_in_scope rhs1
-      in
-      let setup_r2 =
-        setup_array ~punned ~bad_pun_hints ~for_slot:RHS2 @@ loop ~proj_in_scope rhs2
-      in
-      let initialize_neutral = if initialize_neutral then [%expr true] else [%expr false] in
-      let projections_lazy, projections_debug =
-        match projections with
-        | Some prjs ->
-            ([%expr [%e prjs].Tensor.projections], [%expr [%e prjs].Tensor.projections_debug])
-        | None ->
-            let lhs_dims = project_p_dims "LHS" lhs.pexp_loc setup_l in
-            let rhs1_dims = project_p_dims "RHS1" lhs.pexp_loc setup_r1 in
-            let rhs2_dims = project_p_dims "RHS2" lhs.pexp_loc setup_r2 in
-            let project_lhs = project_p_slot "LHS" lhs.pexp_loc setup_l in
-            let project_rhs1 = project_p_slot "RHS1" rhs1.pexp_loc setup_r1 in
-            let project_rhs2 = project_p_slot "RHS2" rhs2.pexp_loc setup_r2 in
-            let proj_lazy =
-              [%expr
-                lazy
-                  (let p = Lazy.force projections.Tensor.projections in
-                   Ir.Indexing.
-                     {
-                       components = p.components;
-                       extent_syms = p.extent_syms;
-                       lhs_dims = [%e lhs_dims];
-                       rhs_dims = [| [%e rhs1_dims]; [%e rhs2_dims] |];
-                       project_lhs = [%e project_lhs];
-                       project_rhs = [| [%e project_rhs1]; [%e project_rhs2] |];
-                       debug_info =
-                         {
-                           p.debug_info with
-                           trace =
-                             ( "ppx_cd " ^ [%e expr2string_or_empty accu_op] ^ " "
-                               ^ [%e expr2string_or_empty bin_op],
-                               Ir.Indexing.unique_debug_id () )
-                             :: p.debug_info.trace;
-                         };
-                     })]
-            in
-            let slot_suffix =
-              slot_permutation_suffix ~lhs_slot:setup_l.slot
-                ~rhs_slots:[| setup_r1.slot; setup_r2.slot |]
-            in
-            let proj_debug =
-              if String.is_empty slot_suffix then [%expr projections.Tensor.projections_debug]
-              else
-                let suffix_expr = Ast_builder.Default.estring ~loc slot_suffix in
-                [%expr projections.Tensor.projections_debug ^ [%e suffix_expr]]
-            in
-            (proj_lazy, proj_debug)
-      in
-      (* FIXME: might be better to treat missing [rhs1, rhs2] as zeros or errors rather than eliding
-         the code, only lhs should decide whether to elide the code. *)
-      let body_for_lhs =
-        [%expr
-          [%e shape_infer loc lhs_result];
-          Option.map2 [%e setup_r1.array_opt] [%e setup_r2.array_opt] ~f:(fun rhs1 rhs2 ->
-              Ir.Assignments.Accum_op
-                {
-                  initialize_neutral = [%e initialize_neutral];
-                  accum = [%e accu_op];
-                  lhs;
-                  rhs = Binop { op = [%e bin_op]; rhs1; rhs2 };
-                  projections = [%e projections_lazy];
-                  projections_debug = [%e projections_debug];
-                })]
-      in
-      assignment ~punned ~lhs:setup_l ~rhses:[ setup_r1; setup_r2 ] ~body_for_lhs ()
-    in
-    let process_assign_unop ~accu_op ~lhs ~un_op ~rhs ?projections ~proj_in_scope () =
-      let initialize_neutral, accum = assignment_op accu_op in
-      let _, op = unary_op un_op in
-      (* FIXME: I think this ignores the slot information here! Just assuming [projections] is
-         as-should-be, but that's not consistent with omitting the projections arg (assuming it
-         comes from the context). *)
-      let lhs_result = loop ~proj_in_scope:true lhs in
-      let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS lhs_result in
-      let setup_r = setup_array ~punned ~bad_pun_hints ~for_slot:RHS1 @@ loop ~proj_in_scope rhs in
-      let initialize_neutral = if initialize_neutral then [%expr true] else [%expr false] in
-      let projections_lazy, projections_debug =
-        match projections with
-        | Some prjs ->
-            ([%expr [%e prjs].Tensor.projections], [%expr [%e prjs].Tensor.projections_debug])
-        | None ->
-            let lhs_dims = project_p_dims "LHS" lhs.pexp_loc setup_l in
-            let rhs1_dims = project_p_dims "RHS1" lhs.pexp_loc setup_r in
-            let project_lhs = project_p_slot "LHS" lhs.pexp_loc setup_l in
-            let project_rhs1 = project_p_slot "RHS1" rhs.pexp_loc setup_r in
-            let proj_lazy =
-              [%expr
-                lazy
-                  (let p = Lazy.force projections.Tensor.projections in
-                   Ir.Indexing.
-                     {
-                       components = p.components;
-                       extent_syms = p.extent_syms;
-                       lhs_dims = [%e lhs_dims];
-                       rhs_dims = [| [%e rhs1_dims] |];
-                       project_lhs = [%e project_lhs];
-                       project_rhs = [| [%e project_rhs1] |];
-                       debug_info =
-                         {
-                           p.debug_info with
-                           trace =
-                             ( "ppx_cd " ^ [%e string_expr ~loc accu_op] ^ " "
-                               ^ [%e string_expr ~loc un_op],
-                               Ir.Indexing.unique_debug_id () )
-                             :: p.debug_info.trace;
-                         };
-                     })]
-            in
-            let slot_suffix =
-              slot_permutation_suffix ~lhs_slot:setup_l.slot ~rhs_slots:[| setup_r.slot |]
-            in
-            let proj_debug =
-              if String.is_empty slot_suffix then [%expr projections.Tensor.projections_debug]
-              else
-                let suffix_expr = Ast_builder.Default.estring ~loc slot_suffix in
-                [%expr projections.Tensor.projections_debug ^ [%e suffix_expr]]
-            in
-            (proj_lazy, proj_debug)
-      in
-      (* FIXME: might be better to treat missing [rhs] as zeros or errors rather than eliding the
-         code, only lhs should decide whether to elide the code. *)
-      let body_for_lhs =
-        [%expr
-          [%e shape_infer loc lhs_result];
-          Option.map [%e setup_r.array_opt] ~f:(fun rhs ->
-              Ir.Assignments.Accum_op
-                {
-                  initialize_neutral = [%e initialize_neutral];
-                  accum = [%e accum];
-                  lhs;
-                  rhs = Unop { op = [%e op]; rhs };
-                  projections = [%e projections_lazy];
-                  projections_debug = [%e projections_debug];
-                })]
-      in
-      assignment ~punned ~lhs:setup_l ~rhses:[ setup_r ] ~body_for_lhs ()
-    in
-    let process_vec_unop ~lhs ~vec_un_op ~rhs ?projections ~proj_in_scope () =
-      (* Vector unary operations do not have accumulation, they directly set values *)
-      let _, op = vec_unary_op vec_un_op in
-      let lhs_result = loop ~proj_in_scope:true lhs in
-      let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS lhs_result in
-      let setup_r = setup_array ~punned ~bad_pun_hints ~for_slot:RHS1 @@ loop ~proj_in_scope rhs in
-      let projections_lazy, projections_debug =
-        match projections with
-        | Some prjs ->
-            ([%expr [%e prjs].Tensor.projections], [%expr [%e prjs].Tensor.projections_debug])
-        | None ->
-            let lhs_dims = project_p_dims "LHS" lhs.pexp_loc setup_l in
-            let rhs1_dims = project_p_dims "RHS1" lhs.pexp_loc setup_r in
-            let project_lhs = project_p_slot "LHS" lhs.pexp_loc setup_l in
-            let project_rhs1 = project_p_slot "RHS1" rhs.pexp_loc setup_r in
-            let proj_lazy =
-              [%expr
-                lazy
-                  (let p = Lazy.force projections.Tensor.projections in
-                   Ir.Indexing.
-                     {
-                       components = p.components;
-                       extent_syms = p.extent_syms;
-                       lhs_dims = [%e lhs_dims];
-                       rhs_dims = [| [%e rhs1_dims] |];
-                       project_lhs = [%e project_lhs];
-                       project_rhs = [| [%e project_rhs1] |];
-                       debug_info =
-                         {
-                           p.debug_info with
-                           trace =
-                             ( "ppx_cd vec " ^ [%e string_expr ~loc vec_un_op],
-                               Ir.Indexing.unique_debug_id () )
-                             :: p.debug_info.trace;
-                         };
-                     })]
-            in
-            (proj_lazy, [%expr projections.Tensor.projections_debug])
-      in
-      let body_for_lhs =
-        [%expr
-          [%e shape_infer loc lhs_result];
-          Option.map [%e setup_r.array_opt] ~f:(fun rhs ->
-              Ir.Assignments.Set_vec_unop
-                {
-                  lhs;
-                  op = [%e op];
-                  rhs;
-                  projections = [%e projections_lazy];
-                  projections_debug = [%e projections_debug];
-                })]
-      in
-      assignment ~punned ~lhs:setup_l ~rhses:[ setup_r ] ~body_for_lhs ()
-    in
-    let unop_of_buffers op = function
-      | [ rhs ] -> [%expr Ir.Assignments.Unop { op = [%e op]; rhs = [%e rhs] }]
-      | _ -> assert false
-    in
-    let binop_of_buffers op = function
-      | [ rhs1; rhs2 ] ->
-          [%expr Ir.Assignments.Binop { op = [%e op]; rhs1 = [%e rhs1]; rhs2 = [%e rhs2] }]
-      | _ -> assert false
-    in
-    let ternop_of_buffers op = function
-      | [ rhs1; rhs2; rhs3 ] ->
-          [%expr
-            Ir.Assignments.Ternop
-              { op = [%e op]; rhs1 = [%e rhs1]; rhs2 = [%e rhs2]; rhs3 = [%e rhs3] }]
-      | _ -> assert false
-    in
-    let transpose_of_tensors logic = function
-      | [ t1 ] -> [%expr Shape.Transpose ([%e logic], [%e t1].Tensor.shape)]
-      | _ -> assert false
-    in
-    let broadcast_of_tensors logic = function
-      | [ t1; t2 ] ->
-          [%expr Shape.Broadcast ([%e logic], [%e t1].Tensor.shape, [%e t2].Tensor.shape)]
-      | _ -> assert false
-    in
-    let broadcast_tern_of_tensors logic = function
-      | [ t1; t2; t3 ] ->
-          [%expr
-            Shape.Broadcast_tern
-              ([%e logic], [%e t1].Tensor.shape, [%e t2].Tensor.shape, [%e t3].Tensor.shape)]
-      | _ -> assert false
-    in
-    let collect_logic_captures ~loc ~spec = function
-      | None -> ([], [%expr []])
-      | Some (head, _) when is_shortcut_logic spec ->
-          let loc = head.pexp_loc in
-          let error =
-            Ast_builder.Default.pexp_extension ~loc
-            @@ Location.error_extensionf ~loc
-                 "ppx_ocannl %%cd: captures apply to einsum specs only; ~logic:%S has no einsum \
-                  labels"
-                 spec
-          in
-          (* Shortcut logic ignores capture_dims, so keep the diagnostic in a binding. *)
-          ([ Ast_builder.Default.value_binding ~loc ~pat:[%pat? _] ~expr:error ], [%expr []])
-      | Some (head, rest) -> collect_capture_labels ~loc ~spec head rest
-    in
-    let process_raw_accum ~accu_op ~lhs ~rhses ~rhs_of_buffers ~logic =
-      let initialize_neutral, accu_op = assignment_op accu_op in
-      let setup_l = setup_array ~punned ~bad_pun_hints ~for_slot:LHS @@ loop ~proj_in_scope lhs in
-      let setup_rs =
-        List.map rhses ~f:(fun (slot, rhs) ->
-            setup_array ~punned ~bad_pun_hints ~for_slot:slot @@ loop ~proj_in_scope rhs)
-      in
-      let initialize_neutral = if initialize_neutral then [%expr true] else [%expr false] in
-      let t_expr, lhs_is_grad, _ = args_for ~loc setup_l in
-      let rhs_tensors, rhs_buffers =
-        List.unzip
-        @@ List.map setup_rs ~f:(fun setup ->
-            let t, is_grad, is_merge = args_for ~loc setup in
-            (t, [%expr Tensor.buffer_of ~is_grad:[%e is_grad] ~is_merge:[%e is_merge] [%e t]]))
-      in
-      let raw_body =
-        [%expr
-          Tensor.raw_accum ~initialize_neutral:[%e initialize_neutral] ~accum:[%e accu_op]
-            ~t:[%e t_expr] ~lhs_is_grad:[%e lhs_is_grad] ~shape_logic:[%e logic rhs_tensors]
-            ~rhs:[%e rhs_of_buffers rhs_buffers]]
-      in
-      assignment ~punned ~lhs:setup_l ~rhses:setup_rs ~raw_body ()
-    in
-    (* OCaml parses the trailing list as a positional argument of the RHS application, rather than
-       an argument of the labelled spec. Move it onto the literal for the logic arms below. Only
-       inspect the application spine used by those arms. *)
-    let attach_logic_captures rhs =
-      let attach rhs =
-        match rhs.pexp_desc with
-        | Pexp_apply (fn, args) -> (
-            match List.last args with
-            | Some (Nolabel, (([%expr [%e? _] :: [%e? _]] | [%expr []]) as captures))
-              when List.exists args ~f:(function
-                     | Labelled "logic", { pexp_desc = Pexp_constant (Pconst_string _); _ } -> true
-                     | _ -> false) ->
-                let args = List.drop_last_exn args in
-                Some
-                  {
-                    rhs with
-                    pexp_desc =
-                      Pexp_apply
-                        ( fn,
-                          List.map args ~f:(function
-                            | Labelled "logic", literal ->
-                                ( Labelled "logic",
-                                  A.Exp.apply ~loc:literal.pexp_loc literal [ (Nolabel, captures) ]
-                                )
-                            | arg -> arg) );
-                  }
-            | _ -> None)
-        | _ -> None
-      in
-      match rhs.pexp_desc with
-      | Pexp_apply (({ pexp_desc = Pexp_ident { txt = Lident op; _ }; _ } as fn), args)
-      | Pexp_apply
-          ( ({ pexp_desc = Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }, _); _ }
-             as fn),
-            args )
-        when Hashtbl.mem unary_ops op || Hashtbl.mem binary_ops op || Hashtbl.mem ternary_ops op
-        -> (
-          match attach rhs with
-          | Some _ as result -> result
-          | None -> (
-              (* Infix precedence can put ~logic on the final operand. *)
-              match List.last args with
-              | None -> None
-              | Some (label, arg) ->
-                  Option.map (attach arg) ~f:(fun arg ->
-                      {
-                        rhs with
-                        pexp_desc = Pexp_apply (fn, List.drop_last_exn args @ [ (label, arg) ]);
-                      })))
-      | _ -> None
-    in
+    let process_assignment = process_assignment ~punned ~bad_pun_hints ~loop ~loc ~proj_in_scope in
     match expr with
     | {
      pexp_desc =
@@ -1079,52 +1178,22 @@ let translate ?ident_label (expr : expression) : result =
             Ast_builder.Default.pexp_extension ~loc
             @@ Location.error_extensionf ~loc "%%oc expects a single expression";
         }
-    | { pexp_desc = Pexp_constant (Pconst_float _); _ } ->
-        { default_result with expr = [%expr NTDSL.number [%e expr]]; slot = Scalar }
-    | { pexp_desc = Pexp_constant (Pconst_integer (_, Some ('L' | 'l'))); _ } ->
-        { default_result with expr = [%expr NTDSL.bits [%e expr]]; slot = Scalar }
-    | { pexp_desc = Pexp_constant (Pconst_integer _); _ } ->
-        { default_result with expr = [%expr NTDSL.number (Float.of_int [%e expr])]; slot = Scalar }
-    (* Axis-labelled constant literals (see ppx_op.ml): a type-annotation on a numeric literal sets
-       the output dimension basis of its size-1 axis, e.g. [(2.0 : rgb)]. Replaces the old
-       char-literal form (['q' 2.0]). Only a bare type constructor name is accepted as the basis. *)
-    | {
-     pexp_desc =
-       Pexp_constraint
-         ( ({ pexp_desc = Pexp_constant (Pconst_float _); _ } as f),
-           { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-     _;
-    } ->
-        let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
+    (* A numeric literal; a type annotation [(2.0 : rgb)] (a bare type constructor name) sets the
+       output dimension basis of its size-1 axis. *)
+    | _ when Option.is_some (recognize_numeric_literal expr) ->
+        let kind, value, axis_basis = Option.value_exn (recognize_numeric_literal expr) in
+        let fn, value =
+          match kind with
+          | Float_literal -> ([%expr NTDSL.number], value)
+          | Bits_literal -> ([%expr NTDSL.bits], value)
+          | Int_literal -> ([%expr NTDSL.number], [%expr Float.of_int [%e value]])
+        in
+        let axis_basis =
+          Option.value_map axis_basis ~default:[] ~f:(fun axis -> [ (Labelled "axis_basis", axis) ])
+        in
         {
           default_result with
-          expr = [%expr NTDSL.number ~axis_basis:[%e axis] [%e f]];
-          slot = Scalar;
-        }
-    | {
-     pexp_desc =
-       Pexp_constraint
-         ( ({ pexp_desc = Pexp_constant (Pconst_integer (_, Some ('L' | 'l'))); _ } as i),
-           { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-     _;
-    } ->
-        let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
-        {
-          default_result with
-          expr = [%expr NTDSL.bits ~axis_basis:[%e axis] [%e i]];
-          slot = Scalar;
-        }
-    | {
-     pexp_desc =
-       Pexp_constraint
-         ( ({ pexp_desc = Pexp_constant (Pconst_integer _); _ } as i),
-           { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-     _;
-    } ->
-        let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
-        {
-          default_result with
-          expr = [%expr NTDSL.number ~axis_basis:[%e axis] (Float.of_int [%e i])];
+          expr = Ast_builder.Default.pexp_apply ~loc fn (axis_basis @ [ (Nolabel, value) ]);
           slot = Scalar;
         }
     | { pexp_desc = Pexp_record ((first_label, first_value) :: extra_args, None); _ } -> (
@@ -1286,173 +1355,34 @@ let translate ?ident_label (expr : expression) : result =
     | [%expr [%e? expr1] **. [%e? expr2]] ->
         let res1 = loop ~proj_in_scope expr1 in
         { res1 with typ = Tensor; expr = [%expr NTDSL.O.( **. ) [%e res1.expr] [%e expr2]] }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e? { pexp_desc = Pexp_ident _; _ } as spec] [%e? expr2])]
-      when Hashtbl.mem einsum_binary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            [%expr
-              [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-             [%e? expr2])]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e? expr2]
-             [%e?
-               {
-                 pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _));
-                 pexp_loc = spec_loc;
-                 _;
-               }])]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        (* Need duplication because of pattern matching restriction. *)
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-             ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest])
-             [%e? expr2])]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs; capture_vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  ~capture_dims:[%e capture_dims_expr] [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e? expr2]
-             [%e?
-               {
-                 pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _));
-                 pexp_loc = spec_loc;
-                 _;
-               }]
-             ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs; capture_vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  ~capture_dims:[%e capture_dims_expr] [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          [%e? { pexp_desc = Pexp_ident _; _ } as spec]]
-      when Hashtbl.mem einsum_unary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        {
-          res1 with
-          typ = Tensor;
-          expr =
-            [%expr [%e Hashtbl.find_exn einsum_unary_ops op_ident loc] [%e spec] [%e res1.expr]];
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          [%e?
-            { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        {
-          res1 with
-          typ = Tensor;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr [%e Hashtbl.find_exn einsum_unary_ops op_ident loc] [%e spec] [%e res1.expr]];
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-             ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
-        let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-        let res1 = loop ~proj_in_scope expr1 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        {
-          vbs = reduce_vbss [ res1.vbs; capture_vbs ];
-          typ = Tensor;
-          slot = res1.slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_unary_ops op_ident loc]
-                  ~capture_dims:[%e capture_dims_expr] [%e spec] [%e res1.expr]];
-          array_opt_of_code = None;
-        }
+    | _ when Option.is_some (recognize_einsum expr) -> (
+        let form = Option.value_exn (recognize_einsum expr) in
+        let capture_vbs, capture_dims = einsum_captures ~loc form in
+        match form.operands with
+        | Einsum_binary (expr1, expr2) ->
+            let res1 = loop ~proj_in_scope expr1 in
+            let res2 = loop ~proj_in_scope expr2 in
+            let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
+            {
+              vbs = reduce_vbss [ res1.vbs; res2.vbs; capture_vbs ];
+              typ = Tensor;
+              slot;
+              expr = einsum_application ~loc ~capture_dims form [ res1.expr; res2.expr ];
+              array_opt_of_code = None;
+            }
+        | Einsum_unary expr1 -> (
+            let res1 = loop ~proj_in_scope expr1 in
+            let expr = einsum_application ~loc ~capture_dims form [ res1.expr ] in
+            match capture_dims with
+            | None -> { res1 with typ = Tensor; expr }
+            | Some _ ->
+                {
+                  vbs = reduce_vbss [ res1.vbs; capture_vbs ];
+                  typ = Tensor;
+                  slot = res1.slot;
+                  expr;
+                  array_opt_of_code = None;
+                }))
     | [%expr [%e? expr1].grad] -> (
         let res1 = loop ~proj_in_scope expr1 in
         match res1.typ with
@@ -1641,274 +1571,8 @@ let translate ?ident_label (expr : expression) : result =
                       __comment_block.Ir.Assignments.asgns );
               }];
         }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }]
-             ([%e? rhs1], [%e? rhs2])
-             ~projections:[%e? projections])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }]
-             [%e? rhs1]
-             [%e? rhs2]
-             ~projections:[%e? projections])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }]
-             [%e? rhs1]
-             ([%e? rhs2] ~projections:[%e? projections]))] ->
-        (* TODO: when clause not needed here and below, it's an error if bin_op is not a primitive
-           binary op. But this is error-prone with regard to ordering of the clauses. *)
-        process_assign_binop ~accu_op ~lhs ~bin_op ~rhs1 ~rhs2 ~projections ~proj_in_scope:true ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             ([%e? rhs1], [%e? rhs2], [%e? rhs3])
-             ~projections:[%e? projections])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             [%e? rhs1]
-             [%e? rhs2]
-             [%e? rhs3]
-             ~projections:[%e? projections])] ->
-        process_assign_ternop ~accu_op ~lhs ~tern_op ~rhs1 ~rhs2 ~rhs3 ~projections
-          ~proj_in_scope:true ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident un_op; _ }; _ }]
-             [%e? rhs]
-             ~projections:[%e? projections])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          (* FIXME: this was never needed as prefix operators bind tighter? *)
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident un_op; _ }; _ }]
-             ([%e? rhs] ~projections:[%e? projections]))]
-      when Hashtbl.mem unary_ops un_op ->
-        process_assign_unop ~accu_op ~lhs ~un_op ~rhs ~projections ~proj_in_scope:true ()
-    | [%expr
-        [%e? lhs]
-        =: [%e? { pexp_desc = Pexp_ident { txt = Lident vec_un_op; _ }; _ }]
-             [%e? rhs]
-             ~projections:[%e? projections]]
-      when Hashtbl.mem vec_unary_ops vec_un_op ->
-        process_vec_unop ~lhs ~vec_un_op ~rhs ~projections ~proj_in_scope:true ()
-    | [%expr
-        [%e? lhs] =: [%e? { pexp_desc = Pexp_ident { txt = Lident vec_un_op; _ }; _ }] [%e? rhs]]
-      when Hashtbl.mem vec_unary_ops vec_un_op && proj_in_scope ->
-        process_vec_unop ~lhs ~vec_un_op ~rhs ~proj_in_scope ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? rhs] ~projections:[%e? projections])] ->
-        process_assign_unop ~accu_op ~lhs ~un_op:"id" ~rhs ~projections ~proj_in_scope:true ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }]
-             ([%e? rhs1], [%e? rhs2])
-             ~logic:[%e? logic])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }]
-             [%e? rhs1]
-             [%e? rhs2]
-             ~logic:[%e? logic])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }]
-             [%e? rhs1]
-             ([%e? rhs2] ~logic:[%e? logic]))]
-      when Option.is_some (logic_spec logic) ->
-        let spec, s_loc, logic, captures = Option.value_exn (logic_spec logic) in
-        let capture_vbs, capture_dims = collect_logic_captures ~loc ~spec captures in
-        let logic =
-          let loc = s_loc in
-          if String.equal spec "." then [%expr Shape.Pointwise_bin]
-          else if String.equal spec "@" then
-            match bin_op with
-            | "/" | "div" | "**" | "pow" ->
-                Ast_builder.Default.pexp_extension ~loc
-                @@ Location.error_extensionf ~loc
-                     "ppx_ocannl %%cd: `~logic:\"@\"` (Compose) with `%s` looks like matrix \
-                      inverse/power but computes neither; use `~logic:\".\"` for pointwise `%s`, \
-                      or einsum notation for a custom contraction"
-                     bin_op bin_op
-            | _ -> [%expr Shape.Compose]
-          else [%expr Shape.Einsum (Shape.einsum_spec [%e logic], [%e capture_dims])]
-        in
-        let logic = check_logic_arity ~loc:s_loc ~arity:2 ~spec logic in
-        let _, bin_op = binary_op bin_op in
-        let res =
-          process_raw_accum ~accu_op ~lhs
-            ~rhses:[ (RHS1, rhs1); (RHS2, rhs2) ]
-            ~rhs_of_buffers:(binop_of_buffers bin_op) ~logic:(broadcast_of_tensors logic)
-        in
-        { res with vbs = reduce_vbss [ res.vbs; capture_vbs ] }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             ([%e? rhs1], [%e? rhs2], [%e? rhs3])
-             ~logic:[%e? logic])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             [%e? rhs1]
-             [%e? rhs2]
-             [%e? rhs3]
-             ~logic:[%e? logic])]
-      when Option.is_some (logic_spec logic) ->
-        let spec, s_loc, logic, captures = Option.value_exn (logic_spec logic) in
-        let capture_vbs, capture_dims = collect_logic_captures ~loc ~spec captures in
-        let logic =
-          let loc = s_loc in
-          if String.equal spec "." then [%expr Shape.Pointwise_tern]
-          else if String.equal spec "@" then [%expr Shape.Compose_accumulate]
-          else if String.equal tern_op "fma" then
-            Ast_builder.Default.pexp_extension ~loc
-            @@ Location.error_extensionf ~loc
-                 "ppx_ocannl %%cd: fma with einsum spec <%s> is not supported -- FMA accumulation \
-                  semantics (the +c term is re-added on every reduction iteration) are ambiguous \
-                  under contraction; use '.' or '@' for fma"
-                 spec
-          else [%expr Shape.Einsum_tern (Shape.einsum_spec [%e logic], [%e capture_dims])]
-        in
-        let logic = check_logic_arity ~loc:s_loc ~arity:3 ~spec logic in
-        let _, tern_op = ternary_op tern_op in
-        let res =
-          process_raw_accum ~accu_op ~lhs
-            ~rhses:[ (RHS1, rhs1); (RHS2, rhs2); (RHS3, rhs3) ]
-            ~rhs_of_buffers:(ternop_of_buffers tern_op) ~logic:(broadcast_tern_of_tensors logic)
-        in
-        { res with vbs = reduce_vbss [ res.vbs; capture_vbs ] }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          (([%e? { pexp_desc = Pexp_ident { txt = Lident unop_ident; _ }; _ }] [%e? rhs])
-             ~logic:[%e? logic])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident unop_ident; _ }; _ }]
-             [%e? rhs]
-             ~logic:[%e? logic])]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          (* FIXME: this was never needed as prefix operators bind tighter? *)
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident unop_ident; _ }; _ }]
-             ([%e? rhs] ~logic:[%e? logic]))]
-      when Hashtbl.mem unary_ops unop_ident && Option.is_some (logic_spec logic) ->
-        let spec, s_loc, logic, captures = Option.value_exn (logic_spec logic) in
-        let capture_vbs, capture_dims = collect_logic_captures ~loc ~spec captures in
-        (* Handle both un_op priority levels -- where application binds tighter and less tight. *)
-        let logic =
-          let loc = s_loc in
-          if String.equal spec "." then [%expr Shape.Pointwise_un]
-          else if String.equal spec "T" then [%expr Shape.Transpose]
-          else [%expr Shape.Permute (Shape.einsum_spec [%e logic], [%e capture_dims])]
-        in
-        let logic = check_logic_arity ~loc:s_loc ~arity:1 ~spec logic in
-        let _, un_op = Hashtbl.find_exn unary_ops unop_ident loc in
-        let res =
-          process_raw_accum ~accu_op ~lhs
-            ~rhses:[ (RHS1, rhs) ]
-            ~rhs_of_buffers:(unop_of_buffers un_op) ~logic:(transpose_of_tensors logic)
-        in
-        { res with vbs = reduce_vbss [ res.vbs; capture_vbs ] }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }] ([%e? rhs1], [%e? rhs2]))]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }] [%e? rhs1] [%e? rhs2])]
-      when is_assignment accu_op && Hashtbl.mem binary_ops bin_op && proj_in_scope ->
-        process_assign_binop ~accu_op ~lhs ~bin_op ~rhs1 ~rhs2 ~proj_in_scope ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             ([%e? rhs1], [%e? rhs2], [%e? rhs3]))]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             [%e? rhs1]
-             [%e? rhs2]
-             [%e? rhs3])]
-      when is_assignment accu_op && Hashtbl.mem ternary_ops tern_op && proj_in_scope ->
-        process_assign_ternop ~accu_op ~lhs ~tern_op ~rhs1 ~rhs2 ~rhs3 ~proj_in_scope ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident un_op; _ }; _ }] [%e? rhs])]
-      when is_assignment accu_op && Hashtbl.mem unary_ops un_op && proj_in_scope ->
-        process_assign_unop ~accu_op ~lhs ~un_op ~rhs ~proj_in_scope ()
-    | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }] [%e? lhs] [%e? rhs]]
-      when is_assignment accu_op && proj_in_scope ->
-        process_assign_unop ~accu_op ~lhs ~un_op:"id" ~rhs ~proj_in_scope ()
-    | [%expr
-        [%e? lhs] =: [%e? { pexp_desc = Pexp_ident { txt = Lident vec_un_op; _ }; _ }] [%e? rhs]]
-      when Hashtbl.mem vec_unary_ops vec_un_op && proj_in_scope ->
-        process_vec_unop ~lhs ~vec_un_op ~rhs ~proj_in_scope ()
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }] ([%e? rhs1], [%e? rhs2]))]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident bin_op; _ }; _ }] [%e? rhs1] [%e? rhs2])]
-      when is_assignment accu_op && Hashtbl.mem binary_ops bin_op ->
-        let logic, bin_op = binary_op bin_op in
-        process_raw_accum ~accu_op ~lhs
-          ~rhses:[ (RHS1, rhs1); (RHS2, rhs2) ]
-          ~rhs_of_buffers:(binop_of_buffers bin_op) ~logic:(broadcast_of_tensors logic)
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             ([%e? rhs1], [%e? rhs2], [%e? rhs3]))]
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident tern_op; _ }; _ }]
-             [%e? rhs1]
-             [%e? rhs2]
-             [%e? rhs3])]
-      when is_assignment accu_op && Hashtbl.mem ternary_ops tern_op ->
-        let logic, tern_op = ternary_op tern_op in
-        process_raw_accum ~accu_op ~lhs
-          ~rhses:[ (RHS1, rhs1); (RHS2, rhs2); (RHS3, rhs3) ]
-          ~rhs_of_buffers:(ternop_of_buffers tern_op) ~logic:(broadcast_tern_of_tensors logic)
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }]
-          [%e? lhs]
-          ([%e? { pexp_desc = Pexp_ident { txt = Lident un_op; _ }; _ }] [%e? rhs])]
-      when is_assignment accu_op && Hashtbl.mem unary_ops un_op ->
-        let logic, un_op = Hashtbl.find_exn unary_ops un_op loc in
-        process_raw_accum ~accu_op ~lhs
-          ~rhses:[ (RHS1, rhs) ]
-          ~rhs_of_buffers:(unop_of_buffers un_op) ~logic:(transpose_of_tensors logic)
-    | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident accu_op; _ }; _ }] [%e? lhs] [%e? rhs]]
-      when is_assignment accu_op ->
-        process_raw_accum ~accu_op ~lhs
-          ~rhses:[ (RHS1, rhs) ]
-          ~rhs_of_buffers:(unop_of_buffers [%expr Ir.Ops.Identity])
-          ~logic:(transpose_of_tensors [%expr Shape.Pointwise_un])
+    | _ when Option.is_some (recognize_assignment ~proj_in_scope expr) ->
+        process_assignment (Option.value_exn (recognize_assignment ~proj_in_scope expr))
     | [%expr [%e? expr1] [%e? expr2] [%e? expr3]] ->
         let res1 = loop ~proj_in_scope expr1 in
         let res2 = loop ~proj_in_scope expr2 in

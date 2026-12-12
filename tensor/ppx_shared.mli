@@ -114,6 +114,52 @@ val no_vbs : 'a list
 val reduce_vbss : 'a list list -> 'a list
 (** Concatenates lists of collected bindings. *)
 
+(** An einsum operator's spec as written: an identifier, or a string literal with the capture list
+    [head :: rest] the literal is applied to, if any. *)
+type einsum_spec =
+  | Spec_ident of expression
+  | Spec_literal of {
+      spec_str : string;
+      spec_loc : location;
+      captures : (expression * expression) option;
+    }
+
+type einsum_operands = Einsum_binary of expression * expression | Einsum_unary of expression
+
+type einsum_form = { op_ident : string; spec : einsum_spec; operands : einsum_operands }
+(** An application of an operator of {!einsum_binary_ops} or {!einsum_unary_ops}. *)
+
+val recognize_einsum : expression -> einsum_form option
+(** The einsum-operator surface forms of both [%op] and [%cd]: [op e1 (spec e2)] and
+    [op e1 (e2 spec)] for a binary operator, [op e1 spec] for a unary one, with the literal applied
+    to a capture list where present. A literal spec counts only if it contains [>]. Recognition has
+    no effects. *)
+
+val einsum_captures : loc:location -> einsum_form -> value_binding list * expression option
+(** {!collect_capture_labels} of the form's capture list, if any; call it before translating the
+    operands, which keeps the captures' references in source order. *)
+
+val einsum_application :
+  loc:location ->
+  ?labelled:(arg_label * expression) list ->
+  capture_dims:expression option ->
+  einsum_form ->
+  expression list ->
+  expression
+(** The form's DSL function applied to [labelled], [~capture_dims], the spec and the translated
+    operands. A literal spec is substituted ({!substitute_identifiers_in_einsum_spec}) and carries
+    its source ({!with_spec_source}). *)
+
+type numeric_literal =
+  | Float_literal
+  | Bits_literal
+  | Int_literal  (** [Bits_literal]: suffix [L] or [l]. *)
+
+val recognize_numeric_literal :
+  expression -> (numeric_literal * expression * expression option) option
+(** A numeric literal, bare or annotated [(c : basis)] with the output dimension basis of its size-1
+    axis: its kind, the constant, and the basis as a string expression. *)
+
 val in_source_order :
   loc:location ->
   prefix:string ->
