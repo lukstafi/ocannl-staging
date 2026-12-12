@@ -17482,6 +17482,7 @@
   (run
    %{test}
    %{ocamlc}
+   %{dep:../../tensor/frontend_alert_flags.sexp}
    %{lib:neural_nets_lib.tensor:ocannl_tensor__Shape.cmi}
    %{lib:arrayjit.ir:ir__Indexing.cmi}
    %{lib:base:base.cmi})))

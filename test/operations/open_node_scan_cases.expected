@@ -13,4 +13,8 @@ and is refused: true
 a creator the interface does not declare is internal: true
 and is not refused: true
 a declaration nested in a module is not read as the export: true
+an alert payload the compiler ignores does not count: true
+a creator exported bare through include sig is refused: true
+a creator declared with its alert inside include sig is read: true
+an undeclared creator beside an include of a named module type is refused, fail-closed: true
 an interface that does not parse is the input's fault, not the scanner's: true

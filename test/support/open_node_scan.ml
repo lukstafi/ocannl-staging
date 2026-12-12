@@ -22,15 +22,20 @@
       outside a top-level value binding with a variable pattern (a nested module, an extension
       payload, a tuple pattern, module initialization), since the scan would not know what to call
       it.
-    - {b The exports} are [arrayjit/lib/tnode.mli]'s [val] declarations at its top level. A creator
-      declared there must carry an [[\@\@alert frontend_unrecorded "<message>"]] attribute (also
-      spelled [ocaml.alert]); a derived creator the interface does not export is internal to
-      [tnode.ml] and reported as such.
+    - {b The exports} are [arrayjit/lib/tnode.mli]'s [val] declarations at its top level, a literal
+      [include sig ... end] read as its items. A creator declared there must carry an
+      [[\@\@alert frontend_unrecorded]] attribute (also spelled [ocaml.alert]) in a payload form the
+      compiler reads: the name alone or applied to one string literal. A derived creator declared
+      nowhere the scan reads is internal to [tnode.ml] and reported as such -- unless the interface
+      also holds an include of a named module type ([include Comparator.S ...]), which could export
+      it unread: then it is refused, fail-closed.
 
     {1 What it deliberately does not read}
 
     - The values an [include] in [tnode.ml] brings in (none reaches [fresh_uid] today), any other
-      module of [arrayjit], and declarations nested in a module or module type of [tnode.mli].
+      module of [arrayjit], declarations nested in a module or module type of [tnode.mli] (a creator
+      [tnode.ml] defines inside a module is refused by the derivation), and the contents of an
+      included named module type.
     - The frontend side: that is the compiler's, through the alert. Nothing checks that
       [tensor/dune] keeps the alert an error or that a waiver sits only in the recording
       constructor; both are spelled in the open where they are made. *)
@@ -160,17 +165,22 @@ type exports = {
   findings : string list;  (** Each refusal, as [file:line: message]. *)
 }
 
-(* An [alert] attribute naming [alert_name]: its payload is the alert's name, alone or applied to
-   its message. *)
+(* An [alert] attribute naming [alert_name], in a payload form the compiler reads: the name alone,
+   or the name applied to one unlabelled string literal (its message). *)
 let names_the_alert (attr : attribute) =
+  let named (e : expression) =
+    match e.pexp_desc with
+    | Pexp_ident { txt = Lident name; _ } -> String.equal name alert_name
+    | _ -> false
+  in
   (String.equal attr.attr_name.txt "alert" || String.equal attr.attr_name.txt "ocaml.alert")
   &&
   match attr.attr_payload with
   | PStr [ { pstr_desc = Pstr_eval (e, _); _ } ] -> (
       match e.pexp_desc with
-      | Pexp_ident { txt = Lident name; _ } -> String.equal name alert_name
-      | Pexp_apply ({ pexp_desc = Pexp_ident { txt = Lident name; _ }; _ }, _) ->
-          String.equal name alert_name
+      | Pexp_ident _ -> named e
+      | Pexp_apply (head, [ (Nolabel, { pexp_desc = Pexp_constant (Pconst_string _); _ }) ]) ->
+          named head
       | _ -> false)
   | _ -> false
 
@@ -178,10 +188,21 @@ let check_exports ~file ~(creators : creators) source =
   let lexbuf = Lexing.from_string source in
   Lexing.set_filename lexbuf file;
   let signature = Parse.interface lexbuf in
-  let declared =
-    List.filter_map signature ~f:(fun item ->
-        match item.psig_desc with Psig_value vd -> Some (vd.pval_name.txt, vd) | _ -> None)
+  (* The top-level declarations, a literal [include sig ... end] read as its items; any other
+     include names values this scan cannot see. *)
+  let unread_includes = ref [] in
+  let rec declarations items =
+    List.concat_map items ~f:(fun item ->
+        match item.psig_desc with
+        | Psig_value vd -> [ (vd.pval_name.txt, vd) ]
+        | Psig_include { pincl_mod = { pmty_desc = Pmty_signature inner; _ }; _ } ->
+            declarations inner
+        | Psig_include { pincl_loc; _ } ->
+            unread_includes := line pincl_loc :: !unread_includes;
+            []
+        | _ -> [])
   in
+  let declared = declarations signature in
   let findings = ref [] in
   let exported =
     List.filter_map creators.names ~f:(fun creator ->
@@ -202,4 +223,14 @@ let check_exports ~file ~(creators : creators) source =
     List.filter creators.names ~f:(fun creator ->
         not (List.Assoc.mem declared creator ~equal:String.equal))
   in
+  (* A creator declared nowhere the scan reads is internal only if nothing unread could export it:
+     fail closed while the interface holds an include of a named module type. *)
+  List.iter internal ~f:(fun creator ->
+      List.iter (List.rev !unread_includes) ~f:(fun include_line ->
+          findings :=
+            Printf.sprintf
+              "%s:%d: Tnode.%s creates a node (it reaches %s) and is not declared where the scan \
+               reads, but this include could export it unread -- declare it with its alert"
+              file include_line creator seed
+            :: !findings));
   { exported; internal; findings = List.rev !findings }

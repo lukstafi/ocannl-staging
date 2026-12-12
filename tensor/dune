@@ -59,10 +59,9 @@
  ; A node the frontend creates is open inference work that a rewind discards, so it is created only
  ; through Tensor's recording constructor: here the Tnode creators' `frontend_unrecorded` alert is an
  ; error, which that constructor alone waives (the root dune silences the alert everywhere else).
- ; `@` and not `++`: after the root's `-alert -frontend_unrecorded`, `++` reports nothing at all
- ; once a file holds a waiver.
  (flags
-  (:standard -alert @frontend_unrecorded))
+  (:standard
+   (:include frontend_alert_flags.sexp)))
  (modes best))
 
 (library

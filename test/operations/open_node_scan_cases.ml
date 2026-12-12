@@ -85,6 +85,15 @@ let () =
     (refused
        (alerted "create_pair" ^ "module M : sig " ^ alerted "create" ^ "end\n" ^ bare "create")
        "create");
+  reads_create ~alerted:false "an alert payload the compiler ignores does not count"
+    (alerted "create_pair" ^ "val create : unit -> int [@@alert frontend_unrecorded 0]\n");
+  p "a creator exported bare through include sig is refused"
+    (refused (alerted "create" ^ "include sig " ^ bare "create_pair" ^ "end\n") "create_pair");
+  reads_create ~alerted:true "a creator declared with its alert inside include sig is read"
+    ("include sig " ^ alerted "create" ^ "end\n" ^ alerted "create_pair");
+  p "an undeclared creator beside an include of a named module type is refused, fail-closed"
+    (List.exists (exports (alerted "create" ^ "include Comparator.S with type t := t\n")).findings
+       ~f:(String.is_substring ~substring:"Tnode.create_pair creates a node"));
   (* Failure routing. *)
   p "an interface that does not parse is the input's fault, not the scanner's"
     (match

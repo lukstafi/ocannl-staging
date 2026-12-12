@@ -61,10 +61,20 @@ let private_construction = [ "Cannot"; "create"; "values"; "of"; "the"; "private
 
 let () =
   let compiler = Stdlib.Sys.argv.(1) in
+  (* The frontend library's own alert flags, from the file tensor/dune includes: the words of its
+     one list, comment lines dropped. *)
+  let frontend_flags =
+    In_channel.read_lines Stdlib.Sys.argv.(2)
+    |> List.filter ~f:(fun l -> not (String.is_prefix (String.lstrip l) ~prefix:";"))
+    |> String.concat ~sep:" "
+    |> String.map ~f:(function '(' | ')' -> ' ' | c -> c)
+    |> String.split_on_chars ~on:[ ' '; '\t' ]
+    |> List.filter ~f:(Fn.non String.is_empty)
+  in
   (* The directories of the interfaces the snippets reach: Shape's own, Ir's (for the capture
      reference's [variable_ref] and a step's projections), and Base's for field types. *)
   let include_dirs =
-    List.map (List.drop (Array.to_list Stdlib.Sys.argv) 2) ~f:Stdlib.Filename.dirname
+    List.map (List.drop (Array.to_list Stdlib.Sys.argv) 3) ~f:Stdlib.Filename.dirname
   in
   let positive, positive_log =
     compile ~compiler ~include_dirs
@@ -255,10 +265,11 @@ let () =
     "let hook = Ir.Tnode.before_accessibility_snapshot\n"
     [ "Unbound"; "value"; "Ir"; "Tnode"; "before_accessibility_snapshot" ];
   (* gh-ocannl-2846: the node creators carry the [frontend_unrecorded] alert, which the frontend
-     library compiles as an error ([tensor/dune]'s flags, passed here), so a frontend node is
-     created only by Tensor's recording constructor, the one site that waives it. A reference
-     applied or not is refused; the waived reference compiles under the same flags. *)
-  let frontend = [ "-alert"; "-frontend_unrecorded"; "-alert"; "@frontend_unrecorded" ] in
+     library compiles as an error, so a frontend node is created only by Tensor's recording
+     constructor, the one site that waives it. The probes compile under the root dune's silencing
+     followed by the flags the frontend library includes from [tensor/frontend_alert_flags.sexp]. A
+     reference applied or not is refused; the waived reference compiles under the same flags. *)
+  let frontend = [ "-alert"; "-frontend_unrecorded" ] @ frontend_flags in
   let waived, waived_log =
     compile ~flags:frontend ~compiler ~include_dirs
       (prelude
