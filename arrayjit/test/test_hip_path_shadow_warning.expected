@@ -1,6 +1,8 @@
 with HIP_PATH naming a tree whose include/hip links to the SDK's and ROCM_PATH unset, two HIP compiles warn exactly once that comgr's root is searched ahead of that tree: true
 with HIP_PATH naming that tree and ROCM_PATH empty, two HIP compiles warn exactly once: true
 with HIP_PATH naming that tree and ROCM_PATH unset, a process that only completes a HIP timing identity warns exactly once: true
+a process whose first compile runs with HIP_PATH naming the SDK root and whose second runs after HIP_PATH is switched to that tree warns exactly once, naming that tree: true
+with HIP_PATH naming that tree and hip_extra_compile_options naming a separate hip-only tree with -I, two HIP compiles still warn exactly once: true
 with comgr's compilation cache on, a first process that populates it and a second each warn exactly once: true
 with ROCM_PATH naming the same tree as HIP_PATH, two HIP compiles succeed and warn nothing: true
 with HIP_PATH naming the SDK root comgr itself uses and ROCM_PATH unset, two HIP compiles warn nothing: true

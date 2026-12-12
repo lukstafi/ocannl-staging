@@ -230,17 +230,19 @@ let hip_sdk_include_dir =
 let hip_include_options () = match hip_sdk_include_dir () with Some d -> [ "-I" ^ d ] | None -> []
 
 (* gh-ocannl-2806: comgr's search order (above) silently compiles another tree's headers when
-   [HIP_PATH] names an SDK while [ROCM_PATH] is unset or empty and comgr's own ROCm root is another
-   tree. That root is not knowable from here, so the check asks hiprtc which search directory a
-   compile with the caller's own options finds [hip/hip_fp16.h] through: the dependency list names a
-   header by the directory clang found it in, not by its realpath, so a [HIP_PATH] tree whose
-   [include/hip] links to the root's headers still tells apart. [HIP_PATH]'s include directory is
-   shadowed when that directory is another one the caller did not name with [-I] -- comgr's
-   [R/include]; a caller's own [-I] coming first is the caller's choice. Directories are compared by
-   realpath. When the dependency list is unavailable (the probe compile failed, or comgr's
-   compilation cache hides it), the warning states the precedence conditionally instead. The
-   once-flag is claimed only when the environment qualifies, so a process whose first compiles ran
-   under another environment is still checked. *)
+   [HIP_PATH] names a tree while [ROCM_PATH] is unset or empty and comgr's own ROCm root is another
+   tree. That root is not knowable from here, so the check asks hiprtc: it compiles [#include
+   <hip/hip_fp16.h>] with the caller's options minus every [-I], so comgr's system directories alone
+   decide, and reads from the dependency list which directory the header was found in -- the list
+   names a header by the search directory clang found it through, not by its realpath, so a
+   [HIP_PATH] tree whose [include/hip] links to the root's headers still tells apart. That directory
+   is comgr's [R/include] (or [H/include] where [R] holds no HIP headers); [HIP_PATH]'s include
+   directory is shadowed when it is another directory, compared by realpath. A caller's [-I] is left
+   out because it either survives, and then outranks both roots for the headers it holds and no
+   others, or names one of them and is dropped. When the dependency list is unavailable (the probe
+   compile failed, or comgr's compilation cache hides it), the warning states the precedence
+   conditionally instead. Each [HIP_PATH] value is probed once per process, and the one-time flag is
+   claimed by the warning itself, so a process whose environment changes is checked again. *)
 let hip_path_shadowed_tag = "hip: HIP_PATH's include directory may not be the one hiprtc reads:"
 
 let hip_path_environment () =
@@ -249,13 +251,11 @@ let hip_path_environment () =
   | Some hip_path, None -> Some hip_path
   | _ -> None
 
-let caller_include_dirs options =
+let without_include_dirs options =
   let rec go = function
-    | "-I" :: dir :: rest -> dir :: go rest
-    | opt :: rest -> (
-        match String.chop_prefix opt ~prefix:"-I" with
-        | Some dir -> dir :: go rest
-        | None -> go rest)
+    | "-I" :: _ :: rest -> go rest
+    | opt :: rest when String.is_prefix opt ~prefix:"-I" -> go rest
+    | opt :: rest -> opt :: go rest
     | [] -> []
   in
   go options
@@ -264,14 +264,15 @@ let hip_path_shadowing ~hip_path ~options =
   let real path = try Some (Unix.realpath path) with Unix.Unix_error _ -> None in
   let marker = "/hip/hip_fp16.h" in
   let hip_include = hip_path ^ "/include" in
-  match real (hip_include ^ marker) with
+  match real hip_include with
   | None -> `Not_shadowed
-  | Some _ -> (
+  | Some hip_real -> (
       let found_in =
         match
           Hiprtc.compile_to_code_with_includes
             ~hip_src:("#include <" ^ String.drop_prefix marker 1 ^ ">\n")
-            ~name:"ocannl_hip_path_probe.hip" ~options ~with_debug:false
+            ~name:"ocannl_hip_path_probe.hip" ~options:(without_include_dirs options)
+            ~with_debug:false
         with
         | code -> (
             match Hiprtc.included_files code with
@@ -285,37 +286,41 @@ let hip_path_shadowing ~hip_path ~options =
       in
       match found_in with
       | Error reason -> `Unobserved reason
-      | Ok dir ->
-          let named = List.filter_map (caller_include_dirs options) ~f:real in
-          let same a b = Option.equal String.equal (real a) (real b) in
-          if same dir hip_include then `Not_shadowed
-          else if Option.exists (real dir) ~f:(List.mem named ~equal:String.equal) then
-            `Not_shadowed
-          else `Shadowed (hip_include, dir))
+      | Ok dir when Option.equal String.equal (real dir) (Some hip_real) -> `Not_shadowed
+      | Ok dir -> `Shadowed (hip_include, dir))
 
-let hip_path_checked = Atomic.make false
+let hip_path_probed = ref []
+let hip_path_probe_lock = Stdlib.Mutex.create ()
+let hip_path_warned = Atomic.make false
 
 let warn_if_hip_path_shadowed ~options =
   match hip_path_environment () with
-  | Some hip_path when Atomic.compare_and_set hip_path_checked false true -> (
-      let remedy = "Set ROCM_PATH to the same tree as HIP_PATH (gh-ocannl-2806)." in
-      match hip_path_shadowing ~hip_path ~options with
-      | `Not_shadowed -> ()
-      | `Shadowed (hip_include, ahead) ->
-          Stdio.eprintf
-            "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty, and hiprtc searches %s ahead \
-             of %s: comgr puts its own ROCm root's include directory ahead of HIP_PATH's as system \
-             includes, and clang drops an -I naming HIP_PATH's tree. %s\n\
-             %!"
-            hip_path_shadowed_tag hip_path ahead hip_include remedy
-      | `Unobserved reason ->
-          Stdio.eprintf
-            "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty. comgr searches its own ROCm \
-             root's include directory ahead of HIP_PATH's, and clang drops an -I naming HIP_PATH's \
-             tree; hiprtc could not say which directory it finds hip/hip_fp16.h in (%s), so \
-             whether that root is another tree is unknown. If it is: %s\n\
-             %!"
-            hip_path_shadowed_tag hip_path reason remedy)
+  | Some hip_path when not (Atomic.get hip_path_warned) ->
+      Stdlib.Mutex.protect hip_path_probe_lock (fun () ->
+          if not (List.mem !hip_path_probed hip_path ~equal:String.equal) then (
+            hip_path_probed := hip_path :: !hip_path_probed;
+            let remedy = "Set ROCM_PATH to the same tree as HIP_PATH (gh-ocannl-2806)." in
+            let warn message =
+              if Atomic.compare_and_set hip_path_warned false true then
+                Stdio.eprintf "%s %s %s\n%!" hip_path_shadowed_tag message remedy
+            in
+            match hip_path_shadowing ~hip_path ~options with
+            | `Not_shadowed -> ()
+            | `Shadowed (hip_include, ahead) ->
+                warn
+                  (Printf.sprintf
+                     "HIP_PATH=%s is set and ROCM_PATH is unset or empty, and hiprtc searches %s \
+                      ahead of %s: comgr puts its own ROCm root's include directory ahead of \
+                      HIP_PATH's as system includes, and clang drops an -I naming either."
+                     hip_path ahead hip_include)
+            | `Unobserved reason ->
+                warn
+                  (Printf.sprintf
+                     "HIP_PATH=%s is set and ROCM_PATH is unset or empty. comgr searches its own \
+                      ROCm root's include directory ahead of HIP_PATH's, and clang drops an -I \
+                      naming either; hiprtc could not say which directory it finds hip/hip_fp16.h \
+                      in (%s), so whether that root is another tree is unknown. If it is:"
+                     hip_path reason)))
   | _ -> ()
 
 (* The two guarded narrowing helpers HIP emits in place of a bare cast (gh-ocannl-647), as SOURCE

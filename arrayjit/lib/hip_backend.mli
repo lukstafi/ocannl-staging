@@ -24,13 +24,14 @@ val hip_path_shadowed_tag : string
 (** The prefix of the one-time stderr warning {!warn_if_hip_path_shadowed} prints. *)
 
 val warn_if_hip_path_shadowed : options:string list -> unit
-(** When [HIP_PATH] is set and [ROCM_PATH] unset or empty, at the first such call in a process: asks
-    hiprtc which search directory a compile with [options] finds [<hip/hip_fp16.h>] in, and warns on
-    stderr when it is neither [HIP_PATH]'s include directory nor one [options] names with [-I] --
-    comgr's own ROCm root, which comgr searches first whatever [-I] names [HIP_PATH]'s tree
-    (gh-ocannl-2806). When hiprtc cannot say (its dependency list is unavailable, as under comgr's
-    compilation cache), the warning states that precedence conditionally. The backend's compiles and
-    header probes call it; another hiprtc caller passes the options it compiles with. *)
+(** When [HIP_PATH] is set and [ROCM_PATH] unset or empty, once per [HIP_PATH] value: asks hiprtc
+    which search directory a compile with [options] minus every [-I] finds [<hip/hip_fp16.h>] in --
+    comgr's own ROCm root's include directory, which comgr searches ahead of [HIP_PATH]'s whatever
+    [-I] names either (gh-ocannl-2806) -- and warns on stderr when it is not [HIP_PATH]'s include
+    directory. When hiprtc cannot say (its dependency list is unavailable, as under comgr's
+    compilation cache), the warning states that precedence conditionally. At most one warning per
+    process. The backend's compiles and header probes call it; another hiprtc caller passes the
+    options it compiles with. *)
 
 val hip_probe_include_options : unit -> string list
 (** The HIP and rocWMMA include options used for the routine-name probe's full prelude. The harvest

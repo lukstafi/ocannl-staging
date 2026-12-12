@@ -23,6 +23,14 @@ let run ~leg ~has_sdk_tree ~warns_once ~silent =
     "with HIP_PATH naming that tree and ROCM_PATH unset, a process that only completes a HIP \
      timing identity warns exactly once" (fun () -> warns_once `Timing_identity_only);
   claim
+    "a process whose first compile runs with HIP_PATH naming the SDK root and whose second runs \
+     after HIP_PATH is switched to that tree warns exactly once, naming that tree" (fun () ->
+      warns_once `Environment_switched_in_process);
+  claim
+    "with HIP_PATH naming that tree and hip_extra_compile_options naming a separate hip-only tree \
+     with -I, two HIP compiles still warn exactly once" (fun () ->
+      warns_once `Hip_only_include_override);
+  claim
     "with comgr's compilation cache on, a first process that populates it and a second each warn \
      exactly once" (fun () -> warns_once `Cache_enabled);
   claim "with ROCM_PATH naming the same tree as HIP_PATH, two HIP compiles succeed and warn nothing"
