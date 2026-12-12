@@ -6299,7 +6299,7 @@ let model_admits ?(coalesced = false) ~seeding p =
   || (coalesced && Option.is_some p.sk_coalesce && scalar_blocktile { p with sk_coalesce = None })
   || p.sk_mma && (not p.sk_conv)
      && (coalesced || Option.is_none p.sk_coalesce)
-     && Utils.get_global_flag ~default:true ~arg_name:"model_default_tensorize"
+     && Utils.registered_flag ~arg_name:"model_default_tensorize"
 
 (* gh-ocannl-1477: the seeded plan's own sketches on a program [model_default] searches -- the whole
    routine, or one keyed segment of its per-segment substitution: each scalar blocktile the plan

@@ -669,7 +669,7 @@ let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.ha
        existing keys stay put at the built-in default. *)
     @ (if
          facts.Backend_intf.seeds_untuned_default
-         && not (Utils.get_global_flag ~default:true ~arg_name:"model_default_tensorize")
+         && not (Utils.registered_flag ~arg_name:"model_default_tensorize")
        then [ "no-model-default-tensorize" ]
        else [])
     (* gh-ocannl-1308: the test-only forced Tile_mma decline renders every tensorized candidate as

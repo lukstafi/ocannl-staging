@@ -115,6 +115,9 @@ val bool_of_config_string : arg_name:String.t -> String.t -> bool
 type config_value_kind =
   | Flag  (** {!bool_of_config_string}: [true]/[1] and [false]/[0], any case, stripped *)
   | Integer  (** [Int.of_string] of the stripped text *)
+  | Exact_integer
+      (** [Int.of_string] of the text as stated, unstripped: a key whose reader refuses surrounding
+          whitespace rather than reading past it ([Assignments.limit_constant_fill_size]) *)
   | Float_number  (** [Float.of_string] of the stripped text, NaN excluded *)
   | Keyword
       (** a mode name, stripped and lowercased, such as [auto]; which names are modes is the read

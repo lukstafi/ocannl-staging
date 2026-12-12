@@ -311,7 +311,7 @@ let off_default (kind : Utils.config_value_kind) default =
   @@
   match kind with
   | Flag -> if String.equal default "true" then [ "false" ] else [ "true" ]
-  | Integer -> [ Int.to_string (Int.of_string default + 1) ]
+  | Integer | Exact_integer -> [ Int.to_string (Int.of_string default + 1) ]
   | Float_number -> [ Float.to_string ((Float.of_string default *. 2.) +. 1.) ]
   | Keyword -> [ "flipped-mode" ]
   | Text -> [ "flipped-text" ]

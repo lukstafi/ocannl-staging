@@ -113,6 +113,9 @@ type config_key_class =
 type config_value_kind =
   | Flag  (** {!bool_of_config_string}: [true]/[1] and [false]/[0], any case, stripped *)
   | Integer  (** [Int.of_string] of the stripped text *)
+  | Exact_integer
+      (** [Int.of_string] of the text as stated, unstripped: a key whose reader refuses surrounding
+          whitespace rather than reading past it ([Assignments.limit_constant_fill_size]) *)
   | Float_number  (** [Float.of_string] of the stripped text, NaN excluded *)
   | Keyword
       (** a mode name, stripped and lowercased, such as [auto]; which names are modes is the read
@@ -132,6 +135,9 @@ type config_key = { key : string; default : (config_value_kind * string) option 
 
 (* Keys registered without a default: their read sites state their [~default:]. *)
 let plain = List.map ~f:(fun key -> { key; default = None })
+
+(* A key registered with its default, read through its kind's typed getter. *)
+let with_default key kind default = { key; default = Some (kind, default) }
 
 (** One group of the registry: keys of one class, for one reason. The constructor is the class, and
     each takes what its class needs: a [Keyed_keys] group names the cache-key component that carries
@@ -190,13 +196,8 @@ let config_key_registry : config_key_group list =
       {
         why = "it changes the assignments the front end builds, hence the code they lower to";
         keys =
-          plain
-            [
-              "default_prec";
-              "default_prng_variant";
-              "limit_constant_fill_size";
-              "debug_gc_backprop_roots";
-            ];
+          plain [ "default_prec"; "default_prng_variant"; "debug_gc_backprop_roots" ]
+          @ [ with_default "limit_constant_fill_size" Exact_integer "16" ];
       };
     Code_borne_keys
       {
@@ -416,7 +417,7 @@ let config_key_registry : config_key_group list =
            (gh-ocannl-1663), whose reduction can round differently from the scalar seed. The \
            policy enters the CUDA/HIP cache identity when off, preserving existing keys at the \
            default";
-        keys = plain [ "model_default_tensorize" ];
+        keys = [ with_default "model_default_tensorize" Flag "true" ];
       };
     Search_shaping_keys
       {
@@ -805,12 +806,13 @@ let bool_of_config_string ~arg_name s =
 
 (** The value [s] has under [kind], spelled canonically, or [None] when [s] does not parse as one.
 *)
-let canonical_config_value kind s =
-  let s = String.strip s in
+let canonical_config_value kind stated =
+  let s = String.strip stated in
   let number s = Option.filter (Float.of_string_opt s) ~f:(fun f -> not (Float.is_nan f)) in
   match kind with
   | Flag -> Option.map (config_flag_of_string s) ~f:Bool.to_string
   | Integer -> Option.map (Int.of_string_opt s) ~f:Int.to_string
+  | Exact_integer -> Option.map (Int.of_string_opt stated) ~f:Int.to_string
   | Float_number -> Option.map (number s) ~f:Float.to_string
   | Keyword -> Some (String.lowercase s)
   | Text -> Some s
@@ -1969,7 +1971,7 @@ let unchecked_global_arg_with_source ~default ~arg_name:n =
 
 let registered_getter_of_kind = function
   | Flag -> "registered_flag"
-  | Integer -> "registered_int"
+  | Integer | Exact_integer -> "registered_int"
   | Float_number -> "registered_float"
   | Keyword -> "registered_keyword"
   | Text -> "registered_text"
@@ -2031,7 +2033,7 @@ let registered_canonical ~getter ~arg_name =
           let expected =
             match kind with
             | Flag -> "a boolean: true, false, 1 or 0"
-            | Integer -> "an integer"
+            | Integer | Exact_integer -> "an integer"
             | Float_number -> "a number"
             | Keyword -> "a mode name"
             | Text -> "text"

@@ -53,7 +53,7 @@ let fingerprint ?resolve ?reads () =
 let respelled (kind : Utils.config_value_kind) default =
   match kind with
   | Flag -> if String.equal (String.lowercase default) "true" then " TRUE" else "0"
-  | Integer -> "0" ^ default
+  | Integer | Exact_integer -> "0" ^ default
   (* Exponent notation at round-trip precision: a default already written with three decimals
      ([autotune_composite_playoff_margin]'s 0.005) is its own [%.3f] spelling. *)
   | Float_number | Float_at_least _ -> Printf.sprintf "%.17e" (Float.of_string default)
@@ -64,7 +64,7 @@ let respelled (kind : Utils.config_value_kind) default =
 let off_default (kind : Utils.config_value_kind) default =
   match kind with
   | Flag -> if String.equal (String.lowercase default) "true" then "false" else "true"
-  | Integer -> Int.to_string (Int.of_string default + 1)
+  | Integer | Exact_integer -> Int.to_string (Int.of_string default + 1)
   | Float_number -> Float.to_string (Float.of_string default /. 2.)
   (* Above the floor, so the clamp does not fold it back onto another value. *)
   | Float_at_least { floor } ->
@@ -81,7 +81,7 @@ let off_default (kind : Utils.config_value_kind) default =
 let read_as (kind : Utils.config_value_kind) ~arg_name =
   match kind with
   | Flag -> ignore (Utils.registered_flag ~arg_name : bool)
-  | Integer -> ignore (Utils.registered_int ~arg_name : int)
+  | Integer | Exact_integer -> ignore (Utils.registered_int ~arg_name : int)
   | Float_number -> ignore (Utils.registered_float ~arg_name : float)
   | Keyword ->
       ignore (Utils.registered_keyword ~arg_name ~expected:"anything" ~parse:Option.some : string)
@@ -95,7 +95,7 @@ let read_as (kind : Utils.config_value_kind) ~arg_name =
 let unparsable (kind : Utils.config_value_kind) =
   match kind with
   | Flag -> Some "maybe"
-  | Integer -> Some "two"
+  | Integer | Exact_integer -> Some "two"
   | Float_number | Float_at_least _ -> Some "nan"
   | Positive_float_or_unset -> Some "fast"
   | Keyword | Text -> None
