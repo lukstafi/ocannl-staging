@@ -122,12 +122,12 @@ module Hang_driver = struct
     | _ -> ());
     outcome
 
-  let run ?timing ctx routine =
+  let dispatch ctx routine =
     if Option.equal Int.equal !contained_routine (Some (routine_id routine)) then (
       contained_routine := None;
       Int.incr contained_attempts;
       raise Contained_run);
-    let ctx = Autotune.Context_driver.run ?timing ctx routine in
+    let ctx = Autotune.Context_driver.dispatch ctx routine in
     if Option.equal Int.equal !target_routine (Some (routine_id routine)) && Option.is_none !fired
     then dispatched := true;
     ctx

@@ -182,7 +182,7 @@ let compile_entries : string list list =
       "compile_deferred";
     ]
   in
-  let driver_fns = [ "compile"; "compile_outcome"; "run" ] in
+  let driver_fns = [ "compile"; "compile_outcome"; "run"; "dispatch" ] in
   let driver_stage_fns = [ "compile_lowered_outcome"; "link_outcome" ] in
   let stage_fns = [ "compile_lowered"; "link" ] @ driver_stage_fns in
   List.map (driver_fns @ stage_fns) ~f:(fun fn -> [ "Context"; fn ])

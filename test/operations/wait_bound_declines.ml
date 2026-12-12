@@ -65,8 +65,8 @@ module Expiry_driver = struct
       target_routine := Some (routine_id routine));
     compiled
 
-  let run ?timing ctx routine =
-    let ctx = Autotune.Context_driver.run ?timing ctx routine in
+  let dispatch ctx routine =
+    let ctx = Autotune.Context_driver.dispatch ctx routine in
     if Option.equal Int.equal !target_routine (Some (routine_id routine)) && Option.is_none !fired
     then dispatched := true;
     ctx

@@ -1728,7 +1728,7 @@ module type Driver = sig
     Ir.Low_level.optimized ->
     Ir.Backend_intf.link_floor
 
-  val run : ?timing:bool -> ctx -> routine -> ctx
+  val dispatch : ctx -> routine -> ctx
   val await_within : ctx -> seconds:float -> bool
   val align_timing_queue : ctx -> await:(unit -> unit) -> Ir.Hip_timing_phase.probe_event option
   val release : ctx -> unit

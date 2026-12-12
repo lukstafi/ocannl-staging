@@ -6532,10 +6532,10 @@ module Make (D : Driver) = struct
     let saved_bindings = List.map (D.routine_bindings routine) ~f:(fun (_ss, r) -> (r, !r)) in
     let launch f = if tag_failures then Outcome.tag Outcome.Launch f else f () in
     let run ctx =
-      (* [~timing]: a gradient the routine accumulates into without zeroing is not refused for the
-         repeats (gh-ocannl-1781); the search restores the lineage around its windows
-         (gh-ocannl-1621). *)
-      launch (fun () -> D.run ~timing:true ctx routine)
+      (* [D.dispatch], not a full run: a gradient the routine accumulates into without zeroing is
+         not refused for the repeats (gh-ocannl-1781); the search restores the lineage around its
+         windows (gh-ocannl-1621). *)
+      launch (fun () -> D.dispatch ctx routine)
     in
     (* gh-ocannl-2134: every wait is bounded ({!wait_bound_s}); [own_ms] is the largest per-launch
        wall of this window's completed waits. An expiry raises inside the [Sync] tag, where
@@ -6597,7 +6597,7 @@ module Make (D : Driver) = struct
         (* The runs' pre-dispatch validation, in its own phase so an unattributed failure of it is
          contained rather than condemning the lineage (gh-ocannl-564). Here and once: what it checks
          (lineage, initialized nodes, dependencies, the bindings just written) is settled before the
-         warmup and only becomes more satisfied as the loop dispatches. [D.run] re-validates
+         warmup and only becomes more satisfied as the loop dispatches. [D.dispatch] re-validates
          per iteration inside the [Launch] tag, where it can no longer fail. *)
         (* Only the PER-CANDIDATE half of the pre-dispatch validation is contained here. The
          lineage-wide half ([D.check_lineage_runnable]) is run by the callers below, outside
@@ -9549,7 +9549,7 @@ module Make (D : Driver) = struct
             else (None, None)
           in
           (* Baseline timing failures are the user's bug (e.g. uninitialized inputs) and propagate
-             as the exception [D.run] would give — reported first, with the phase they carry, so the
+             as the exception [D.dispatch] gives — reported first, with the phase they carry, so the
              arm still occupies its slot (gh-ocannl-550). On a GPU backend the baseline is the
              unscheduled serial form and is not dispatched at all (see [dispatchable]); [infinity]
              is its rank, so every timed candidate beats it and the search never returns it (see the
@@ -9577,7 +9577,7 @@ module Make (D : Driver) = struct
                    of as [Exn.Finally]. *)
                 let time_baseline () =
                   (* Still uncaught in the sense that matters — the caller sees the same exception
-                     [D.run] would raise, unwrapped and with its own backtrace. The tagging is only
+                     [D.dispatch] raises, unwrapped and with its own backtrace. The tagging is only
                      so the report can name the phase (pre-dispatch validation vs. launch vs. sync)
                      before it propagates.
 
@@ -10081,7 +10081,7 @@ module Make (D : Driver) = struct
             match failure with
             | Classified { execution_effect = Outcome.No_device_writes; _ } ->
                 on_no_writes ();
-                (* [D.run] marks a routine executed before the later [sync] can report an
+                (* [D.dispatch] marks a routine executed before the later [sync] can report an
                    asynchronous failure. A rejection the backend proved wrote nothing withdraws that
                    claim, so the next candidate compiled in this lineage does not wait on a routine
                    that never completed. A no-op for a [Preflight] decline, which precedes the
