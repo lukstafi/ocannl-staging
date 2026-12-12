@@ -313,6 +313,29 @@ let () =
       Shape.set_sym_dim s_ref sym;
       Lazy.force slice.Tensor.value.Ir.Tnode.dims)
 
+(* A source tail axis that is an expression over an unresolved extent -- affine, or a concatenation
+   -- takes a stated slice size as a held size, which settles the extent: the operand closes to [2;
+   3]. *)
+let () =
+  List.iter
+    [ ("affine", "s, i => |->s, 2*i"); ("concatenated", "s, i => |->s, 2^i^1") ]
+    ~f:(fun (case, spec) ->
+      let s_ref = Shape.get_variable_ref "s" in
+      let operand =
+        Tensor.term ~label:[ "composite_operand" ] ~batch_dims:[] ~input_dims:[]
+          ~grad_spec:Prohibit_grad ()
+      in
+      let source =
+        NTDSL.O.einsum1 ~label:[ "composite_source" ] ~capture_dims:[ s_ref ] spec operand
+      in
+      Shape.set_dim s_ref 2;
+      let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 6 ] source.Tensor.value in
+      let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+      let operand_dims = Lazy.force operand.Tensor.value.Ir.Tnode.dims in
+      Stdio.printf "composite tail, %s: operand dims [%s], slice dims [%s]\n" case
+        (String.concat ~sep:"; " (Array.to_list (Array.map operand_dims ~f:Int.to_string)))
+        (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
+
 (* A padded hand-made node no frontend shape describes, its dims forced only after the slice is
    built: the closure judges the slice by the node's sizes without the padding, [2; 3], not by its
    padded dims [2; 5]. *)

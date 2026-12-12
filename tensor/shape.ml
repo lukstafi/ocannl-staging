@@ -2057,10 +2057,13 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ l
         ]
       in
       let held_size dim size = Row.Dim_size { dim; size; fallback = Fallback_default; origin } in
+      (* Any source axis whose size is still unknown -- a variable, or an affine or concatenated
+         axis over one -- takes the stated axis's size. *)
       let sizing_source stated source =
-        List.filter_map (List.zip_exn stated source) ~f:(function
-          | Row.Dim { d; _ }, (Row.Var _ as unresolved) -> Some (held_size unresolved d)
-          | _ -> None)
+        List.filter_map (List.zip_exn stated source) ~f:(fun (stated, source) ->
+            match (size_of stated, size_of source) with
+            | Some d, None -> Some (held_size source d)
+            | _ -> None)
       in
       let rows = [ sh.batch; sh.output; sh.input ] in
       let placed segments =
@@ -2078,14 +2081,14 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ l
             else [])
       in
       let tail = b @ o @ i in
-      let searched =
-        if List.for_all rows ~f:(fun row -> unstated row || closed row) then
-          Some (Sequence.to_list @@ Sequence.take (placements rows tail) 2)
-        else None
-      in
       if List.for_all2_exn rows [ b; o; i ] ~f:(fun row split -> unstated row || fits row split)
       then (Row.dim_var_set_empty, placed [ b; o; i ])
       else
+        let searched =
+          if List.for_all rows ~f:(fun row -> unstated row || closed row) then
+            Some (Sequence.to_list @@ Sequence.take (placements rows tail) 2)
+          else None
+        in
         match searched with
         | Some [] ->
             let show axes =

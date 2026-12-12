@@ -58,6 +58,8 @@ two rows open, at construction: Shape_error: Slice of r2x3x4_mismatch_source: no
 late extent, source sized after the slice: slice dims [4]
 late extent, slice sizing an open-placed source axis: slice dims [3]
 late extent, symbol supplied after the slice (known limit): Shape_error: solved dimensions for axis: mismatch
+composite tail, affine: operand dims [2; 3], slice dims [6]
+composite tail, concatenated: operand dims [2; 3], slice dims [6]
 padded: node dims [2; 5], slice dims [3]
 late: the source's dims were still unforced at the slice: true
 late: Shape_error: Slice of late_source: its source's sizes after the leading axis are [], but the slice's are [3]
