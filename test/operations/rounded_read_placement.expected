@@ -40,3 +40,68 @@ rrp_merge (undecided): the result equals the materialized twin bitwise: true
 rrp_merge (declared virtual): the node is inlined, not materialized: true
 rrp_merge (declared virtual): the result equals the materialized twin bitwise: true
 rrp_merge: the rounding holds the merge-buffer load: true
+rrp_selection: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection: a misplaced rounding would differ in every cell: true
+rrp_selection (undecided): the node is inlined, not materialized: true
+rrp_selection (undecided): the result equals the materialized twin bitwise: true
+rrp_selection (declared virtual): the node is inlined, not materialized: true
+rrp_selection (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection: both f32 arms are read rounded: true
+rrp_selection: a selection with an arithmetic arm is arithmetic (gh-ocannl-1965), not rounded: true
+rrp_selection: a selection of reads that do not narrow is not rounded: true
+rrp_selection_scattered: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_scattered: a misplaced rounding would differ in every cell: true
+rrp_selection_scattered (undecided): the node is inlined, not materialized: true
+rrp_selection_scattered (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_scattered (declared virtual): the node is inlined, not materialized: true
+rrp_selection_scattered (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_integer_literal: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_integer_literal: a misplaced rounding would differ in every cell: true
+rrp_selection_integer_literal (undecided): the node is inlined, not materialized: true
+rrp_selection_integer_literal (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_integer_literal (declared virtual): the node is inlined, not materialized: true
+rrp_selection_integer_literal (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_readers: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_readers (undecided): the node is inlined, not materialized: true
+rrp_selection_readers (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_readers (declared virtual): the node is inlined, not materialized: true
+rrp_selection_readers (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_recurrence: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_recurrence: a misplaced rounding would differ in every cell: true
+rrp_selection_recurrence (undecided): the node is inlined, not materialized: true
+rrp_selection_recurrence (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_recurrence (declared virtual): the node is inlined, not materialized: true
+rrp_selection_recurrence (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_f64: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_f64 (undecided): the node is inlined, not materialized: true
+rrp_selection_f64 (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_f64 (declared virtual): the node is inlined, not materialized: true
+rrp_selection_f64 (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_int64_midpoint: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_int64_midpoint: a misplaced rounding would differ in every cell: true
+rrp_selection_int64_midpoint (undecided): the node is inlined, not materialized: true
+rrp_selection_int64_midpoint (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_int64_midpoint (declared virtual): the node is inlined, not materialized: true
+rrp_selection_int64_midpoint (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_integer_cutoff: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_integer_cutoff: a misplaced rounding would differ in every cell: true
+rrp_selection_integer_cutoff (undecided): the node is inlined, not materialized: true
+rrp_selection_integer_cutoff (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_integer_cutoff (declared virtual): the node is inlined, not materialized: true
+rrp_selection_integer_cutoff (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_int32_midpoint: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_int32_midpoint: a misplaced rounding would differ in every cell: true
+rrp_selection_int32_midpoint (undecided): the node is inlined, not materialized: true
+rrp_selection_int32_midpoint (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_int32_midpoint (declared virtual): the node is inlined, not materialized: true
+rrp_selection_int32_midpoint (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_arithmetic: the virtual node holds the selected value as the backend computes it: true
+rrp_selection_literal_condition: the virtual node holds the selected value as the backend computes it: true
+rrp_selection_integer_condition: the virtual node holds the selected value as the backend computes it: true
+rrp_selection_inexact_integer_sibling: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_inexact_integer_sibling: a misplaced rounding would differ in every cell: true
+rrp_selection_inexact_integer_sibling (undecided): the node is inlined, not materialized: true
+rrp_selection_inexact_integer_sibling (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_inexact_integer_sibling (declared virtual): the node is inlined, not materialized: true
+rrp_selection_inexact_integer_sibling (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_exact_integer_sibling: the virtual node holds the selected value as the backend computes it: true

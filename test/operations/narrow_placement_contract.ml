@@ -1,10 +1,11 @@
 (* gh-ocannl-1965: what placement may change at a narrow precision. The contract is in
-   docs/precision_inference.md: a store rounds, a narrowing read rounds, a narrow constant is
-   rounded at lowering (gh-ocannl-2046), and virtual narrow arithmetic and a virtual accumulation
-   have no store, so they stay at the precision they render at. So placement decides a value exactly
-   where that precision is wider than the node's storage (gh-ocannl-517's policy). This pins both
-   directions, on every backend and under each narrow-compute policy: the values agree where the
-   precisions do, and where they do not the virtual form holds exactly the unrounded value.
+   docs/precision_inference.md: a store rounds, a narrowing read rounds (a [where] selecting among
+   reads, one narrowing, is one: gh-ocannl-2811), a narrow constant is rounded at lowering
+   (gh-ocannl-2046), and virtual narrow arithmetic and a virtual accumulation have no store, so they
+   stay at the precision they render at. So placement decides a value exactly where that precision
+   is wider than the node's storage (gh-ocannl-517's policy). This pins both directions, on every
+   backend and under each narrow-compute policy: the values agree where the precisions do, and where
+   they do not the virtual form holds exactly the unrounded value.
 
    Whether a precision is wider is the backend's own answer ([Context.codegen_capabilities]), the
    same functions code generation reads, so a claim here predicts from the renderer's precisions and
@@ -52,33 +53,42 @@ let forward y ~out_prec =
   let ctx = Train.forward_once (Context.auto ()) y in
   ((Context.get_values ctx y.Tensor.value).(0), ctx)
 
+let backend = Context.backend_name (Context.auto ())
+let every_backend = Verdict.leg ~when_:true ~on:backend ()
+
 (* [node] makes the node under test, which [read] consumes. The predictions are the value of each
-   form, already resolved from the backend's precisions by the caller. *)
-let check name ~node ~read ~materialized ~virtual_ =
+   form, already resolved from the backend's precisions by the caller. A run happens only where
+   [leg] is open. *)
+let check ?(leg = every_backend) name ~node ~read ~materialized ~virtual_ =
   List.iter forms ~f:(fun (where, form) ->
       let label = name ^ ", " ^ where in
-      Tensor.unsafe_reinitialize ();
-      let t = node () in
-      place form t;
-      let v, ctx = read t in
       let expected = match form with Virtual -> virtual_ | Materialized -> materialized in
-      Stdio.eprintf "%s: reads %h, predicted %h (not part of the golden)\n" label v expected;
-      pf "%s: placed as asked" label (placed ~label ctx t form);
-      pf "%s: gives what the precisions predict" label Float.(v = expected))
+      let run =
+        lazy
+          (Tensor.unsafe_reinitialize ();
+           let t = node () in
+           place form t;
+           let v, ctx = read t in
+           Stdio.eprintf "%s: reads %h, predicted %h (not part of the golden)\n" label v expected;
+           (placed ~label ctx t form, v))
+      in
+      in_legf ~leg "%s: placed as asked" label (fun l -> p l (fst (Lazy.force run)));
+      in_legf ~leg "%s: gives what the precisions predict" label (fun l ->
+          p l Float.(snd (Lazy.force run) = expected)))
 
 (* The two slots a read can sit in. The first shows the node's value directly. The second is a store
    at the node's own precision, whose rounding would hide a single factor. *)
-let in_slots name ~prec ~node ~wider ~rounded ~unrounded =
+let in_slots ?(leg = every_backend) name ~prec ~node ~wider ~rounded ~unrounded =
   let u = ulp prec in
   pf "%s: the rounded and the unrounded value differ" name Float.(rounded <> unrounded);
-  check (name ^ ", read in an f32 slot") ~node
+  check ~leg (name ^ ", read in an f32 slot") ~node
     ~read:(fun t ->
       let one = leaf ~prec:Ops.single "one" 1. in
       let%op y = t *. one in
       forward y ~out_prec:Ops.single)
     ~materialized:rounded
     ~virtual_:(if wider then unrounded else rounded);
-  check
+  check ~leg
     (name ^ ", read in a slot of its own precision")
     ~node
     ~read:(fun t ->
@@ -162,6 +172,112 @@ let reduction prec ~accum_wider =
     ~materialized:(if accum_wider then 1. +. u else 1.)
     ~virtual_:(if accum_wider then 1. +. (2. *. e) else 1.)
 
+(* gh-ocannl-2811: a [where] selecting among reads, one of them narrowing, does no arithmetic, so it
+   is a narrowing read: rounding commutes with selection, and the store rounds each read it selects
+   ([Low_level.round_selected_reads]). It rounds in either placement on every backend. *)
+let selection_of ~prec ~mask ~then_ ~else_ =
+  let p = NTDSL.O.where mask then_ else_ in
+  Tn.update_prec p.Tensor.value prec;
+  p
+
+let selection prec =
+  let name = Ops.prec_string prec in
+  let e = excess prec in
+  in_slots (name ^ " selection of an f32 read") ~prec ~wider:false ~rounded:1. ~unrounded:(1. +. e)
+    ~node:(fun () ->
+      selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" 1.)
+        ~then_:(leaf ~prec:Ops.single "v" (1. +. e))
+        ~else_:(leaf ~prec "z" 0.))
+
+(* The issue's graph: a masked selection of f32 data, reduced in f32. [d] is a quarter of the ulp at
+   1, an eighth of the one at 2, so the selected cells round to [1] and [2], and the masked-out [7]
+   tells a leak of the other arm. *)
+let masked_sum prec =
+  let name = Ops.prec_string prec ^ " masked selection, reduced in f32" in
+  let d = ulp prec /. 4. in
+  let mask = [| 1.; 0.; 1. |] and data = [| 1. +. d; 7.; 2. +. d |] in
+  pf "%s: the rounded and the unrounded sum differ" name Float.(3. <> 3. +. (2. *. d));
+  check name
+    ~node:(fun () ->
+      let cells l prec a = NTDSL.init ~l ~prec ~o:[ 3 ] ~f:(fun idcs -> a.(idcs.(0))) () in
+      selection_of ~prec ~mask:(cells "m" Ops.single mask) ~then_:(cells "v" Ops.single data)
+        ~else_:(cells "z" prec [| 0.; 0.; 0. |]))
+    ~read:(fun t ->
+      let%op y = t ++ "a => 0" in
+      forward y ~out_prec:Ops.single)
+    ~materialized:3. ~virtual_:3.
+
+let read_in_f32_slot t =
+  let one = leaf ~prec:Ops.single "one" 1. in
+  let%op y = t *. one in
+  forward y ~out_prec:Ops.single
+
+(* A truth is any non-zero value: a mask of [0.5] selects the f32 arm. The virtual form computes the
+   selection as the materialized store does, so the two agree under every policy; the value is
+   claimed where the backend computes the format wider, the placement-dependent case. At storage
+   width, cc's bf16 and fp8 ternary decodes the condition as a narrow bit pattern too, a [0.5] to
+   zero, in either placement alike. *)
+let fractional_mask prec ~wider =
+  let name = Ops.prec_string prec ^ " selection under a fractional mask" in
+  let e = excess prec in
+  let node () =
+    selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" 0.5)
+      ~then_:(leaf ~prec:Ops.single "v" (1. +. e))
+      ~else_:(leaf ~prec "z" 0.)
+  in
+  in_slots
+    ~leg:(Verdict.leg ~when_:wider ~on:backend ())
+    name ~prec ~wider:false ~rounded:1. ~unrounded:(1. +. e) ~node;
+  let run form =
+    Tensor.unsafe_reinitialize ();
+    let t = node () in
+    place form t;
+    let v, ctx = read_in_f32_slot t in
+    Stdio.eprintf "%s, %s twin: reads %h (not part of the golden)\n" name
+      (match form with Virtual -> "virtual" | Materialized -> "materialized")
+      v;
+    (placed ~label:name ctx t form, v)
+  in
+  let placed_m, materialized = run Materialized and placed_v, virtual_ = run Virtual in
+  pf "%s, read in an f32 slot: both twins placed as asked" name (placed_m && placed_v);
+  pf "%s, read in an f32 slot: the virtual twin equals the materialized one" name
+    Float.(virtual_ = materialized)
+
+(* An arm reading virtual arithmetic of the node's own precision is still a read. Whichever arm is
+   selected, the selection rounds: the f32 load's excess, and the virtual sum's, which the sum holds
+   unrounded where the backend computes wider (gh-ocannl-1965) until the selection rounds it. *)
+let selection_over_virtual_arithmetic prec =
+  let name = Ops.prec_string prec in
+  let e = excess prec in
+  List.iter
+    [ ("the f32 arm", 1.); ("the virtual arithmetic arm", 0.) ]
+    ~f:(fun (arm, m) ->
+      check
+        (name ^ " selection of " ^ arm ^ " over virtual arithmetic, read in an f32 slot")
+        ~node:(fun () ->
+          let s = sum_of ~prec ~a:(leaf ~prec "a" 1.) ~e:(leaf ~prec "e" e) in
+          Train.set_virtual s.Tensor.value;
+          selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" m)
+            ~then_:(leaf ~prec:Ops.single "v" (1. +. e))
+            ~else_:s)
+        ~read:read_in_f32_slot ~materialized:1. ~virtual_:1.)
+
+(* An f64 arm above a tie of the narrow grid, but on it at f32: read rounded, it rounds once,
+   directly, up -- not through the compute precision, where it would land on the tie and round to
+   even, [1]. Both placements, whatever the backend computes in. A backend computing f64 only. *)
+let f64_arm prec ~caps =
+  let name = Ops.prec_string prec ^ " selection of an f64 read above a narrow tie" in
+  let u = ulp prec in
+  let leg = Verdict.leg ~when_:caps.Ir.Backend_intf.supports_f64 ~on:backend () in
+  let tie = 1. +. (u /. 2.) in
+  let v = tie +. Float.ldexp 1. (-40) in
+  let expected = 1. +. u in
+  check ~leg (name ^ ", read in an f32 slot")
+    ~node:(fun () ->
+      selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" 1.) ~then_:(leaf ~prec:Ops.double "v" v)
+        ~else_:(leaf ~prec "z" 0.))
+    ~read:read_in_f32_slot ~materialized:expected ~virtual_:expected
+
 let contract prec =
   let caps = Context.codegen_capabilities (Context.auto ()) in
   let wider = not (Ops.equal_prec (caps.compute_prec prec) prec) in
@@ -173,7 +289,12 @@ let contract prec =
   constant prec;
   same_precision_cast prec ~wider;
   narrowing_cast prec;
-  reduction prec ~accum_wider
+  reduction prec ~accum_wider;
+  selection prec;
+  masked_sum prec;
+  fractional_mask prec ~wider;
+  selection_over_virtual_arithmetic prec;
+  f64_arm prec ~caps
 
 let () =
   let saved = Ir.Numerics.get () in

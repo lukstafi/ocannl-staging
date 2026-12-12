@@ -1788,6 +1788,22 @@ files.
   `Operation.cast` is an identity, so it rounds nothing.
   The contract does not explain a difference at f32, or one between schedules of one placement: a
   k-blocked schedule's stored partials are the schedule's (`numerics.mli`).
+  **A selection is a read** (gh-ocannl-2811): a narrow node's store whose value only selects --
+  a `where` tree whose leaves are reads and literals -- and can select a value that narrows into
+  it (a read, or an integer literal it does not hold, judged from the int64) rounds whichever value it selects. Rounding
+  commutes with selection, so `Low_level.round_selected_reads` writes the store's rounding as a
+  `Round_prec` on each read and integer leaf, in the producer's own code at the start of
+  `optimize_proc`, before placement: every placement, every reader (whichever arms its replay
+  elides) and every later write of the node then observes the stored value. A leaf of the node's
+  own precision is rounded too, since it may read virtual arithmetic. Each leaf converts once, so a
+  materialized store of an f64 or integer leaf (an int32 load into bf16, say) no longer rounds
+  through the compute precision first, and an integer literal keeps its int64 conversion, the
+  backend's exact codec. Do not move the decision to the inliner: a reader-side decision made two
+  readers of one cell disagree, and an intermediate write stayed unrounded for a later write's
+  condition. A `where` with an arm computing anything (`max`, `relu` included) is arithmetic,
+  whatever condition reaches the arm (the tree is read as written), and an accumulation is too: both stay under the contract above, and rounding them is
+  ahrefs/ocannl#2849's question. Pinned by `narrow_placement_contract`'s selection forms and
+  `rounded_read_placement`'s leg 8.
 - **HIP's wide-f16/bf16 d boundary reads coordinates from the accumulator type, not from a
   second fragment type** (gh-ocannl-789, rewired by gh-ocannl-1064; `arrayjit/lib/hip_backend.ml`'s
   `mma_d_boundary_lines`). Under `Fp16_wide`/`Bf16_wide` the uniform arm pairs a `float` accumulator
