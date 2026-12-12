@@ -823,6 +823,37 @@
 # `Train.tune_placements` call decides afresh).
 #autotune_cache_dir=autotune_cache
 
+# A pinned-crown store (gh-ocannl-2797): a directory that pins each tuned routine's crown across
+# processes. When set it replaces autotune_cache_dir AND any directory a caller passes to
+# `Autotune.tune` (a test that empties its own cache directory first no longer reaches the pin),
+# with the search on or off, and `Train.tune_placements`' placement-decision store follows it.
+# Entries are ordinary schedule-cache entries under the ordinary key, so a pin replays only where
+# that key still matches (same base code digest, backend, numerics, codegen tag, device and timing
+# objective, and the same `Schedule_cache.entry_version`; a stale-version entry is a miss).
+# Recording: a miss searches, and the search keeps its timed crown even when some of its timing
+# windows were refused (an ordinary cache stores nothing then). The crown is pinned as the search
+# ends -- for every search, so both arms of a placement A/B are pinned, not only the one that
+# ships -- once a validating replay of its saved form has compiled, and never over a pin another
+# process committed meanwhile: the check and the commit share the cache's write lock (a process
+# that loses that race ships its own crown, saying so on stderr, and every later call replays the
+# first pin -- so compare runs from the second on, not two that recorded at once). A search
+# that crowned nothing (every window refused, or a budget cut that ships the untuned default) or
+# whose crown did not replay records nothing, and the next call searches again. The call that
+# pinned a crown ships the very compile that validated it (or, deferred, that compile's code linked
+# again, strictly). Replay: every later call replays the pin without timing anything, its report
+# reading the recording's times and its refused windows by cause, and a budget-cut crown replays
+# without a budget. A pin is per search: replaying an arm or a flip preserves its crown and its
+# evidence, so `Train.tune_placements` compares the same readings, but a decision above the
+# searches that reads the call's own clock (tune_call_budget_seconds stopping the flip refinement)
+# can still compare a different set of flips, and so ship a different placement. Strictness: a pin that no longer replays ends
+# the call as a `Pre_search_failure`, naming its refusal on stderr, rather than searching again
+# and overwriting the pin; for `Autotune.tune_deferred`, which has already reported
+# `Cache_replay` when `Autotune.compile_deferred` links the replay again, a refused link raises its
+# cause from `compile_deferred` rather than shipping the untuned default in its place. Because its
+# entries may come from contended searches, and the replays report them as the recording measured
+# them, never point autotune_cache_dir at a pin directory. Unset by default; no profile sets it.
+#autotune_pin_dir=
+
 # Candidate-volume cap on `Autotune.tune`'s split-reduce seed family (gh-ocannl-484 task 3): the
 # top so-many detected reduction-dominated sites, ranked by estimated segment cost (the
 # accumulation's trip count), are seeded with a few `num_blocks` values each. Sites the cap

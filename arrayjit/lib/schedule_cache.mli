@@ -348,6 +348,15 @@ type finals_record = { outcome : finals_outcome; contenders : finals_contender l
 (** A search's beam finals as its cache entry keeps them (gh-ocannl-1725): the outcome and the
     contenders, in the order [Autotune.report.finals] lists them. *)
 
+type refusals = {
+  refused : int;  (** Every refused window: the report's [timings_contended]. *)
+  unbatched : int;  (** Of [refused], those whose queued calibration measured no batch. *)
+  unreadable : int;  (** Of [refused], those whose clock reading was degenerate. *)
+}
+[@@deriving sexp]
+(** A storing search's refused timing windows, by cause, as its report counted them
+    (gh-ocannl-2797); the rest of [refused] is host contention. *)
+
 type entry = {
   version : int;
   backend : string;
@@ -424,6 +433,15 @@ type entry = {
           the field, which reads as "no finals record" and replays as finals that did not run.
           Unlike the optional measurements above, its arrival bumped {!entry_version}: an entry
           without it would replay a crown whose times nothing explains. *)
+  refusals : refusals option; [@sexp.option]
+      (** The storing search's refused timing windows by cause, [None] for none (gh-ocannl-2797). An
+          ordinary cache stores only searches with none, so only a pinned-crown store
+          ([Autotune.pin_dir_setting]) holds [Some _]; a replay reports them as its own
+          [timings_contended], [timings_unbatched] and [timings_unreadable], so every caller
+          deciding by them -- the placement store, the flip twins and the family profitability of
+          [Train.tune_placements], and [Autotune.contention_refusals]' attribution -- reads on a
+          replay what it read on the recording. No {!entry_version} bump: entries written before the
+          field had none. *)
 }
 [@@deriving sexp]
 
@@ -545,6 +563,22 @@ val store : dir:string -> key:string option -> entry -> unit
     transition from deleting the new entry. A filesystem refusal is not propagated: the cache is an
     optimization, and an entry that could not be written is a future miss rather than a failed run.
     It is noted, with its reason, to {!recording_cache_io}. *)
+
+type publication =
+  | Published  (** The entry was committed. *)
+  | Kept_existing  (** A current entry [keep] accepts was already there, and stays. *)
+  | Not_published of string option
+      (** Nothing was committed: [None] without a key, [Some reason] where the filesystem refused
+          the read of the existing entry, the cache-open or the write. *)
+
+val publish : dir:string -> key:string option -> keep:(entry -> bool) -> entry -> publication
+(** {!store}, except that the commit is decided under the same write lock as a read of the entry
+    already under [key] (gh-ocannl-2797, the pinned-crown store): a current entry that [keep]
+    accepts is kept rather than replaced, so of two writers that both missed, the first to publish
+    stays every later reader's answer; and an existing entry the filesystem refuses to read
+    publishes nothing, rather than being assumed absent. Noted to {!recording_cache_io} as a [Store]
+    where it committed or was refused, and as an admitted [Lookup] where it kept the existing entry.
+*)
 
 val lookup : dir:string -> key:string option -> entry option
 (** [None] on missing file, unparsable content, an entry stored under a different key (a digest

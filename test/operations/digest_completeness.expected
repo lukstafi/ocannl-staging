@@ -218,6 +218,9 @@ execution-neutral -- debug artifacts and where they go: the files are written be
   schedule_log_declines [read at codegen]
   schedule_log_launches
 
+execution-neutral -- which directory a call keeps its schedule-cache entries in (gh-ocannl-2797), as autotune_cache_dir does: a pin directory holds ordinary entries under the ordinary key, so it moves no key component and changes nothing a stored schedule means. It decides which store a call reads and writes, that a search keeps its crown there even when some of its windows were refused, and that a stored crown replays or fails the call, never searched over
+  autotune_pin_dir
+
 execution-neutral -- ppx_minidebug logging of the library's own execution
   debug_backend
   debug_highlight_pcre

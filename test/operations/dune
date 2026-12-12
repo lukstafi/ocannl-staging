@@ -1970,6 +1970,30 @@
  (preprocess
   (pps ppx_here ppx_ocannl)))
 
+; gh-ocannl-2797: a crowned schedule pinned across processes (autotune_pin_dir): fresh child
+; processes of this executable record, control and replay scripted searches on cc.
+
+(test
+ ; ocannl-backend: cc -- Context.cpu (); the scripted ranking is backend-independent
+ (name autotune_pin_dir)
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules autotune_pin_dir)
+ (libraries
+  base
+  ocannl
+  stdio
+  unix
+  fresh_process
+  arrayjit.verdict
+  fissioned_chain
+  scripted_search
+  test_utils
+  arrayjit.autotune
+  arrayjit.context)
+ (preprocess
+  (pps ppx_here ppx_ocannl)))
+
 (test
  (name autotune_privatize)
  (package neural_nets_lib)
@@ -16381,6 +16405,25 @@
   arrayjit.context)
  (preprocess
   (pps ppx_here ppx_ocannl)))
+
+(test
+ ; ocannl-backend: none -- cross-process filesystem exercise of Schedule_cache.publish; no context
+ ; or compile.
+ (name schedule_cache_publish_race)
+ (package neural_nets_lib)
+ (locks ocannl_filesystem_stress_test)
+ (deps ocannl_config)
+ (modules schedule_cache_publish_race)
+ (libraries
+  base
+  ocannl
+  stdio
+  unix
+  mtime
+  mtime.clock.os
+  arrayjit.verdict
+  test_utils
+  arrayjit.ir))
 
 (test
  ; ocannl-backend: none -- pure filesystem exercise of Schedule_cache; no context or compile.

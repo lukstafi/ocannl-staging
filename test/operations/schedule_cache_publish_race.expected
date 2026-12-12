@@ -1,0 +1,5 @@
+the first writer settles: done, or paused between its read and its commit: true
+no window opens between the first writer's read and its commit: true
+the first writer published its entry, one committed store: true
+the second writer kept the first's entry, recording no committed store: true
+the first writer's entry is every later reader's answer: true

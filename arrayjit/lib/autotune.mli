@@ -1677,7 +1677,16 @@ val resolve_cache_dir : ?cache_dir:string -> search:bool -> unit -> string
     or set at some config source) counts, the built-in default being treated as no cache
     (gh-ocannl-559). {!tune} resolves its directory through this, and so does
     [Train.tune_placements] for the placement-decision store it keeps in the same directory
-    (gh-ocannl-786), so the two open the same directory under the same rule. *)
+    (gh-ocannl-786), so the two open the same directory under the same rule. A pin directory
+    ({!pin_dir_setting}) takes precedence over [cache_dir] and the configured directory alike, with
+    the search on or off (gh-ocannl-2797). *)
+
+val pin_dir_setting : unit -> string
+(** Config [autotune_pin_dir] (default unset, [""]): the pinned-crown store (gh-ocannl-2797). When
+    set, it is the directory {!resolve_cache_dir} returns, so every {!tune} call and the
+    placement-decision store read and write it; a search there stores its crown even when some of
+    its timing windows were refused, and a stored crown replays strictly: one that no longer replays
+    ends the call as a [Pre_search_failure] rather than searching again. *)
 
 exception Concurrent_search of { holder : int; caller : int }
 (** Raised by {!tune} and [Train.tune_placements] when another domain's search is running

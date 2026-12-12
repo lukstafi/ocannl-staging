@@ -628,6 +628,17 @@ let config_key_registry : config_key_group list =
       };
     Execution_neutral_keys
       {
+        why =
+          "which directory a call keeps its schedule-cache entries in (gh-ocannl-2797), as \
+           autotune_cache_dir does: a pin directory holds ordinary entries under the ordinary key, \
+           so it moves no key component and changes nothing a stored schedule means. It decides \
+           which store a call reads and writes, that a search keeps its crown there even when some \
+           of its windows were refused, and that a stored crown replays or fails the call, never \
+           searched over";
+        keys = plain [ "autotune_pin_dir" ];
+      };
+    Execution_neutral_keys
+      {
         why = "ppx_minidebug logging of the library's own execution";
         keys =
           plain

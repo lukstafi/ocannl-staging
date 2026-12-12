@@ -42,6 +42,7 @@ let entry ?(numerics = SC.numerics_tag ()) ?(codegen = "synthetic")
     best_steps = None;
     budget_cut = false;
     finals = None;
+    refusals = None;
   }
 
 (** [key ~backend ~facts ~timing_identity ~limits ~capabilities canon] is the key [Autotune.tune]

@@ -390,15 +390,19 @@ type report = {
           [declines] under [Not_dispatched_key] instead (gh-ocannl-543). *)
   timings_contended : int;
       (** Baseline and candidate timing windows refused because host contention dominated their
-          samples or the clock result was non-positive/non-finite (gh-ocannl-855). Zero on cache
-          replay and search-disabled calls, which time nothing in this process. Lets a completed
-          search distinguish transient measurement refusal from structural candidate declines and
-          retry when appropriate. Counts WINDOWS: a refused digest is dropped from the dedup set so
-          an equivalent seed can retry it ([timings_retimed] counts those retries), so one candidate
-          refused twice contributes two. Sound evidence for "was this search's measurement set
-          complete?", and for nothing narrower — see [candidates_contended] and [default_refused]
-          for the per-candidate facts. Despite the name, it counts refusals for EVERY cause: it
-          includes the [timings_unbatched] and [timings_unreadable] windows, and
+          samples or the clock result was non-positive/non-finite (gh-ocannl-855). Zero on
+          search-disabled calls, which time nothing in this process; on a cache replay, the storing
+          search's count (gh-ocannl-2797), which is zero for every ordinary entry and nonzero only
+          for a crown a pin directory ([autotune_pin_dir]) kept despite refused windows -- so the
+          replay's evidence reads as the recording's did; [timings_unbatched] and
+          [timings_unreadable] replay the same way, so the attribution by cause does too. Lets a
+          completed search distinguish transient measurement refusal from structural candidate
+          declines and retry when appropriate. Counts WINDOWS: a refused digest is dropped from the
+          dedup set so an equivalent seed can retry it ([timings_retimed] counts those retries), so
+          one candidate refused twice contributes two. Sound evidence for "was this search's
+          measurement set complete?", and for nothing narrower — see [candidates_contended] and
+          [default_refused] for the per-candidate facts. Despite the name, it counts refusals for
+          EVERY cause: it includes the [timings_unbatched] and [timings_unreadable] windows, and
           {!Autotune.contention_refusals} is the part left to contention alone. *)
   timings_retried : int;
       (** Baseline and candidate timing calls that started a fresh contention retry (Metal queued
