@@ -12,15 +12,24 @@
 
    [~within] narrows the count to the allocations whose call stack satisfies it (innermost frame
    first, as [Printexc.Slot.name] spells them: [Unix.open_process_out]), so one function inside a
-   large call can be swept without re-running the call once per allocation of the rest. *)
+   large call can be swept without re-running the call once per allocation of the rest.
+
+   A sweep ends at the first run that makes no k-th allocation, so an interrupt that breaks the next
+   run's state would read as the end of the call. Where a [Break] can leave such state (a device
+   stream still capturing), [count] the points in a clean, uninterrupted run first and pass them as
+   [~points]: exactly those are then swept, and a run that does not reach its point is counted
+   [unreached]. *)
 
 open Base
 
 type 'a t = {
-  points : int;  (** How many allocations were swept: the runs that fired. *)
-  swallowed : int;  (** Of those runs, how many ended other than by the [Break] escaping. *)
-  unclean : int;  (** Of those runs, how many [~after] judged left something behind. *)
-  uninterrupted : ('a, exn) Result.t;  (** The one run that made no k-th allocation. *)
+  points : int;  (** How many allocations were swept. *)
+  swallowed : int;
+      (** Of the runs that fired, how many ended other than by the [Break] escaping. *)
+  unclean : int;  (** Of the runs that fired, how many [~after] judged left something behind. *)
+  unreached : int;  (** Under [~points]: the runs that made no k-th allocation. *)
+  uninterrupted : ('a, exn) Result.t;
+      (** The run that made no k-th allocation; under [~points], the last run. *)
 }
 
 let frame_names callstack =
@@ -31,56 +40,79 @@ let frame_names callstack =
 (* Whether some frame of the stack is the function [name]. *)
 let in_function name frames = List.exists frames ~f:(String.equal name)
 
-let run ?within ?(after = fun ~fired_at:_ -> true) f =
-  let rec go k ~swallowed ~unclean =
-    let seen = ref 0 and fired = ref false and armed = ref false and fired_at = ref [] in
-    (* Armed only while [f] runs: the sweep's own allocations around it are not the call's. *)
-    let callback (allocation : Stdlib.Gc.Memprof.allocation) =
-      if
-        !armed
-        && Option.value_map within ~default:true ~f:(fun within ->
-            within (frame_names allocation.callstack))
-      then (
-        Int.incr seen;
-        if !seen = k then (
-          fired := true;
-          if Option.is_some within then fired_at := frame_names allocation.callstack;
-          raise Stdlib.Sys.Break));
-      None
-    in
-    let tracker =
-      { Stdlib.Gc.Memprof.null_tracker with alloc_minor = callback; alloc_major = callback }
-    in
-    let callstack_size = if Option.is_some within then 64 else 0 in
-    let outcome =
-      let (_ : Stdlib.Gc.Memprof.t) =
-        Stdlib.Gc.Memprof.start ~sampling_rate:1.0 ~callstack_size tracker
-      in
-      armed := true;
-      let outcome =
-        match f () with
-        | v ->
-            armed := false;
-            Ok v
-        | exception exn ->
-            armed := false;
-            Error exn
-      in
-      Stdlib.Gc.Memprof.stop ();
-      outcome
-    in
-    if not !fired then { points = k - 1; swallowed; unclean; uninterrupted = outcome }
-    else
-      let escaped = match outcome with Error Stdlib.Sys.Break -> true | _ -> false in
-      go (k + 1)
-        ~swallowed:(if escaped then swallowed else swallowed + 1)
-        ~unclean:(if after ~fired_at:!fired_at then unclean else unclean + 1)
+(* Starts sampling every allocation, handing [callback] whether [~within] selects it. *)
+let track within callback =
+  let callstack_size = if Option.is_some within then 64 else 0 in
+  let selected (allocation : Stdlib.Gc.Memprof.allocation) =
+    Option.value_map within ~default:true ~f:(fun within ->
+        within (frame_names allocation.callstack))
   in
-  go 1 ~swallowed:0 ~unclean:0
+  let on_allocation allocation = callback ~selected allocation in
+  let tracker =
+    { Stdlib.Gc.Memprof.null_tracker with alloc_minor = on_allocation; alloc_major = on_allocation }
+  in
+  ignore (Stdlib.Gc.Memprof.start ~sampling_rate:1.0 ~callstack_size tracker : Stdlib.Gc.Memprof.t)
 
-(* At least one allocation was swept, and at every one the [Break] escaped. *)
-let escapes { points; swallowed; _ } = points > 0 && swallowed = 0
+(* [f ()] with [armed] set exactly while it runs: the sweep's own allocations around it are not the
+   call's. *)
+let armed_call armed f =
+  armed := true;
+  let outcome =
+    match f () with
+    | v ->
+        armed := false;
+        Ok v
+    | exception exn ->
+        armed := false;
+        Error exn
+  in
+  Stdlib.Gc.Memprof.stop ();
+  outcome
+
+(* How many allocations of [f] [~within] selects in one uninterrupted run, and that run's
+   outcome. *)
+let count ?within f =
+  let seen = ref 0 and armed = ref false in
+  track within (fun ~selected allocation ->
+      if !armed && selected allocation then Int.incr seen;
+      None);
+  let outcome = armed_call armed f in
+  (!seen, outcome)
+
+let run ?within ?points ?(after = fun ~fired_at:_ -> true) f =
+  let rec go k ~swallowed ~unclean ~unreached =
+    let seen = ref 0 and fired = ref false and armed = ref false and fired_at = ref [] in
+    track within (fun ~selected allocation ->
+        if !armed && selected allocation then (
+          Int.incr seen;
+          if !seen = k then (
+            fired := true;
+            if Option.is_some within then fired_at := frame_names allocation.callstack;
+            raise Stdlib.Sys.Break));
+        None);
+    let outcome = armed_call armed f in
+    let escaped = match outcome with Error Stdlib.Sys.Break -> true | _ -> false in
+    let swallowed = if !fired && not escaped then swallowed + 1 else swallowed in
+    let unclean = if !fired && not (after ~fired_at:!fired_at) then unclean + 1 else unclean in
+    match points with
+    | None when not !fired ->
+        { points = k - 1; swallowed; unclean; unreached; uninterrupted = outcome }
+    | None -> go (k + 1) ~swallowed ~unclean ~unreached
+    | Some n ->
+        let unreached = if !fired then unreached else unreached + 1 in
+        if k >= n then { points = n; swallowed; unclean; unreached; uninterrupted = outcome }
+        else go (k + 1) ~swallowed ~unclean ~unreached
+  in
+  match points with
+  | Some n when n < 1 ->
+      { points = 0; swallowed = 0; unclean = 0; unreached = 0; uninterrupted = Result.try_with f }
+  | _ -> go 1 ~swallowed:0 ~unclean:0 ~unreached:0
+
+(* At least one allocation was swept, every one was reached, and at every one the [Break]
+   escaped. *)
+let escapes { points; swallowed; unreached; _ } = points > 0 && swallowed = 0 && unreached = 0
 
 let report site r =
-  Stdio.eprintf "%s: %d swept allocations, %d swallowed, %d unclean (not part of the golden)\n%!"
-    site r.points r.swallowed r.unclean
+  Stdio.eprintf
+    "%s: %d swept allocations, %d swallowed, %d unclean, %d unreached (not part of the golden)\n%!"
+    site r.points r.swallowed r.unclean r.unreached

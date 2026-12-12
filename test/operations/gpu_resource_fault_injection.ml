@@ -812,37 +812,40 @@ let () =
         && ac_after_third.AC.pools_freed = ac_after_exec_fail.AC.pools_freed
         && mods_unloaded_delta >= mods_loaded_delta));
   (* gh-ocannl-2793: a failed capture's teardown ends and destroys the capture, absorbing only the
-     driver's own error; a Ctrl-C during the teardown propagates. Each point runs a fresh routine on
-     a fresh context, so a [Break] that left a capture open is not met by the next point; the
-     uninterrupted run must reach the injected failure, so the sweep ends where the teardown ends.
-     Last: a [Break] there can leave the stream capturing, which no later claim should meet. *)
+     driver's own error; a Ctrl-C during the teardown propagates. A [Break] there can leave the
+     device's stream capturing, so a later run may fail before it reaches the teardown: the points
+     are counted in a clean, uninterrupted run first, which must reach the injected failure, and
+     then exactly those points are swept, each run required to reach its point. Last, so that no
+     later claim meets a stream left capturing. *)
   in_leg ~leg:gpu_graph_leg
     "gpu graph capture: a Break at each sampled allocation of a failed capture's teardown escapes"
     (fun label ->
       let runs = ref 0 and reached = ref false in
-      let result =
-        Interrupt_sweep.run
-          ~within:
-            (List.exists ~f:(fun frame ->
-                 String.is_substring frame ~substring:"Graph.end_capture"
-                 || String.is_substring frame ~substring:"Graph.destroy"))
-          (fun () ->
-            Int.incr runs;
-            reached := false;
-            let ctx, routine =
-              make_graph_routine ~name:(Printf.sprintf "grfi_gc_interrupt_%d" !runs) seg_comp
-            in
-            FI.with_callback
-              (fun seen ->
-                if FI.equal_point seen FI.Graph_capture_end then (
-                  reached := true;
-                  failwith "gh2793 injected graph capture failure"))
-              ~f:(fun () -> ignore (Context.run ctx routine : Context.t)))
+      let within =
+        List.exists ~f:(fun frame ->
+            String.is_substring frame ~substring:"Graph.end_capture"
+            || String.is_substring frame ~substring:"Graph.destroy")
       in
+      let fail_capture () =
+        Int.incr runs;
+        reached := false;
+        let ctx, routine =
+          make_graph_routine ~name:(Printf.sprintf "grfi_gc_interrupt_%d" !runs) seg_comp
+        in
+        FI.with_callback
+          (fun seen ->
+            if FI.equal_point seen FI.Graph_capture_end then (
+              reached := true;
+              failwith "gh2793 injected graph capture failure"))
+          ~f:(fun () -> ignore (Context.run ctx routine : Context.t))
+      in
+      let points, counted = Interrupt_sweep.count ~within fail_capture in
+      let counted_reached = !reached in
+      let result = Interrupt_sweep.run ~within ~points fail_capture in
       Interrupt_sweep.report "graph capture teardown" result;
       p label
-        (Interrupt_sweep.escapes result && !reached
-        &&
-        match result.Interrupt_sweep.uninterrupted with
-        | Error (Failure m) -> String.is_substring m ~substring:"gh2793 injected"
-        | Ok () | Error _ -> false))
+        (counted_reached
+        && (match counted with
+          | Error (Failure m) -> String.is_substring m ~substring:"gh2793 injected"
+          | Ok () | Error _ -> false)
+        && Interrupt_sweep.escapes result))
