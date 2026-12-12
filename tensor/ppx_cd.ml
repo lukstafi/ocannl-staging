@@ -977,6 +977,7 @@ let recognize_assignment ~proj_in_scope expr =
       let is_assignment = is_assignment accu_op in
       let is_vec_assignment op = String.equal accu_op "=:" && Hashtbl.mem vec_unary_ops op in
       let logic_annotation logic = Logic (Option.value_exn (logic_spec logic)) in
+      let unannotated = if proj_in_scope then Projections None else Derived in
       match rhs with
       | [%expr
           [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
@@ -1061,28 +1062,12 @@ let recognize_assignment ~proj_in_scope expr =
           [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] ([%e? rhs] ~logic:[%e? logic])]
         when Hashtbl.mem unary_ops op && Option.is_some (logic_spec logic) ->
           accum (Unary { op; rhs }) (logic_annotation logic)
-      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] ([%e? rhs1], [%e? rhs2])]
-      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs1] [%e? rhs2]]
-        when is_assignment && Hashtbl.mem binary_ops op && proj_in_scope ->
-          accum (Binary { op; rhs1; rhs2 }) (Projections None)
-      | [%expr
-          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
-            ([%e? rhs1], [%e? rhs2], [%e? rhs3])]
-      | [%expr
-          [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
-            [%e? rhs1]
-            [%e? rhs2]
-            [%e? rhs3]]
-        when is_assignment && Hashtbl.mem ternary_ops op && proj_in_scope ->
-          accum (Ternary { op; rhs1; rhs2; rhs3 }) (Projections None)
-      | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs]]
-        when is_assignment && Hashtbl.mem unary_ops op && proj_in_scope ->
-          accum (Unary { op; rhs }) (Projections None)
-      | _ when is_assignment && proj_in_scope -> accum (Unary { op = "id"; rhs }) (Projections None)
+      (* Unannotated: the enclosing definition's projections when it binds [projections], else the
+         ones [Tensor.raw_accum] derives. *)
       | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] ([%e? rhs1], [%e? rhs2])]
       | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs1] [%e? rhs2]]
         when is_assignment && Hashtbl.mem binary_ops op ->
-          accum (Binary { op; rhs1; rhs2 }) Derived
+          accum (Binary { op; rhs1; rhs2 }) unannotated
       | [%expr
           [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }]
             ([%e? rhs1], [%e? rhs2], [%e? rhs3])]
@@ -1092,11 +1077,11 @@ let recognize_assignment ~proj_in_scope expr =
             [%e? rhs2]
             [%e? rhs3]]
         when is_assignment && Hashtbl.mem ternary_ops op ->
-          accum (Ternary { op; rhs1; rhs2; rhs3 }) Derived
+          accum (Ternary { op; rhs1; rhs2; rhs3 }) unannotated
       | [%expr [%e? { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }] [%e? rhs]]
         when is_assignment && Hashtbl.mem unary_ops op ->
-          accum (Unary { op; rhs }) Derived
-      | _ when is_assignment -> accum (Unary { op = "id"; rhs }) Derived
+          accum (Unary { op; rhs }) unannotated
+      | _ when is_assignment -> accum (Unary { op = "id"; rhs }) unannotated
       | _ -> None)
   | _ -> None
 
