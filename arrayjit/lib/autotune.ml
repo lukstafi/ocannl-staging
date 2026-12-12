@@ -355,6 +355,20 @@ let clear_crown (r : report) outcome =
     best_steps = [];
   }
 
+(* Where a search is: its seed pass, the seeded and staffed sweeps, the recombination composites,
+   the composite playoff (gh-ocannl-1166), one beam round, or the beam finals. Named on the
+   [autotune_progress] stream (gh-ocannl-1061) and in each timing call's trace (gh-ocannl-1199). *)
+type search_phase = Seeds | Seeded | Staffed | Recombine | Playoff | Round of int | Finals
+
+let search_phase_name = function
+  | Seeds -> "seeds"
+  | Seeded -> "seeded"
+  | Staffed -> "staffed"
+  | Recombine -> "recombine"
+  | Playoff -> "playoff"
+  | Round n -> Printf.sprintf "round%d" n
+  | Finals -> "finals"
+
 (** The stable one-word name of an outcome state, for logs, JSON records and test goldens. *)
 let outcome_name = function
   | Searched -> "searched"
@@ -9790,9 +9804,6 @@ module Make (D : Driver) = struct
           in
           let n_fiss_sketch_timed = ref 0
           and fs_composite = ref `Ineligible
-          (* gh-ocannl-1166: while the composite playoff runs, its F_sketch windows are counted as
-             playoff windows rather than as singles or as the coarse composite's own outcome. *)
-          and in_playoff = ref false
           and n_playoff_timed = ref 0
           and n_playoff_swaps = ref 0
           (* gh-ocannl-1665: the playoff's near ties decided in shared windows, and their
@@ -10165,7 +10176,10 @@ module Make (D : Driver) = struct
             (* gh-ocannl-1061: where the search is, on the [autotune_progress] stream (the rest of
                its state is defined with [progress_phase_begin] below), and passed to each
                candidate's timing call for the trace's decisions (gh-ocannl-1199). *)
-            let progress_phase = ref "seeds" in
+            let progress_phase = ref Seeds in
+            (* gh-ocannl-1166: the composite playoff's F_sketch windows are counted as playoff
+               windows rather than as singles or as the coarse composite's own outcome. *)
+            let in_playoff () = match !progress_phase with Playoff -> true | _ -> false in
             (* gh-ocannl-521: tensorized candidates are counted where they are TIMED, not where they
          are enumerated — a family can be seeded in bulk and rejected in bulk at candidate
          compile, and the enumerated count alone reads as coverage it does not have. Both
@@ -10307,9 +10321,9 @@ module Make (D : Driver) = struct
                          failure of the candidate, so caught inside the boundary. *)
                       match
                         time_routine ~label ~on_retry ~on_call:on_window_call ~tag_failures:true
-                          ~phase:!progress_phase ~stop ?hopeless_against ?hopeless_ratio
-                          ?prior_depth ~incumbent_ms:(snd !best_so_far) ~timing ~repeats c.cctx
-                          c.routine
+                          ~phase:(search_phase_name !progress_phase)
+                          ~stop ?hopeless_against ?hopeless_ratio ?prior_depth
+                          ~incumbent_ms:(snd !best_so_far) ~timing ~repeats c.cctx c.routine
                       with
                       | timing_result -> `Timed timing_result
                       | exception Timing_stopped -> `Stopped
@@ -10437,7 +10451,7 @@ module Make (D : Driver) = struct
                         (match spec with
                         | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
                         | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
-                        | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
+                        | Fiss (F_sketch _) when in_playoff () -> Int.incr n_playoff_timed
                         | Fiss (F_sketch { staff; _ }) ->
                             Int.incr n_fiss_sketch_timed;
                             if not (List.is_empty staff) then Int.incr n_staffed_timed
@@ -10490,7 +10504,8 @@ module Make (D : Driver) = struct
                              result. *)
                           count_family_window ();
                           (match spec with
-                          | Fiss (F_sketch { entries; fine = false; _ }) when not !in_playoff -> (
+                          | Fiss (F_sketch { entries; fine = false; _ }) when not (in_playoff ())
+                            -> (
                               match entries with
                               | [ (key, _) ] -> Hash_set.add coarse_single_refused key
                               | _ :: _ :: _ -> fs_composite := `Refused
@@ -10528,8 +10543,8 @@ module Make (D : Driver) = struct
                              can raise, and the partial report still owns this completed window. *)
                           count_family_window ();
                           (match spec with
-                          | Fiss (F_sketch { entries; staff; fine = false; _ }) when not !in_playoff
-                            -> (
+                          | Fiss (F_sketch { entries; staff; fine = false; _ })
+                            when not (in_playoff ()) -> (
                               match (entries, staff) with
                               | [ (key, _) ], [] -> Hash_set.add coarse_single_measured key
                               | [ (key, _) ], _ :: _ ->
@@ -10664,7 +10679,9 @@ module Make (D : Driver) = struct
               Printf.sprintf "best_ms=%s best=%S" (progress_ms best_ms) label
             in
             let progress_where () =
-              Printf.sprintf "phase=%s tried=%d/%s timed=%d %s %s" !progress_phase !progress_tried
+              Printf.sprintf "phase=%s tried=%d/%s timed=%d %s %s"
+                (search_phase_name !progress_phase)
+                !progress_tried
                 (Option.value_map !progress_total ~default:"?" ~f:Int.to_string)
                 !n_timed (progress_costs ()) (progress_best ())
             in
@@ -10674,8 +10691,8 @@ module Make (D : Driver) = struct
               progress_tried := 0;
               Option.iter total ~f:(fun n ->
                   progress_line "phase"
-                    (Printf.sprintf "phase=%s candidates=%d timed=%d %s %s" phase n !n_timed
-                       (progress_costs ()) (progress_best ())))
+                    (Printf.sprintf "phase=%s candidates=%d timed=%d %s %s"
+                       (search_phase_name phase) n !n_timed (progress_costs ()) (progress_best ())))
             in
             (* gh-ocannl-1110: the caller's abandonment rule, decided once, as soon as the search
                has [beam_width] admitted timings. Checked as the NEXT attempt starts, so every
@@ -10941,7 +10958,7 @@ module Make (D : Driver) = struct
             in
             let post_sweep_specs = if staffed then [] else fine_single_specs @ sr_specs in
             let fiss_single_results = ref [] in
-            progress_phase_begin "seeds"
+            progress_phase_begin Seeds
               (Some
                  (List.length pre_sweep_specs
                  + (if staffed then 0 else List.length coarse_single_specs)
@@ -11617,14 +11634,14 @@ module Make (D : Driver) = struct
             (match seeded_singles_plan with
             | Some plan ->
                 retry_seeded ();
-                progress_phase_begin "seeded" None;
+                progress_phase_begin Seeded None;
                 let plan, start_ms = seeded_split_sweep plan in
                 let entries, pre = seeded_menu plan in
                 n_seeded_single_candidates :=
                   List.sum (module Int) entries ~f:(fun (_, ps) -> List.length ps);
                 seeded_sweep_run ~start_ms plan entries pre
             | None when staffed ->
-                progress_phase_begin "staffed" None;
+                progress_phase_begin Staffed None;
                 sweep ~pre_of:coarse_pre
                   ~start:
                     (Seam.get on_staffed_start ~menu:fiss_sketch_entries
@@ -11660,7 +11677,7 @@ module Make (D : Driver) = struct
             (* At most three composites, each proposed only if its singles justify it: no total to
                announce, so no phase line either; a composite's attempt still counts and can
                print. *)
-            progress_phase_begin "recombine" None;
+            progress_phase_begin Recombine None;
             Option.iter (seeded_ms ()) ~f:(fun ms ->
                 logf "seeded untuned plan: %.4f ms (gh-ocannl-1388 floor)" ms);
             (match default_ms () with
@@ -11861,53 +11878,46 @@ module Make (D : Driver) = struct
             | _ when playoff_width = 0 -> ()
             | None -> ()
             | Some (entries, fine, ms, digest) ->
-                progress_phase_begin "playoff" None;
-                in_playoff := true;
-                Exn.protect
-                  ~finally:(fun () -> in_playoff := false)
-                  ~f:(fun () ->
-                    ignore
-                      (List.fold entries ~init:(entries, ms, digest)
-                         ~f:(fun ((incumbent, _, _) as state) (key, _) ->
-                           let current = List.Assoc.find_exn incumbent ~equal:equal_seg_key key in
-                           (* gh-ocannl-1138: a key whose staffed sweep ran against exactly this
-                              incumbent's other choices timed its contenders inside it already;
-                              re-timing them would compile the same code again. *)
-                           let swept_here =
-                             Option.exists
-                               (List.Assoc.find
-                                  (if fine then !fine_swept_against else !swept_against)
-                                  ~equal:equal_seg_key key)
-                               ~f:(fun staff -> List.equal Poly.equal staff (without key incumbent))
+                progress_phase_begin Playoff None;
+                ignore
+                  (List.fold entries ~init:(entries, ms, digest)
+                     ~f:(fun ((incumbent, _, _) as state) (key, _) ->
+                       let current = List.Assoc.find_exn incumbent ~equal:equal_seg_key key in
+                       (* gh-ocannl-1138: a key whose staffed sweep ran against exactly this
+                          incumbent's other choices timed its contenders inside it already;
+                          re-timing them would compile the same code again. *)
+                       let swept_here =
+                         Option.exists
+                           (List.Assoc.find
+                              (if fine then !fine_swept_against else !swept_against)
+                              ~equal:equal_seg_key key)
+                           ~f:(fun staff -> List.equal Poly.equal staff (without key incumbent))
+                       in
+                       List.fold
+                         (if swept_here then [] else playoff_contenders ~fine_ok:fine ~current key)
+                         ~init:state
+                         ~f:(fun ((incumbent, incumbent_ms, incumbent_digest) as state) p ->
+                           (* What [p] would replace: [current] until an earlier alternate of this
+                              key swapped in. *)
+                           let replaced = List.Assoc.find_exn incumbent ~equal:equal_seg_key key in
+                           let alternate =
+                             List.map incumbent ~f:(fun (k, q) ->
+                                 if equal_seg_key k key then (k, p) else (k, q))
                            in
-                           List.fold
-                             (if swept_here then []
-                              else playoff_contenders ~fine_ok:fine ~current key)
-                             ~init:state
-                             ~f:(fun ((incumbent, incumbent_ms, incumbent_digest) as state) p ->
-                               (* What [p] would replace: [current] until an earlier alternate of
-                                  this key swapped in. *)
-                               let replaced =
-                                 List.Assoc.find_exn incumbent ~equal:equal_seg_key key
-                               in
-                               let alternate =
-                                 List.map incumbent ~f:(fun (k, q) ->
-                                     if equal_seg_key k key then (k, p) else (k, q))
-                               in
-                               match try_composite ~fine alternate with
-                               | None -> state
-                               | Some (_, _, alt_ms, alt_digest) ->
-                                   if
-                                     playoff_swaps ~fine ~key ~incumbent ~incumbent_ms
-                                       ~incumbent_digest ~alternate ~alt_ms ~alt_digest
-                                   then (
-                                     Int.incr n_playoff_swaps;
-                                     logf "playoff: segment %s: %s replaces %s" (seg_key_tag key)
-                                       (spec_label (Whole (W_sketch p)))
-                                       (spec_label (Whole (W_sketch replaced)));
-                                     (alternate, alt_ms, alt_digest))
-                                   else state))
-                        : (seg_key * sketch_params) list * float * string option)));
+                           match try_composite ~fine alternate with
+                           | None -> state
+                           | Some (_, _, alt_ms, alt_digest) ->
+                               if
+                                 playoff_swaps ~fine ~key ~incumbent ~incumbent_ms ~incumbent_digest
+                                   ~alternate ~alt_ms ~alt_digest
+                               then (
+                                 Int.incr n_playoff_swaps;
+                                 logf "playoff: segment %s: %s replaces %s" (seg_key_tag key)
+                                   (spec_label (Whole (W_sketch p)))
+                                   (spec_label (Whole (W_sketch replaced)));
+                                 (alternate, alt_ms, alt_digest))
+                               else state))
+                    : (seg_key * sketch_params) list * float * string option));
             (* [None] iff the beam is empty: no candidate timed and the baseline was not eligible
                (an undispatched GPU baseline never enters the beam with a finite rank; a declined
                one does not enter it at all). *)
@@ -12040,7 +12050,7 @@ module Make (D : Driver) = struct
                  wholesale. Its entries were released at their timings, like every candidate's. *)
               round := [];
               let round_admit entry = keep_fastest round entry in
-              progress_phase_begin (Printf.sprintf "round%d" !rounds_run) (Some (List.length cands));
+              progress_phase_begin (Round !rounds_run) (Some (List.length cands));
               (* gh-ocannl-1527: a round candidate feeds only the round's own accumulator, which
                  keeps its [beam_width] fastest; once that is full, a reading over its slowest
                  enters nothing, so that is its window's hopeless reference. *)
@@ -12105,7 +12115,7 @@ module Make (D : Driver) = struct
                              (dshort c.digest_after))));
                  (* No total, like the playoff's: a finals window is no attempt, so no candidate
                     line follows the phase. *)
-                 progress_phase_begin "finals" None;
+                 progress_phase_begin Finals None;
                  let readings =
                    finals_readings ~what:"finals" ~timed:n_finals_timed ~admitted:n_finals_admitted
                      (List.map contenders ~f:(fun ((c : compiled), _) ->
