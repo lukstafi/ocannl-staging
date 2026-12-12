@@ -29,6 +29,15 @@
  (modules scan_case_snippets)
  (libraries ppxlib))
 
+; tools/comment-only-check.sh's engine: whether two versions of an OCaml source parse to the same
+; tree once comments are dropped. The script runs it under the toplevel; compiling it here keeps
+; `@check` holding it to the compiler libraries it reads.
+
+(executable
+ (name comment_only_check)
+ (modules comment_only_check)
+ (libraries compiler-libs.common))
+
 (executable
  (name fit_envelope)
  (modules fit_envelope)

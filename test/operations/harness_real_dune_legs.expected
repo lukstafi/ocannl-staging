@@ -15,6 +15,7 @@ tools/test-ci-failed-rules.sh
 tools/test-ci-shard.sh
 tools/test-ci-times.sh
 tools/test-codegen-corpus-diff.sh
+tools/test-comment-only-check.sh
 tools/test-compare-bounded-outcomes.sh
 tools/test-device-memory-load.sh
 tools/test-draw-pins-diff.sh

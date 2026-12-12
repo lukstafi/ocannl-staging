@@ -4428,6 +4428,18 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   (`Utils.owned_artifact_name`'s `_pid<N>_n<nonce>_`) is paired across runs by that name with the
   pid and nonce masked.
   Harness: `tools/test-codegen-corpus-diff.sh`.
+- **A comment-only or doc-only change proves it with `tools/comment-only-check.sh BASE [HEAD]
+  [-- PATHSPEC...]`** (gh-ocannl-2798). Each changed `.ml`/`.mli` is parsed at both revisions by
+  the compiler's own parser (`tools/comment_only_check.ml`, run under the toplevel), and the trees
+  are compared with locations erased and doc comments dropped. Nested comments, strings, quoted
+  strings and character literals are read as the compiler reads them, and reflowed parentheses
+  compare equal. Classes: `SAME`, `MOVED` (same tree at other lines, naming what can see a position,
+  such as `[%here]` and `%op`, whose `~here` goldens can still shift), `PROSE` (`.md`), and the
+  failing `CODE` (with the first differing line on each side), `ADDED`, `DELETED`, `MODE`,
+  `UNPARSED` and `UNCHECKED`. `UNCHECKED` is every other file: a dune comment can be a marker a
+  scan reads. Over staging#2696 (a doc-only row) it reports four `MOVED` files and exits 0. Over
+  staging#2697 it exits 1 and names `ops.ml`'s first `open struct` line as the difference.
+  Harness: `tools/test-comment-only-check.sh`.
 - **Inline `%expect` tests get a per-MODULE alias too** (gh-ocannl-1037): the alias dune generates
   for an inline-test library, `runtest-operations_tutorials`, runs every module, so one tutorial
   checked on a GPU box used to cost the directory. Each module holding inline tests has a rule on
