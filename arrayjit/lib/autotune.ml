@@ -5876,20 +5876,8 @@ let seeded_segment_judgment ~capabilities ~limits ~accum_prec ~static_indices ~g
           ))
   | Ranked g -> (
       let delivery = Option.is_some g.CM.copy_rate in
-      (* Keep delivery-mode leaf-rate and lane-width resolution inside [seeded_segment_judgment] so
-         changes to it match the [seeded-plan] GPU-routing marker in [arrayjit/lib/dune]. *)
-      let rates =
-        if delivery then
-          let idle_rate = ranking_staged_idle_rate ~limits in
-          let shared_rate = ranking_shared_load_rate ~limits in
-          let sync_rate = ranking_barrier_rate ~limits in
-          let lane_width = ranking_fill_lane_width ~limits in
-          { CM.preset = g; idle_rate; shared_rate; sync_rate; lane_width }
-        else
-          { CM.preset = g; idle_rate = None; shared_rate = None; sync_rate = None; lane_width = 1 }
-      in
       let rank_coalesced =
-        ranks_coalesced_with ~limits ~fill:rates.CM.preset.fill ~sector_rate:g.CM.sector_rate
+        ranks_coalesced_with ~limits ~fill:g.CM.fill ~sector_rate:g.CM.sector_rate
           ~wg_capacity:g.CM.wg_capacity ~copy_rate:g.CM.copy_rate
       in
       match seeded_candidates_judged ~capabilities ~limits ~min_reduction:1 ~rank_coalesced pre with
@@ -5902,9 +5890,21 @@ let seeded_segment_judgment ~capabilities ~limits ~accum_prec ~static_indices ~g
             ^ ": the auto gate's ranking score does not place it below the preset"
           in
           let admit = (admit_below, refuse_msg) in
-          if not (delivery && Option.is_some rates.CM.preset.fill) then
+          if not (delivery && Option.is_some g.CM.fill) then
             first_viable_seeded_candidate ~admit ~limits ~accum_prec ~static_indices candidates pre
           else
+            (* Keep delivery-mode leaf-rate and lane-width resolution inside
+               [seeded_segment_judgment] so changes to it match the [seeded-plan] GPU-routing marker
+               in [arrayjit/lib/dune]. *)
+            let rates =
+              {
+                CM.preset = g;
+                idle_rate = ranking_staged_idle_rate ~limits;
+                shared_rate = ranking_shared_load_rate ~limits;
+                sync_rate = ranking_barrier_rate ~limits;
+                lane_width = ranking_fill_lane_width ~limits;
+              }
+            in
             let score post =
               Option.map
                 (segments_ranking ~capabilities ~rates ~peak_flops ~peak_memory_bandwidth ~limits

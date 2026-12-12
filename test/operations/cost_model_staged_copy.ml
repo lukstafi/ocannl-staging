@@ -590,7 +590,26 @@ let () =
     && Option.equal Float.equal at_priced dir_priced
     && Float.equal (launch_fill ~copy_rate:None) 1.
     && Float.equal (launch_fill ~copy_rate:(Some 0.)) 1.
-    && Float.equal (launch_fill ~copy_rate:(Some 8.)) 0.75)
+    && Float.equal (launch_fill ~copy_rate:(Some 8.)) 0.75);
+  (* The score itself, against its terms computed here: unpriced, the operations at the issue rate
+     over the continuous fill (1 at 48 blocks of 64 threads over 32 multiprocessors of 64); priced,
+     the operations and the staged bytes each over the tail's 3/4. A score dropping the tail from
+     either term misses its value by a factor of 4/3 on that term. *)
+  let ops = Float.of_int tail_s.CM.flops
+  and bytes = List.sum (module Float) tail_copies ~f:(fun c -> c.CM.cx_count) in
+  let label =
+    "Autotune.ranking_legs_ms prices the 48-block staged kernel's operations and staged bytes over \
+     the tail's 3/4 fill"
+  in
+  p label
+    (Float.(ops > 0. && bytes > 0.)
+    &&
+    match (at_unpriced, at_priced) with
+    | Some unpriced, Some priced ->
+        Verdict.within label [| unpriced; priced |]
+          [| 1e3 *. ops /. issue; 1e3 *. ((ops /. 0.75 /. issue) +. (bytes /. 0.75 /. 8.)) |]
+          ~tol:(fun want -> 1e-12 *. Float.abs want)
+    | _ -> false)
 
 let () =
   let half = Ll_test.node_factory ~prec:Ir.Ops.half ~first_id:972_100_000 ~dims:[| 1 |] () in
