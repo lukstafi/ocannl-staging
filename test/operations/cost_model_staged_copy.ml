@@ -195,15 +195,7 @@ let fresh_tn =
   fun label dims -> make ~dims label
 
 let it = Ll_test.iter
-
-let fm =
-  {
-    CM.fm_multiprocessors = 4;
-    fm_fill_threads = 64;
-    fm_tail = false;
-    fm_chains = 1;
-    fm_lane_width = 1;
-  }
+let fm = { CM.fm_multiprocessors = 4; fm_fill_threads = 64; fm_chains = 1 }
 
 (* A staged k-step nest: [nb] blocks of [nw] threads, [ns] serial k-steps; each step copies one cell
    per thread from the global [a] into the staged [ta], and the block's threads then accumulate it
@@ -479,18 +471,10 @@ let () =
     (CMF.staged_idle_copies ~is_staged (Ll_test.seq guarded_copy mma))
 
 let () =
-  let tail =
-    {
-      CM.fm_multiprocessors = 32;
-      fm_fill_threads = 64;
-      fm_tail = true;
-      fm_chains = 1;
-      fm_lane_width = 1;
-    }
-  in
-  let flat = { tail with fm_tail = false } in
+  let shape = { CM.fm_multiprocessors = 32; fm_fill_threads = 64; fm_chains = 1 } in
   let both ~blocks ~threads =
-    (CM.context_fill tail ~blocks ~threads, CM.context_fill flat ~blocks ~threads)
+    ( CM.context_fill ~tail:true shape ~blocks ~threads,
+      CM.context_fill ~tail:false shape ~blocks ~threads )
   in
   let equal_at ~blocks ~threads =
     let q, c = both ~blocks ~threads in
@@ -503,17 +487,9 @@ let () =
     (Poly.equal (both ~blocks:48 ~threads:64) (0.75, 1.));
   p "unsaturated, the busiest multiprocessor's two blocks still fit its issue: no tail"
     (Poly.equal (both ~blocks:40 ~threads:16) (0.3125, 0.3125));
-  let rog =
-    {
-      CM.fm_multiprocessors = 46;
-      fm_fill_threads = 256;
-      fm_tail = true;
-      fm_chains = 1;
-      fm_lane_width = 1;
-    }
-  in
+  let rog = { CM.fm_multiprocessors = 46; fm_fill_threads = 256; fm_chains = 1 } in
   p "64 blocks of 256 threads over 46 multiprocessors fill 32/46"
-    Float.(abs (CM.context_fill rog ~blocks:64 ~threads:256 -. (32. /. 46.)) < 1e-12);
+    Float.(abs (CM.context_fill ~tail:true rog ~blocks:64 ~threads:256 -. (32. /. 46.)) < 1e-12);
   (* The tile-MMA leg divides by the same fill. *)
   let d = fresh_tn "scc_t_d" [| 2; 2 |]
   and a = fresh_tn "scc_t_a" [| 2; 2 |]
@@ -523,12 +499,20 @@ let () =
   let mma =
     Ll_test.loop_n ~axis:LL.Grid g 48 (Ll_test.tile_mma ~d:(at d) ~a:(at a) ~b:(at b) LL.Noop)
   in
-  let mma_leg fill =
+  (* A copy rate switches the tail on ({!CM.ranking_filled}); with no staged copies counted it
+     prices nothing else. *)
+  let mma_leg ~tail fill =
     let s = CM.analyze mma in
     let rates =
       {
         CM.no_rates with
-        preset = { CM.no_rates.preset with scalar_rate = Some issue; fill = Some fill };
+        preset =
+          {
+            CM.no_rates.preset with
+            scalar_rate = Some issue;
+            fill = Some fill;
+            copy_rate = Option.some_if tail peak;
+          };
       }
     in
     let counts =
@@ -536,24 +520,16 @@ let () =
     in
     (CM.ranking_legs_of ~peak_flops:peak ~peak_memory_bandwidth:peak rates counts).compute
   in
-  let one_lane =
-    {
-      CM.fm_multiprocessors = 32;
-      fm_fill_threads = 1;
-      fm_tail = true;
-      fm_chains = 1;
-      fm_lane_width = 1;
-    }
-  in
+  let one_lane = { CM.fm_multiprocessors = 32; fm_fill_threads = 1; fm_chains = 1 } in
   p "the tail reaches the tile-MMA leg through the same fill: 48 one-lane blocks over 32, 4/3x"
-    (match (mma_leg one_lane, mma_leg { one_lane with fm_tail = false }) with
+    (match (mma_leg ~tail:true one_lane, mma_leg ~tail:false one_lane) with
     | Some q, Some c ->
         let ops = Float.of_int (CM.analyze mma).CM.flops in
         Float.equal c (ops /. peak) && Float.equal q (ops /. 0.75 /. peak)
     | _ -> false);
-  (* Autotune.segments_legs switches [fm_tail] on exactly when [copy_rate] is priced: pin through
+  (* The score takes the launch tail exactly where [copy_rate] is priced ({!CM.ranking_filled}): pin
      [Autotune.ranking_legs_ms] against direct [CM.ranking_legs_of] on a 48-block / 32-MP staged
-     kernel (where [fm_tail = true] fills 3/4 vs 1.0). *)
+     kernel, whose fill the tail takes from 1.0 to 3/4. *)
   let tail_code, tail_ta = staged_kernel ~tag:"scc_at_tail" ~nb:48 ~nw:64 ~ns:2 in
   let tail_opt =
     {
@@ -577,19 +553,14 @@ let () =
   let tail_copies =
     (CM.operand_census ~is_staged:(CM.staged_in tail_opt) tail_opt.LL.llc).oc_staged
   in
-  let direct_ms ~fm_tail ~copy_rate =
-    let rates =
-      {
-        CM.no_rates with
-        preset =
-          {
-            CM.no_rates.preset with
-            scalar_rate = Some issue;
-            fill = Some { tail with fm_tail };
-            copy_rate;
-          };
-      }
-    in
+  let direct_rates ~copy_rate =
+    {
+      CM.no_rates with
+      preset = { CM.no_rates.preset with scalar_rate = Some issue; fill = Some shape; copy_rate };
+    }
+  in
+  let direct_ms ~copy_rate =
+    let rates = direct_rates ~copy_rate in
     let counts =
       {
         (CM.counts_of tail_s) with
@@ -611,13 +582,15 @@ let () =
   in
   let at_unpriced = autotune_ms ~copy_rate:None in
   let at_priced = autotune_ms ~copy_rate:(Some 8.) in
-  let dir_unpriced = direct_ms ~fm_tail:false ~copy_rate:None in
-  let dir_priced_tail = direct_ms ~fm_tail:true ~copy_rate:(Some 8.) in
-  let dir_priced_flat = direct_ms ~fm_tail:false ~copy_rate:(Some 8.) in
-  p "Autotune.ranking_legs_ms switches fm_tail on with staged_copy_rate and off without it"
+  let dir_unpriced = direct_ms ~copy_rate:None in
+  let dir_priced = direct_ms ~copy_rate:(Some 8.) in
+  let launch_fill ~copy_rate = CM.ranking_launch_fill (direct_rates ~copy_rate) tail_ctxs in
+  p "Autotune.ranking_legs_ms switches the launch tail on with staged_copy_rate and off without it"
     (Option.equal Float.equal at_unpriced dir_unpriced
-    && Option.equal Float.equal at_priced dir_priced_tail
-    && not (Option.equal Float.equal at_priced dir_priced_flat))
+    && Option.equal Float.equal at_priced dir_priced
+    && Float.equal (launch_fill ~copy_rate:None) 1.
+    && Float.equal (launch_fill ~copy_rate:(Some 0.)) 1.
+    && Float.equal (launch_fill ~copy_rate:(Some 8.)) 0.75)
 
 let () =
   let half = Ll_test.node_factory ~prec:Ir.Ops.half ~first_id:972_100_000 ~dims:[| 1 |] () in

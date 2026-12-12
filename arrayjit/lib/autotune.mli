@@ -760,11 +760,11 @@ val ranking_shared_load_rate : limits:Ir.Backend_intf.hardware_limits -> float o
 *)
 
 val ranking_fill_lane_width : limits:Ir.Backend_intf.hardware_limits -> int
-(** The launch fill's lane group (gh-ocannl-2262, {!Ir.Cost_model.fill_model}'s [fm_lane_width]):
-    config [model_fill_lane_width] ([none]: 1) over the backend's advisory [fill_lane_width], 1 --
-    the thread-only fill -- where neither states one. {!ranking_fill_model} carries it; the [auto]
-    seeding gate resets it to 1. An [Untimed] reading, like {!ranking_capacity}. Exposed for tests.
-*)
+(** The launch fill's lane group (gh-ocannl-2262, {!Ir.Cost_model.rates}'s [lane_width]): config
+    [model_fill_lane_width] ([none]: 1) over the backend's advisory [fill_lane_width], 1 -- the
+    thread-only fill -- where neither states one. Read by the leaf ranking, not the [auto] seeding
+    gate's preset comparison, which prices at 1. An [Untimed] reading, like {!ranking_capacity}.
+    Exposed for tests. *)
 
 val ranking_barrier_rate : limits:Ir.Backend_intf.hardware_limits -> float option
 (** The ranking score's workgroup-barrier rate, in explicit thread-barriers/s (gh-ocannl-2516,
@@ -783,10 +783,14 @@ val ranking_fill_chains : limits:Ir.Backend_intf.hardware_limits -> int
 val ranking_fill_model : limits:Ir.Backend_intf.hardware_limits -> Ir.Cost_model.fill_model option
 (** The ranking score's launch fill model (gh-ocannl-1479, {!Ir.Cost_model.context_fill}): config
     [model_multiprocessors] and [model_fill_threads] (each [none]: no launch fill) over the
-    backend's advisory [multiprocessors] / [fill_threads]; [None] unless both resolve. Continuous
-    ([fm_tail] off): the score switches the launch tail on exactly where it prices a staged-copy
-    rate (gh-ocannl-1821). Its lane group is {!ranking_fill_lane_width}. An [Untimed] reading, like
+    backend's advisory [multiprocessors] / [fill_threads]; [None] unless both resolve. The score
+    takes the launch tail where it prices a staged-copy rate ({!Ir.Cost_model.ranking_filled},
+    gh-ocannl-1821) and the lane group from {!ranking_fill_lane_width}. An [Untimed] reading, like
     {!ranking_capacity}. Exposed for tests. *)
+
+val ranking_rates : limits:Ir.Backend_intf.hardware_limits -> Ir.Cost_model.rates
+(** Every ranking reading, as the score reads them where its caller supplies no rates: the readings
+    above and {!ranking_fill_lane_width}. Exposed for tests. *)
 
 val ranking_dram_bandwidth : limits:Ir.Backend_intf.hardware_limits -> float option
 (** The ranking score's achieved DRAM rate, in bytes/s (gh-ocannl-1442): config

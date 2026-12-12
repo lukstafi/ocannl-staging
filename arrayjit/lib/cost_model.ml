@@ -1165,16 +1165,10 @@ let launch_contexts ?(is_private = fun _ -> false) (code : Low_level.t) : launch
   totals ~f:(fun (b, t, tile, chains) ops ->
       { lc_blocks = b; lc_threads = t; lc_tile_mma = tile; lc_chains = chains; lc_ops = ops })
 
-type fill_model = {
-  fm_multiprocessors : int;
-  fm_fill_threads : int;
-  fm_tail : bool;
-  fm_chains : int;
-  fm_lane_width : int;
-}
+type fill_model = { fm_multiprocessors : int; fm_fill_threads : int; fm_chains : int }
 [@@deriving sexp_of]
 
-(* gh-ocannl-1821: under [fm_tail], the launch tail. A launch of [B] blocks over [P] multiprocessors
+(* gh-ocannl-1821: under [tail], the launch tail. A launch of [B] blocks over [P] multiprocessors
    puts [n = ceil (B / P)] blocks on the busiest multiprocessor, which runs them at [u n = min 1 (n
    * min T t / t)] of its issue; the launch then fills [(B / P) * u n / n] of the device. That is
    the continuous fill exactly where [B <= P], and where [B] is a multiple of [P] at saturation;
@@ -1187,7 +1181,7 @@ type fill_model = {
    with fewer hides less of the latency on its own. [c] unknown ([None]) or at least [L], or [L =
    1], is the thread-only fill, bitwise.
 
-   gh-ocannl-2262: under [W = fm_lane_width > 1] a block of [T] threads issues in [L = W * ceil (T /
+   gh-ocannl-2262: under [W = lane_width > 1] a block of [T] threads issues in [L = W * ceil (T /
    W)] lanes, of which [T] do work. Its issue is counted in lanes -- [L'] under the chain credit, as
    [T'] above -- and the work done is [T / L] of it: [min 1 (B * min L' t / (P * t)) * T / L] in the
    continuous form, the tail's [busiest] likewise. Unsaturated ([B * L' <= P * t]) that is [B * T' /
@@ -1195,10 +1189,10 @@ type fill_model = {
    Saturated, a 16-thread block on 32-lane groups does half a full group's work per issue slot
    (16-thread 4x4 blocks ran 1.9x slower than 64-thread 2x2 ones at one block tile on rog). [T] a
    multiple of [W], or [W = 1]: bitwise today's. *)
-let context_fill ?chains (fm : fill_model) ~blocks ~threads =
+let context_fill ?chains ?(tail = false) ?(lane_width = 1) (fm : fill_model) ~blocks ~threads =
   let p = max 1 fm.fm_multiprocessors and t = max 1 fm.fm_fill_threads in
   let b = max 1 blocks and threads = max 1 threads in
-  let w = max 1 fm.fm_lane_width in
+  let w = max 1 lane_width in
   let lanes = if w = 1 then threads else w * ((threads + w - 1) / w) in
   let issuing =
     match chains with
@@ -1208,7 +1202,7 @@ let context_fill ?chains (fm : fill_model) ~blocks ~threads =
   in
   let issuing = Float.min issuing (Float.of_int t) in
   let fill =
-    if fm.fm_tail && b > p then
+    if tail && b > p then
       let n = (b + p - 1) / p in
       let busiest = Float.min 1. (Float.of_int n *. issuing /. Float.of_int t) in
       Float.of_int b /. Float.of_int p *. busiest /. Float.of_int n
@@ -1236,26 +1230,28 @@ let fill_contexts (fm : fill_model) (contexts : launch_context list) =
 
 (* One class of statements (scalar ones, or [Tile_mma] ones): its operations, and the sum over its
    contexts of each context's operations divided by its fill. *)
-let class_work fm (contexts : launch_context list) ~tile =
+let class_work ?tail ?lane_width fm (contexts : launch_context list) ~tile =
   List.fold (fill_contexts fm contexts) ~init:(0., 0.) ~f:(fun (o, w) c ->
       if Bool.equal c.lc_tile_mma tile && c.lc_ops > 0 then
         let ops = Float.of_int c.lc_ops in
         ( o +. ops,
-          w +. (ops /. context_fill ?chains:c.lc_chains fm ~blocks:c.lc_blocks ~threads:c.lc_threads)
-        )
+          w
+          +. ops
+             /. context_fill ?chains:c.lc_chains ?tail ?lane_width fm ~blocks:c.lc_blocks
+                  ~threads:c.lc_threads )
       else (o, w))
 
 (* [work] operations of a class priced as the class's contexts price theirs: the class's own
    fill-divided sum when [work] is the class's whole work (exactly, the common case), else [work]
    scaled by the class's harmonic fill; [work] itself for a class with no work. *)
-let filled_work fm contexts ~tile work =
-  let ops, weighted = class_work fm contexts ~tile in
+let filled_work ?tail ?lane_width fm contexts ~tile work =
+  let ops, weighted = class_work ?tail ?lane_width fm contexts ~tile in
   if Float.(ops <= 0.) then work
   else if Float.equal work ops then weighted
   else work *. (weighted /. ops)
 
-let launch_fill fm contexts =
-  let ops, weighted = class_work fm contexts ~tile:false in
+let launch_fill ?tail ?lane_width fm contexts =
+  let ops, weighted = class_work ?tail ?lane_width fm contexts ~tile:false in
   if Float.(ops <= 0.) then 1. else ops /. weighted
 
 (* {2 Staged operand copies — gh-ocannl-1821}
@@ -1526,14 +1522,15 @@ let operand_census ?is_global ?(shared = false) ?(barriers = false) ~is_staged (
 
 (* The counts as the compute leg divides them by their rate: each context's over its own fill under
    a fill model, as counted without one. *)
-let filled ?fill_model (counts : context_count list) =
+let filled ?fill_model ?tail ?lane_width (counts : context_count list) =
   List.sum
     (module Float)
     counts
     ~f:(fun c ->
       match fill_model with
       | None -> c.cx_count
-      | Some fm -> c.cx_count /. context_fill fm ~blocks:c.cx_blocks ~threads:c.cx_threads)
+      | Some fm ->
+          c.cx_count /. context_fill ?tail ?lane_width fm ~blocks:c.cx_blocks ~threads:c.cx_threads)
 
 (* gh-ocannl-2262: the register tile the launch sweep fits [issue_rate] and [fill_threads] on
    ([Calibrate.default_launch_geometries] takes it from here), and its shared-load cells per scalar
@@ -1864,10 +1861,11 @@ let priced_gathers ~device_gathers device_gather_rate =
 
 (* The tile-MMA work and the device gathers as the compute leg prices them: each over its [Tile_mma]
    contexts' fill under a launch model, as counted without one. *)
-let filled_mma_terms ?launch ~mma ~gathers () =
+let filled_mma_terms ?tail ?lane_width ?launch ~mma ~gathers () =
   match launch with
   | Some (fm, contexts) ->
-      (filled_work fm contexts ~tile:true mma, filled_work fm contexts ~tile:true gathers)
+      ( filled_work ?tail ?lane_width fm contexts ~tile:true mma,
+        filled_work ?tail ?lane_width fm contexts ~tile:true gathers )
   | None -> (mma, gathers)
 
 type occupancy_policy = Auto | Capacity of int | Disabled [@@deriving sexp_of]
@@ -1891,8 +1889,23 @@ type rates = {
   idle_rate : float option;
   shared_rate : float option;
   sync_rate : float option;
+  lane_width : int;
 }
 [@@deriving sexp_of]
+
+(* gh-ocannl-1821: the launch tail and the staged-copy rate are one calibration, so the score
+   quantizes its fill by the tail exactly where it prices that rate -- a positive one, as the
+   delivery term does. gh-ocannl-2796: derived here, never a field a caller sets beside the rate. *)
+let launch_tail (p : preset_rates) =
+  match p.copy_rate with Some r -> Float.(r > 0.) | None -> false
+
+let ranking_filled (rates : rates) counts =
+  filled ?fill_model:rates.preset.fill ~tail:(launch_tail rates.preset) ~lane_width:rates.lane_width
+    counts
+
+let ranking_launch_fill (rates : rates) contexts =
+  Option.value_map rates.preset.fill ~default:1. ~f:(fun fm ->
+      launch_fill ~tail:(launch_tail rates.preset) ~lane_width:rates.lane_width fm contexts)
 
 let no_rates =
   {
@@ -1912,6 +1925,7 @@ let no_rates =
     idle_rate = None;
     shared_rate = None;
     sync_rate = None;
+    lane_width = 1;
   }
 
 let priced_reuse ?max_resident_threads ~is_global (rates : rates) (code : Low_level.t) =
@@ -1958,7 +1972,7 @@ type legs = { compute : float option; memory : float option } [@@deriving sexp_o
 
 let ranking_mma_terms (rates : rates) (counts : counts) =
   let launch = Option.map rates.preset.fill ~f:(fun fm -> (fm, counts.contexts)) in
-  filled_mma_terms ?launch
+  filled_mma_terms ~tail:(launch_tail rates.preset) ~lane_width:rates.lane_width ?launch
     ~mma:(Float.of_int (min (max 0 counts.mma_flops) counts.summary.flops))
     ~gathers:(Float.of_int (max 0 counts.device_gathers))
     ()
@@ -1981,9 +1995,11 @@ let ranking_legs_of ?peak_flops ?peak_memory_bandwidth (rates : rates) (counts :
     idle_rate = staged_idle_rate;
     shared_rate = shared_load_rate;
     sync_rate = barrier_rate;
+    lane_width;
   } =
     rates
   in
+  let tail = launch_tail rates.preset in
   let {
     summary = s;
     reuse = r;
@@ -2036,13 +2052,14 @@ let ranking_legs_of ?peak_flops ?peak_memory_bandwidth (rates : rates) (counts :
            most the summary's operations. *)
         let mma = Float.of_int (min (max 0 mma_flops) s.flops) in
         let mma_filled, gathers_filled =
-          filled_mma_terms ?launch ~mma ~gathers:(Option.value_map gathers ~default:0. ~f:fst) ()
+          filled_mma_terms ~tail ~lane_width ?launch ~mma
+            ~gathers:(Option.value_map gathers ~default:0. ~f:fst)
+            ()
         in
         let with_gathers leg =
           match gathers with None -> leg | Some (_, g) -> leg +. (gathers_filled /. g)
         in
-        let fill_model = Option.map launch ~f:fst in
-        let filled = filled ?fill_model in
+        let filled = ranking_filled rates in
         (* An addition that only raises the leg: [amount ()] at [rate], nothing without a positive
            rate or a positive amount. *)
         let add_term rate amount leg =
@@ -2074,8 +2091,8 @@ let ranking_legs_of ?peak_flops ?peak_memory_bandwidth (rates : rates) (counts :
               let declined = Float.max 0. (Float.of_int tile_ops -. mma) in
               let scalar = Float.max 0. (Float.of_int s.flops -. mma -. declined) in
               with_gathers
-                ((filled_work fm contexts ~tile:false scalar
-                 +. filled_work fm contexts ~tile:true declined)
+                ((filled_work ~tail ~lane_width fm contexts ~tile:false scalar
+                 +. filled_work ~tail ~lane_width fm contexts ~tile:true declined)
                  /. issue
                 +. (mma_filled /. matrix))
           | None ->

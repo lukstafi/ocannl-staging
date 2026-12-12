@@ -498,9 +498,7 @@ let form_fill ?(fill_chains = 1) ?chains form ~multiprocessors ~fill_threads ~bl
         {
           Ir.Cost_model.fm_multiprocessors = multiprocessors;
           fm_fill_threads = fill_threads;
-          fm_tail = false;
           fm_chains = fill_chains;
-          fm_lane_width = 1;
         }
         ~blocks ~threads
   | Uncapped ->
@@ -518,9 +516,7 @@ let effective_ops ?(form = Capped) ?(fill_chains = 1) ~multiprocessors ~fill_thr
       {
         Ir.Cost_model.fm_multiprocessors = multiprocessors;
         fm_fill_threads = fill_threads;
-        fm_tail = false;
         fm_chains = fill_chains;
-        fm_lane_width = 1;
       }
       contexts
   in

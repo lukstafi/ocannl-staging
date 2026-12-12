@@ -48,6 +48,8 @@ let ranking_seconds ?peak_flops ?peak_memory_bandwidth ?(rates = CM.no_rates) ?(
     idle_rate;
     shared_rate;
     sync_rate;
+    (* Prices nothing without the [fill] refused below. *)
+    lane_width = _;
   } =
     rates
   in

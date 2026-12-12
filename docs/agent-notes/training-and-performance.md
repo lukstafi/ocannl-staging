@@ -450,7 +450,7 @@ files.
   gh-1661's restrict fallback guards half the rows of threads), priced at `staged_copy_rate` in
   the compute leg. Three traps: (1) the b8 cells reverse the order (64 blocks of a 64-wide tile over
   46 SMs leave 18 SMs doing two blocks), so the rate also switches on the launch TAIL in
-  `context_fill` (`fm_tail`: `(B/P) * u(n) / n`, `n = ceil(B/P)`) -- and the tail alone, without
+  `context_fill` (`~tail`: `(B/P) * u(n) / n`, `n = ceil(B/P)`) -- and the tail alone, without
   the copy term, picks 16-thread tiles 3-4x slow: they are one calibration; (2) tensorized
   (`Tile_mma`) kernels are excluded, `mma_rate` already prices their staging; (3) the `auto`
   seeding gate prices direct global operand reads at the same rate (gh-ocannl-2279), using
@@ -538,7 +538,7 @@ files.
   compute leg prices only the loads beyond the calibration tile's reuse (`reference_loads_per_op`,
   1/4 cell per scalar op at `calibration_register_tile` 4x4, which
   `Calibrate.default_launch_geometries` reads): `issue_rate` already carries 4x4's loads, so 4x4
-  pays nothing and the calibration stays bitwise; (2) `context_fill`'s `fm_lane_width` counts a
+  pays nothing and the calibration stays bitwise; (2) `context_fill`'s `~lane_width` counts a
   block's issue in lane groups: saturated, a 16-thread block on 32-lane groups does half a full
   group's work; an unsaturated launch fills as before. Fitted from EXPLAIN_ONLY listings over the
   gh-1821 window rows (rog) and gh-1600's M3 rows (tuf, ecb13bb8) with `gh1600_txn_fit.py

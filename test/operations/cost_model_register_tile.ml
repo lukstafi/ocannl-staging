@@ -42,15 +42,7 @@ let fresh_tn =
 
 let it = Ll_test.iter
 let fx = Ll_test.fixed
-
-let fm =
-  {
-    CM.fm_multiprocessors = 4;
-    fm_fill_threads = 64;
-    fm_tail = false;
-    fm_chains = 1;
-    fm_lane_width = 1;
-  }
+let fm = { CM.fm_multiprocessors = 4; fm_fill_threads = 64; fm_chains = 1 }
 
 (* [nb] blocks of [nw] threads, [ns] serial k-steps; per step every thread accumulates an [rm x rn]
    register tile from the staged [ta] (rows) and [tb] (columns), materialized: [rm * rn] statements
@@ -170,11 +162,10 @@ let () =
 
 (* The fill in lane groups. *)
 let () =
-  let lanes = { fm with CM.fm_lane_width = 32; fm_fill_threads = 256; fm_multiprocessors = 8 } in
-  let threads_only = { lanes with fm_lane_width = 1 } in
-  let both ?chains ~blocks ~threads () =
-    ( CM.context_fill ?chains lanes ~blocks ~threads,
-      CM.context_fill ?chains threads_only ~blocks ~threads )
+  let fm = { fm with CM.fm_fill_threads = 256; fm_multiprocessors = 8 } in
+  let both ?chains ?tail ~blocks ~threads () =
+    ( CM.context_fill ?chains ?tail ~lane_width:32 fm ~blocks ~threads,
+      CM.context_fill ?chains ?tail fm ~blocks ~threads )
   in
   p_all ~min:8 "a lane multiple fills bitwise as the thread-only fill, saturated or not"
     [ (1, 32); (4, 64); (64, 64); (1000, 256); (3, 96); (8, 512); (100, 32); (17, 128) ]
@@ -194,14 +185,12 @@ let () =
   (* Under the tail, 12 blocks of 16 lanes over 8 multiprocessors of 256: the busiest runs 2 of
      them, 64 lanes of 256 -- unsaturated, the thread-only fill. With 16 threads a block saturating
      its multiprocessor (256 * 16 blocks over 8), half. *)
-  let tail = { lanes with fm_tail = true } and tail1 = { threads_only with fm_tail = true } in
   p "under the tail, unsaturated, a sub-group block fills as the thread-only fill"
-    (Float.equal
-       (CM.context_fill tail ~blocks:12 ~threads:16)
-       (CM.context_fill tail1 ~blocks:12 ~threads:16));
+    (let l, t = both ~tail:true ~blocks:12 ~threads:16 () in
+     Float.equal l t);
   p "under the tail, saturated, a 16-thread block does half the thread-only fill's work"
-    (Float.equal (CM.context_fill tail ~blocks:(8 * 16 * 2) ~threads:16) 0.5
-    && Float.equal (CM.context_fill tail1 ~blocks:(8 * 16 * 2) ~threads:16) 1.)
+    (let l, t = both ~tail:true ~blocks:(8 * 16 * 2) ~threads:16 () in
+     Float.equal l 0.5 && Float.equal t 1.)
 
 let () =
   p_all ~min:2 "every default launch-sweep geometry is the calibration tile on lane multiples"
