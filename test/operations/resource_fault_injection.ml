@@ -183,6 +183,54 @@ let () =
     expected ~tol;
   Context.release unwind_ctx;
 
+  (* gh-ocannl-2791: a failed link's discard ([with_delta]'s [free_delta]) cannot replace the link's
+     own failure either. The backend half of [Context.link] fails after its delta is allocated, and
+     then the discard's first free is refused, with the [Not_found_s] a racing slab table would
+     raise. The caller must see the link failure, the refused free must have been attempted, and the
+     discard must still reclaim the delta's constant pool: the refused working pool is the only one
+     left live. *)
+  let lx = TDSL.ndarray values ~label:[ "rfi_link_unwind_x" ] ~output_dims:[ 4 ] () in
+  let%op ly = relu lx in
+  let link_ctx = Context.cpu () in
+  let link_code =
+    Context.compile_lowered link_ctx (Context.lower link_ctx (Train.forward ly) Ir.Indexing.Empty)
+  in
+  let unwind_frees = ref 0 in
+  let before = AC.snapshot () in
+  let raised =
+    match
+      FI.with_callback
+        (fun point ->
+          match point with
+          | FI.Link_after_delta -> failwith "gh2791 injected link failure"
+          | FI.Delta_unwind_before_free ->
+              Int.incr unwind_frees;
+              if !unwind_frees = 1 then raise (Not_found_s (Sexp.Atom "gh2791 refused free"))
+          | _ -> ())
+        ~f:(fun () -> Context.link link_code)
+    with
+    | _ -> None
+    | exception Failure msg -> Some msg
+    | exception exn -> Some (Exn.to_string exn)
+  in
+  let after = AC.snapshot () in
+  p "link discard: the caller sees the link failure, not the refused free, which was attempted"
+    (Option.equal String.equal raised (Some "gh2791 injected link failure") && !unwind_frees >= 1);
+  p
+    "link discard: past the refused free, the delta's constant pool is reclaimed and only the \
+     refused working pool stays live"
+    (working_allocated before after = 1
+    && constant_allocated before after = 1
+    && live_working_delta before after = 1
+    && live_constant_delta before after = 0);
+  (* The uninjected control: the same code relinks, computes the reference, and releases. *)
+  let relinked_ctx, relinked = Context.link link_code in
+  let relinked_ctx = Context.run relinked_ctx relinked in
+  p_close "link discard control: the same code relinks and computes the reference"
+    (Context.get_values relinked_ctx ly.Tensor.value)
+    expected ~tol;
+  Context.release relinked_ctx;
+
   p_all "the test pool cap must be a positive power of two" [ -64; 0; 4097 ] ~f:(fun cap ->
       match FI.with_pool_cap cap ~f:(fun () -> ()) with
       | () -> false

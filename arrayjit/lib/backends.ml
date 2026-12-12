@@ -1019,8 +1019,9 @@ let free_pools_continuing ?before_free device ~free_pool pool_ids =
 
 (* Uncommitted compile deltas have no upload siblings. Use the same owned-pool classification as
    upload reference registration and context cleanup, freeing each pool once. *)
-let free_owned_pools ~device ~root ~free_pool ~owned_elsewhere (ctx_buffers : ctx_buffers) : unit =
-  free_pools_continuing device ~free_pool
+let free_owned_pools ?before_free ~device ~root ~free_pool ~owned_elsewhere
+    (ctx_buffers : ctx_buffers) : unit =
+  free_pools_continuing ?before_free device ~free_pool
     (Set.to_list (owned_pool_ids ~device ~root ~owned_elsewhere ctx_buffers))
 
 (** Adds a scheduler and brings a lowered no-device backend on par with lowered device backends. *)
@@ -2044,7 +2045,8 @@ module Raise_backend (Raw_device : Lowered_backend) : Backend = struct
 
      Frees the delta of [ctx_buffers] against [context] through [free_owned_pools], i.e. the same
      rule the context [finalize] applies — this stands in for it on the path where no context was
-     ever built. *)
+     ever built. Each owned pool's free hits [Delta_unwind_before_free], as [unwind_partial_delta]'s
+     do: a refused free here must not replace the link failure [with_delta] re-raises. *)
   let free_delta context (ctx_buffers : ctx_buffers) =
     (* Sync first, for the same reason [unwind_partial_delta] and the context [finalize] do
        (gh-ocannl-550, round-five review): [allocate_delta] queues [Host_inits] uploads through
@@ -2057,18 +2059,29 @@ module Raise_backend (Raw_device : Lowered_backend) : Backend = struct
     | Backend_intf.Device_wedged _ as exn -> raise exn
     | _ -> ());
     Option.iter free_pool ~f:(fun free_pool ->
-        free_owned_pools ~device:context.device ~root:context.constant_root ~free_pool
-          ~owned_elsewhere:(Map.mem context.ctx_buffers) ctx_buffers;
-        (* gh-ocannl-1654 (review round 2): the delta's rooted constant pools no live unit holds --
-           allocated by this delta, with the link failing before (or, its holds given back, after)
-           the child that would have held them. After the owned pools: those are told apart from
-           constants by the cache, so an evicted pool would read as owned and be freed twice. *)
-        let unheld =
-          reclaim_constants context.device ~mode:`Unheld
-            (constant_pools_of context.device ~root:context.constant_root
-               (Map.filter_keys ctx_buffers ~f:(fun key -> not (Map.mem context.ctx_buffers key))))
-        in
-        free_pools_continuing context.device ~free_pool (Set.to_list unheld))
+        (* Both phases run whatever the first refused, and the first refusal is re-raised once both
+           were tried: nothing holds these ids afterwards, so a phase skipped is leaked for good
+           (gh-ocannl-1555, gh-ocannl-2791). *)
+        Backend_impl.attempt_each
+          [
+            (fun () ->
+              free_owned_pools ~before_free:Delta_unwind_before_free ~device:context.device
+                ~root:context.constant_root ~free_pool
+                ~owned_elsewhere:(Map.mem context.ctx_buffers) ctx_buffers);
+            (fun () ->
+              (* gh-ocannl-1654 (review round 2): the delta's rooted constant pools no live unit
+                 holds -- allocated by this delta, with the link failing before (or, its holds given
+                 back, after) the child that would have held them. After the owned pools: those are
+                 told apart from constants by the cache, so an evicted pool would read as owned and
+                 be freed twice. *)
+              let unheld =
+                reclaim_constants context.device ~mode:`Unheld
+                  (constant_pools_of context.device ~root:context.constant_root
+                     (Map.filter_keys ctx_buffers ~f:(fun key ->
+                          not (Map.mem context.ctx_buffers key))))
+              in
+              free_pools_continuing context.device ~free_pool (Set.to_list unheld));
+          ])
 
   (* Runs [f] on a freshly allocated delta, freeing that delta if [f] raises. Everything after the
      allocation belongs inside: a failure past [make_child] discards the child too, so its pools are
