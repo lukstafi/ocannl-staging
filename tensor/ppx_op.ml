@@ -822,111 +822,41 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
       ( no_vbs,
         Ast_builder.Default.pexp_extension ~loc
         @@ Location.error_extensionf ~loc "%%oc expects a single expression" )
-  | { pexp_desc = Pexp_constant (Pconst_float _); _ } ->
-      (no_vbs, [%expr [%e dsl_fn "number"] ?label:[%e opt_expr ~loc label] [%e expr]])
-  | { pexp_desc = Pexp_constant (Pconst_integer (_, Some ('L' | 'l'))); _ } ->
-      (no_vbs, [%expr [%e dsl_fn "bits"] [%e expr]])
-  | { pexp_desc = Pexp_constant (Pconst_integer _); _ } ->
-      (no_vbs, [%expr [%e dsl_fn "number"] (Float.of_int [%e expr])])
-  (* Axis-labelled constant literals: a type-annotation on a numeric literal sets the output
-     dimension basis (semantic tag) of the resulting size-1 axis, e.g. [(2.0 : rgb)], [(1.0 : p)].
-     This replaces the old char-literal form (['q' 2.0]), which could not carry multi-character
-     tags. Only a bare type constructor name is accepted as the basis. *)
-  | {
-   pexp_desc =
-     Pexp_constraint
-       ( ({ pexp_desc = Pexp_constant (Pconst_float _); _ } as f),
-         { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-   _;
-  } ->
-      let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
+  (* A numeric literal; a type annotation [(2.0 : rgb)] (a bare type constructor name) sets the
+     output dimension basis (semantic tag) of its size-1 axis. A bare integer or bits literal passes
+     no [?label]. *)
+  | _ when Option.is_some (recognize_numeric_literal expr) ->
+      let kind, value, axis_basis = Option.value_exn (recognize_numeric_literal expr) in
+      let fn, value =
+        match kind with
+        | Float_literal -> (dsl_fn "number", value)
+        | Bits_literal -> (dsl_fn "bits", value)
+        | Int_literal -> (dsl_fn "number", [%expr Float.of_int [%e value]])
+      in
+      let label_arg =
+        match (kind, axis_basis) with
+        | (Bits_literal | Int_literal), None -> []
+        | _ -> [ (Optional "label", opt_expr ~loc label) ]
+      in
+      let axis_basis =
+        Option.value_map axis_basis ~default:[] ~f:(fun axis -> [ (Labelled "axis_basis", axis) ])
+      in
       ( no_vbs,
-        [%expr [%e dsl_fn "number"] ?label:[%e opt_expr ~loc label] ~axis_basis:[%e axis] [%e f]] )
-  | {
-   pexp_desc =
-     Pexp_constraint
-       ( ({ pexp_desc = Pexp_constant (Pconst_integer (_, Some ('L' | 'l'))); _ } as i),
-         { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-   _;
-  } ->
-      let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
-      ( no_vbs,
-        [%expr [%e dsl_fn "bits"] ?label:[%e opt_expr ~loc label] ~axis_basis:[%e axis] [%e i]] )
-  | {
-   pexp_desc =
-     Pexp_constraint
-       ( ({ pexp_desc = Pexp_constant (Pconst_integer _); _ } as i),
-         { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-   _;
-  } ->
-      let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
-      ( no_vbs,
-        [%expr
-          [%e dsl_fn "number"] ?label:[%e opt_expr ~loc label] ~axis_basis:[%e axis]
-            (Float.of_int [%e i])] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        ([%e? { pexp_desc = Pexp_ident _; _ } as spec] [%e? expr2])]
-    when Hashtbl.mem einsum_binary_ops op_ident ->
-      let vbs1, e1 = loop expr1 in
-      let vbs2, e2 = loop expr2 in
-      ( reduce_vbss [ vbs1; vbs2 ],
-        [%expr
-          [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-            ?label:[%e opt_expr ~loc label] [%e spec] [%e e1] [%e e2]] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        ([%e?
-           { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-           [%e? expr2])]
-    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-      let vbs1, e1 = loop expr1 in
-      let vbs2, e2 = loop expr2 in
-      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-      ( reduce_vbss [ vbs1; vbs2 ],
-        with_spec_source ~spec_str ~spec
-          [%expr
-            [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-              ?label:[%e opt_expr ~loc label] [%e spec] [%e e1] [%e e2]] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        ([%e? expr2]
-           [%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }])]
-    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-      let vbs1, e1 = loop expr1 in
-      let vbs2, e2 = loop expr2 in
-      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-      ( reduce_vbss [ vbs1; vbs2 ],
-        with_spec_source ~spec_str ~spec
-          [%expr
-            [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-              ?label:[%e opt_expr ~loc label] [%e spec] [%e e1] [%e e2]] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        [%e? { pexp_desc = Pexp_ident _; _ } as spec]]
-    when Hashtbl.mem einsum_unary_ops op_ident ->
-      let vbs1, e1 = loop expr1 in
-      ( vbs1,
-        [%expr
-          [%e Hashtbl.find_exn einsum_unary_ops op_ident loc]
-            ?label:[%e opt_expr ~loc label] [%e spec] [%e e1]] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        [%e? { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]]
-    when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
-      let vbs1, e1 = loop expr1 in
-      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-      ( vbs1,
-        with_spec_source ~spec_str ~spec
-          [%expr
-            [%e Hashtbl.find_exn einsum_unary_ops op_ident loc]
-              ?label:[%e opt_expr ~loc label] [%e spec] [%e e1]] )
+        Ast_builder.Default.pexp_apply ~loc fn (label_arg @ axis_basis @ [ (Nolabel, value) ]) )
+  | _ when Option.is_some (recognize_einsum expr) -> (
+      let form = Option.value_exn (recognize_einsum expr) in
+      let capture_vbs, capture_dims = einsum_captures ~loc form in
+      let labelled = [ (Optional "label", opt_expr ~loc label) ] in
+      match form.operands with
+      | Einsum_binary (expr1, expr2) ->
+          let vbs1, e1 = loop expr1 in
+          let vbs2, e2 = loop expr2 in
+          ( reduce_vbss [ vbs1; vbs2; capture_vbs ],
+            einsum_application ~loc ~labelled ~capture_dims form [ e1; e2 ] )
+      | Einsum_unary expr1 ->
+          let vbs1, e1 = loop expr1 in
+          ( reduce_vbss [ vbs1; capture_vbs ],
+            einsum_application ~loc ~labelled ~capture_dims form [ e1 ] ))
   | [%expr
       [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
         [%e? expr1]
@@ -976,61 +906,6 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
                 [%e concat_fn ~loc] ?label:[%e opt_expr ~loc label]
                   ~capture_dims:[%e capture_dims_expr] [%e spec]
                   [%e Ast_builder.Default.pexp_array ~loc rhses]]) )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        ([%e?
-           { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-           ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest])
-           [%e? expr2])]
-    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-      let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-      let vbs1, e1 = loop expr1 in
-      let vbs2, e2 = loop expr2 in
-      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-      let combined_vbs = reduce_vbss [ vbs1; vbs2; capture_vbs ] in
-      ( combined_vbs,
-        with_spec_source ~spec_str ~spec
-          [%expr
-            [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-              ?label:[%e opt_expr ~loc label] ~capture_dims:[%e capture_dims_expr] [%e spec] [%e e1]
-              [%e e2]] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        ([%e? expr2]
-           [%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-           ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
-    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-      let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-      let vbs1, e1 = loop expr1 in
-      let vbs2, e2 = loop expr2 in
-      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-      let combined_vbs = reduce_vbss [ vbs1; vbs2; capture_vbs ] in
-      ( combined_vbs,
-        with_spec_source ~spec_str ~spec
-          [%expr
-            [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-              ?label:[%e opt_expr ~loc label] ~capture_dims:[%e capture_dims_expr] [%e spec] [%e e1]
-              [%e e2]] )
-  | [%expr
-      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-        [%e? expr1]
-        ([%e?
-           { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-           ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
-    when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
-      let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-      let vbs1, e1 = loop expr1 in
-      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-      let combined_vbs = reduce_vbss [ vbs1; capture_vbs ] in
-      ( combined_vbs,
-        with_spec_source ~spec_str ~spec
-          [%expr
-            [%e Hashtbl.find_exn einsum_unary_ops op_ident loc]
-              ?label:[%e opt_expr ~loc label] ~capture_dims:[%e capture_dims_expr] [%e spec] [%e e1]]
-      )
   | { pexp_desc = Pexp_record ([], _); _ } ->
       (* Empty record - not a tensor definition *)
       (no_vbs, expr)

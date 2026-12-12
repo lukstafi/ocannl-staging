@@ -1193,52 +1193,22 @@ let translate ?ident_label (expr : expression) : result =
             Ast_builder.Default.pexp_extension ~loc
             @@ Location.error_extensionf ~loc "%%oc expects a single expression";
         }
-    | { pexp_desc = Pexp_constant (Pconst_float _); _ } ->
-        { default_result with expr = [%expr NTDSL.number [%e expr]]; slot = Scalar }
-    | { pexp_desc = Pexp_constant (Pconst_integer (_, Some ('L' | 'l'))); _ } ->
-        { default_result with expr = [%expr NTDSL.bits [%e expr]]; slot = Scalar }
-    | { pexp_desc = Pexp_constant (Pconst_integer _); _ } ->
-        { default_result with expr = [%expr NTDSL.number (Float.of_int [%e expr])]; slot = Scalar }
-    (* Axis-labelled constant literals (see ppx_op.ml): a type-annotation on a numeric literal sets
-       the output dimension basis of its size-1 axis, e.g. [(2.0 : rgb)]. Replaces the old
-       char-literal form (['q' 2.0]). Only a bare type constructor name is accepted as the basis. *)
-    | {
-     pexp_desc =
-       Pexp_constraint
-         ( ({ pexp_desc = Pexp_constant (Pconst_float _); _ } as f),
-           { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-     _;
-    } ->
-        let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
+    (* A numeric literal; a type annotation [(2.0 : rgb)] (a bare type constructor name) sets the
+       output dimension basis of its size-1 axis. *)
+    | _ when Option.is_some (recognize_numeric_literal expr) ->
+        let kind, value, axis_basis = Option.value_exn (recognize_numeric_literal expr) in
+        let fn, value =
+          match kind with
+          | Float_literal -> ([%expr NTDSL.number], value)
+          | Bits_literal -> ([%expr NTDSL.bits], value)
+          | Int_literal -> ([%expr NTDSL.number], [%expr Float.of_int [%e value]])
+        in
+        let axis_basis =
+          Option.value_map axis_basis ~default:[] ~f:(fun axis -> [ (Labelled "axis_basis", axis) ])
+        in
         {
           default_result with
-          expr = [%expr NTDSL.number ~axis_basis:[%e axis] [%e f]];
-          slot = Scalar;
-        }
-    | {
-     pexp_desc =
-       Pexp_constraint
-         ( ({ pexp_desc = Pexp_constant (Pconst_integer (_, Some ('L' | 'l'))); _ } as i),
-           { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-     _;
-    } ->
-        let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
-        {
-          default_result with
-          expr = [%expr NTDSL.bits ~axis_basis:[%e axis] [%e i]];
-          slot = Scalar;
-        }
-    | {
-     pexp_desc =
-       Pexp_constraint
-         ( ({ pexp_desc = Pexp_constant (Pconst_integer _); _ } as i),
-           { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-     _;
-    } ->
-        let axis = Ast_builder.Default.estring ~loc:ptyp_loc basis in
-        {
-          default_result with
-          expr = [%expr NTDSL.number ~axis_basis:[%e axis] (Float.of_int [%e i])];
+          expr = Ast_builder.Default.pexp_apply ~loc fn (axis_basis @ [ (Nolabel, value) ]);
           slot = Scalar;
         }
     | { pexp_desc = Pexp_record ((first_label, first_value) :: extra_args, None); _ } -> (
@@ -1400,173 +1370,34 @@ let translate ?ident_label (expr : expression) : result =
     | [%expr [%e? expr1] **. [%e? expr2]] ->
         let res1 = loop ~proj_in_scope expr1 in
         { res1 with typ = Tensor; expr = [%expr NTDSL.O.( **. ) [%e res1.expr] [%e expr2]] }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e? { pexp_desc = Pexp_ident _; _ } as spec] [%e? expr2])]
-      when Hashtbl.mem einsum_binary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            [%expr
-              [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-             [%e? expr2])]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e? expr2]
-             [%e?
-               {
-                 pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _));
-                 pexp_loc = spec_loc;
-                 _;
-               }])]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        (* Need duplication because of pattern matching restriction. *)
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-             ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest])
-             [%e? expr2])]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs; capture_vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  ~capture_dims:[%e capture_dims_expr] [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e? expr2]
-             [%e?
-               {
-                 pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _));
-                 pexp_loc = spec_loc;
-                 _;
-               }]
-             ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
-        let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-        let res1 = loop ~proj_in_scope expr1 in
-        let res2 = loop ~proj_in_scope expr2 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
-        {
-          vbs = reduce_vbss [ res1.vbs; res2.vbs; capture_vbs ];
-          typ = Tensor;
-          slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_binary_ops op_ident loc]
-                  ~capture_dims:[%e capture_dims_expr] [%e spec] [%e res1.expr] [%e res2.expr]];
-          array_opt_of_code = None;
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          [%e? { pexp_desc = Pexp_ident _; _ } as spec]]
-      when Hashtbl.mem einsum_unary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        {
-          res1 with
-          typ = Tensor;
-          expr =
-            [%expr [%e Hashtbl.find_exn einsum_unary_ops op_ident loc] [%e spec] [%e res1.expr]];
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          [%e?
-            { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
-        let res1 = loop ~proj_in_scope expr1 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        {
-          res1 with
-          typ = Tensor;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr [%e Hashtbl.find_exn einsum_unary_ops op_ident loc] [%e spec] [%e res1.expr]];
-        }
-    | [%expr
-        [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
-          [%e? expr1]
-          ([%e?
-             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
-             ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
-      when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
-        let capture_vbs, capture_dims_expr = collect_capture_labels ~loc ~spec:spec_str head rest in
-        let res1 = loop ~proj_in_scope expr1 in
-        let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
-        {
-          vbs = reduce_vbss [ res1.vbs; capture_vbs ];
-          typ = Tensor;
-          slot = res1.slot;
-          expr =
-            with_spec_source ~spec_str ~spec
-              [%expr
-                [%e Hashtbl.find_exn einsum_unary_ops op_ident loc]
-                  ~capture_dims:[%e capture_dims_expr] [%e spec] [%e res1.expr]];
-          array_opt_of_code = None;
-        }
+    | _ when Option.is_some (recognize_einsum expr) -> (
+        let form = Option.value_exn (recognize_einsum expr) in
+        let capture_vbs, capture_dims = einsum_captures ~loc form in
+        match form.operands with
+        | Einsum_binary (expr1, expr2) ->
+            let res1 = loop ~proj_in_scope expr1 in
+            let res2 = loop ~proj_in_scope expr2 in
+            let slot = List.hd_exn @@ List.sort [ res1.slot; res2.slot ] ~compare:compare_slots in
+            {
+              vbs = reduce_vbss [ res1.vbs; res2.vbs; capture_vbs ];
+              typ = Tensor;
+              slot;
+              expr = einsum_application ~loc ~capture_dims form [ res1.expr; res2.expr ];
+              array_opt_of_code = None;
+            }
+        | Einsum_unary expr1 -> (
+            let res1 = loop ~proj_in_scope expr1 in
+            let expr = einsum_application ~loc ~capture_dims form [ res1.expr ] in
+            match capture_dims with
+            | None -> { res1 with typ = Tensor; expr }
+            | Some _ ->
+                {
+                  vbs = reduce_vbss [ res1.vbs; capture_vbs ];
+                  typ = Tensor;
+                  slot = res1.slot;
+                  expr;
+                  array_opt_of_code = None;
+                }))
     | [%expr [%e? expr1].grad] -> (
         let res1 = loop ~proj_in_scope expr1 in
         match res1.typ with

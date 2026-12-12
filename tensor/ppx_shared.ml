@@ -904,6 +904,135 @@ include (
 let no_vbs = []
 let reduce_vbss vbss = List.concat vbss
 
+(* Shared by both PPXs' einsum-operator arms. A literal spec counts only if it holds [>]. *)
+type einsum_spec =
+  | Spec_ident of expression
+  | Spec_literal of {
+      spec_str : string;
+      spec_loc : location;
+      captures : (expression * expression) option;
+    }
+
+type einsum_operands = Einsum_binary of expression * expression | Einsum_unary of expression
+type einsum_form = { op_ident : string; spec : einsum_spec; operands : einsum_operands }
+
+let recognize_einsum expr =
+  let literal ?captures spec_str spec_loc = Spec_literal { spec_str; spec_loc; captures } in
+  let binary op_ident spec expr1 expr2 =
+    Some { op_ident; spec; operands = Einsum_binary (expr1, expr2) }
+  in
+  let unary op_ident spec expr1 = Some { op_ident; spec; operands = Einsum_unary expr1 } in
+  match expr with
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        ([%e? { pexp_desc = Pexp_ident _; _ } as spec] [%e? expr2])]
+    when Hashtbl.mem einsum_binary_ops op_ident ->
+      binary op_ident (Spec_ident spec) expr1 expr2
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        ([%e?
+           { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
+           [%e? expr2])]
+    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
+      binary op_ident (literal spec_str spec_loc) expr1 expr2
+  (* Not in one or-pattern with the form above: on [op e1 ("a" "b->c")] that form's guard fails, and
+     this one must still be tried. *)
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        ([%e? expr2]
+           [%e?
+             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }])]
+    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
+      binary op_ident (literal spec_str spec_loc) expr1 expr2
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        ([%e?
+           { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
+           ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest])
+           [%e? expr2])]
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        ([%e? expr2]
+           [%e?
+             { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
+           ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
+    when String.contains spec_str '>' && Hashtbl.mem einsum_binary_ops op_ident ->
+      binary op_ident (literal ~captures:(head, rest) spec_str spec_loc) expr1 expr2
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        [%e? { pexp_desc = Pexp_ident _; _ } as spec]]
+    when Hashtbl.mem einsum_unary_ops op_ident ->
+      unary op_ident (Spec_ident spec) expr1
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        [%e? { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]]
+    when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
+      unary op_ident (literal spec_str spec_loc) expr1
+  | [%expr
+      [%e? { pexp_desc = Pexp_ident { txt = Lident op_ident; _ }; _ }]
+        [%e? expr1]
+        ([%e?
+           { pexp_desc = Pexp_constant (Pconst_string (spec_str, _, _)); pexp_loc = spec_loc; _ }]
+           ([%e? { pexp_desc = Pexp_constant (Pconst_string _); _ } as head] :: [%e? rest]))]
+    when String.contains spec_str '>' && Hashtbl.mem einsum_unary_ops op_ident ->
+      unary op_ident (literal ~captures:(head, rest) spec_str spec_loc) expr1
+  | _ -> None
+
+let einsum_captures ~loc = function
+  | { spec = Spec_literal { spec_str; captures = Some (head, rest); _ }; _ } ->
+      let vbs, capture_dims = collect_capture_labels ~loc ~spec:spec_str head rest in
+      (vbs, Some capture_dims)
+  | _ -> (no_vbs, None)
+
+let einsum_application ~loc ?(labelled = []) ~capture_dims { op_ident; spec; operands } args =
+  let fn =
+    match operands with
+    | Einsum_binary _ -> Hashtbl.find_exn einsum_binary_ops op_ident loc
+    | Einsum_unary _ -> Hashtbl.find_exn einsum_unary_ops op_ident loc
+  in
+  let capture_dims =
+    Option.value_map capture_dims ~default:[] ~f:(fun dims -> [ (Labelled "capture_dims", dims) ])
+  in
+  let apply spec =
+    Ast_builder.Default.pexp_apply ~loc fn
+      (labelled @ capture_dims @ List.map (spec :: args) ~f:(fun arg -> (Nolabel, arg)))
+  in
+  match spec with
+  | Spec_ident spec -> apply spec
+  | Spec_literal { spec_str; spec_loc; _ } ->
+      let spec = substitute_identifiers_in_einsum_spec ~loc:spec_loc spec_str in
+      with_spec_source ~spec_str ~spec (apply spec)
+
+type numeric_literal = Float_literal | Bits_literal | Int_literal
+
+let recognize_numeric_literal expr =
+  let kind = function
+    | Pconst_float _ -> Some Float_literal
+    | Pconst_integer (_, Some ('L' | 'l')) -> Some Bits_literal
+    | Pconst_integer _ -> Some Int_literal
+    | _ -> None
+  in
+  match expr with
+  | { pexp_desc = Pexp_constant constant; _ } ->
+      Option.map (kind constant) ~f:(fun kind -> (kind, expr, None))
+  | {
+   pexp_desc =
+     Pexp_constraint
+       ( ({ pexp_desc = Pexp_constant constant; _ } as value),
+         { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
+   _;
+  } ->
+      Option.map (kind constant) ~f:(fun kind ->
+          (kind, value, Some (Ast_builder.Default.estring ~loc:ptyp_loc basis)))
+  | _ -> None
+
 (* Whether evaluating [e] can have no effect: a variable or a constant. *)
 let has_no_effect e = match e.pexp_desc with Pexp_ident _ | Pexp_constant _ -> true | _ -> false
 

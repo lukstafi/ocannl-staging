@@ -5,6 +5,20 @@ What the two quotations mean, and where their scoping surprises.
 Part of the agent notes; the [index](../agent-notes.md) carries the scope discipline and the other
 files.
 
+- Each surface form has one recognizer (gh-ocannl-2844): `Ppx_cd.recognize_assignment` reads the
+  `%cd` assignment forms into an `assignment_form` that `process_assignment` dispatches, and
+  `Ppx_shared.recognize_einsum` / `recognize_numeric_literal` read the einsum-operator and
+  numeric-literal forms for both PPXs. The recognizers have no effects, since guards call them.
+  Their arm order is the forms' priority. Keep two arms that can match one expression apart when
+  a guard follows them. OCaml does not retry an or-pattern's later alternative after the guard
+  fails on the first one's bindings: `op e1 ("a" "b->c")` reaches `recognize_einsum`'s
+  spec-after-operand arm only because the spec-first arm is separate. To check a refactor of
+  these, `ppx-output-diff.sh` must show 0 `EXPANSION` (build-and-test.md, the ppx expansion
+  goldens bullet). Forms the tree never writes need an extra check. Run base and head
+  `test/ppx/pp.exe --impl F --dump-ast` on a scratch file, then compare
+  `ocamlc -stop-after parsing -dparsetree -impl` of the two outputs, locations included. The
+  marshalled bytes differ with sharing alone.
+
 - Block-tensor delimiters map array `[|…|]` → batch, list `[…]` → output, tuple `(…)` → input
   axis; canonical nesting is array ⊃ list ⊃ tuple. Function-argument and einsum-operand tuples
   keep their OCaml meaning (distinct ppx arms), so `(a,b) ++^ …` is an operand pair, not a stack.
