@@ -68,6 +68,10 @@ residency: mixed HIP gfx1102+gfx90a stays false when unsaturated on both (64 blo
 residency: mixed HIP gfx1102+gfx90a triggers when saturated on gfx1102 alone (200 blocks): true
 residency: CDNA mp_warp_size=64 overrides simdgroup_width=32 (32-thread WG stays 32 -> 32): true
 residency: clearing CDNA mp_warp_size falls back to 32 and drops 64 -> 46: true
+transactions: CDNA prices its 64-lane wavefront, as with 64 stated as the shuffle width: true
+transactions: the 64-lane count of the strided rows exceeds the same record's at 32 lanes: true
+transactions: devices disagreeing on the wavefront (gfx1102 + gfx90a) keep the shuffle width: true
+transactions: without a shuffle width nothing is counted, whatever the residency states: true
 residency: tuf outproj b8 64x64x32 emits only the padded leaf: true
 residency: tuf outproj b256 64x64x32 emits padded then nopad sibling: true
 residency: rog outproj b256 32x32x128 emits padded then nopad sibling: true

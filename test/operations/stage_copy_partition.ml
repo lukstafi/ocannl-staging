@@ -731,6 +731,56 @@ let () =
   p "residency: clearing CDNA mp_warp_size falls back to 32 and drops 64 -> 46"
     (drops ~limits:cdna_without_mp_warp ~grid_blocks:8192 ~wg_threads:32 ~unpadded_bytes:1024
        ~padded_bytes:1408);
+  (* gh-ocannl-2567: the ranking score's memory-transaction count takes a block's lanes in the
+     residency's wavefront, not in the shuffle width. Each of 64 lanes sums its own row of [x] at
+     stride 2 over a 64-step serial loop: a 64-lane group's footprint over that loop is 16 KiB, past
+     the 8 KiB the count takes as one footprint (a 32-lane group's is 8 KiB), so read in 64-lane
+     groups every step counts on its own and the excess grows. Nothing else in the score reads the
+     wavefront here: the kernel declares no workgroup memory and the record no launch fill. *)
+  let tx_x = Ll_test.node_factory ~first_id:973_600_000 ~dims:[||] () in
+  let b = Ll_test.sym () and w = Ll_test.sym () and k = Ll_test.sym () in
+  let d = tx_x ~dims:[| 4; 64 |] "scp_wave_d" and x = tx_x ~dims:[| 4; 64; 128 |] "scp_wave_x" in
+  let strided =
+    Ll_test.optimize ~materialized:[ d; x ] ~name:"scp_wave_strided"
+      (Ll_test.loop_n ~axis:Ir.Low_level.Grid b 4
+         (Ll_test.loop_n ~axis:Ir.Low_level.Workgroup w 64
+            (Ll_test.loop_n k 64
+               (Ll_test.set d
+                  [| Ll_test.iter b; Ll_test.iter w |]
+                  (Ll_test.add
+                     (Ll_test.get d [| Ll_test.iter b; Ll_test.iter w |])
+                     (Ll_test.get x [| Ll_test.iter b; Ll_test.iter w; Ll_test.aff [ (2, k) ] 0 |]))))))
+  in
+  let compute_leg ?(rate = Some 1e9) limits =
+    let limits =
+      { limits with BI.peak_flops = Some 1e12; issue_rate = Some 1e12; transaction_rate = rate }
+    in
+    match Autotune.ranking_legs_ms ~capabilities:BI.no_codegen_capabilities ~limits [ strided ] with
+    | Some (Some c, _) -> Some c
+    | _ -> None
+  in
+  (* Both legs present and equal: a missing compute leg fails rather than ties. *)
+  let same_legs c1 c2 = match (c1, c2) with Some a, Some b -> Float.equal a b | _ -> false in
+  let same l1 l2 = same_legs (compute_leg l1) (compute_leg l2) in
+  let cdna_at_32 =
+    {
+      cdna_limits with
+      workgroup_residency =
+        List.map cdna_limits.workgroup_residency ~f:(fun m -> { m with mp_warp_size = Some 32 });
+    }
+  in
+  p "transactions: CDNA prices its 64-lane wavefront, as with 64 stated as the shuffle width"
+    (same cdna_limits { cdna_limits with simdgroup_width = Some 64 });
+  p "transactions: the 64-lane count of the strided rows exceeds the same record's at 32 lanes"
+    (match (compute_leg cdna_limits, compute_leg cdna_at_32) with
+    | Some c64, Some c32 -> Float.(c64 > c32)
+    | _ -> false);
+  p "transactions: devices disagreeing on the wavefront (gfx1102 + gfx90a) keep the shuffle width"
+    (same hip_rdna_cdna_limits cdna_at_32);
+  p "transactions: without a shuffle width nothing is counted, whatever the residency states"
+    (same_legs
+       (compute_leg { cdna_limits with simdgroup_width = None })
+       (compute_leg ~rate:None cdna_limits));
   let cell idx = Float.of_int (1 + (Array.fold idx ~init:0 ~f:( + ) % 7)) *. 0.125 in
   let outproj_opt ~name ~nb =
     let w = NTDSL.init ~l:(name ^ "_w") ~prec:Ir.Ops.single ~o:[ 256 ] ~i:[ 8; 32 ] ~f:cell () in

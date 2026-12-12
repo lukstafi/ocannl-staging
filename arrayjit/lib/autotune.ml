@@ -3074,6 +3074,25 @@ type kernel_legs = {
           otherwise. *)
 }
 
+(* gh-ocannl-2567: the lane group the memory-transaction count takes a global access's lanes in --
+   the hardware wavefront, which can be wider than the codegen's shuffle width [simdgroup_width]:
+   HIP states 32 there on a wave64 CDNA part too, since its shuffles pass an explicit width of 32
+   and reduce each half of the wavefront on its own, so [validate_segments_for_model] keeps reading
+   [simdgroup_width]. The wavefront is the residency's per-device [mp_warp_size], the width
+   [Backend_intf.resident_blocks_per_mp] rounds by, where every residency entry states the same one;
+   otherwise (no residency, an entry stating none, devices that disagree) the shuffle width. A
+   device whose residency the backend leaves unclassified (HIP's gfx10) states no entry, so it
+   cannot disagree: the count sees the devices residency sees. [None] where the backend renders no
+   shuffles (the C backends): no lane groups to count. *)
+let pricing_wavefront ~(limits : Ir.Backend_intf.hardware_limits) =
+  Option.map limits.simdgroup_width ~f:(fun simd ->
+      match
+        List.dedup_and_sort ~compare:(Option.compare Int.compare)
+          (List.map limits.workgroup_residency ~f:(fun r -> r.Ir.Backend_intf.mp_warp_size))
+      with
+      | [ Some w ] when w > 0 -> w
+      | _ -> simd)
+
 (* Per kernel, the ranking score's two legs and whether its working set left the cache, beside the
    candidate's roofline lower bound ([summaries_roofline]'s). [None] exactly where
    [summaries_roofline] is. *)
@@ -3214,9 +3233,11 @@ let segments_legs ?capabilities ?rates ?(count_transactions = false) ?(price_dir
   let max_resident_threads = (Ir.Backend_intf.untimed_limits limits).resident_threads in
   let rates = Option.value_or_thunk rates ~default:(fun () -> ranking_rates ~limits) in
   (* gh-ocannl-1600: the transactions are counted where they are priced, or where a report asks for
-     them, and only where the backend states the lane group's width. *)
+     them, and only where the backend states the lane group's width -- its wavefront
+     ([pricing_wavefront], gh-ocannl-2567). *)
   let lane_width =
-    if Option.is_some rates.CM.preset.sector_rate || count_transactions then limits.simdgroup_width
+    if Option.is_some rates.CM.preset.sector_rate || count_transactions then
+      pricing_wavefront ~limits
     else None
   in
   (* gh-ocannl-1600: the occupancy factor, where a capacity, the residency and a multiprocessor
@@ -5347,7 +5368,7 @@ let ranks_coalesced_with ~limits ~fill ~sector_rate ~wg_capacity ~copy_rate =
       && Option.is_some (Ir.Backend_intf.untimed_limits limits).resident_threads
       && fill
      || (Option.is_some copy_rate && fill))
-  && Option.is_some limits.Ir.Backend_intf.simdgroup_width
+  && Option.is_some (pricing_wavefront ~limits)
 
 let model_ranks_coalesced ~limits =
   ranks_coalesced_with ~limits ~fill:(ranking_fill_model ~limits)
