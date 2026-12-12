@@ -125,7 +125,9 @@ module Slab = struct
       ->
         (* gh-ocannl-1326: typed here, where the refused size is known, so that every allocation
            site reports one backend-independent shape ([Schedule_outcome.protect] classifies it). *)
-        let free = try Some (fst (Cu.Device.get_free_and_total_mem ())) with _ -> None in
+        let free =
+          try Some (fst (Cu.Device.get_free_and_total_mem ())) with Cu.Cuda_error _ -> None
+        in
         raise
           (Schedule_outcome.Device_memory_exhausted
              {
@@ -546,7 +548,7 @@ end = struct
             (try register [ Cu.Host_memory.PORTABLE ]
              with exn when is_not_supported exn -> register []);
             Some { addr; primary_context }
-          with _ -> None)
+          with Cu.Cuda_error _ -> None)
 
     let unregister { addr; primary_context } =
       Cu.Context.push_current primary_context;
@@ -1537,7 +1539,9 @@ end = struct
                   depot resident bytes )
           | Scratch bytes -> (bytes, Printf.sprintf "its serial scratch request is %d B" bytes)
         in
-        let free, total = try Cu.Device.get_free_and_total_mem () with _ -> (-1, -1) in
+        let free, total =
+          try Cu.Device.get_free_and_total_mem () with Cu.Cuda_error _ -> (-1, -1)
+        in
         let hopeless = total >= 0 && bytes > total in
         let give_up = hopeless || List.is_empty pauses in
         Stdio.eprintf
@@ -1759,8 +1763,12 @@ end = struct
             | () -> free ()
             | exception exn ->
                 let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-                (* A submission can invalidate a capture. Its abort path discards those nodes. *)
-                (try free () with _ -> ());
+                (* A submission can invalidate a capture. Its abort path discards those nodes.
+                   [free] runs a fault-injection hook as well as the driver call, so any ordinary
+                   failure of it is dropped, keeping the failure being propagated; a process-fatal
+                   one propagates in its place (gh-ocannl-2793). *)
+                (try free ()
+                 with cleanup when not (Schedule_outcome.is_process_fatal cleanup) -> ());
                 Stdlib.Printexc.raise_with_backtrace exn backtrace));
         match capture with
         | Some largest -> largest := max !largest (Lazy.force depot)
@@ -2080,7 +2088,7 @@ end = struct
             Cu.Graph.end_capture device.runner
           with exn ->
             (* Terminate the capture before propagating, else the stream stays in capture mode. *)
-            (try Cu.Graph.destroy (Cu.Graph.end_capture device.runner) with _ -> ());
+            (try Cu.Graph.destroy (Cu.Graph.end_capture device.runner) with Cu.Cuda_error _ -> ());
             raise exn
         in
         (* Instantiation is where a graph's kernels first reserve their local memory (measured on

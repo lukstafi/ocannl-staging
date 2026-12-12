@@ -10784,6 +10784,25 @@
  (modules interpret_gather_parity)
  (libraries base ocannl arrayjit.verdict ll_test))
 
+; gh-ocannl-2793: a Ctrl-C (Sys.Break) at every poll point of the autotune config parses and the cc
+; backend's executable lookup propagates, through their failing branches, instead of reading as
+; the step's own failure.
+
+(test
+ (name interrupt_propagation)
+ ; ocannl-backend: cc -- calls Cc_backend's executable lookup and Autotune's parsers directly; no device runs
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules interrupt_propagation)
+ (libraries
+  base
+  stdio
+  unix
+  arrayjit.verdict
+  arrayjit.utils
+  arrayjit.context
+  arrayjit.autotune))
+
 ; gh-ocannl-2538: isolated kernel JSON identity (written tensors and launch geometry) on a live
 ; fixture where a companion tensor moves between launches and launch ordinals swap.
 

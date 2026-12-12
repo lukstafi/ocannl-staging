@@ -1,0 +1,10 @@
+flip margin, malformed: uninterrupted, the call takes its expected branch: true
+flip margin, malformed: a Break at each of its poll points escapes the call: true
+rate override, malformed: uninterrupted, the call takes its expected branch: true
+rate override, malformed: a Break at each of its poll points escapes the call: true
+cache capacity, malformed: uninterrupted, the call takes its expected branch: true
+cache capacity, malformed: a Break at each of its poll points escapes the call: true
+executable lookup, missing file: uninterrupted, the call takes its expected branch: true
+executable lookup, missing file: a Break at each of its poll points escapes the call: true
+executable lookup, non-executable file: uninterrupted, the call takes its expected branch: true
+executable lookup, non-executable file: a Break at each of its poll points escapes the call: true

@@ -78,7 +78,7 @@ let probe_cache_dir =
          | _ -> false
        in
        Option.some_if ours dir
-     with _ -> None)
+     with Unix.Unix_error _ -> None)
 
 (* Forward reference to [compiler_command] below: resolving the command is itself a cached probe, so
    the key of the probes that RUN the compiler is built from it, not the other way round. *)
@@ -126,10 +126,10 @@ let resolve_executable token =
       try
         Unix.access path [ Unix.X_OK ];
         true
-      with _ -> false
+      with Unix.Unix_error _ -> false
   in
   List.find_map candidates ~f:(fun path ->
-      match try Some (Unix.stat path) with _ -> None with
+      match try Some (Unix.stat path) with Unix.Unix_error _ -> None with
       | Some ({ Unix.st_kind = Unix.S_REG; _ } as st) when is_executable path ->
           (* [stat], not [lstat]: /usr/bin/cc is a symlink, and it is the TARGET whose size and
              mtime move when the toolchain is upgraded. *)
@@ -221,7 +221,7 @@ let cached_probe ?(validate = fun _ -> true) ~name ~compute () =
          side would leave a staging file abandoned by a killed writer sitting in the probe directory
          for as long as the entry it was meant to replace stays valid (Codex P2, round 4). Once per
          directory per process either way. *)
-      (try Utils.Atomic_file.cleanup_stale_once (Stdlib.Filename.dirname path) with _ -> ());
+      Utils.Atomic_file.cleanup_stale_once (Stdlib.Filename.dirname path);
       let cached =
         try
           let data = Stdio.In_channel.read_all path in
@@ -231,7 +231,7 @@ let cached_probe ?(validate = fun _ -> true) ~name ~compute () =
             let value = String.drop_prefix data (String.length probe_cache_marker) in
             Option.some_if (validate value) value
           else None
-        with _ -> None
+        with Stdlib.Sys_error _ -> None
       in
       match cached with
       | Some value -> value
@@ -243,7 +243,7 @@ let cached_probe ?(validate = fun _ -> true) ~name ~compute () =
              unreadable to anyone else too. The probe cache is an optimization, so every failure
              here is swallowed: the value has already been computed. *)
           (try Utils.Atomic_file.write_all ~path ~data:(probe_cache_marker ^ value) ()
-           with _ -> ());
+           with Stdlib.Sys_error _ -> ());
           value)
 
 let resolve_compiler_command ~fallback () =
@@ -283,6 +283,14 @@ let compiler_command_with ?probed_compiler () =
 
 let () = compiler_command_ref := compiler_command
 
+(* A probe's temporaries are removed whether it answers or raises: the probes contain only the
+   filesystem's and the process layer's refusals, so an interrupt propagates through them
+   (gh-ocannl-2793) and must not leave their files behind. *)
+let removing_temporaries paths f =
+  Exn.protect ~f ~finally:(fun () ->
+      List.iter (paths ()) ~f:(fun path ->
+          try Stdlib.Sys.remove path with Stdlib.Sys_error _ -> ()))
+
 (* Probe whether the configured compiler accepts [flags] on the translation unit [data]. [`Compile]
    is compile-only ([-c]); [`Link] builds a full executable ([data] must define [main]), catching
    runtimes that the compiler accepts flags for but cannot link -- e.g. clang accepting [-fopenmp]
@@ -291,23 +299,22 @@ let probe_compiles ?(mode = `Compile) ~flags ~data () =
   let src = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".c" in
   let out = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".out" in
   let log = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".log" in
-  let ok =
-    try
-      Stdio.Out_channel.write_all src ~data;
-      let compile_only = match mode with `Compile -> "-c " | `Link -> "" in
-      (* Quoted: [temp_file] inherits the system temp directory, which can contain whitespace (a
-         custom TMPDIR, and routinely on Windows), and an unquoted path would split into arguments
-         and fail the probe -- silently, since a failed probe is indistinguishable from a negative
-         answer here (Codex P1 on PR #337). *)
-      let cmd =
-        Printf.sprintf "%s %s %s%s -o %s > %s 2>&1" (compiler_command ()) flags compile_only
-          (Stdlib.Filename.quote src) (Stdlib.Filename.quote out) (Stdlib.Filename.quote log)
-      in
-      Stdlib.Sys.command cmd = 0
-    with _ -> false
-  in
-  List.iter [ src; out; log ] ~f:(fun f -> try Stdlib.Sys.remove f with _ -> ());
-  ok
+  removing_temporaries
+    (fun () -> [ src; out; log ])
+    (fun () ->
+      try
+        Stdio.Out_channel.write_all src ~data;
+        let compile_only = match mode with `Compile -> "-c " | `Link -> "" in
+        (* Quoted: [temp_file] inherits the system temp directory, which can contain whitespace (a
+           custom TMPDIR, and routinely on Windows), and an unquoted path would split into arguments
+           and fail the probe -- silently, since a failed probe is indistinguishable from a negative
+           answer here (Codex P1 on PR #337). *)
+        let cmd =
+          Printf.sprintf "%s %s %s%s -o %s > %s 2>&1" (compiler_command ()) flags compile_only
+            (Stdlib.Filename.quote src) (Stdlib.Filename.quote out) (Stdlib.Filename.quote log)
+        in
+        Stdlib.Sys.command cmd = 0
+      with Stdlib.Sys_error _ | Unix.Unix_error _ -> false)
 
 (* The flag that tells the compiler to target the host CPU. Its spelling is architecture-specific,
    and getting it wrong is worse than passing nothing: Apple clang accepts [-march=native] on arm64
@@ -873,28 +880,31 @@ let target_fingerprint =
          let out = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".txt" in
          let log = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".log" in
          let flags = String.strip (arch_flags () ^ " " ^ simd_flags ()) in
-         let dumped =
-           try
-             Stdio.Out_channel.write_all src ~data:"";
-             let cmd =
-               Printf.sprintf "%s %s -dM -E %s > %s 2> %s" (compiler_command ()) flags
-                 (Stdlib.Filename.quote src) (Stdlib.Filename.quote out) (Stdlib.Filename.quote log)
-             in
-             Stdlib.Sys.command cmd = 0
-           with _ -> false
-         in
          let fingerprint =
-           if not dumped then None
-           else
-             try
-               let data = Stdio.In_channel.read_all out in
-               (* An empty dump is a compiler that accepted the flags and printed nothing: no
-                  fingerprint, not a fingerprint of nothing. *)
-               if String.is_empty (String.strip data) then None
-               else Some (String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string data)) 16)
-             with _ -> None
+           removing_temporaries
+             (fun () -> [ src; out; log ])
+             (fun () ->
+               let dumped =
+                 try
+                   Stdio.Out_channel.write_all src ~data:"";
+                   let cmd =
+                     Printf.sprintf "%s %s -dM -E %s > %s 2> %s" (compiler_command ()) flags
+                       (Stdlib.Filename.quote src) (Stdlib.Filename.quote out)
+                       (Stdlib.Filename.quote log)
+                   in
+                   Stdlib.Sys.command cmd = 0
+                 with Stdlib.Sys_error _ | Unix.Unix_error _ -> false
+               in
+               if not dumped then None
+               else
+                 try
+                   let data = Stdio.In_channel.read_all out in
+                   (* An empty dump is a compiler that accepted the flags and printed nothing: no
+                      fingerprint, not a fingerprint of nothing. *)
+                   if String.is_empty (String.strip data) then None
+                   else Some (String.prefix (Stdlib.Digest.to_hex (Stdlib.Digest.string data)) 16)
+                 with Stdlib.Sys_error _ -> None)
          in
-         List.iter [ src; out; log ] ~f:(fun f -> try Stdlib.Sys.remove f with _ -> ());
          Option.value fingerprint ~default:"no-target-fingerprint")
        ())
 
@@ -1318,46 +1328,50 @@ let probe_openmp_provider ~command_flags =
     path
   in
   let providers =
-    try
-      let src = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_openmp_" ".c") in
-      let log = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_openmp_" ".log") in
-      let lib =
-        temp (fun () ->
-            Utils.temp_library_file ~run_id:(Utils.get_global_run_id ()) "ocannl_openmp_provider")
-      in
-      Stdlib.Sys.remove lib;
-      Stdio.Out_channel.write_all src ~data:openmp_provider_source;
-      let command =
-        Printf.sprintf "%s %s %s -o %s %s > %s 2>&1" (compiler_command ())
-          (Stdlib.Filename.quote src) command_flags (Stdlib.Filename.quote lib)
-          (Lazy.force kernel_link_flags) (Stdlib.Filename.quote log)
-      in
-      if Stdlib.Sys.command command <> 0 || not (Stdlib.Sys.file_exists lib) then []
-      else
-        let handle = Dl.dlopen ~filename:lib ~flags:[ RTLD_NOW ] in
-        let entry =
-          Foreign.foreign ~from:handle "ocannl_openmp_entry" Ctypes.(int @-> returning string_opt)
-        in
-        let provider =
-          Foreign.foreign ~from:handle "ocannl_openmp_provider"
-            Ctypes.(int @-> returning string_opt)
-        in
-        let rec entries i =
-          match entry i with
-          | None -> []
-          | Some symbol ->
-              Option.to_list (Option.map (provider i) ~f:(fun path -> (symbol, path)))
-              @ entries (i + 1)
-        in
-        (* Each provider on its own: one that cannot be read (unlinked after loading) drops
-           alone. *)
-        List.filter_map (entries 0) ~f:(fun (symbol, path) ->
-            match Stdlib.Digest.file path with
-            | digest -> Some (symbol, path, Stdlib.Digest.to_hex digest)
-            | exception Stdlib.Sys_error _ -> None)
-    with Stdlib.Sys_error _ | Unix.Unix_error _ | Dl.DL_error _ -> []
+    removing_temporaries
+      (fun () -> !allocated)
+      (fun () ->
+        try
+          let src = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_openmp_" ".c") in
+          let log = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_openmp_" ".log") in
+          let lib =
+            temp (fun () ->
+                Utils.temp_library_file ~run_id:(Utils.get_global_run_id ())
+                  "ocannl_openmp_provider")
+          in
+          Stdlib.Sys.remove lib;
+          Stdio.Out_channel.write_all src ~data:openmp_provider_source;
+          let command =
+            Printf.sprintf "%s %s %s -o %s %s > %s 2>&1" (compiler_command ())
+              (Stdlib.Filename.quote src) command_flags (Stdlib.Filename.quote lib)
+              (Lazy.force kernel_link_flags) (Stdlib.Filename.quote log)
+          in
+          if Stdlib.Sys.command command <> 0 || not (Stdlib.Sys.file_exists lib) then []
+          else
+            let handle = Dl.dlopen ~filename:lib ~flags:[ RTLD_NOW ] in
+            let entry =
+              Foreign.foreign ~from:handle "ocannl_openmp_entry"
+                Ctypes.(int @-> returning string_opt)
+            in
+            let provider =
+              Foreign.foreign ~from:handle "ocannl_openmp_provider"
+                Ctypes.(int @-> returning string_opt)
+            in
+            let rec entries i =
+              match entry i with
+              | None -> []
+              | Some symbol ->
+                  Option.to_list (Option.map (provider i) ~f:(fun path -> (symbol, path)))
+                  @ entries (i + 1)
+            in
+            (* Each provider on its own: one that cannot be read (unlinked after loading) drops
+               alone. *)
+            List.filter_map (entries 0) ~f:(fun (symbol, path) ->
+                match Stdlib.Digest.file path with
+                | digest -> Some (symbol, path, Stdlib.Digest.to_hex digest)
+                | exception Stdlib.Sys_error _ -> None)
+        with Stdlib.Sys_error _ | Unix.Unix_error _ | Dl.DL_error _ -> [])
   in
-  List.iter !allocated ~f:(fun f -> try Stdlib.Sys.remove f with _ -> ());
   Option.some_if (not (List.is_empty providers)) providers
 
 (* Probed once per compiler command and flags, under a lock: a kernel built under other settings is
@@ -1442,31 +1456,31 @@ let probe_kernel_toolchain ~flags =
     allocated := path :: !allocated;
     path
   in
-  let result =
-    try
-      let src = temp ".c" in
-      let lib = temp Utils.dynamic_library_extension in
-      let log = temp ".log" in
-      (* The command must write its output, not merely exit 0, so the placeholder goes first. *)
-      Stdlib.Sys.remove lib;
-      Stdio.Out_channel.write_all src ~data:"int ocannl_toolchain_probe(void) { return 0; }\n";
-      let command =
-        Printf.sprintf "%s %s %s -o %s %s" (compiler_command ()) (Stdlib.Filename.quote src) flags
-          (Stdlib.Filename.quote lib) (Lazy.force kernel_link_flags)
-      in
-      if
-        Stdlib.Sys.command (Printf.sprintf "%s > %s 2>&1" command (Stdlib.Filename.quote log)) = 0
-        && Stdlib.Sys.file_exists lib
-      then Some Probe_compiles
-      else
-        let output =
-          try Stdio.In_channel.read_all log with _ -> "(unable to read probe output)"
+  removing_temporaries
+    (fun () -> !allocated)
+    (fun () ->
+      try
+        let src = temp ".c" in
+        let lib = temp Utils.dynamic_library_extension in
+        let log = temp ".log" in
+        (* The command must write its output, not merely exit 0, so the placeholder goes first. *)
+        Stdlib.Sys.remove lib;
+        Stdio.Out_channel.write_all src ~data:"int ocannl_toolchain_probe(void) { return 0; }\n";
+        let command =
+          Printf.sprintf "%s %s %s -o %s %s" (compiler_command ()) (Stdlib.Filename.quote src) flags
+            (Stdlib.Filename.quote lib) (Lazy.force kernel_link_flags)
         in
-        Some (Probe_fails { command; output })
-    with _ -> None
-  in
-  List.iter !allocated ~f:(fun f -> try Stdlib.Sys.remove f with _ -> ());
-  result
+        if
+          Stdlib.Sys.command (Printf.sprintf "%s > %s 2>&1" command (Stdlib.Filename.quote log)) = 0
+          && Stdlib.Sys.file_exists lib
+        then Some Probe_compiles
+        else
+          let output =
+            try Stdio.In_channel.read_all log
+            with Stdlib.Sys_error _ -> "(unable to read probe output)"
+          in
+          Some (Probe_fails { command; output })
+      with Stdlib.Sys_error _ | Unix.Unix_error _ -> None)
 
 type toolchain_fault = {
   culprits : (string * string) list;
@@ -1642,7 +1656,7 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
          (gh-ocannl-1247). *)
       Utils.kept_library_file ~run_id base_name
   in
-  (try Stdlib.Sys.remove libname with _ -> ());
+  (try Stdlib.Sys.remove libname with Stdlib.Sys_error _ -> ());
   let kernel_link_flags = Lazy.force kernel_link_flags in
   let source_note_of f_path =
     if retain_debug then "the generated .c file at " ^ f_path
@@ -1690,7 +1704,7 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
         in
         let started =
           List.map units ~f:(fun (_, _, _, command) ->
-              try Ok (Unix.open_process_out command) with exn -> Error exn)
+              try Ok (Unix.open_process_out command) with Unix.Unix_error _ as exn -> Error exn)
         in
         let exits =
           List.map started ~f:(function
@@ -1728,11 +1742,15 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
   in
   if _rc <> 0 then (
     let compiler_output =
-      try Stdio.In_channel.read_all temp_log with _ -> "(unable to read compiler output)"
+      Exn.protect
+        ~f:(fun () ->
+          try Stdio.In_channel.read_all temp_log
+          with Stdlib.Sys_error _ -> "(unable to read compiler output)")
+        ~finally:(fun () ->
+          remove temp_log;
+          (* A compiler can exit non-zero after writing part of its output. *)
+          if library_owned then remove libname)
     in
-    remove temp_log;
-    (* A compiler can exit non-zero after writing part of its output. *)
-    if library_owned then remove libname;
     (* gh-ocannl-1350: before blaming the generated code, ask whether this toolchain configuration
        compiles anything at all. *)
     match toolchain_fault () with
