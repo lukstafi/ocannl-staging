@@ -4,12 +4,12 @@ tensor/row.ml: retired_floor (ref) -- exempt: the newest retired variable id: cl
 tensor/row.ml: retired_reserved_floor (ref) -- exempt: the newest retired variable id: closures only raise it, and a rewind reaches no older variable
 tensor/row.ml: serial (ref) -- exempt: the serial itself: note_mutation is its writer
 tensor/row.ml: pending_roles (ref) -- accounted: every write noted or at a boundary; captured by capture_globals
+tensor/row.ml: subst_visit_count (ref) -- exempt: a work counter of solution substitution, not inference state
 tensor/row.ml: deduction_stamps (ref) -- exempt: an identity stamp: only the equality of live claims' stamps is read
 tensor/row.ml: origin_focus (ref) -- exempt: the shape schemes in progress, restored by with_origin_focus's own finally
 tensor/row.ml: transitive_row_emissions (ref) -- exempt: a test's reference switch, set around one call
 tensor/row.ml: resolve_at_use_dim (ref) -- accounted: every write noted or at a boundary; captured by capture_globals
 tensor/row.ml: subst_whole_env (ref) -- exempt: a test switch, set only around a test's own run
-tensor/row.ml: subst_visit_count (ref) -- exempt: a work counter of solution substitution, not inference state
 tensor/row.ml: row_visit_emission_count (ref) -- exempt: a work counter of solution substitution, not inference state
 tensor/row.ml: subst_cross_check_forced (ref) -- exempt: a test switch, set only around a test's own run
 tensor/row.ml: concat_component_vars (ref) -- accounted: every write noted or at a boundary; captured by capture_globals
