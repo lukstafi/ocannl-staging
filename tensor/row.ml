@@ -4987,15 +4987,21 @@ let%track5_sexp solve_dim_ineq ~(stage : stage) origin ~(res : dim) ~(opnd : dim
           (* Commit the merged GLB [glb] for [opnd_v], threading [extra] constraints (the
              GLB-forcing equation plus any constraints produced by an equality attempt). [env] is
              the environment to extend, so a successful [unify_dim] attempt can thread its updated
-             env through here. [opnd_v]'s flags and links are those it had before the attempt,
-             whatever the attempt recorded for it, even a solution: the merge's outcome, which
-             [test_concat_dim_solver] pins (gh-ocannl-2738). *)
+             env through here. A still-bounded [opnd_v] keeps the flags and links it had before the
+             attempt (gh-ocannl-2738). An attempt that solved [opnd_v] wins: its solution is already
+             substituted into the entries the attempt visited, and [unify_dim] re-emitted the old
+             entry's links, GLB and constraint into [extra], so writing that entry back would
+             un-solve a variable used elsewhere. The forced [opnd = glb2] then checks the solution
+             (gh-ocannl-2813, pinned in [test_concat_dim_solver]). *)
           let before_attempt = env in
           let commit ~glb ~extra env =
             let from_constr, constr2 = apply_dim_constraint ~source:Res ~stage res constr2 env in
             ( from_constr @ extra,
-              update_dim_bounds ~from:before_attempt env ~key:opnd_v ~glb:(Some glb) ~constr:constr2
-                ~origin () )
+              match find_dim env.dim_env opnd_v with
+              | Some (Solved_dim _) -> env
+              | None | Some (Bounds_dim _) ->
+                  update_dim_bounds ~from:before_attempt env ~key:opnd_v ~glb:(Some glb)
+                    ~constr:constr2 ~origin () )
           in
           (* Demote the bound to the broadcast top 1_(bcast_if_1): the two bounds are incompatible,
              so these axes broadcast. *)

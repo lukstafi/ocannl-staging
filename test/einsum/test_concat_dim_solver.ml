@@ -150,13 +150,14 @@ let test_ac3_stage_gate_defers () =
            };
        ])
 
-(* gh-ocannl-2738 — the existing-GLB merge's stage-4 equality attempt can solve the operand variable
-   itself. The merge then records the operand's bound with the links it had before the attempt, over
-   that solution, and forces [operand = old GLB] on the result; which inputs that accepts, and with
-   which binding, is pinned here. A merge keeping the attempt's own entry for the variable instead
-   refuses the first case and accepts the third; writing the bound over the attempt's solution with
-   no fallback raised [Invalid_argument] on the second, past [run], which catches only
-   [Shape_error]. *)
+(* gh-ocannl-2738, gh-ocannl-2813 — the existing-GLB merge's stage-4 equality attempt can solve the
+   operand variable itself. The attempt's solution stands: the merge records no bound over it, and
+   the forced [operand = old GLB] checks it. Before gh-ocannl-2813 the merge wrote the operand's
+   pre-attempt bound over that solution, un-solving it: the first case was accepted with the wrong
+   [vv = B(3)] (the concatenation [[B(3); B(2)]] does not refine [B(3)]), and the third was refused
+   by the occurs check, although [vv = 4] satisfies both inequalities. The second case was refused
+   either way; writing a bound over the solution with no entry to read raised [Invalid_argument],
+   past [run], which catches only [Shape_error]. *)
 let test_glb_merge_solving_operand () =
   Stdio.printf "GLB merge whose equality attempt solves the operand variable\n";
   let ineq vv res =
@@ -168,31 +169,30 @@ let test_glb_merge_solving_operand () =
     | Some _ -> "not a dimension"
     | None -> "unsolved"
   in
-  (* [B(3) <= vv], [[vv; B(2)] <= vv]: the attempt solves [vv = B(1)], the forced equation binds
-     [vv] to the old GLB [B(3)]. *)
+  (* [B(3) <= vv], [[vv; B(2)] <= vv]: the attempt solves [vv = B(1)], which the forced equation [vv
+     = B(3)] contradicts. *)
   let vv = Row.get_var () in
   let bcast d = Row.get_bcast_dim ~d () in
-  (match
-     Row.solve_inequalities ~stage:Stage4
-       [ ineq vv (bcast 3); ineq vv (Row.Concat [ Row.Var vv; bcast 2 ]) ]
-       Row.empty_env
-   with
-  | exception Row.Shape_error _ -> fail "[B(3) <= vv], [[vv; B(2)] <= vv] was refused"
-  | [], env when String.equal (binding env vv) "3(bcast_if_1)" ->
-      Stdio.printf
-        "  PASS: [B(3) <= vv], [[vv; B(2)] <= vv] at stage 4 is accepted, vv = 3(bcast_if_1)\n"
-  | leftover, env ->
-      fail
-        "[B(3) <= vv], [[vv; B(2)] <= vv] (expected solved with vv = 3(bcast_if_1), got %d left, \
-         vv = %s)"
-        (List.length leftover) (binding env vv));
+  report "[B(3) <= vv], [[vv; B(2)] <= vv] at stage 4 is refused" ~expect:Raised
+    (run ~stage:Stage4 [ ineq vv (bcast 3); ineq vv (Row.Concat [ Row.Var vv; bcast 2 ]) ]);
   let dim d = Row.get_dim ~d ~basis:"default" () in
   let vv = Row.get_var () in
   report "[4 <= vv], [[vv; 1] <= vv] at stage 4 is refused" ~expect:Raised
     (run ~stage:Stage4 [ ineq vv (dim 4); ineq vv (Row.Concat [ Row.Var vv; dim 1 ]) ]);
+  (* [[vv; 0] <= vv], [4 <= vv]: the attempt solves [vv = 4], and the forced equation reads [4 = 4 +
+     0]. *)
   let vv = Row.get_var () in
-  report "[[vv; 0] <= vv], [4 <= vv] at stage 4 is refused" ~expect:Raised
-    (run ~stage:Stage4 [ ineq vv (Row.Concat [ Row.Var vv; dim 0 ]); ineq vv (dim 4) ])
+  match
+    Row.solve_inequalities ~stage:Stage4
+      [ ineq vv (Row.Concat [ Row.Var vv; dim 0 ]); ineq vv (dim 4) ]
+      Row.empty_env
+  with
+  | exception Row.Shape_error _ -> fail "[[vv; 0] <= vv], [4 <= vv] was refused"
+  | [], env when String.equal (binding env vv) "4(default)" ->
+      Stdio.printf "  PASS: [[vv; 0] <= vv], [4 <= vv] at stage 4 is accepted, vv = 4(default)\n"
+  | leftover, env ->
+      fail "[[vv; 0] <= vv], [4 <= vv] (expected solved with vv = 4(default), got %d left, vv = %s)"
+        (List.length leftover) (binding env vv)
 
 let () =
   Stdio.printf "Concat dim-solver hardening regressions:\n\n";
