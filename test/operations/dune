@@ -16743,6 +16743,19 @@
  (modules schedule_refusal_classification)
  (libraries base ll_test arrayjit.autotune arrayjit.verdict arrayjit.ir))
 
+; gh-ocannl-2663: a refused Stage or Privatize leaves the caller's placements and traced store
+; untouched and consumes no tile id.
+
+(test
+ ; ocannl-backend: none -- hand-built IR is optimized and scheduled, never linked or executed.
+ (name schedule_refusal_mints)
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules schedule_refusal_mints)
+ (libraries base ocannl stdio arrayjit.verdict ll_test)
+ (preprocess
+  (pps ppx_here ppx_ocannl)))
+
 ; gh-ocannl-1323: every untyped raise schedule application can reach in schedule.ml carries its own
 ; `(* invariant: ... *)` marker; a precondition refusal is raised typed through `refuse`.
 ; gh-ocannl-1390: the same rule one level up, for the sketch builder in sketch_families.ml.
