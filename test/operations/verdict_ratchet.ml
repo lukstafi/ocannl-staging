@@ -6333,10 +6333,6 @@ let run_uncompared_leg_refusal_control () =
    stated reason, stale-checked in both directions. *)
 let exempt_leg_gate_calls : (string * int * string) list =
   [
-    ( "arrayjit/test/hip_path_shadow_warning_claims.ml:<unresolved-param:has_sdk_tree>",
-      1,
-      "whether Hip_backend.hip_include_options finds an SDK include tree to redirect HIP_PATH to, \
-       the host's installation; the shadowing warning under test does not compute it" );
     ( "test/operations/autotune_seeded_singles.ml:Autotune.seeded_default_backend",
       1,
       "delegates to Backend_intf.backend_facts.seeds_untuned_default, a static backend fact \

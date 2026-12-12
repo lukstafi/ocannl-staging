@@ -70,7 +70,6 @@ Uncompared leg claims exempted, with the reason each stays outside the gate read
   (none: every complete leg claim is followed to its gates)
 
 Non-allowlisted leg-gate calls exempted, with the reason each is exempted:
-  arrayjit/test/hip_path_shadow_warning_claims.ml:<unresolved-param:has_sdk_tree> (1 site) -- whether Hip_backend.hip_include_options finds an SDK include tree to redirect HIP_PATH to, the host's installation; the shadowing warning under test does not compute it
   test/operations/autotune_seeded_singles.ml:Autotune.seeded_default_backend (1 site) -- delegates to Backend_intf.backend_facts.seeds_untuned_default, a static backend fact independent of the seeded-singles schedule logic under test
   test/operations/bench_line_samples.ml:Autotune.seeded_default_backend (1 site) -- delegates to Backend_intf.backend_facts.seeds_untuned_default, a static backend fact independent of the untuned matmul execution under test
   test/operations/bench_seed_parity_smoke.ml:Bench_seed_parity.f32_reads_tf32 (1 site) -- reads hardware_limits.mma for whether f32 maps to tf32 under the active policy, independent of the parity runner under test

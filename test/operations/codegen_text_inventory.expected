@@ -1266,7 +1266,6 @@ roots scanned: arrayjit/test, test
 arrayjit/test/test_cuda_classify_failure.real.ml [calls cuda's compiler; run by @arrayjit/test/runtest-test_cuda_classify_failure]
 arrayjit/test/test_hip_compile_failure_options.real.ml [calls hip's compiler; run by @arrayjit/test/runtest-test_hip_compile_failure_options]
 arrayjit/test/test_hip_driver_init_deadline.real.ml [calls hip's compiler; run by @arrayjit/test/runtest-test_hip_driver_init_deadline]
-arrayjit/test/test_hip_path_shadow_warning.real.ml [calls hip's compiler; run by @arrayjit/test/runtest-test_hip_path_shadow_warning]
 arrayjit/test/test_shared_builtins.ml [calls cc's compiler; run by @arrayjit/test/runtest-test_shared_builtins]
 test/operations/branchless_select.ml [calls cc's compiler; run by @test/operations/runtest-branchless_select, @test/operations/runtest-branchless_select-no_hip_fast_math, @test/operations/runtest-branchless_select-outlined]
 test/operations/bridge_arm_coverage.ml [calls cc's compiler; run by @test/operations/runtest-bridge_arm_coverage]
@@ -1320,7 +1319,6 @@ cuda:
 hip:
   @arrayjit/test/runtest-test_hip_compile_failure_options
   @arrayjit/test/runtest-test_hip_driver_init_deadline
-  @arrayjit/test/runtest-test_hip_path_shadow_warning
 metal:
   (none)
 

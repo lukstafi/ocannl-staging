@@ -23,15 +23,22 @@ val hip_include_options : unit -> string list
 val hip_path_shadowed_tag : string
 (** The prefix of the one-time stderr warning {!warn_if_hip_path_shadowed} prints. *)
 
-val warn_if_hip_path_shadowed : options:string list -> unit
-(** When [HIP_PATH] is set and [ROCM_PATH] unset or empty, once per [HIP_PATH] value: asks hiprtc
-    which search directory a compile with [options] minus every [-I] finds [<hip/hip_fp16.h>] in --
-    comgr's own ROCm root's include directory, which comgr searches ahead of [HIP_PATH]'s whatever
-    [-I] names either (gh-ocannl-2806) -- and warns on stderr when it is not [HIP_PATH]'s include
-    directory. When hiprtc cannot say (its dependency list is unavailable, as under comgr's
-    compilation cache), the warning states that precedence conditionally. At most one warning per
-    process. The backend's compiles and header probes call it; another hiprtc caller passes the
-    options it compiles with. *)
+val hip_path_warning_once :
+  checked:bool Stdlib.Atomic.t ->
+  hip_path:string option ->
+  rocm_path:string option ->
+  default_root:string option ->
+  string option
+(** The warning text, at the first call with a given [checked] flag only, when [hip_path] is set and
+    non-empty, [rocm_path] unset or empty, and [hip_path] is not [default_root] (the SDK root the
+    backend resolves with [HIP_PATH] unset; [None] when there is none). comgr puts its own ROCm
+    root's include directory ahead of [HIP_PATH]'s, whatever [-I] names either, so the root's
+    headers may win (gh-ocannl-2806); the text makes no claim about which tree did. Callers pass
+    [hip_path] and [default_root] as realpaths. *)
+
+val warn_if_hip_path_shadowed : unit -> unit
+(** {!hip_path_warning_once} on the process environment and a process-wide flag, printed on stderr.
+    The backend calls it before each hiprtc compile, so it decides at the first one. *)
 
 val hip_probe_include_options : unit -> string list
 (** The HIP and rocWMMA include options used for the routine-name probe's full prelude. The harvest
