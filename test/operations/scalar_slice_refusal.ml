@@ -336,6 +336,45 @@ let () =
         (String.concat ~sep:"; " (Array.to_list (Array.map operand_dims ~f:Int.to_string)))
         (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
 
+(* Known limit (ahrefs/ocannl#2847): a held size on a composite source axis with a named-basis
+   component sizes the open component under the default basis, which conflicts with the named one,
+   so these are refused rather than inferred. *)
+let () =
+  let composite_limit case f =
+    match f () with
+    | (dims : int array) ->
+        Stdio.printf "composite basis limit, %s: slice dims [%s]\n" case
+          (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+    | exception Row.Shape_error (msg, _) ->
+        refused ("composite basis limit, " ^ case) msg;
+        Tensor.rewind_to_last_closure ()
+  in
+  let operand ?output_axes label =
+    Tensor.term ~label:[ label ] ~batch_dims:[] ~input_dims:[] ?output_axes ~grad_spec:Prohibit_grad
+      ()
+  in
+  composite_limit "concatenation" (fun () ->
+      let s_ref = Shape.get_variable_ref "s" in
+      let named = operand ~output_axes:[ ("s", 2); ("rgb", 2) ] "named_part" in
+      let open_part = operand "open_part" in
+      let source =
+        NTDSL.O.concat ~label:[ "concat_source" ] ~capture_dims:[ s_ref ] "s, a; s, i => |->s, a^i"
+          [| named; open_part |]
+      in
+      let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 6 ] source.Tensor.value in
+      Lazy.force slice.Tensor.value.Ir.Tnode.dims);
+  composite_limit "valid window" (fun () ->
+      let s_ref = Shape.get_variable_ref "s" in
+      let input = operand "window_input" in
+      let kernel = operand ~output_axes:[ ("rgb", 3) ] "window_kernel" in
+      let source =
+        NTDSL.O.einsum ~label:[ "window_source" ] ~capture_dims:[ s_ref ] "s, i; k => |->s, i<+k"
+          input kernel
+      in
+      Shape.set_dim s_ref 2;
+      let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 6 ] source.Tensor.value in
+      Lazy.force slice.Tensor.value.Ir.Tnode.dims)
+
 (* A padded hand-made node no frontend shape describes, its dims forced only after the slice is
    built: the closure judges the slice by the node's sizes without the padding, [2; 3], not by its
    padded dims [2; 5]. *)
