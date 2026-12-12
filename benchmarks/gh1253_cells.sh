@@ -128,7 +128,9 @@
 # what gh1600_txn_fit.py --barrier-rate re-scores.
 # FIT_FILL=1 with RANK_ONLY=1 runs the issue cell first (MULTIPROCESSORS=P passes --multiprocessors,
 # needed only where the device reports none: a non-AGX Metal GPU) and passes its fitted constants to the listing and pick
-# cells, which otherwise run the shipped ones. PICK_GATE0=1 adds pick cells with the seeding off
+# cells, which otherwise run the shipped ones. That arm is named `fitted` only when the issue cell
+# succeeded and its fit reached the arm; otherwise its cells run the shipped constants and keep the
+# `shipped` name, the failed cell counted. PICK_GATE0=1 adds pick cells with the seeding off
 # (gpu_default_sketch_min_reduction=0), with and without the fill (gate0, gate0nofill):
 # model_default against the plain default, no anchor. A pick
 # whose configuration seeds a plan the timing cell did not time (a profile's auto gate deciding
@@ -436,6 +438,8 @@ model=(${ilp_flag[@]+"${ilp_flag[@]}"})
 tiers=()
 fitted_arm=fitted
 # The issue cell's fitted constants: the rate always, the launch fill's two when its fit held.
+# issue_fit_added says whether any reached `model` (none from a failed cell).
+issue_fit_added=false
 issue_flags() {
   local rate fill mp
   if [[ $last_rc -eq 4 ]]; then
@@ -450,6 +454,7 @@ issue_flags() {
   if [[ -n "$rate" ]]; then model+=("--ocannl_model_issue_rate=$rate"); fi
   if [[ -n "$fill" ]]; then model+=("--ocannl_model_fill_threads=$fill"); fi
   if [[ -n "$mp" ]]; then model+=("--ocannl_model_multiprocessors=$mp"); fi
+  if [[ -n "$rate$fill$mp" ]]; then issue_fit_added=true; fi
 }
 mp_flag=()
 if [[ -n "${MULTIPROCESSORS:-}" ]]; then mp_flag=("--multiprocessors=$MULTIPROCESSORS"); fi
@@ -459,11 +464,13 @@ elif [[ ${RANK_ONLY:-0} == 1 ]]; then
   fitted_arm=shipped
   echo "   RANK_ONLY: agreement cells only, under the shipped constants"
   if [[ ${FIT_FILL:-0} == 1 ]]; then
-    fitted_arm=fitted
     # The cap under fit reaches the calibration too: its fit refuses a cap its sweep cannot identify.
     cell issue "$issue" --repeats=10 ${mp_flag[@]+"${mp_flag[@]}"} ${issue_fit[@]+"${issue_fit[@]}"} \
       ${ilp_flag[@]+"${ilp_flag[@]}"}
     issue_flags
+    # A failed issue cell adds no flag (fitted reads only a cell that succeeded): its arm then runs
+    # the shipped constants, and a `fitted` label would mislabel that measurement (gh-ocannl-2812).
+    if $issue_fit_added; then fitted_arm=fitted; fi
     echo "   FIT_FILL: listing and pick cells under ${model[*]:-the shipped constants}"
   fi
 else
