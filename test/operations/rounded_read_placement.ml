@@ -36,7 +36,10 @@
    - leg 8 (gh-ocannl-2811), a node with no rounded read that only SELECTS among f32 reads, [u =
    where(m, v, y)]: the inliner rounds its completed value as the store does, the same [Round_prec]
    over the scope, read in an f32 product. Pinned structurally beside a selection over arithmetic
-   and one of reads that do not narrow, which keep gh-ocannl-1965's contract and get no rounding. *)
+   and one of reads that do not narrow, which keep gh-ocannl-1965's contract and get no rounding. A
+   second program selects virtual f16 arithmetic under a condition its loop's range decides, [k <
+   100]: the inliner elides the f32 arm it never takes, and the selection must still round the sum,
+   which the materialized store rounds whichever arm is taken. *)
 
 (* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
    constant that feeds no sum *)
@@ -356,3 +359,35 @@ let () =
     (roundings ~first_id:10250 ~arm:(fun ~v ~y ~w:_ -> (Ll_test.add_own v v, y)) = 0);
   p "rrp_selection: a selection of reads that do not narrow is not rounded"
     (roundings ~first_id:10260 ~arm:(fun ~v:_ ~y:_ ~w -> (w, Ll_test.c 0.)) = 0)
+
+(* === leg 8, elided arm: [u = where(k < 100, s, v)], [s = a + e] virtual f16 === *)
+let () =
+  let e = Float.ldexp 1. (-12) in
+  let build ~(node : node) =
+    let a = node ~prec:half "ea" and e_ = node ~prec:half "ee" and v = node "ev" in
+    let s = node ~prec:half "es" and u = node ~prec:half "eu" and out = node "eout" in
+    let k = Ll_test.sym () and j = Ll_test.sym () and i = Ll_test.sym () in
+    let at tn s = Ll_test.get tn [| Ll_test.iter s |] in
+    let llc =
+      Ll_test.seq
+        (Ll_test.loop_n j n
+           (Ll_test.set_at s (Ll_test.iter j) (Ll_test.add_own (at a j) (at e_ j))))
+        (Ll_test.seq
+           (Ll_test.loop_n k n
+              (Ll_test.set_at u (Ll_test.iter k)
+                 (Ll_test.where_own
+                    (Ll_test.lt (Ll_test.embed k) (Ll_test.c 100.))
+                    (at s k) (at v k))))
+           (Ll_test.loop_n i n
+              (Ll_test.set_at out (Ll_test.iter i) (Ll_test.mul_own (at u i) (Ll_test.c 3.)))))
+    in
+    Ll_test.virtualize s;
+    ( u,
+      [ (a, Array.init n ~f:whole); (e_, Array.create ~len:n e); (v, Array.create ~len:n 7.5) ],
+      out,
+      llc )
+  in
+  check ~label:"rrp_selection_elided" ~first_id:10300 ~build
+    ~want:(Array.init n ~f:(fun i -> 3. *. whole i))
+    ~wrong:(Array.init n ~f:(fun i -> 3. *. (whole i +. e)))
+    ()

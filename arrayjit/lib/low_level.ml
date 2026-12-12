@@ -5073,12 +5073,13 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
         !current_stmt > lw
         || (!current_stmt = lw && Option.is_none !capture && Hash_set.mem phase2_finished_top tn)
   in
-  let replay_scope (id : scope_id) orig_indices body =
+  (* [rounding] is {!selection_rounding} of the body as instantiated, before [close_replay] elides
+     an arm a decided condition never takes: the selection still rounds when that arm held its
+     narrowing read, as the materialized store rounds whichever arm is taken. *)
+  let replay_scope ~rounding (id : scope_id) orig_indices body =
     if can_retract_observable_scope id.tn then Hash_set.add retractable_observable_scopes id;
     let scope = Local_scope { id; body; orig_indices; mint = Inlined_computation } in
-    match selection_rounding id body with
-    | Some prec -> Unop (Ops.Round_prec, (scope, prec))
-    | None -> scope
+    match rounding with Some prec -> Unop (Ops.Round_prec, (scope, prec)) | None -> scope
   in
   (* gh-ocannl-2493, gh-ocannl-2510: a shared-loop capture leaves later candidates in [store_pf], so
      an earlier candidate's stored template can retain a [Get] of a later virtual candidate. Expand
@@ -5161,6 +5162,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
                 let replay_stack =
                   Map.set replay_stack ~key:tn ~data:(Set.union prev_active active)
                 in
+                let rounding = selection_rounding id body in
                 let body =
                   close_replay ?on_unbound_local ~opaque ~outer_process_for ~replay_stack ~enclosing
                     ~in_scope_locals body
@@ -5172,7 +5174,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
                 then value
                 else (
                   if Hash_set.mem inherited_tns tn then record_spliced_reads body;
-                  replay_scope id indices body))
+                  replay_scope ~rounding id indices body))
     | Local_scope opts when not (scope_retracts_to_buffer plc opts.id.tn) ->
         let body =
           close_replay ?on_unbound_local ~opaque ~outer_process_for ~replay_stack ~enclosing
@@ -5200,6 +5202,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
       ~enclosing ~in_scope_locals ~id =
     Option.bind (instantiate_read ~traced indices ~enclosing ~id) ~f:(fun (body, active) ->
         let replay_stack = Map.singleton (module Tnode) traced.tn active in
+        let rounding = selection_rounding id body in
         let unbound = ref false in
         let on_unbound =
           Option.map on_unbound_local ~f:(fun f () ->
@@ -5218,7 +5221,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
         then None
         else (
           if Hash_set.mem inherited_tns traced.tn then record_spliced_reads body;
-          Some body))
+          Some (body, rounding)))
   in
   let inline_get ~opaque ~process_for (traced : traced_array) indices ~enclosing ~in_scope_locals =
     if refuse_mid_write traced.tn then Get (traced.tn, indices)
@@ -5227,7 +5230,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
       match
         instantiate_at_read ~opaque ~process_for ~traced indices ~enclosing ~in_scope_locals ~id
       with
-      | Some body -> replay_scope id indices body
+      | Some (body, rounding) -> replay_scope ~rounding id indices body
       | None -> Get (traced.tn, indices)
   in
   (* gh-ocannl-616: footprint-scoped materialization of a read. The prologues minted while a
@@ -5299,7 +5302,8 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
             ~id
         with
         | None -> if !unbound_local then `Unsupported else `Rejected
-        | Some body ->
+        (* The scratch's store, at the node's precision, rounds what a selection would. *)
+        | Some (body, _) ->
             let dims =
               match fresh with
               | [] -> [| 1 |]
