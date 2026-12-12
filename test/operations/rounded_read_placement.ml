@@ -33,16 +33,15 @@
    the rounding then holds (executed in a context whose merge buffer a copy filled, and pinned
    structurally too).
 
-   - leg 8 (gh-ocannl-2811), a node with no rounded read that only SELECTS among f32 reads, [u =
-   where(m, v, y)]: the inliner rounds its completed value as the store does, the same [Round_prec]
-   over the scope, read in an f32 product. Pinned structurally beside a selection over arithmetic
-   and one of reads that do not narrow, which keep gh-ocannl-1965's contract and get no rounding.
-   The rule reads the arms that can be selected. Executed against their twins: a selection whose
-   other arm is a selection under a literal condition, whose arithmetic arm is never taken (the
-   capture elides it, and the f32 read still rounds); a producer scattered at [2 oh + wh] and read
-   linearly, whose replay writes a zero first and the selection under a range guard; an integer
-   literal f16 cannot hold. Pinned structurally: a selection whose only narrowing arm a range proves
-   never taken yields virtual arithmetic, gh-ocannl-1965's, and is not rounded. *)
+   - leg 8 (gh-ocannl-2811), a node with no rounded read that SELECTS among f32 reads, [u = where(m,
+   v, y)]: the producer's store reads each narrowing arm rounded, so the inlined node holds what the
+   store does. Executed against materialized twins: a selection whose arithmetic arm a literal
+   condition never takes; a producer scattered at [2 oh + wh] and read linearly (its replay writes a
+   zero first, then the selection under a range guard); an integer literal f16 cannot hold; two
+   readers of one cell, the full range and a fixed index whose replay elides an arm; a second write
+   whose condition reads the first; and an f64 arm a fixed-index reader folds to (on a backend
+   computing f64). Pinned structurally: each narrowing arm is rounded, an arithmetic arm is not
+   (gh-ocannl-1965), nor a read that does not narrow. *)
 
 (* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
    constant that feeds no sum *)
@@ -345,6 +344,7 @@ let () =
     ~want:(pick (fun seed i -> Float.round_nearest seed.(i)))
     ~wrong:(pick (fun seed i -> seed.(i)))
     ();
+  (* The rounded loads the inlined [u] holds. *)
   let roundings ~first_id ~arm =
     let u, _, out, llc = selection ~arm ~node:(node_maker ~first_id) in
     Ll_test.virtualize u;
@@ -353,13 +353,12 @@ let () =
           Ll_test.optimize ~materialized:[ out ] ~name:"rrp_selection_form" llc)
     in
     Ll_test.count_scalar o.LL.llc ~f:(function
-      | LL.Unop (Ops.Round_prec, (LL.Local_scope { id; _ }, _)) -> Ir.Tnode.equal id.tn u
+      | LL.Unop (Ops.Round_prec, (LL.Get _, t)) -> Ops.equal_prec t half
       | _ -> false)
   in
-  p "rrp_selection: the inlined selection of f32 reads is rounded once"
-    (roundings ~first_id:10240 ~arm:f32_reads = 1);
-  p "rrp_selection: a selection over arithmetic is not rounded (gh-ocannl-1965)"
-    (roundings ~first_id:10250 ~arm:(fun ~v ~y ~w:_ -> (Ll_test.add_own v v, y)) = 0);
+  p "rrp_selection: both f32 arms are read rounded" (roundings ~first_id:10240 ~arm:f32_reads = 2);
+  p "rrp_selection: an arithmetic arm is not rounded (gh-ocannl-1965), the read beside it is"
+    (roundings ~first_id:10250 ~arm:(fun ~v ~y ~w:_ -> (Ll_test.add_own v v, y)) = 1);
   p "rrp_selection: a selection of reads that do not narrow is not rounded"
     (roundings ~first_id:10260 ~arm:(fun ~v:_ ~y:_ ~w -> (w, Ll_test.c 0.)) = 0)
 
@@ -433,34 +432,81 @@ let () =
     ~want:(Array.create ~len:n (3. *. 2048.))
     ~wrong:(Array.create ~len:n (3. *. 2049.))
     ();
-  (* [u = where(k < 100, s, v)], [s = a + e] virtual: the range never takes the f32 read, so [u]
-     yields virtual arithmetic and keeps gh-ocannl-1965's contract. *)
-  let u, _, out, llc =
-    let node = node_maker ~first_id:10360 in
-    let a = node ~prec:half "ea" and e = node ~prec:half "ee" and v = node "ev" in
-    let s = node ~prec:half "es" and u = node ~prec:half "eu" and out = node "eout" in
-    let k = Ll_test.sym () and j = Ll_test.sym () and i = Ll_test.sym () in
-    let llc =
-      Ll_test.seq
-        (Ll_test.loop_n j n (Ll_test.set_at s (Ll_test.iter j) (Ll_test.add_own (at a j) (at e j))))
-        (Ll_test.seq
-           (Ll_test.loop_n k n
-              (Ll_test.set_at u (Ll_test.iter k)
-                 (Ll_test.where_own
-                    (Ll_test.lt (Ll_test.embed k) (Ll_test.c 100.))
-                    (at s k) (at v k))))
-           (Ll_test.loop_n i n (times_three ~u ~out i)))
-    in
-    Ll_test.virtualize s;
-    (u, [], out, llc)
-  in
-  Ll_test.virtualize u;
-  let o =
-    with_pinned_virtualize_settings (fun () ->
-        Ll_test.optimize ~materialized:[ out ] ~name:"rrp_selection_untaken_form" llc)
-  in
-  p "rrp_selection: a selection whose narrowing arm is never taken is not rounded (gh-ocannl-1965)"
-    (Ll_test.count_scalar o.LL.llc ~f:(function
-       | LL.Unop (Ops.Round_prec, (LL.Local_scope { id; _ }, _)) -> Ir.Tnode.equal id.tn u
-       | _ -> false)
-    = 0)
+  (* [p = where(k < 4, w, v)], read over the full range and at the fixed [p[5]], whose replay elides
+     the f16 arm: both readers of a cell the f32 read fills read it rounded. *)
+  let w_seed = Array.init n ~f:(fun i -> Float.of_int (i + 10)) in
+  check ~label:"rrp_selection_readers" ~first_id:10360
+    ~build:(fun ~node ->
+      let w = node ~prec:half "rw" and v = node "rv" in
+      let u = node ~prec:half "ru" and out = node "rout" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.set_at u (Ll_test.iter k)
+                (Ll_test.where_own (Ll_test.lt (Ll_test.embed k) (Ll_test.c 4.)) (at w k) (at v k))))
+          (Ll_test.seq
+             (Ll_test.loop_n i (n - 1) (times_three ~u ~out i))
+             (Ll_test.set_at out
+                (Ll_test.fixed (n - 1))
+                (Ll_test.mul_own (Ll_test.get u [| Ll_test.fixed 5 |]) (Ll_test.c 3.))))
+      in
+      (u, [ (w, w_seed); (v, v_seed) ], out, llc))
+    ~want:
+      (Array.init n ~f:(fun i ->
+           if i = n - 1 then 3. *. whole 5 else if i < 4 then 3. *. w_seed.(i) else 3. *. whole i))
+    ();
+  (* [u = where(m, v, 0)], then [u = where(t < u, 2, 3)]: the second write reads the first as the
+     materialized node stores it, [1], so [1 < 1] fails and it writes 3. *)
+  check ~label:"rrp_selection_recurrence" ~first_id:10380
+    ~build:(fun ~node ->
+      let m = node "cm" and v = node "cv" and t = node "ct" in
+      let u = node ~prec:half "cu" and out = node "cout" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let uk = [| Ll_test.iter k |] in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.seq
+                (Ll_test.set u uk (Ll_test.where_own (at m k) (at v k) (Ll_test.c 0.)))
+                (Ll_test.set u uk
+                   (Ll_test.where_own
+                      (Ll_test.binop_own Ops.Cmplt (at t k) (Ll_test.get u uk))
+                      (Ll_test.c 2.) (Ll_test.c 3.)))))
+          (Ll_test.loop_n i n (times_three ~u ~out i))
+      in
+      ( u,
+        [
+          (m, Array.create ~len:n 1.);
+          (v, Array.create ~len:n (1. +. delta));
+          (t, Array.create ~len:n 1.);
+        ],
+        out,
+        llc ))
+    ~want:(Array.create ~len:n 9.) ~wrong:(Array.create ~len:n 6.) ();
+  (* [p = where(k < 4, v, 0)], [v] f64 above an f16 tie that f32 lands on: read over the full range
+     and at the fixed [p[0]], whose replay folds the selection to the load. Rounded once, directly,
+     in every placement and by both readers. *)
+  let x = 1. +. Float.ldexp 1. (-11) +. Float.ldexp 1. (-40) in
+  check ~leg:f64_leg ~label:"rrp_selection_f64" ~first_id:10400
+    ~build:(fun ~node ->
+      let v = node ~prec:Ops.double "fv" and u = node ~prec:half "fu" and out = node "fout" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.set_at u (Ll_test.iter k)
+                (Ll_test.where_own
+                   (Ll_test.lt (Ll_test.embed k) (Ll_test.c 4.))
+                   (at v k) (Ll_test.c 0.))))
+          (Ll_test.seq
+             (Ll_test.loop_n i (n - 1) (times_three ~u ~out i))
+             (Ll_test.set_at out
+                (Ll_test.fixed (n - 1))
+                (Ll_test.mul_own (Ll_test.get u [| Ll_test.fixed 0 |]) (Ll_test.c 3.))))
+      in
+      (u, [ (v, Array.create ~len:n x) ], out, llc))
+    ~want:
+      (Array.init n ~f:(fun i ->
+           if i < 4 || i = n - 1 then 3. *. (1. +. Float.ldexp 1. (-10)) else 0.))
+    ()

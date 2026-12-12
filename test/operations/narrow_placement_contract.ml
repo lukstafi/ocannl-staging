@@ -172,10 +172,9 @@ let reduction prec ~accum_wider =
     ~materialized:(if accum_wider then 1. +. u else 1.)
     ~virtual_:(if accum_wider then 1. +. (2. *. e) else 1.)
 
-(* gh-ocannl-2811: a [where] selecting among reads, one of them narrowing, does no arithmetic, so it
-   is a narrowing read: rounding commutes with selection, and the inliner rounds the completed
-   selection as the store does. It rounds in either placement on every backend, though the node is
-   computed as the materialized store computes it. *)
+(* gh-ocannl-2811: a [where] selecting a read that narrows does no arithmetic, so the selected value
+   is a narrowing read: rounding commutes with selection, and the store reads that arm rounded
+   ([Low_level.round_selected_reads]). It rounds in either placement on every backend. *)
 let selection_of ~prec ~mask ~then_ ~else_ =
   let p = NTDSL.O.where mask then_ else_ in
   Tn.update_prec p.Tensor.value prec;
@@ -244,15 +243,15 @@ let fractional_mask prec ~wider =
   pf "%s, read in an f32 slot: the virtual twin equals the materialized one" name
     Float.(virtual_ = materialized)
 
-(* An arm reading virtual arithmetic of the node's own precision is still a read. Whichever arm is
-   selected, the selection rounds: the f32 load's excess, and the virtual sum's, which it holds
-   unrounded where the backend computes wider. *)
-let selection_over_virtual_arithmetic prec =
+(* Beside an arm of virtual arithmetic of the node's own precision, the f32 read still rounds when
+   selected. Selected, the virtual sum is virtual arithmetic: gh-ocannl-1965's, held unrounded where
+   the backend computes wider. *)
+let selection_over_virtual_arithmetic prec ~wider =
   let name = Ops.prec_string prec in
   let e = excess prec in
   List.iter
-    [ ("the f32 arm", 1.); ("the virtual arithmetic arm", 0.) ]
-    ~f:(fun (arm, m) ->
+    [ ("the f32 arm", 1., 1.); ("the virtual arithmetic arm", 0., if wider then 1. +. e else 1.) ]
+    ~f:(fun (arm, m, virtual_) ->
       check
         (name ^ " selection of " ^ arm ^ " over virtual arithmetic, read in an f32 slot")
         ~node:(fun () ->
@@ -261,21 +260,18 @@ let selection_over_virtual_arithmetic prec =
           selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" m)
             ~then_:(leaf ~prec:Ops.single "v" (1. +. e))
             ~else_:s)
-        ~read:read_in_f32_slot ~materialized:1. ~virtual_:1.)
+        ~read:read_in_f32_slot ~materialized:1. ~virtual_)
 
-(* The materialized store converts the selection from the precision it renders at, which is not the
-   arm's: an f64 arm above a tie of the narrow grid, but on it at f32, rounds down through f32 (ties
-   to even) and up directly. The virtual form computes the selection as the store does and rounds
-   the result, so it gives the store's answer whichever that is. A backend computing f64 only. *)
+(* An f64 arm above a tie of the narrow grid, but on it at f32: read rounded, it rounds once,
+   directly, up -- not through the compute precision, where it would land on the tie and round to
+   even, [1]. Both placements, whatever the backend computes in. A backend computing f64 only. *)
 let f64_arm prec ~caps =
   let name = Ops.prec_string prec ^ " selection of an f64 read above a narrow tie" in
   let u = ulp prec in
   let leg = Verdict.leg ~when_:caps.Ir.Backend_intf.supports_f64 ~on:backend () in
   let tie = 1. +. (u /. 2.) in
   let v = tie +. Float.ldexp 1. (-40) in
-  (* Through f32 the value lands on the tie, which rounds to even, [1]; directly it rounds up. *)
-  let via_single = Ops.equal_prec (caps.compute_prec prec) Ops.single in
-  let expected = if via_single then 1. else 1. +. u in
+  let expected = 1. +. u in
   check ~leg (name ^ ", read in an f32 slot")
     ~node:(fun () ->
       selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" 1.) ~then_:(leaf ~prec:Ops.double "v" v)
@@ -297,7 +293,7 @@ let contract prec =
   selection prec;
   masked_sum prec;
   fractional_mask prec ~wider;
-  selection_over_virtual_arithmetic prec;
+  selection_over_virtual_arithmetic prec ~wider;
   f64_arm prec ~caps
 
 let () =

@@ -46,8 +46,8 @@ rrp_selection (undecided): the node is inlined, not materialized: true
 rrp_selection (undecided): the result equals the materialized twin bitwise: true
 rrp_selection (declared virtual): the node is inlined, not materialized: true
 rrp_selection (declared virtual): the result equals the materialized twin bitwise: true
-rrp_selection: the inlined selection of f32 reads is rounded once: true
-rrp_selection: a selection over arithmetic is not rounded (gh-ocannl-1965): true
+rrp_selection: both f32 arms are read rounded: true
+rrp_selection: an arithmetic arm is not rounded (gh-ocannl-1965), the read beside it is: true
 rrp_selection: a selection of reads that do not narrow is not rounded: true
 rrp_selection_dead_arithmetic: the materialized twin equals the host's arithmetic bitwise: true
 rrp_selection_dead_arithmetic: a misplaced rounding would differ in every cell: true
@@ -67,4 +67,19 @@ rrp_selection_integer_literal (undecided): the node is inlined, not materialized
 rrp_selection_integer_literal (undecided): the result equals the materialized twin bitwise: true
 rrp_selection_integer_literal (declared virtual): the node is inlined, not materialized: true
 rrp_selection_integer_literal (declared virtual): the result equals the materialized twin bitwise: true
-rrp_selection: a selection whose narrowing arm is never taken is not rounded (gh-ocannl-1965): true
+rrp_selection_readers: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_readers (undecided): the node is inlined, not materialized: true
+rrp_selection_readers (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_readers (declared virtual): the node is inlined, not materialized: true
+rrp_selection_readers (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_recurrence: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_recurrence: a misplaced rounding would differ in every cell: true
+rrp_selection_recurrence (undecided): the node is inlined, not materialized: true
+rrp_selection_recurrence (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_recurrence (declared virtual): the node is inlined, not materialized: true
+rrp_selection_recurrence (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_f64: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_f64 (undecided): the node is inlined, not materialized: true
+rrp_selection_f64 (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_f64 (declared virtual): the node is inlined, not materialized: true
+rrp_selection_f64 (declared virtual): the result equals the materialized twin bitwise: true

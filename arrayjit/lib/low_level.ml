@@ -2632,80 +2632,6 @@ let scope_id_retracts_to_buffer ?retractable_observable_scopes plc (id : scope_i
   && ((not (keeps_observable_scope plc id.tn))
      || Option.exists retractable_observable_scopes ~f:(fun s -> Set.mem s id))
 
-(* The value a projection passes on: [Identity], [Arg1] and [Arg2] compute nothing. *)
-let rec strip_projections = function
-  | Unop (Identity, (v, _)) | Binop (Arg1, (v, _), _) | Binop (Arg2, _, (v, _)) ->
-      strip_projections v
-  | v -> v
-
-(* The precision of the stored value [llsc] reads: a tensor's or a merge buffer's load, a local's
-   read, the scope computing a local (which holds its value at its node's precision), or a rounding,
-   which reads as what it rounded to. [None] for anything computed. *)
-let stored_read_prec (llsc : scalar_t) =
-  match llsc with
-  | Get (tn, _)
-  | Get_dynamic { tn; _ }
-  | Get_merge_buffer (tn, _)
-  | Get_local { tn; _ }
-  | Local_scope { id = { tn; _ }; _ } ->
-      Some (Lazy.force tn.Tn.storage_prec)
-  | Unop (Round_prec, (_, from)) -> Some from
-  | _ -> None
-
-(* Whether a value stored at [from] changes when converted to [to_]. A packed integer is not a
-   number the conversion rounds. *)
-let narrows_into ~to_ ~from =
-  (match Ops.prec_family from with Packed_integer -> false | _ -> true)
-  && not (Ops.widens_exactly ~from ~to_)
-
-(* gh-ocannl-2811: the precision to round an inlined node's value to, where every write to its local
-   only selects among stored values -- a [Where] whose arms are reads (the local's own included: a
-   range guard keeping the previous value), literals or such selections -- one of them a read that
-   does not widen exactly into the node's narrow float, or an integer literal that float cannot
-   hold. Rounding commutes with selection, so this is a narrowing read (gh-ocannl-1866): the
-   materialized node's store rounds the value, and the virtual one otherwise holds it unrounded
-   wherever the backend computes the format wider. No write reads anything else, so the local's
-   final value is one of those selected values, the one the store rounds.
-
-   The body is judged as [close_replay] leaves it: an arm a decided condition never takes is gone,
-   so a narrowing read that can be selected is always seen, and one that never is does not make the
-   node round (what it yields is then virtual arithmetic, gh-ocannl-1965's, or a value already at
-   its precision). The rounding wraps the scope, which keeps the store's evaluation (the selection
-   renders at the compute precision, as the store's does), and is decided here because simplifying
-   the arms can collapse an arm's scope into arithmetic. Arithmetic in an arm, a [Max] or a [Relu]
-   included, and an accumulation are gh-ocannl-1965's: they stay at the compute precision. A write
-   with no [Where] is a cast, which {!narrowing_read} has. A [Constant] is rounded at lowering in
-   either placement (gh-ocannl-2046); a [Constant_bits] is not. *)
-let selection_rounding (id : scope_id) (body : t) : Ops.prec option =
-  let prec = Lazy.force id.tn.Tn.storage_prec in
-  (* [Some narrowing] for a value selected among stored values, [None] for one computed. *)
-  let rec selected v =
-    match strip_projections v with
-    | Constant _ -> Some false
-    | Constant_bits b ->
-        let x = Int64.to_float b in
-        Some
-          (not
-             (Int64.equal (Int64.of_float_unchecked x) b && Float.equal (Ops.round_to_prec prec x) x))
-    | Ternop (Where, _, (a, _), (b, _)) -> Option.map2 (selected a) (selected b) ~f:( || )
-    | v -> Option.map (stored_read_prec v) ~f:(fun from -> narrows_into ~from ~to_:prec)
-  in
-  (* The values written to the local; [None] where the body does anything else. *)
-  let rec writes = function
-    | Set_local (id', v) when equal_scope_id id id' -> Some [ v ]
-    | Seq (a, b) -> Option.map2 (writes a) (writes b) ~f:( @ )
-    | For_loop { body; _ } | If { body; _ } -> writes body
-    | Noop | Comment _ -> Some []
-    | _ -> None
-  in
-  let is_where v = match strip_projections v with Ternop (Where, _, _, _) -> true | _ -> false in
-  match writes body with
-  | Some vs when Ops.is_narrow_float prec && List.exists vs ~f:is_where -> (
-      match Option.all (List.map vs ~f:selected) with
-      | Some narrowing when List.exists narrowing ~f:Fn.id -> Some prec
-      | _ -> None)
-  | _ -> None
-
 (* gh-ocannl-2258, gh-ocannl-2551: [Local_scope] binders living directly in a statement's scalar
    expression (outside any nested [Local_scope] body). [C_syntax.pp_local_defs] declares them in the
    containing statement's shared block and orders their dependencies, so sibling operands of the
@@ -5108,10 +5034,7 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
   in
   let replay_scope (id : scope_id) orig_indices body =
     if can_retract_observable_scope id.tn then Hash_set.add retractable_observable_scopes id;
-    let scope = Local_scope { id; body; orig_indices; mint = Inlined_computation } in
-    match selection_rounding id body with
-    | Some prec -> Unop (Ops.Round_prec, (scope, prec))
-    | None -> scope
+    Local_scope { id; body; orig_indices; mint = Inlined_computation }
   in
   (* gh-ocannl-2493, gh-ocannl-2510: a shared-loop capture leaves later candidates in [store_pf], so
      an earlier candidate's stored template can retain a [Get] of a later virtual candidate. Expand
@@ -7177,6 +7100,32 @@ let rec renders_no_wider ~prec (value : scalar_t) =
   | Ternop (FMA, _, _, _) -> true
 
 let typed_at ~prec value = renders_no_wider ~prec value && not (int_typed value)
+
+(* The value a projection passes on: [Identity], [Arg1] and [Arg2] compute nothing. *)
+let rec strip_projections = function
+  | Unop (Identity, (v, _)) | Binop (Arg1, (v, _), _) | Binop (Arg2, _, (v, _)) ->
+      strip_projections v
+  | v -> v
+
+(* The precision of the stored value [llsc] reads: a tensor's or a merge buffer's load, a local's
+   read, the scope computing a local (which holds its value at its node's precision), or a rounding,
+   which reads as what it rounded to. [None] for anything computed. *)
+let stored_read_prec (llsc : scalar_t) =
+  match llsc with
+  | Get (tn, _)
+  | Get_dynamic { tn; _ }
+  | Get_merge_buffer (tn, _)
+  | Get_local { tn; _ }
+  | Local_scope { id = { tn; _ }; _ } ->
+      Some (Lazy.force tn.Tn.storage_prec)
+  | Unop (Round_prec, (_, from)) -> Some from
+  | _ -> None
+
+(* Whether a value stored at [from] changes when converted to [to_]. A packed integer is not a
+   number the conversion rounds. *)
+let narrows_into ~to_ ~from =
+  (match Ops.prec_family from with Packed_integer -> false | _ -> true)
+  && not (Ops.widens_exactly ~from ~to_)
 
 let narrowing_read ~scope_prec (llsc : scalar_t) =
   Ops.is_narrow_float scope_prec
@@ -14677,15 +14626,8 @@ let instantiate_at_synthetic_read ~(placements : Tn.Placements.t) ~static_indice
           (Hashtbl.create (module Tnode))
           ~input_scopes:(Set.empty (module Scope_id))
           ~static_indices:(static_indices @ List.rev !reader)
-          (let scope =
-             Local_scope { id; body; orig_indices = call_args; mint = Inlined_computation }
-           in
-           (* The rounding [replay_scope] wraps the emitted read in. *)
-           Set_local
-             ( sink,
-               match selection_rounding id body with
-               | Some prec -> Unop (Ops.Round_prec, (scope, prec))
-               | None -> scope )))
+          (Set_local
+             (sink, Local_scope { id; body; orig_indices = call_args; mint = Inlined_computation })))
   with Utils.User_error m | Invalid_argument m | Failure m -> Error m
 
 (* gh-ocannl-637, gh-ocannl-1011: the modeled op count of one read of a flip candidate — the cost
@@ -15518,6 +15460,55 @@ let canonicalize_sub_accumulations (llc : t) : t =
   in
   go ~enclosing_for:[] llc
 
+(* gh-ocannl-2811: a narrow node's store that selects with [Where] reads its selected values as the
+   store rounds them. Rounding commutes with selection, so a narrowing read in an arm -- one
+   {!narrows_into} the node's precision, through projections and nested [Where]s, never under an
+   operator -- is a narrowing read of the node (gh-ocannl-1866), and gets its [Round_prec] here, in
+   the producer's own code, before any placement or reader sees it. The materialized store then
+   rounds once where it would have rounded the arm too, and a virtual node holds the rounded value
+   wherever it is inlined, whichever arms a reader's replay elides and whatever a later write of the
+   same node observes. Before, a virtual node held the unrounded value wherever the backend computes
+   the format wider, and a materialized store rounded an arm wider than the compute precision twice
+   (f64 through f32). An integer literal ([Constant_bits]) the format cannot hold becomes its
+   rounded [Constant]; a [Constant] is rounded at lowering (gh-ocannl-2046). An arm computing
+   anything, [Max] or [Relu] included, is gh-ocannl-1965's: a virtual node keeps it at the compute
+   precision. A store whose value is not a selection is a cast, or arithmetic, and keeps its own
+   rules. *)
+let round_selected_reads (llc : t) : t =
+  let rec arm ~prec ((v, _) as a : scalar_arg) : scalar_arg =
+    match v with
+    | Ternop (Where, c, x, y) -> (Ternop (Where, c, arm ~prec x, arm ~prec y), prec)
+    | Unop (Identity, x) -> (Unop (Identity, arm ~prec x), prec)
+    | Binop (Arg1, x, y) -> (Binop (Arg1, arm ~prec x, y), prec)
+    | Binop (Arg2, x, y) -> (Binop (Arg2, x, arm ~prec y), prec)
+    | Constant_bits b ->
+        let x = Int64.to_float b in
+        let rounded = Ops.round_to_prec prec x in
+        if Int64.equal (Int64.of_float_unchecked x) b && Float.equal rounded x then a
+        else (Constant rounded, prec)
+    | _ -> (
+        match stored_read_prec v with
+        | Some from when narrows_into ~from ~to_:prec -> (Unop (Round_prec, (v, prec)), prec)
+        | _ -> a)
+  in
+  let rec stmt (c : t) : t =
+    match c with
+    | Set ({ tn; llsc; _ } as set) when Ops.is_narrow_float (Lazy.force tn.Tn.storage_prec) -> (
+        match strip_projections llsc with
+        | Ternop (Where, _, _, _) ->
+            let prec = Lazy.force tn.Tn.storage_prec in
+            Set { set with llsc = fst (arm ~prec (llsc, prec)) }
+        | _ -> c)
+    | Seq (a, b) -> Seq (stmt a, stmt b)
+    | For_loop ({ body; _ } as l) -> For_loop { l with body = stmt body }
+    | If ({ body; _ } as g) -> If { g with body = stmt body }
+    | Scan_loop ({ body; _ } as l) -> Scan_loop { l with body = stmt body }
+    | Noop | Comment _ | Staged_compilation _ | Workgroup_barrier | Zero_out _ | Set _
+    | Set_dynamic _ | Set_from_vec _ | Set_local _ | Declare_local _ | Tile_mma _ ->
+        c
+  in
+  stmt llc
+
 let optimize_proc ~blends_value_selects ~accum_prec (input_ctx : optimize_ctx) static_indices llc =
   (* gh-ocannl-584: the pipeline's entry gate for scope purity, ahead of the analysis cache so a
      digest hit cannot skip it. Codegen's gate alone would not do: [hoist_cross_statement_cse] lifts
@@ -15540,6 +15531,7 @@ let optimize_proc ~blends_value_selects ~accum_prec (input_ctx : optimize_ctx) s
   (* gh-ocannl-1709: an operand annotation a homogeneous operator would ignore is a request, not a
      description, refused while it is still the builder's shape. *)
   validate_operand_precisions ~site:"Low_level.optimize_proc" llc;
+  let llc = round_selected_reads llc in
   let llc = canonicalize_sub_accumulations llc in
   specialize_proc ~blends_value_selects ~accum_prec input_ctx
     (cached_analyze_proc static_indices llc)
