@@ -299,8 +299,11 @@ let run_routine (ctx, routine) =
 let () =
   let d, report, call_compiles, compile, shipping, _, ios = deferred () in
   hit_claim ios "deferred: the warm search is a cache hit" (Option.exists report ~f:replay);
-  p "deferred: nothing compiled for the ship before compile_deferred"
-    (Option.exists report ~f:(fun r -> r.Autotune.compiles = call_compiles));
+  (* The call compiled only what its report counts, and on a hit that is the replay alone: a ship
+     compiled before the report would be counted beside it, one compiled after outside it. *)
+  hit_claim ios "deferred: nothing compiled for the ship before compile_deferred"
+    (Option.exists report ~f:(fun r ->
+         r.Autotune.compiles = call_compiles && compiled_only_its_replay r));
   let first = compile () in
   let second = compile () in
   hit_claim ios "deferred: the shipped routine is the validated code linked again, no compile"
