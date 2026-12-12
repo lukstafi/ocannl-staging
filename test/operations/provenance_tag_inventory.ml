@@ -65,9 +65,6 @@ let phases =
    one of these, or a pin that stops colliding is refused. *)
 let pinned =
   [
-    ( 176,
-      [ "176:stage-packed-tile"; "176:tensorize-acc-tile" ],
-      "two schedule tile placements that were one integer before gh-ocannl-609" );
     ( 178,
       [ "178:fission-live-range-crossing"; "178:mma-fragment" ],
       "a fission promotion and a tensor-core fragment placement that were one integer before \
