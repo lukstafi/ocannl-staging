@@ -1022,15 +1022,12 @@ let recognize_numeric_literal expr =
   match expr with
   | { pexp_desc = Pexp_constant constant; _ } ->
       Option.map (kind constant) ~f:(fun kind -> (kind, expr, None))
-  | {
-   pexp_desc =
-     Pexp_constraint
-       ( ({ pexp_desc = Pexp_constant constant; _ } as value),
-         { ptyp_desc = Ptyp_constr ({ txt = Lident basis; _ }, []); ptyp_loc; _ } );
-   _;
-  } ->
-      Option.map (kind constant) ~f:(fun kind ->
-          (kind, value, Some (Ast_builder.Default.estring ~loc:ptyp_loc basis)))
+  | { pexp_desc = Pexp_constraint (({ pexp_desc = Pexp_constant constant; _ } as value), typ); _ }
+    ->
+      Option.map
+        (Option.both (kind constant) (axis_basis_of_type typ))
+        ~f:(fun (kind, basis) ->
+          (kind, value, Some (Ast_builder.Default.estring ~loc:typ.ptyp_loc basis)))
   | _ -> None
 
 (* Whether evaluating [e] can have no effect: a variable or a constant. *)
