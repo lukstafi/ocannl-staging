@@ -97,17 +97,56 @@ r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: solves: true
 r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, o first: r = 1_rgb, o = 1_bcast_if_1, w = 2_default
 [o; r] then [k; r], each with total 1: solves: true
 shared factor: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
-[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, r's total first: solves: true
-[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, r's total first: r = 1_default, o = 1_bcast_if_1, q = 1_default, w = 2_default
-[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, [o; q]'s total first: solves: true
+[o; q], [r], r^o = 2, w ⊑ o, w^q = 3, r's total first: r = 1_default, o = 1_bcast_if_1, q = 1_bcast_if_1, w = 2_default
 [o; q], [r], r^o = 2, w ⊑ o, w^q = 3, [o; q]'s total first: r = 1_default, o = 1_bcast_if_1, q = 1_bcast_if_1, w = 2_default
+[o; q], [r], r^o = 2, w ⊑ o, w^q = 3: solves: true
+[o; q], [r], r^o = 2, w ⊑ o, w^q = 3: every order gives the same answer: true
+[o; q], [r; a; b], r^o = 2, w ⊑ o, w^q = 3, [r; a; b]'s total first: r = 1_default, o = 1_bcast_if_1, q = 1_bcast_if_1, w = 2_default, a = 1_bcast_if_1, b = 1_bcast_if_1
+[o; q], [r; a; b], r^o = 2, w ⊑ o, w^q = 3, [o; q]'s total first: r = 1_default, o = 1_bcast_if_1, q = 1_bcast_if_1, w = 2_default, a = 1_bcast_if_1, b = 1_bcast_if_1
+[o; q], [r; a; b], r^o = 2, w ⊑ o, w^q = 3: solves: true
+[o; q], [r; a; b], r^o = 2, w ⊑ o, w^q = 3: every order gives the same answer: true
 [k], then [r; o; k] under the concatenation and the window: solves: true
 earlier [k]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
 [x], then [x; k]: solves: true
-[x], then [x; k]: x = 1_default, k = 1_default
+[x], then [x; k]: x = 1_bcast_if_1, k = 1_bcast_if_1
 [a; b], a^k = 2, then [k; r]: solves: true
 [a; b], a^k = 2, then [k; r]: a = 1_bcast_if_1, b = 1_bcast_if_1, k = 1_default, r = 1_default
 [x], [x; k], then [r; o; k] under the concatenation and the window: solves: true
 [x], [x; k], [r; o; k]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
-one total over [r; o; k] under the concatenation and the window is refused: true
+one total over r, o, k under the concatenation and the window, [r; o; k]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+one total over r, o, k under the concatenation and the window, [k; o; r]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+one total over r, o, k under the concatenation and the window, [o; k; r]: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+one total over r, o, k under the concatenation and the window, [r; o; k] after its equations: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+one total over r, o, k under the concatenation and the window: r and o take the top, k the window's plain 1: true
+one total over r, o, twenty more and k, as listed: r = 1_bcast_if_1, o = 1_bcast_if_1, e0 = 1_bcast_if_1, e1 = 1_bcast_if_1, e2 = 1_bcast_if_1, e3 = 1_bcast_if_1, e4 = 1_bcast_if_1, e5 = 1_bcast_if_1, e6 = 1_bcast_if_1, e7 = 1_bcast_if_1, e8 = 1_bcast_if_1, e9 = 1_bcast_if_1, e10 = 1_bcast_if_1, e11 = 1_bcast_if_1, e12 = 1_bcast_if_1, e13 = 1_bcast_if_1, e14 = 1_bcast_if_1, e15 = 1_bcast_if_1, e16 = 1_bcast_if_1, e17 = 1_bcast_if_1, e18 = 1_bcast_if_1, e19 = 1_bcast_if_1, k = 1_default
+one total over r, o, twenty more and k: all but k take the top, k the window's plain 1: true
+a total of 1 over a repeated factor, [x; x]: x = 1_bcast_if_1
+a total of 1 over a repeated factor, [x; y], then x = y: x = 1_bcast_if_1, y = 1_bcast_if_1
+a repeated or aliased factor takes the top: true
+[r; a; b], [o; t], r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, [r; a; b]'s total first: r = 1_rgb, o = 1_bcast_if_1, w = 2_default, a = 1_bcast_if_1, b = 1_bcast_if_1, t = 1_bcast_if_1
+[r; a; b], [o; t], r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2, [o; t]'s total first: r = 1_rgb, o = 1_bcast_if_1, w = 2_default, a = 1_bcast_if_1, b = 1_bcast_if_1, t = 1_bcast_if_1
+[r; a; b], [o; t], r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2: solves: true
+[r; a; b], [o; t], r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2: every order gives the same answer: true
+[k] and [r; o; k], as pinned above: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+[k] and [r; o; k], reversed: r = 1_bcast_if_1, o = 1_bcast_if_1, k = 1_default
+[k] and [r; o; k]: every order gives the same answer: true
+[x] and [x; k], as pinned above: x = 1_bcast_if_1, k = 1_bcast_if_1
+[x] and [x; k], reversed: x = 1_bcast_if_1, k = 1_bcast_if_1
+[x] and [x; k]: every order gives the same answer: true
+[a; b], a^k = 2, [k; r], as pinned above: a = 1_bcast_if_1, b = 1_bcast_if_1, k = 1_default, r = 1_default
+[a; b], a^k = 2, [k; r], reversed: a = 1_bcast_if_1, b = 1_bcast_if_1, k = 1_default, r = 1_default
+[a; b], a^k = 2, [k; r]: every order gives the same answer: true
+r * o = 1, r^o = 2_rgb, 2_default bounds both: Stage1 holds a size claim on each of r and o: true
+r * o = 1, r^o = 2_rgb, 2_default bounds both, [r; o]: refused: solved dimensions for axis: different bases
+r * o = 1, r^o = 2_rgb, 2_default bounds both, [o; r]: refused: solved dimensions for axis: different bases
+r * o = 1, r^o = 2_rgb, 2_default bounds both: every order is refused: true
+r * o = 1, r^o = 2_rgb, 2_default bounds both: every order gives the same answer: true
+[r], [o], r^o = 2_default under 1_rgb bounds, [r] first: refused: dimension comparison for axis: different bases
+[r], [o], r^o = 2_default under 1_rgb bounds, [o] first: refused: dimension comparison for axis: different bases
+[r], [o], r^o = 2_default under 1_rgb bounds: every order is refused: true
+[r], [o], r^o = 2_default under 1_rgb bounds: every order gives the same answer: true
+a total of 3 over [v] and a strict v = 3_rgb, the total first: refused: solved dimensions for axis: different bases
+a total of 3 over [v] and a strict v = 3_rgb, the data first: v = 3_rgb
+the total first: refused, as intended: true
+the data first: v = 3_rgb: true
 set_equal refuses a closed broadcast top against a plain 1: true
