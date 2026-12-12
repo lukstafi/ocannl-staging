@@ -1435,19 +1435,14 @@ if harness_leg '12: an upper-edge fill fit stops the driver unless admitted; FIL
   runs_on_after_crash() { # SUBJECT RUN
     drive "$1" "$2" "${fill_mode[@]}" STUB_ISSUE=crash &&
       [[ $got == 1 ]] && ! grep -qF 'stopping' "$TMP/runs/$2/stdout" &&
-      [[ -s "$TMP/runs/$2/$shipped_err" ]] && ! grep -qF '"key":"model_fill_threads"' "$TMP/runs/$2/$shipped_err"
-  }
-  check 'an issue cell crashing under valid arguments leaves the ranking cells to run without its fit, the run failed' \
-    runs_on_after_crash "$SRC" crash
-  # gh-ocannl-2812: the arm that ran under the shipped constants is reported as `shipped`.
-  labels_failed_fit_shipped() { # SUBJECT RUN
-    runs_on_after_crash "$1" "$2" &&
+      [[ -s "$TMP/runs/$2/$shipped_err" ]] && ! grep -qF '"key":"model_fill_threads"' "$TMP/runs/$2/$shipped_err" &&
+      # gh-ocannl-2812: the arm that ran under the shipped constants is reported as `shipped`.
       ! compgen -G "$TMP/runs/$2/out/rank_*_fitted.*" >/dev/null &&
       grep -q '^shipped' "$TMP/runs/$2/out/rank_wgrad_1x32x32x32_agreement.txt" &&
       ! grep -q '^fitted' "$TMP/runs/$2/out/rank_wgrad_1x32x32x32_agreement.txt"
   }
-  check 'a failed issue cell leaves its arm named shipped in the cells and the agreement report' \
-    labels_failed_fit_shipped "$SRC" crash-label
+  check 'an issue cell crashing under valid arguments leaves the ranking cells to run without its fit, named shipped, the run failed' \
+    runs_on_after_crash "$SRC" crash
   n=0
   for spec in "${fill_mode[*]} FILL_CANDIDATES=0,2048|FILL_CANDIDATES must be comma-separated positive thread counts" \
     "${fill_mode[*]} ADMIT_UPPER_EDGE_FILL=yes|ADMIT_UPPER_EDGE_FILL must be 0 or 1" \
@@ -1469,7 +1464,7 @@ if harness_leg '12: an upper-edge fill fit stops the driver unless admitted; FIL
   always_fitted=$(mutant always-fitted \
     '{ sub(/if \$issue_fit_added; then fitted_arm=fitted; fi/, "fitted_arm=fitted") } { print }') ||
     exit 2
-  expect_rejected 'an arm named fitted after its issue cell failed' "$always_fitted" labels_failed_fit_shipped \
+  expect_rejected 'an arm named fitted after its issue cell failed' "$always_fitted" runs_on_after_crash \
     '^== cell rank_wgrad_1x32x32x32_fitted'
 fi
 if harness_leg '13: a bandwidth or calibrate cell rejecting its arguments stops the driver'; then
