@@ -9211,9 +9211,9 @@ let%debug4_sexp solve_proj_equations ?(clamp_padded = false) (eqs : proj_equatio
       let repr = repr_of p in
       Utils.mref_add_missing projs repr ~f:(fun () -> Idx.(Iterator (get_symbol ()))));
 
-  (* Whether two indices index alike: an [Iterator] equals the [Concat] of that one iterator. Every
-     check of an existing index against a derived one -- the concat-target and shift-target passes
-     and the deferred equations -- compares by it (gh-ocannl-2803). *)
+  (* Whether two indices index alike: an [Iterator] equals the [Concat] of that one iterator. The
+     concat-target pass, the shift-target pass and the deferred-equation checks below compare by it
+     (gh-ocannl-2803). *)
   let same_index idx1 idx2 =
     Idx.equal_axis_index idx1 idx2
     ||

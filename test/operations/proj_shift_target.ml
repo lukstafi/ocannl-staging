@@ -13,9 +13,10 @@
    [Concat] or not, is still refused by the shift pass.
 
    The existing index comes from a [Solved] side (a projection-axis environment, as in
-   [proj_window_verify]). No route through [Shape] solves an axis to a [Concat] index: [Shape]'s
-   static indices are [Fixed_idx], and [get_proj_equations] gives a concatenated axis a [Concat]
-   projection, not a solved index. So the equations are built here by hand. *)
+   [proj_window_verify]). No route through [Shape] solves an axis to a [Concat] index: the one
+   projection-axis environment [Shape] builds maps a batch slice to [Iterator] of its static symbol,
+   and [get_proj_equations] gives a concatenated axis a [Concat] projection, not a solved index. So
+   the equations are built here by hand. *)
 
 open Base
 open Ocannl.Operation.DSL_modules
