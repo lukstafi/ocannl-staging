@@ -10726,9 +10726,9 @@ let peel_accum_nest_reported ?(extra_level = fun _ _ -> false) ?(dominating_guar
            refusals describe an accumulation base — a cell that varies across the peeled levels, a
            cell the lanes an admitted guard selects among share — and a statement that is not an
            accumulation at all has neither property: reporting [Refused_cell_varies] for an ordinary
-           [out[k] = x[k]] would hand a [~report] consumer a reason its own contract denies. Which
-           of the three it was is precisely what a form claim cannot see (gh-ocannl-733), so the
-           three stay distinct once the shape admits them. *)
+           [out[k] = x[k]] would hand a consumer of the report a reason its own contract denies.
+           Which of the three it was is precisely what a form claim cannot see (gh-ocannl-733), so
+           the three stay distinct once the shape admits them. *)
         let base =
           match llsc with
           | Local_scope { id; body = sbody; orig_indices = _; mint = _ } ->

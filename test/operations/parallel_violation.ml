@@ -56,7 +56,13 @@ let validate ~reassociable llc () =
 let classified ~reassociable llc () =
   LL.validate_parallel_classified ~warp_size:32 ~reassociable ~fork_join:true placements llc
 
-let is_bug = function Some (Invalid_argument _) -> true | _ -> false
+(* What the callback raises on its own: a propagated failure is that exception, message and all, not
+   some [Invalid_argument] a wrapper minted in its place. *)
+let callback_failure = match broken s with _ -> None | exception Invalid_argument msg -> Some msg
+
+let is_bug = function
+  | Some (Invalid_argument msg) -> Option.equal String.equal (Some msg) callback_failure
+  | _ -> false
 
 let () =
   p "legal: no violation" (Option.is_none (violation ~reassociable:honest legal));
