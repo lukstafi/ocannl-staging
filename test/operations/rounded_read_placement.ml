@@ -29,8 +29,9 @@
    collapse the scope -- and it must not, under the rounding (there is no misplaced rounding to
    tell: rounding to f32 is the identity here).
 
-   Leg 7 is structural: a rounded read of a node copied from a merge buffer, which [Ll_test] cannot
-   execute. The copy's scope collapses to the merge-buffer load, which the rounding holds. *)
+   - leg 7, a node copied from a merge buffer: its scope collapses to the merge-buffer load, which
+   the rounding then holds (executed in a context whose merge buffer a copy filled, and pinned
+   structurally too). *)
 
 (* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
    constant that feeds no sum *)
@@ -80,7 +81,8 @@ let every_backend = Verdict.leg ~when_:true ~on:backend ()
 let f64_leg =
   Verdict.leg ~when_:(Context.codegen_capabilities (Context.auto ())).supports_f64 ~on:backend ()
 
-let check ?wrong ?(leg = every_backend) ~label ~first_id ~(build : node:node -> _) ~want () =
+(* [?ctx] makes the context each run executes in (leg 7's carries a merge buffer). *)
+let check ?wrong ?(leg = every_backend) ?ctx ~label ~first_id ~(build : node:node -> _) ~want () =
   let run ~name ~first_id ~placement =
     let u, inputs, out, llc = build ~node:(node_maker ~first_id) in
     let materialized = out :: List.map inputs ~f:fst in
@@ -94,7 +96,9 @@ let check ?wrong ?(leg = every_backend) ~label ~first_id ~(build : node:node -> 
     in
     let o, got =
       with_pinned_virtualize_settings (fun () ->
-          Ll_test.optimize_and_execute ~materialized ~name llc
+          Ll_test.optimize_and_execute
+            ?ctx:(Option.map ctx ~f:(fun f -> f ()))
+            ~materialized ~name llc
             ~seed:(inputs @ [ (out, Ll_test.blank n) ])
             ~read:[ out ])
     in
@@ -259,23 +263,45 @@ let () =
     ~wrong:(Array.init n ~f:(fun i -> s i *. (2. +. Float.ldexp 1. (-10))))
     ()
 
-(* === leg 7: a node copied from a merge buffer, read rounded in the same routine === *)
+(* === leg 7: a node copied from a merge buffer, read rounded in the same routine ===
+
+   [u = merge(src)], [out = round16(u)]: [u]'s scope collapses to the merge-buffer load (an exact
+   load), which the rounding then holds. Each run executes in a context whose merge buffer holds
+   [src]'s values, copied there from a seeding context. [src] lies a quarter of an f16 ulp off
+   integers, so an omitted rounding differs in every cell. *)
 let () =
-  let node = node_maker ~first_id:10140 in
-  let src = node "msrc" and u = node "mu" and out = node "mout" in
+  let src = Ll_test.node_factory ~first_id:10140 ~dims:[| n |] () "rrp_msrc" in
   Ll_test.materialize src;
-  Ll_test.materialize out;
-  let k = Ll_test.sym () and i = Ll_test.sym () in
-  let llc =
-    Ll_test.seq
-      (Ll_test.loop_n k n
-         (Ll_test.set_at u (Ll_test.iter k) (LL.Get_merge_buffer (src, [| Ll_test.iter k |]))))
-      (Ll_test.loop_n i n (Ll_test.set_at out (Ll_test.iter i) (rounded u i)))
+  let src_vals = Array.init n ~f:(fun i -> whole i +. Float.copysign delta (whole i)) in
+  let src_ctx =
+    let k = Ll_test.sym () in
+    let seed_llc = Ll_test.loop_n k n (Ll_test.set_at src (Ll_test.iter k) (Ll_test.c 0.)) in
+    let o = Ll_test.optimize ~materialized:[ src ] ~name:"rrp_merge_seed" seed_llc in
+    let ctx, _ = Ll_test.link ~name:"rrp_merge_seed" o in
+    Context.set_values ctx src src_vals
   in
+  let ctx () = Context.copy ~into_merge_buffer:Copy ~src:src_ctx ~dst:(Context.auto ()) src in
+  let build ~(node : node) =
+    let u = node "mu" and out = node "mout" in
+    let k = Ll_test.sym () and i = Ll_test.sym () in
+    let llc =
+      Ll_test.seq
+        (Ll_test.loop_n k n
+           (Ll_test.set_at u (Ll_test.iter k) (LL.Get_merge_buffer (src, [| Ll_test.iter k |]))))
+        (Ll_test.loop_n i n (Ll_test.set_at out (Ll_test.iter i) (rounded u i)))
+    in
+    (u, [], out, llc)
+  in
+  check ~ctx ~label:"rrp_merge" ~first_id:10150 ~build ~want:(Array.init n ~f:whole) ~wrong:src_vals
+    ();
   (* Before, optimizing raised [Operand_precision_malformed]: the validator admitted no merge-buffer
      load under a rounding. *)
-  let o = with_pinned_virtualize_settings (fun () -> Ll_test.optimize ~name:"rrp_merge" llc) in
-  p "merge copy: the rounding holds the merge-buffer load"
+  let _, _, out, llc = build ~node:(node_maker ~first_id:10190) in
+  let o =
+    with_pinned_virtualize_settings (fun () ->
+        Ll_test.optimize ~materialized:[ out ] ~name:"rrp_merge_form" llc)
+  in
+  p "rrp_merge: the rounding holds the merge-buffer load"
     (Ll_test.count_scalar o.LL.llc ~f:(function
        | LL.Unop (Ops.Round_prec, (LL.Get_merge_buffer _, _)) -> true
        | _ -> false)

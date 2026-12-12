@@ -33,4 +33,10 @@ rrp_self_f64 (undecided): the node is inlined, not materialized: true
 rrp_self_f64 (undecided): the result equals the materialized twin bitwise: true
 rrp_self_f64 (declared virtual): the node is inlined, not materialized: true
 rrp_self_f64 (declared virtual): the result equals the materialized twin bitwise: true
-merge copy: the rounding holds the merge-buffer load: true
+rrp_merge: the materialized twin equals the host's arithmetic bitwise: true
+rrp_merge: a misplaced rounding would differ in every cell: true
+rrp_merge (undecided): the node is inlined, not materialized: true
+rrp_merge (undecided): the result equals the materialized twin bitwise: true
+rrp_merge (declared virtual): the node is inlined, not materialized: true
+rrp_merge (declared virtual): the result equals the materialized twin bitwise: true
+rrp_merge: the rounding holds the merge-buffer load: true
