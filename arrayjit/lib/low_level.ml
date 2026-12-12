@@ -15473,21 +15473,31 @@ let canonicalize_sub_accumulations (llc : t) : t =
    directly, as a narrowing read does: a materialized store of an f64 or integer leaf used to
    convert through the compute precision first, rounding twice; an integer literal ([Constant_bits])
    keeps its int64 conversion, the backend's exact codec, and a [Constant] is rounded at lowering
-   (gh-ocannl-2046). A [Where] with an arm computing anything, a [Max] or a [Relu] included, is
-   arithmetic: gh-ocannl-1965's, untouched. *)
+   (gh-ocannl-2046). The tree is read as written, no condition consulted: a [Where] with an arm
+   computing anything, a [Max] or a [Relu] included, is arithmetic, gh-ocannl-1965's, untouched,
+   whether or not a condition can reach that arm. *)
 let round_selected_reads (llc : t) : t =
+  (* Whether [prec] holds the integer [b] exactly. Its odd part must fit the significand; then
+     [Int64.to_float] is exact, and [Ops.round_to_prec] decides the exponent range. *)
+  let int64_held ~prec b =
+    Int64.equal b 0L
+    ||
+    let odd = Int64.shift_right b (Int64.ctz b) in
+    let width = if Int64.equal odd (-1L) then 1 else 64 - Int64.clz (Int64.abs odd) in
+    width <= Ops.significand_bits prec
+    &&
+    let x = Int64.to_float b in
+    Float.equal (Ops.round_to_prec prec x) x
+  in
   let selection ~prec v =
-    (* [Some narrowing] over a [Where] tree of reads and literals, [None] for anything computed. A
-       literal condition selects one arm only: the other is never a value of the node. *)
+    (* [Some narrowing] over a [Where] tree of reads and literals, [None] for anything computed. The
+       tree is read as written: no condition is consulted, so an arm computing anything makes the
+       store arithmetic whether or not a condition reaches it. *)
     let rec leaves v =
       match strip_projections v with
-      | Ternop (Where, (Constant c, _), (a, _), (b, _)) -> leaves (if Float.(c <> 0.) then a else b)
       | Ternop (Where, _, (a, _), (b, _)) -> Option.map2 (leaves a) (leaves b) ~f:( || )
       | Constant _ -> Some false
-      | Constant_bits b ->
-          let x = Int64.to_float b in
-          let exact = Float.(abs x <= ldexp 1. 53) && Float.equal (Ops.round_to_prec prec x) x in
-          Some (not exact)
+      | Constant_bits b -> Some (not (int64_held ~prec b))
       | v -> Option.map (stored_read_prec v) ~f:(fun from -> narrows_into ~from ~to_:prec)
     in
     match strip_projections v with
@@ -15503,7 +15513,6 @@ let round_selected_reads (llc : t) : t =
     | Unop (Round_prec, (_, t)) when Ops.equal_prec t prec -> a
     | Constant_bits _ -> (Unop (Round_prec, (v, prec)), prec)
     | _ when Option.is_some (stored_read_prec v) -> (Unop (Round_prec, (v, prec)), prec)
-    (* A [Constant], or an arm a literal condition never takes. *)
     | _ -> a
   in
   let rec stmt (c : t) : t =

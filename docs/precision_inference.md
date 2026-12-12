@@ -43,7 +43,7 @@ That leaves one question for placement, the compiler's choice between keeping a 
 
 | What produces the value | Materialized | Virtual |
 | --- | --- | --- |
-| A narrowing read: a narrow node reading a tensor node or virtual node of a precision that does not widen exactly into it, such as a cast twin or a narrow slice of f32 data, or selecting among reads and literals with `where`, one of them narrowing (a reachable arm computing anything makes it arithmetic) | rounds | rounds |
+| A narrowing read: a narrow node reading a tensor node or virtual node of a precision that does not widen exactly into it, such as a cast twin or a narrow slice of f32 data, or selecting among reads and literals with `where`, one of them narrowing (an arm computing anything makes it arithmetic, whatever condition reaches it) | rounds | rounds |
 | An RNG draw | storage precision | storage precision |
 | A constant | rounds at lowering | rounds at lowering |
 | Arithmetic | rounds at the store | rounds only where compute precision equals storage |

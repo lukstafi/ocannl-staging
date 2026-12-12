@@ -1790,7 +1790,7 @@ files.
   k-blocked schedule's stored partials are the schedule's (`numerics.mli`).
   **A selection is a read** (gh-ocannl-2811): a narrow node's store whose value only selects --
   a `where` tree whose leaves are reads and literals -- and can select a value that narrows into
-  it (a read, or an integer literal it may not hold) rounds whichever value it selects. Rounding
+  it (a read, or an integer literal it does not hold, judged from the int64) rounds whichever value it selects. Rounding
   commutes with selection, so `Low_level.round_selected_reads` writes the store's rounding as a
   `Round_prec` on each read and integer leaf, in the producer's own code at the start of
   `optimize_proc`, before placement: every placement, every reader (whichever arms its replay
@@ -1800,8 +1800,8 @@ files.
   through the compute precision first, and an integer literal keeps its int64 conversion, the
   backend's exact codec. Do not move the decision to the inliner: a reader-side decision made two
   readers of one cell disagree, and an intermediate write stayed unrounded for a later write's
-  condition. A `where` with a reachable arm computing anything (`max`, `relu` included) is
-  arithmetic, and an accumulation is too: both stay under the contract above, and rounding them is
+  condition. A `where` with an arm computing anything (`max`, `relu` included) is arithmetic,
+  whatever condition reaches the arm (the tree is read as written), and an accumulation is too: both stay under the contract above, and rounding them is
   ahrefs/ocannl#2849's question. Pinned by `narrow_placement_contract`'s selection forms and
   `rounded_read_placement`'s leg 8.
 - **HIP's wide-f16/bf16 d boundary reads coordinates from the accumulator type, not from a

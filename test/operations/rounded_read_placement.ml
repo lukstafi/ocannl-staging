@@ -35,17 +35,18 @@
 
    - leg 8 (gh-ocannl-2811), a node with no rounded read that SELECTS among f32 reads, [u = where(m,
    v, y)]: the producer's store rounds each read and integer leaf of a selection that narrows, so
-   the inlined node holds what the store does. Executed against materialized twins: a selection
-   whose arithmetic arm a literal condition never takes; a producer scattered at [2 oh + wh] and
-   read linearly (its replay writes a zero first, then the selection under a range guard); two
-   readers of one cell, the full range and a fixed index whose replay elides an arm; a second write
-   whose condition reads the first; an f64 leaf a fixed-index reader folds to (on a backend
-   computing f64); and integer leaves converted once: an int64 literal above a bf16 midpoint that
-   f64 cannot see, one f16 holds as its cutoff 16384, and an int32 load above a bf16 midpoint that
-   f32 lands on. A selection with a reachable arithmetic arm is arithmetic, gh-ocannl-1965's:
-   executed, it holds the selected read as the backend computes the format. Pinned structurally:
-   both f32 reads are rounded, nothing in a selection with an arithmetic arm, nor reads that do not
-   narrow. *)
+   the inlined node holds what the store does. Executed against materialized twins: a producer
+   scattered at [2 oh + wh] and read linearly (its replay writes a zero first, then the selection
+   under a range guard); two readers of one cell, the full range and a fixed index whose replay
+   elides an arm; a second write whose condition reads the first; an f64 leaf a fixed-index reader
+   folds to (on a backend computing f64); integer leaves converted once (an int64 literal above a
+   bf16 midpoint that f64 cannot see, one f16 holds as its cutoff 16384, an int32 load above a bf16
+   midpoint that f32 lands on); and a virtual sum selected beside an int64 literal bf16 cannot hold.
+   Executed against the backend's compute precision, gh-ocannl-1965's arithmetic: a selection with
+   an arithmetic arm, reachable or under a float or integer literal condition that never takes it
+   (the tree is read as written), and a virtual sum selected beside an int64 literal bf16 holds
+   exactly. Pinned structurally: both f32 reads are rounded, nothing in a selection with an
+   arithmetic arm, nor reads that do not narrow. *)
 
 (* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
    constant that feeds no sum *)
@@ -373,33 +374,6 @@ let () =
     Ll_test.set_at out (Ll_test.iter i) (Ll_test.mul_own (at u i) (Ll_test.c 3.))
   in
   let v_seed = Array.init n ~f:(fun i -> whole i +. Float.copysign delta (whole i)) in
-  (* [u = where(m, v, where(1, z, a + b))]: the literal condition never takes the sum. *)
-  check ~label:"rrp_selection_dead_arithmetic" ~first_id:10300
-    ~build:(fun ~node ->
-      let m = node "dm" and v = node "dv" and z = node ~prec:half "dz" in
-      let a = node ~prec:half "da" and b = node ~prec:half "db" in
-      let u = node ~prec:half "du" and out = node "dout" in
-      let k = Ll_test.sym () and i = Ll_test.sym () in
-      let inner = Ll_test.where_own (Ll_test.c 1.) (at z k) (Ll_test.add_own (at a k) (at b k)) in
-      let llc =
-        Ll_test.seq
-          (Ll_test.loop_n k n
-             (Ll_test.set_at u (Ll_test.iter k) (Ll_test.where_own (at m k) (at v k) inner)))
-          (Ll_test.loop_n i n (times_three ~u ~out i))
-      in
-      ( u,
-        [
-          (m, Array.create ~len:n 1.);
-          (v, v_seed);
-          (z, Array.init n ~f:(fun i -> -.whole i));
-          (a, Array.create ~len:n 1.);
-          (b, Array.create ~len:n 0.5);
-        ],
-        out,
-        llc ))
-    ~want:(Array.init n ~f:(fun i -> 3. *. whole i))
-    ~wrong:(Array.init n ~f:(fun i -> 3. *. v_seed.(i)))
-    ();
   (* [p[2 oh + wh] = where(m, v, 0)], read at [t]: the replay solves [wh] and guards the range. *)
   check ~label:"rrp_selection_scattered" ~first_id:10320
     ~build:(fun ~node ->
@@ -572,36 +546,109 @@ let () =
     ~want:(Array.create ~len:n (3. *. Float.(ldexp 1. 24 + ldexp 1. 17)))
     ~wrong:(Array.create ~len:n (3. *. Float.ldexp 1. 24))
     ();
-  (* [u = where(m, v + v, y)], the mask selecting [y]: a selection with a reachable arithmetic arm
-     is arithmetic (gh-ocannl-1965), so the virtual node holds [y] as the backend computes f16 --
-     [y] itself where that is wider, rounded where it is not. *)
-  let wider =
-    not (Ops.equal_prec ((Context.codegen_capabilities (Context.auto ())).compute_prec half) half)
+  (* A selection with an arm computing anything is arithmetic (gh-ocannl-1965), whatever condition
+     reaches the arm: the tree is read as written. Executed virtual, [u] holds the value it selects
+     as the backend computes [prec] -- [selected] where that is wider, [rounded] where it is not. *)
+  let arithmetic_control ~label ~first_id ~prec ~build ~selected ~rounded =
+    let wider =
+      not (Ops.equal_prec ((Context.codegen_capabilities (Context.auto ())).compute_prec prec) prec)
+    in
+    let u, inputs, out, llc = build ~node:(node_maker ~first_id) in
+    Ll_test.virtualize u;
+    let _, got =
+      with_pinned_virtualize_settings (fun () ->
+          Ll_test.optimize_and_execute ~materialized:(out :: List.map inputs ~f:fst) ~name:label llc
+            ~seed:(inputs @ [ (out, Ll_test.blank n) ])
+            ~read:[ out ])
+    in
+    p_all2
+      (label ^ ": the virtual node holds the selected value as the backend computes it")
+      (List.hd_exn got)
+      (Array.init n ~f:(fun i -> 3. *. if wider then selected i else rounded i))
+      ~f:Float.equal
   in
-  let u, inputs, out, llc =
-    let node = node_maker ~first_id:10480 in
-    let m = node "am" and v = node "av" and y = node "ay" in
-    let u = node ~prec:half "au" and out = node "aout" in
-    let k = Ll_test.sym () and i = Ll_test.sym () in
+  (* [u = where(m, v + v, y)], the mask selecting [y]. *)
+  arithmetic_control ~label:"rrp_selection_arithmetic" ~first_id:10480 ~prec:half
+    ~build:(fun ~node ->
+      let m = node "am" and v = node "av" and y = node "ay" in
+      let u = node ~prec:half "au" and out = node "aout" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.set_at u (Ll_test.iter k)
+                (Ll_test.where_own (at m k) (Ll_test.add_own (at v k) (at v k)) (at y k))))
+          (Ll_test.loop_n i n (times_three ~u ~out i))
+      in
+      (u, [ (m, Array.create ~len:n 0.); (v, v_seed); (y, v_seed) ], out, llc))
+    ~selected:(fun i -> v_seed.(i))
+    ~rounded:whole;
+  (* [u = where(m, v, where(c, z, a + b))], the mask selecting [v], under a float and an integer
+     literal [c] that never takes the sum. *)
+  List.iteri
+    [
+      ("rrp_selection_literal_condition", LL.Constant 1.);
+      ("rrp_selection_integer_condition", LL.Constant_bits 1L);
+    ]
+    ~f:(fun j (label, c) ->
+      arithmetic_control ~label
+        ~first_id:(10500 + (20 * j))
+        ~prec:half
+        ~build:(fun ~node ->
+          let m = node "lm" and v = node "lv" and z = node ~prec:half "lz" in
+          let a = node ~prec:half "la" and b = node ~prec:half "lb" in
+          let u = node ~prec:half "lu" and out = node "lout" in
+          let k = Ll_test.sym () and i = Ll_test.sym () in
+          let inner = Ll_test.where_own c (at z k) (Ll_test.add_own (at a k) (at b k)) in
+          let llc =
+            Ll_test.seq
+              (Ll_test.loop_n k n
+                 (Ll_test.set_at u (Ll_test.iter k) (Ll_test.where_own (at m k) (at v k) inner)))
+              (Ll_test.loop_n i n (times_three ~u ~out i))
+          in
+          ( u,
+            [
+              (m, Array.create ~len:n 1.);
+              (v, v_seed);
+              (z, Array.create ~len:n 0.);
+              (a, Array.create ~len:n 1.);
+              (b, Array.create ~len:n 0.5);
+            ],
+            out,
+            llc ))
+        ~selected:(fun i -> v_seed.(i))
+        ~rounded:whole);
+  (* [u_bf16 = where(m, b, s)], the mask selecting [s], a virtual bf16 sum holding [1 + 2^-9] where
+     the backend computes wider. Whether the selection rounds turns on whether bf16 holds the int64
+     literal [b]: [2^53 + 1] it does not (f64 does not either), so [s] rounds, as the store rounds
+     it; [2^54] it does, so nothing narrows and [s] stays virtual arithmetic. *)
+  let e9 = Float.ldexp 1. (-9) in
+  let sibling ~b ~(node : node) =
+    let m = node "gm" and a = node ~prec:Ops.bfloat16 "ga" and e = node ~prec:Ops.bfloat16 "ge" in
+    let s = node ~prec:Ops.bfloat16 "gs" and u = node ~prec:Ops.bfloat16 "gu" in
+    let out = node "gout" in
+    let k = Ll_test.sym () and j = Ll_test.sym () and i = Ll_test.sym () in
     let llc =
       Ll_test.seq
-        (Ll_test.loop_n k n
-           (Ll_test.set_at u (Ll_test.iter k)
-              (Ll_test.where_own (at m k) (Ll_test.add_own (at v k) (at v k)) (at y k))))
-        (Ll_test.loop_n i n (times_three ~u ~out i))
+        (Ll_test.loop_n j n (Ll_test.set_at s (Ll_test.iter j) (Ll_test.add_own (at a j) (at e j))))
+        (Ll_test.seq
+           (Ll_test.loop_n k n
+              (Ll_test.set_at u (Ll_test.iter k)
+                 (Ll_test.where_own (at m k) (LL.Constant_bits b) (at s k))))
+           (Ll_test.loop_n i n (times_three ~u ~out i)))
     in
-    (u, [ (m, Array.create ~len:n 0.); (v, v_seed); (y, v_seed) ], out, llc)
+    Ll_test.virtualize s;
+    ( u,
+      [ (m, Array.create ~len:n 0.); (a, Array.create ~len:n 1.); (e, Array.create ~len:n e9) ],
+      out,
+      llc )
   in
-  Ll_test.virtualize u;
-  let _, got =
-    with_pinned_virtualize_settings (fun () ->
-        Ll_test.optimize_and_execute ~materialized:(out :: List.map inputs ~f:fst)
-          ~name:"rrp_selection_arithmetic" llc
-          ~seed:(inputs @ [ (out, Ll_test.blank n) ])
-          ~read:[ out ])
-  in
-  p_all2
-    "rrp_selection_arithmetic: the virtual node holds the selected read as the backend computes f16"
-    (List.hd_exn got)
-    (Array.init n ~f:(fun i -> 3. *. if wider then v_seed.(i) else whole i))
-    ~f:Float.equal
+  check ~label:"rrp_selection_inexact_integer_sibling" ~first_id:10560
+    ~build:(sibling ~b:Int64.(shift_left 1L 53 + 1L))
+    ~want:(Array.create ~len:n 3.)
+    ~wrong:(Array.create ~len:n (3. *. (1. +. e9)))
+    ();
+  arithmetic_control ~label:"rrp_selection_exact_integer_sibling" ~first_id:10580 ~prec:Ops.bfloat16
+    ~build:(sibling ~b:(Int64.shift_left 1L 54))
+    ~selected:(fun _ -> 1. +. e9)
+    ~rounded:(fun _ -> 1.)
