@@ -74,8 +74,55 @@ let sexp_of_safe_lazy sexp_of_elem gated =
     ]
 
 (** A persistent map implemented as a balanced binary tree. The sexp_of function preserves and
-    displays the tree structure. *)
-module Tree_map = struct
+    displays the tree structure. The tree type is abstract (gh-ocannl-2814): a caller reads the
+    tree's shape only through [sexp_of_t] and the test hook [preorder_keys]. *)
+module Tree_map : sig
+  type ('k, 'v) t
+
+  val empty : ('k, 'v) t
+  val add : compare:('k -> 'k -> int) -> key:'k -> data:'v -> ('k, 'v) t -> ('k, 'v) t
+  val find : compare:('k -> 'k -> int) -> key:'k -> ('k, 'v) t -> 'v option
+  val mem : compare:('k -> 'k -> int) -> key:'k -> ('k, 'v) t -> bool
+  val fold : ('k, 'v) t -> init:'a -> f:(key:'k -> data:'v -> 'a -> 'a) -> 'a
+  val iter : ('k, 'v) t -> f:(key:'k -> data:'v -> unit) -> unit
+  val map : ('k, 'v) t -> f:('v -> 'w) -> ('k, 'w) t
+  val mapi : ('k, 'v) t -> f:(key:'k -> data:'v -> 'w) -> ('k, 'w) t
+
+  val sparse_mapi :
+    compare:('k -> 'k -> int) ->
+    targets:'k list ->
+    ('k, 'v) t ->
+    f:(key:'k -> data:'v -> 'v) ->
+    ('k, 'v) t
+  (** [sparse_mapi ~compare ~targets t ~f] is [mapi t ~f] restricted to the keys in [targets]: every
+      other entry keeps its value, and subtrees holding no target are shared, not copied. The tree's
+      shape is unchanged, and [f] runs on the targets in the order [mapi] would run it on them.
+      [targets] needs no order or uniqueness; keys absent from [t] are ignored. *)
+
+  val to_alist : ('k, 'v) t -> ('k * 'v) list
+
+  val equal_sharing :
+    equal_key:('k -> 'k -> bool) ->
+    equal_data:('v -> 'v -> bool) ->
+    ('k, 'v) t ->
+    ('k, 'v) t ->
+    bool
+  (** [equal_sharing ~equal_key ~equal_data a b] compares two trees node by node, skipping
+      physically equal subtrees and values, so comparing a map with one derived from it costs only
+      the paths the derivation rebuilt. [true] means the same bindings. [false] means the bindings
+      differ or the trees' shapes do: it is exact for trees of one shape, which every pair with one
+      key set related by [add], [map], [mapi] or [sparse_mapi] is, since [add] on a bound key
+      replaces that node in place, the others keep the shape, and nothing removes a key. Trees built
+      independently can hold the same bindings in different shapes; compare their [to_alist]s. *)
+
+  val of_alist : compare:('k -> 'k -> int) -> ('k * 'v) list -> ('k, 'v) t
+
+  val sexp_of_t : ('k -> Sexp.t) -> ('v -> Sexp.t) -> ('k, 'v) t -> Sexp.t
+  (** Sexp conversion that preserves tree structure *)
+
+  val preorder_keys : ('k, 'v) t -> 'k list
+  (** Test hook: the keys in preorder, root first. For a search tree they determine its shape. *)
+end = struct
   type ('k, 'v) t =
     | Empty
     | Node of { key : 'k; value : 'v; left : ('k, 'v) t; right : ('k, 'v) t; height : int }
@@ -179,11 +226,7 @@ module Tree_map = struct
     | Empty -> Empty
     | Node n -> create n.key (f ~key:n.key ~data:n.value) (mapi n.left ~f) (mapi n.right ~f)
 
-  (** [sparse_mapi ~compare ~targets t ~f] is [mapi t ~f] restricted to the keys in [targets]: every
-      other entry keeps its value, and subtrees holding no target are shared, not copied. The tree's
-      shape is unchanged, and [f] runs on the targets in the order [mapi] would run it on them: the
-      expression below has [mapi]'s shape, so it inherits its evaluation order. [targets] needs no
-      order or uniqueness; keys absent from [t] are ignored. *)
+  (* The expression below has [mapi]'s shape, so it inherits [mapi]'s evaluation order. *)
   let rec sparse_mapi ~compare ~targets t ~f =
     match (targets, t) with
     | [], _ | _, Empty -> t
@@ -197,13 +240,6 @@ module Tree_map = struct
 
   let to_alist t = List.rev (fold t ~init:[] ~f:(fun ~key ~data acc -> (key, data) :: acc))
 
-  (** [equal_sharing ~equal_key ~equal_data a b] compares two trees node by node, skipping
-      physically equal subtrees and values, so comparing a map with one derived from it costs only
-      the paths the derivation rebuilt. [true] means the same bindings. [false] means the bindings
-      differ or the trees' shapes do: it is exact for trees of one shape, which every pair with one
-      key set related by [add], [map], [mapi] or [sparse_mapi] is, since [add] on a bound key
-      replaces that node in place, the others keep the shape, and nothing removes a key. Trees built
-      independently can hold the same bindings in different shapes; compare their [to_alist]s. *)
   let rec equal_sharing ~equal_key ~equal_data a b =
     phys_equal a b
     ||
@@ -218,7 +254,6 @@ module Tree_map = struct
   let of_alist ~compare lst =
     List.fold lst ~init:Empty ~f:(fun acc (key, data) -> add ~compare ~key ~data acc)
 
-  (** Sexp conversion that preserves tree structure *)
   let rec sexp_of_t sexp_of_k sexp_of_v = function
     | Empty -> Sexp.Atom "Empty"
     | Node { key; value; left; right; _ } ->
@@ -230,4 +265,8 @@ module Tree_map = struct
             Sexp.List [ Sexp.Atom "left"; sexp_of_t sexp_of_k sexp_of_v left ];
             Sexp.List [ Sexp.Atom "right"; sexp_of_t sexp_of_k sexp_of_v right ];
           ]
+
+  let rec preorder_keys = function
+    | Empty -> []
+    | Node { key; left; right; _ } -> (key :: preorder_keys left) @ preorder_keys right
 end

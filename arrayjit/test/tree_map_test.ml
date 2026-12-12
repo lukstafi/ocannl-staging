@@ -32,9 +32,7 @@ let () =
   printf "%s\n" (Sexp.to_string_hum ([%sexp_of: (int * string) list] (to_alist tree)))
 
 (* A tree's shape: its keys in preorder. *)
-let rec shape = function
-  | Tree_map.Empty -> []
-  | Tree_map.Node n -> n.key :: (shape n.left @ shape n.right)
+let shape = Tree_map.preorder_keys
 
 (* gh-ocannl-1904: [sparse_mapi] is [mapi] restricted to its targets -- the same calls in the same
    order, the same result on the same tree shape -- and shares what it does not visit. *)
@@ -93,11 +91,15 @@ let () =
   let k = List.nth_exn keys 150 in
   let rebound = add ~compare ~key:k ~data:(Int.to_string k) tree in
   p "add on a bound key keeps the tree's shape" (List.equal Int.equal (shape tree) (shape rebound));
-  let rec search_path = function
-    | Empty -> 0
-    | Node n ->
-        let c = compare k n.key in
-        1 + if c = 0 then 0 else search_path (if c < 0 then n.left else n.right)
+  (* The nodes on [k]'s search path: one comparison each, by a [find] for [k]. *)
+  let search_path t =
+    let compared = ref 0 in
+    ignore
+      (find t ~key:k ~compare:(fun a b ->
+           Int.incr compared;
+           compare a b)
+        : string option);
+    !compared
   in
   calls := 0;
   key_calls := 0;
