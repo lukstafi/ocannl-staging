@@ -1238,18 +1238,11 @@ type eager_choice = Eager_top | Eager_closed_row [@@deriving compare, equal, sex
 
 type size_fallback =
   | Fallback_default
-  | Fallback_broadcast_top of {
-      site : site_tag;
-      group : dim_var list;
-      eager : eager_choice;
-      arrival : int;
-    }
+  | Fallback_broadcast_top of { site : site_tag; group : dim_var list; eager : eager_choice }
       (** [group] names the deduction: the factors one quotient sized share it, as the list of their
           variables, kept as an identity and never substituted. Two deductions sharing a factor stay
-          apart. [eager] is how the deduction bound its factors before gh-ocannl-2677, the first
-          candidate's answer. [arrival] orders deductions as they were made: that answer replays the
-          oldest deduction against what earlier ones and the ordinary equations since have bound, as
-          substitution did. *)
+          apart. [eager] is how the deduction bound its factors before gh-ocannl-2677, the answer
+          the solver's search tries first for it. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =
@@ -1355,34 +1348,28 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
    axis as a strict [1_default] (an atom, [flank_equations]); committed as [1_(bcast_if_1)], the
    quotient refused that in one order and accepted it in the other (gh-ocannl-2677). As a held claim
    it resolves after ordinary equations, and alone keeps the broadcast top. *)
-let quotient_arrivals = ref 0
-[@@mutation_serial.exempt "an ordering stamp: only the relative order of live claims is read"]
-
-let next_arrival () =
-  Int.incr quotient_arrivals;
-  !quotient_arrivals
-
-let unit_quotient ?(eager = Eager_top) ~arrival ~site ~group ~origin v =
+let unit_quotient ?(eager = Eager_top) ~site ~group ~origin v =
   Dim_size
     {
       dim = Var v;
       size = 1;
-      fallback = Fallback_broadcast_top { site = Site site; group; eager; arrival };
+      fallback = Fallback_broadcast_top { site = Site site; group; eager };
       origin;
     }
 
 (* The unit claims of one deduction, siblings of one group. *)
 let unit_quotients ?eager ~site ~origin = function
   | [] -> []
-  | _ :: _ as group ->
-      let arrival = next_arrival () in
-      List.map group ~f:(unit_quotient ?eager ~arrival ~site ~group ~origin)
+  | _ :: _ as group -> List.map group ~f:(unit_quotient ?eager ~site ~group ~origin)
 
 (* A total's quotient [n] for its one remaining factor: a size fact at 1 ([unit_quotient]), also
-   when substitution left the factor alone; the [default] atom above 1. *)
+   when substitution left the factor alone; the [default] atom above 1. Above 1 the [default] is
+   committed at once, so a strict [n_rgb] arriving later for the same axis is refused while one
+   arriving first is accepted: an intended refusal (gh-ocannl-2787). Held as a claim like the unit
+   quotient, every total-derived size would wait past Stage1, moving the allocation bands and the
+   Stage1 checks that read those sizes. *)
 let single_factor_quotient ~site ~origin v n =
-  if n = 1 then
-    unit_quotient ~eager:Eager_closed_row ~arrival:(next_arrival ()) ~site ~group:[ v ] ~origin v
+  if n = 1 then unit_quotient ~eager:Eager_closed_row ~site ~group:[ v ] ~origin v
   else Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
@@ -2002,9 +1989,9 @@ let rec row_conjunction ~prov ~origin stage constr1 constr2 =
                 if reminder = 1 then
                   (* reminder is 1: equate all variables on both sides to 1 *)
                   let claims =
-                    let group = divided_by @ vars and arrival = next_arrival () in
-                    List.map divided_by ~f:(unit_quotient ~arrival ~site:43 ~group ~origin)
-                    @ List.map vars ~f:(unit_quotient ~arrival ~site:44 ~group ~origin)
+                    let group = divided_by @ vars in
+                    List.map divided_by ~f:(unit_quotient ~site:43 ~group ~origin)
+                    @ List.map vars ~f:(unit_quotient ~site:44 ~group ~origin)
                   in
                   Some (claims, Exact dims)
                 else if List.is_empty divided_by && List.length vars = 1 && reminder > 0 then
@@ -7392,10 +7379,11 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
         let ineqs, env = solve_inequalities ~stage:Stage6a (fixed @ ineqs) env in
         solve_inequalities ~stage:Stage6b ineqs env
   in
-  (* [hold_tops]: a vetting probe's solve. Its top claims stay checked sizes: a solved axis of
-     another size refuses, an open one stays held, and no basis is chosen for it. *)
+  (* Counts the unit-claim decisions [solve] has started, so a branch can tell a refusal of its own
+     consequences from one after a later decision. *)
+  let decisions = ref 0 in
   let rec solve ?(extra_total_vars = lazy dim_var_set_empty) ?(unblocked_dims = dim_var_set_empty)
-      ?(hold_tops = false) ineqs (env : environment) : constraint_ list * _ =
+      ineqs (env : environment) : constraint_ list * _ =
     let sizes, ineqs = List.partition_tf ineqs ~f:(function Dim_size _ -> true | _ -> false) in
     (* gh-ocannl-2677: a unit quotient's broadcast top satisfies a setter's size-only claim on the
        same axis, while a setter's [default] would refuse the top's consequences. So the top claims
@@ -7793,70 +7781,166 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
          by [o] = top), which a [default] spent in the same fold would refuse, so a top claim that
          binds anything returns to the ordinary worklist before the [default] claims are spent.
          Ordinary equations have run by then, so a data flank's basis is already in place. From
-         Stage2 the first candidate replays the eager deductions: the oldest by [arrival], its
-         factors still open bound as it bound them ([eager]), then the ordinary worklist before the
-         next, as substitution sequenced them. Where a pending window, concatenation or stored
-         bound refuses that, the factors can need to part: then each claim alone, in order, and
-         each deduction's claims together. Each candidate is vetted against the ordinary worklist,
-         the held [default] claims, and the other top claims as checked sizes; the first that fits
-         commits, the rest wait for the next pass. With none fitting, the oldest deduction's eager
-         answer commits unvetted, and the ordinary solver refuses as it did before. Boundary: no proper subset of one deduction and no longer chain is tried (pinned in
+         Stage2 the open top claims are decided by a search (gh-ocannl-2787). A branch commits
+         bases for some claims, then the rest of the stage solves from there. A refusal of that
+         branch's own consequences, before the next decision starts, restores the checkpoint and
+         tries the next branch; with every branch refused the first branch's error is raised. A
+         refusal after a later decision propagates: the search does not backtrack across
+         decisions, so a refusal costs at most one decision's branches. The branches, in order:
+         each deduction's eager answer, its factors still open bound as it bound them ([eager]),
+         the deduction with the most open factors first; then, where a pending window,
+         concatenation or stored bound needs the factors to part, the subsets of one deduction's
+         open factors at the top, larger first, split over the factors something pending mentions
+         (the rest join every subset). The order reads only what the fixpoint left open, never
+         when a total or an equation arrived: ties go to the sorted targets, then the bases.
+         Boundary: a system needing tops committed together across two deductions, or a choice
+         undone after a later one, is refused in every order (pinned in
          [solved_capture_basis]). *)
       let fold_claims env claims =
         let out, env = List.fold claims ~init:([], env) ~f in
         (List.rev out, env)
       in
-      let arrival_of = function
-        | Dim_size { fallback = Fallback_broadcast_top { arrival; _ }; _ } -> arrival
-        | _ -> 0
-      in
-      (* The oldest deduction, replayed as the eager deduction bound it against what is open now. *)
-      let eager_commit env claims =
-        let open_claims =
-          List.filter claims ~f:(function
-            | Dim_size { dim; size; _ } -> (
-                match subst_dim env dim with Dim { d; _ } -> d <> size | _ -> true)
-            | _ -> true)
+      (* A branch is the bases it gives its targets, each target once, sorted: the key that orders
+         branches and recognizes two that commit the same. [claims] are what it discharges. *)
+      let search_tops env open_claims =
+        Int.incr decisions;
+        let target = function Dim_size { dim; _ } -> subst_dim env dim | _ -> assert false in
+        let deduction = function
+          | Dim_size { fallback = Fallback_broadcast_top { group; eager; _ }; _ } -> (group, eager)
+          | _ -> assert false
         in
-        let basis = function
-          | Eager_top -> bcast_if_1
-          | Eager_closed_row -> if List.length open_claims = 1 then default_basis else bcast_if_1
+        let compare_deduction (g1, e1) (g2, e2) =
+          match List.compare compare_dim_var g1 g2 with 0 -> compare_eager_choice e1 e2 | c -> c
         in
-        let out, env =
-          List.fold open_claims ~init:([], env) ~f:(fun (acc, env) claim ->
+        let deductions =
+          List.sort_and_group open_claims ~compare:(fun c1 c2 ->
+              compare_deduction (deduction c1) (deduction c2))
+          |> List.map ~f:(fun claims -> (snd (deduction (List.hd_exn claims)), claims))
+        in
+        let compare_key =
+          List.compare (fun (t1, b1) (t2, b2) ->
+              match compare_dim t1 t2 with 0 -> String.compare b1 b2 | c -> c)
+        in
+        let branch claims basis_of =
+          let key =
+            List.map claims ~f:(fun c -> (target c, basis_of c))
+            |> List.dedup_and_sort ~compare:(fun (t1, _) (t2, _) -> compare_dim t1 t2)
+          in
+          (key, claims)
+        in
+        let targets claims =
+          List.map claims ~f:target |> List.dedup_and_sort ~compare:compare_dim
+        in
+        let eager_branch (eager, claims) =
+          let basis =
+            match eager with
+            | Eager_closed_row when List.length (targets claims) = 1 -> default_basis
+            | Eager_top | Eager_closed_row -> bcast_if_1
+          in
+          branch claims (Fn.const basis)
+        in
+        let by_priority =
+          List.map deductions ~f:(fun d -> (eager_branch d, d))
+          |> List.stable_sort ~compare:(fun ((k1, _), _) ((k2, _), _) ->
+              match Int.compare (List.length k2) (List.length k1) with
+              | 0 -> compare_key k1 k2
+              | c -> c)
+        in
+        let rec combinations k xs =
+          if k = 0 then Sequence.singleton []
+          else
+            match xs with
+            | [] -> Sequence.empty
+            | x :: rest ->
+                Sequence.append
+                  (Sequence.map (combinations (k - 1) rest) ~f:(fun c -> x :: c))
+                  (Sequence.of_lazy (lazy (combinations k rest)))
+        in
+        (* A factor that no pending constraint and no stored bound mentions decides nothing in this
+           stage: it joins every subset at the top, so only the coupled factors are split. *)
+        let mentioned =
+          lazy
+            (List.fold (ineqs' @ default_sizes) ~init:dim_var_set_empty ~f:(fun acc c ->
+                 List.fold
+                   (fst (constraint_vars c))
+                   ~init:acc
+                   ~f:(fun acc u -> Set.union acc (vars_of_dim (subst_dim env (Var u))))))
+        in
+        let coupled = function
+          | Var v -> (
+              Set.mem (Lazy.force mentioned) v
+              || Option.exists (Map.find env.dims_mentioning v) ~f:(Fn.non Set.is_empty)
+              || Option.exists (Map.find env.rows_mentioning_dim v) ~f:(Fn.non Set.is_empty)
+              ||
+              match find_dim env.dim_env v with
+              | Some (Bounds_dim { glb; opnd; res; _ }) ->
+                  Option.is_some glb || not (List.is_empty opnd && List.is_empty res)
+              | Some (Solved_dim _) | None -> false)
+          | Dim _ | Sym _ | Affine _ | Concat _ -> true
+        in
+        let subsets (_, claims) =
+          let split, free = List.partition_tf (targets claims) ~f:coupled in
+          Sequence.concat_map
+            (Sequence.range ~stride:(-1) ~stop:`inclusive (List.length split) 0)
+            ~f:(fun k ->
+              Sequence.filter_map (combinations k split) ~f:(fun chosen ->
+                  let chosen = chosen @ free in
+                  Option.some_if (not (List.is_empty chosen))
+                  @@ branch
+                       (List.filter claims ~f:(fun c -> List.mem chosen (target c) ~equal:equal_dim))
+                       (Fn.const bcast_if_1)))
+        in
+        let branches =
+          Sequence.append
+            (Sequence.of_list (List.map by_priority ~f:fst))
+            (Sequence.concat_map (Sequence.of_list by_priority) ~f:(fun (_, d) -> subsets d))
+        in
+        let checkpoint = capture_globals () in
+        let commit env (key, claims) =
+          List.fold key ~init:([], env) ~f:(fun (acc, env) (dim, basis) ->
+              let claim = List.find_exn claims ~f:(fun c -> equal_dim (target c) dim) in
               match claim with
               | Dim_size
-                  {
-                    dim;
-                    size;
-                    fallback = Fallback_broadcast_top { site = Site site; eager; _ };
-                    origin;
-                  } ->
-                  f (acc, env)
-                    (Dim_eq { d1 = dim; d2 = get_dim ~d:size ~basis:(basis eager) ~site (); origin })
+                  { size; fallback = Fallback_broadcast_top { site = Site site; _ }; origin; _ } ->
+                  f (acc, env) (Dim_eq { d1 = dim; d2 = get_dim ~d:size ~basis ~site (); origin })
               | claim -> f (acc, env) claim)
         in
-        (List.rev out, env)
+        let rec search tried first_error branches =
+          match Sequence.next branches with
+          | None ->
+              let error, backtrace = Option.value_exn first_error in
+              restore_globals checkpoint;
+              Stdlib.Printexc.raise_with_backtrace error backtrace
+          | Some ((key, _), rest)
+            when List.mem tried key ~equal:(fun k1 k2 -> compare_key k1 k2 = 0) ->
+              search tried first_error rest
+          | Some (((key, claims) as branch), rest) -> (
+              let started = !decisions in
+              let others =
+                List.filter top_sizes ~f:(fun c -> not (List.mem claims c ~equal:phys_equal))
+              in
+              match
+                let out, env' = commit env branch in
+                solve ~extra_total_vars ~unblocked_dims
+                  (ineqs' @ List.rev out @ others @ default_sizes)
+                  env'
+              with
+              | result -> result
+              | exception (Shape_error _ as error) when !decisions = started ->
+                  let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+                  restore_globals checkpoint;
+                  search (key :: tried)
+                    (Some (Option.value first_error ~default:(error, backtrace)))
+                    rest)
+        in
+        search [] None branches
       in
       let spend_top env =
-        if hold_tops then
-          let out, env' =
-            List.fold top_sizes ~init:([], env) ~f:(fun (acc, env) claim ->
-                match claim with
-                | Dim_size { dim; _ } -> (
-                    match subst_dim env dim with
-                    | Dim _ -> f (acc, env) claim
-                    | Var _ | Sym _ | Affine _ | Concat _ -> (claim :: acc, env))
-                | _ -> f (acc, env) claim)
-          in
-          let out = List.rev out in
-          if List.equal equal_constraint_up_to_origin out top_sizes then Either.First (out, env')
-          else Either.Second (out, env')
-        else if not (is_stage2_up stage) then
+        if not (is_stage2_up stage) then
           let out, env' = fold_claims env top_sizes in
-          if List.equal equal_constraint_up_to_origin out top_sizes then Either.First (out, env')
-          else Either.Second (out, env')
-        else if List.is_empty top_sizes then Either.First (top_sizes, env)
+          if List.equal equal_constraint_up_to_origin out top_sizes then `Unchanged (out, env')
+          else `Changed (out, env')
+        else if List.is_empty top_sizes then `Unchanged (top_sizes, env)
         else
           (* A claim an ordinary equation already sized is satisfied: it leaves without a search. *)
           let satisfied = function
@@ -7864,80 +7948,24 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                 match subst_dim env dim with Dim { d; _ } -> d = size | _ -> false)
             | _ -> false
           in
-          let top_sizes = List.filter top_sizes ~f:(Fn.non satisfied) in
-          if List.is_empty top_sizes then Either.Second ([], env)
-          else
-            (* A candidate is refused by its own commitment or by what follows from it. *)
-            let vetted (claims, commit) =
-              let saved = capture_globals () in
-              let others =
-                List.filter top_sizes ~f:(fun c -> not (List.mem claims c ~equal:phys_equal))
-              in
-              let committed =
-                match commit env claims with
-                | exception Shape_error _ -> None
-                | out, env' ->
-                    let fits =
-                      bindings_unchanged env env'
-                      ||
-                      let probe = capture_globals () in
-                      Exn.protect
-                        ~finally:(fun () -> restore_globals probe)
-                        ~f:(fun () ->
-                          match
-                            solve ~extra_total_vars ~unblocked_dims ~hold_tops:true
-                              (ineqs' @ out @ others @ default_sizes)
-                              env'
-                          with
-                          | _ -> true
-                          | exception Shape_error _ -> false)
-                    in
-                    if fits then Some (out, env') else None
-              in
-              match committed with
-              | Some (out, env') -> Some (out @ others, env')
-              | None ->
-                  restore_globals saved;
-                  None
-            in
-            let group_of = function
-              | Dim_size { fallback = Fallback_broadcast_top { group; _ }; _ } -> Some group
-              | _ -> None
-            in
-            let same_group = Option.equal (List.equal equal_dim_var) in
-            let groups =
-              List.filter_map top_sizes ~f:group_of
-              |> List.stable_dedup ~compare:(List.compare compare_dim_var)
-              |> List.filter_map ~f:(fun g ->
-                  match List.filter top_sizes ~f:(fun c -> same_group (group_of c) (Some g)) with
-                  | _ :: _ :: _ as siblings -> Some siblings
-                  | _ -> None)
-            in
-            let oldest =
-              let first =
-                List.fold top_sizes ~init:Int.max_value ~f:(fun m c -> min m (arrival_of c))
-              in
-              List.filter top_sizes ~f:(fun c -> arrival_of c = first)
-            in
-            let candidates =
-              ((oldest, eager_commit) :: List.map top_sizes ~f:(fun c -> ([ c ], fold_claims)))
-              @ List.map groups ~f:(fun g -> (g, fold_claims))
-            in
-            match List.find_map candidates ~f:vetted with
-            | Some (out, env') -> Either.Second (out, env')
-            | None ->
-                let out, env' = eager_commit env oldest in
-                let rest =
-                  List.filter top_sizes ~f:(fun c -> not (List.mem oldest c ~equal:phys_equal))
-                in
-                Either.Second (out @ rest, env')
+          (* A claim an ordinary equation solved to another size refuses here, before the next
+             decision starts, so the branch whose consequence solved it is the one retried. *)
+          List.iter top_sizes ~f:(function
+            | Dim_size { dim; size; _ } as claim -> (
+                match subst_dim env dim with
+                | Dim { d; _ } when d <> size ->
+                    ignore (f ([], env) claim : constraint_ list * environment)
+                | _ -> ())
+            | _ -> ());
+          let open_claims = List.filter top_sizes ~f:(Fn.non satisfied) in
+          if List.is_empty open_claims then `Changed ([], env)
+          else `Solved (search_tops env open_claims)
       in
       match spend_top env with
-      | Either.Second (top_sizes', top_env) ->
-          solve ~extra_total_vars ~unblocked_dims ~hold_tops
-            (ineqs' @ top_sizes' @ default_sizes)
-            top_env
-      | Either.First (top_sizes', top_env) -> (
+      | `Solved result -> result
+      | `Changed (top_sizes', top_env) ->
+          solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
+      | `Unchanged (top_sizes', top_env) -> (
           let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
           let sizes' = top_sizes' @ List.rev sizes' in
           (* An unchanged constraint can still gain information from a binding solved later in the
@@ -7945,11 +7973,10 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           if
             (not (List.equal equal_constraint_up_to_origin sizes' sizes))
             || ((not (List.is_empty ineqs')) && not (bindings_unchanged pass_env sized_env))
-          then solve ~extra_total_vars ~unblocked_dims ~hold_tops (ineqs' @ sizes') sized_env
+          then solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes') sized_env
           else
             match if is_stage2_up stage then settle () else None with
-            | Some (ineqs', env) ->
-                solve ~extra_total_vars ~unblocked_dims ~hold_tops (ineqs' @ sizes) env
+            | Some (ineqs', env) -> solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
             | None -> (
                 (* Only at the final fixpoint, when nothing else can close, let one waiting
                    dimension use ordinary closing and retry. Prefer a kernel, but a cycle with no
@@ -7964,13 +7991,13 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                 in
                 match next_guess with
                 | Some dim ->
-                    solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim) ~hold_tops
+                    solve ~extra_total_vars ~unblocked_dims:(Set.add unblocked_dims dim)
                       (ineqs' @ sizes) env
                 | None -> (ineqs' @ sizes, env)))
     in
     if List.is_empty ineqs' || List.equal equal_constraint_up_to_origin ineqs' ineqs then
       finish_pass ()
-    else solve ~extra_total_vars ~unblocked_dims ~hold_tops (ineqs' @ sizes) env
+    else solve ~extra_total_vars ~unblocked_dims (ineqs' @ sizes) env
   in
   (* gh-ocannl-1961: what closes a draw's rows reads the environment, which mid-pass lies: a solved
      bound has left its operands' [res] while the [Row_ineq] carrying it is still in the list. So

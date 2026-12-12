@@ -558,23 +558,36 @@ files.
   top), which a `default` spent in the same fold refuses, and a pending window, concatenation or
   stored bound names what the top leaves, so a quotient's factors can need to part (`2*o<+k` over a
   plain 1 needs one of `o`, `k` plain; `r^o = 2_rgb` with `2_default ⊑ o` needs `o` at the top and
-  `r` named). From Stage2 the first candidate replays the eager deductions: the oldest by `arrival`,
-  its factors still open bound as it bound them (`eager`: the top, or for a closed row's total
-  `default` when one factor is left open), then the ordinary worklist before the next, as
-  substitution sequenced them (`[x]` then `[x; k]` leaves `k` plain). Then each claim alone, in
-  order, then each deduction's claims together (its `group`). Each candidate is vetted against the
-  ordinary worklist, the held `default` claims and the other top claims as checked sizes
-  (`hold_tops`); a candidate whose own commitment refuses is skipped too. The first that fits
-  commits. With none fitting, the oldest deduction's eager answer commits unvetted and the ordinary
-  solver refuses as it did before. An ordinary equation that arrived with a later deduction now runs
-  before it, so bases can differ from the eager ones where both solve. Boundary: no proper subset of
-  one deduction and no longer chain is tried, so one total over `[r; o; k]` needing `r`, `o` at the
-  top and `k` named is refused, as the eager tops refused it (pinned in `solved_capture_basis.ml`);
-  a complete search, or keeping a unit size's basis open while strict equations decide it, would
-  lift this. Thus
+  `r` named). From Stage2 the open top claims are decided by a search (gh-ocannl-2787). A branch
+  commits bases for some claims and the rest of the stage solves from there; a refusal of the
+  branch's own consequences, before the next decision starts, restores the checkpoint and tries the
+  next branch, and with every branch refused the first branch's error is raised. A refusal after a
+  later decision propagates: no backtracking across decisions, so a refusal costs one decision's
+  branches, not a product over decisions (each deduction's choices in every order would be
+  factorial in independent totals). A claim the branch solved to another size refuses before the
+  next decision starts, so it counts as that branch's own consequence (`[o; q]`/`[r; a; b]`:
+  `[r; a; b]`'s tops solve `q` to 2). Branches: each deduction's eager answer (`eager`: the top, or
+  for a closed row's total `default` when one factor is left open; a deduction is its `group` and
+  `eager`), the deduction with the most open factors first; then the subsets of one deduction's
+  open factors at the top, larger first, split only over the factors a pending constraint or a
+  stored bound mentions (the rest join every subset: a 15-factor total of `bench_conv` would
+  otherwise enumerate 2^15 branches on a refusal). Ties go to the sorted targets, then the bases,
+  so the order reads only what the fixpoint left open, never when a total or an equation arrived.
+  Most-open first keeps the multi-factor tops ahead of a singleton's `default`: `[o; q]`/`[r]` with
+  `r^o = 2`, `w ⊑ o`, `w^q = 3` fits only with `[o; q]`'s tops committed first, and `[x]`/`[x; k]`
+  gives both the top. One total over `[r; o; k]` needing `r`, `o` at the top and `k` named takes
+  a proper subset. All of these solve the same in every pinned order, which the bounded candidate
+  list before it (arrival-ordered, vetted by a probe holding the other claims open) did not. Over
+  `test/operations` the search goes past its first branch only in `solved_capture_basis` and
+  `product_tie_cancellation`, and the shape-program sweep never reaches it. Boundary: a system
+  needing tops committed together across two deductions (`[r]`, `[o]`, `r^o = 2_default` under
+  `1_rgb` bounds), or a choice undone after a later one, is refused in every order, pinned;
+  keeping a unit size's basis open while strict equations decide it would lift this. Thus
   `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1 both take the broadcast
   top, and a bound `r ⊑ o` carries it to a setter-sized `o` (all pinned in
-  `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`. A held row total no
+  `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`, an intended
+  refusal of a strict `n_rgb` arriving after it (accepted arriving first, pinned): held, every
+  total-derived size would wait past Stage1 (gh-ocannl-2787). A held row total no
   longer names a unit factor's tag ahead of a concatenation: `test_concat_dim_solver` pins `u = 1_a`
   in three arrival orders, where the eager `1_default` won only when the total reached `u` before
   `k` was sized. A dimension

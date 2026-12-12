@@ -4,7 +4,6 @@ tensor/row.ml: retired_floor (ref) -- exempt: the newest retired variable id: cl
 tensor/row.ml: retired_reserved_floor (ref) -- exempt: the newest retired variable id: closures only raise it, and a rewind reaches no older variable
 tensor/row.ml: serial (ref) -- exempt: the serial itself: note_mutation is its writer
 tensor/row.ml: pending_roles (ref) -- accounted: every write noted or at a boundary; captured by capture_globals
-tensor/row.ml: quotient_arrivals (ref) -- exempt: an ordering stamp: only the relative order of live claims is read
 tensor/row.ml: origin_focus (ref) -- exempt: the shape schemes in progress, restored by with_origin_focus's own finally
 tensor/row.ml: reapply_rows_constr (ref) -- exempt: a transient flag of one constraint substitution, cleared before it returns or raises
 tensor/row.ml: ineqs_from_reapply_rows_constr (ref) -- exempt: a transient carrier within one solver pass, drained by unify_dim; reset_transient clears it at a rewind
