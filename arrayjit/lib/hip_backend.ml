@@ -181,11 +181,26 @@ end
    login shell: without it a bare non-login environment -- tools/machine-verify.sh's hermetic leg --
    found no rocWMMA headers either, since [rocwmma_include_dir] searches this tree, and every WMMA
    test silently ran the scalar fallback while staying green (gh-ocannl-1070). It comes last so an
-   explicit [HIP_PATH] or a vendor /opt/rocm install still wins over distro headers. Lifted out of
-   [Impl] for the same reason [Cuda_backend.cuda_include_options] was: it is a policy every hiprtc
-   caller has to agree with, and tools/fp8_soak.ml is one -- a soak that guessed its own include
-   path would report the HIP arm ready and then fail to compile its kernel wherever the SDK does not
-   sit where the guess looked (Codex P2 on PR #463, for the CUDA side of the same program). *)
+   explicit [HIP_PATH] or a vendor /opt/rocm install is the tree this module probes and names.
+   Lifted out of [Impl] for the same reason [Cuda_backend.cuda_include_options] was: it is a policy
+   every hiprtc caller has to agree with, and tools/fp8_soak.ml is one -- a soak that guessed its
+   own include path would report the HIP arm ready and then fail to compile its kernel wherever the
+   SDK does not sit where the guess looked (Codex P2 on PR #463, for the CUDA side of the same
+   program).
+
+   Naming a tree with [-I] does not make hiprtc read it first (gh-ocannl-2806). comgr puts [-isystem
+   R/include -isystem H/include] ahead of every caller option. R is [ROCM_PATH] when it is
+   non-empty, else comgr's own ROCm root ([/usr] on the distro ROCm 7.1 stack). H is [HIP_PATH]
+   whenever it is set, even to the empty string (giving [/include]), else [R/hip]. comgr reads
+   [ROCM_PATH] once, at a process's first compile. clang drops a caller [-I] that names a directory
+   already among the system ones, so with [HIP_PATH] set, this [-I] is a no-op and the [HIP_PATH]
+   tree is searched after [R/include]. A planted [#error] in its [rocwmma.hpp] did not fire, and
+   [/usr/include]'s copy was compiled. No caller option can move a directory comgr already lists
+   ahead of [R/include]. Its environment can: [ROCM_PATH] set to the [HIP_PATH] tree before that
+   first compile makes both system directories that tree. That is the user's remedy, and the backend
+   does not apply it itself, because it leaves the environment as it found it. A tree outside R and
+   H, such as a [ROCWMMA_PATH] clone, keeps its [-I] and is read first. hiprtc's dependency list
+   names what it read, so the timing identity ([observed_headers]) stays truthful either way. *)
 (* gh-ocannl-1026: a once-computed value any domain may ask for first. Two domains forcing one OCaml
    [lazy] at once raise [Lazy.Undefined], and a timing-identity lookup, a compile and a capability
    query can each be the first to ask for an include directory. *)
@@ -200,19 +215,64 @@ let synchronized_once compute =
             value := Some v;
             v)
 
+(* The SDK root the backend resolves, given [HIP_PATH]'s value: [hip_sdk_include_dir]'s lookup, and
+   with [None] the root it falls back to, which [warn_if_hip_path_shadowed] compares against. *)
+let hip_sdk_root ~hip_path =
+  let candidates =
+    (match Sys.getenv "LOCALAPPDATA" with Some l -> [ l ^ "/hip_path_link" ] | None -> [])
+    @ (match hip_path with Some p -> [ p ] | None -> [])
+    @ [ "/opt/rocm"; "/usr" ]
+  in
+  List.find candidates ~f:(fun p -> Stdlib.Sys.file_exists (p ^ "/include/hip/hip_fp16.h"))
+
 let hip_sdk_include_dir =
   synchronized_once (fun () ->
-      let candidates =
-        (match Sys.getenv "LOCALAPPDATA" with Some l -> [ l ^ "/hip_path_link" ] | None -> [])
-        @ (match Sys.getenv "HIP_PATH" with Some p -> [ p ] | None -> [])
-        @ [ "/opt/rocm"; "/usr" ]
-      in
-      List.find_map candidates ~f:(fun p ->
-          if Stdlib.Sys.file_exists (p ^ "/include/hip/hip_fp16.h") then
-            Some (String.map ~f:(fun c -> if Char.(c = '\\') then '/' else c) (p ^ "/include"))
-          else None))
+      Option.map
+        (hip_sdk_root ~hip_path:(Sys.getenv "HIP_PATH"))
+        ~f:(fun p -> String.map ~f:(fun c -> if Char.(c = '\\') then '/' else c) (p ^ "/include")))
 
 let hip_include_options () = match hip_sdk_include_dir () with Some d -> [ "-I" ^ d ] | None -> []
+
+(* gh-ocannl-2806: with [HIP_PATH] naming a tree while [ROCM_PATH] is unset or empty, comgr's own
+   ROCm root may be another tree, and hiprtc then reads that root's headers first (above). Which
+   root comgr uses is not knowable from here, so the warning rests on the environment and is worded
+   as a possibility. A [HIP_PATH] naming the root the backend resolves without it (the
+   [LOCALAPPDATA] junction, /opt/rocm or /usr) names the default install -- the fleet's login shells
+   set [HIP_PATH=/usr] to reach the distro tree (gh-ocannl-1070) -- and stays silent. A pure
+   function of the two variables, that root and a flag the warning itself sets, so a silent compile
+   leaves the warning to the first compile whose environment qualifies, and the predicate and the
+   once-only firing are tested without an SDK; the caller passes [HIP_PATH] and the root as
+   realpaths. *)
+let hip_path_shadowed_tag = "hip: HIP_PATH's headers may not be the ones hiprtc reads first:"
+
+let hip_path_warning_once ~checked ~hip_path ~rocm_path ~default_root =
+  let nonempty = function Some "" | None -> None | Some v -> Some v in
+  match (nonempty hip_path, nonempty rocm_path) with
+  | Some hip_path, None
+    when (not (Option.equal String.equal (Some hip_path) default_root))
+         && Atomic.compare_and_set checked false true ->
+      Some
+        (Printf.sprintf
+           "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty. hiprtc's comgr puts its own \
+            ROCm root's include directory ahead of HIP_PATH's as system includes, and clang drops \
+            an -I naming either; set ROCM_PATH to the same tree as HIP_PATH if you mean HIP_PATH's \
+            headers to win (gh-ocannl-2806)."
+           hip_path_shadowed_tag hip_path)
+  | _ -> None
+
+let hip_path_warned = Atomic.make false
+let hip_path_real path = try Unix.realpath path with Unix.Unix_error _ -> path
+
+let default_sdk_root =
+  synchronized_once (fun () -> Option.map (hip_sdk_root ~hip_path:None) ~f:hip_path_real)
+
+let warn_if_hip_path_shadowed () =
+  if not (Atomic.get hip_path_warned) then
+    Option.iter
+      (hip_path_warning_once ~checked:hip_path_warned
+         ~hip_path:(Option.map (Sys.getenv "HIP_PATH") ~f:hip_path_real)
+         ~rocm_path:(Sys.getenv "ROCM_PATH") ~default_root:(default_sdk_root ()))
+      ~f:(Stdio.eprintf "%s\n%!")
 
 (* The two guarded narrowing helpers HIP emits in place of a bare cast (gh-ocannl-647), as SOURCE
    TEXT, so a caller sweeping them sweeps the shipped definitions rather than a transcription of
@@ -520,6 +580,7 @@ end = struct
        [|| log_level > 0] disjunct it used to carry made the log's retention hostage to a verbosity
        knob that nothing here consults (gh-ocannl-595). *)
     let with_debug = Utils.settings.output_debug_files_in_build_directory in
+    warn_if_hip_path_shadowed ();
     let code =
       C_syntax.with_compiler_options ~compiler:"hiprtc" ~options
         ~enrich:(fun exn ~suffix ->
@@ -685,6 +746,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
 |}
     in
     let options = ("--offload-arch=" ^ arch) :: hip_include_options () in
+    warn_if_hip_path_shadowed ();
     let code =
       Hiprtc.compile_to_code ~hip_src ~name:"ocannl_timing_phase.hip" ~options ~with_debug:false
     in
@@ -1469,6 +1531,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
           in
           let hip_src = with_conditional_includes hip_src in
           let read_by arch =
+            warn_if_hip_path_shadowed ();
             match
               Hiprtc.compile_to_code_with_includes ~hip_src ~name:"ocannl_header_probe.hip"
                 ~options:(("--offload-arch=" ^ arch) :: options)

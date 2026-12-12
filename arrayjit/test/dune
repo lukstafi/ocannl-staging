@@ -252,6 +252,25 @@
     test_hip_driver_init_deadline.real.ml)
    (-> test_hip_driver_init_deadline.missing.ml))))
 
+; gh-ocannl-2806: the HIP backend's one-time warning when HIP_PATH is set while ROCM_PATH is unset
+; or empty, on its pure predicate and once flag.
+
+(test
+ ; ocannl-backend: none -- tests a pure warning predicate and selects no runtime backend.
+ (name test_hip_path_shadow_warning)
+ (package arrayjit)
+ (modules test_hip_path_shadow_warning hip_path_shadow_warning_claims)
+ (deps ocannl_config ocannl_ambient test_hip_path_shadow_warning.expected)
+ (libraries
+  base
+  stdio
+  arrayjit.verdict
+  (select
+   test_hip_path_shadow_warning.ml
+   from
+   (arrayjit.hip_backend -> test_hip_path_shadow_warning.real.ml)
+   (-> test_hip_path_shadow_warning.missing.ml))))
+
 (test
  ; ocannl-backend: none -- tests a pure compiler-option helper and selects no runtime backend.
  (name test_cuda_compile_options)

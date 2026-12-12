@@ -3830,8 +3830,23 @@ files.
   it unbounded, reads that back, compiles and reads files. comgr's compilation cache (default from
   ROCm 7.2) hides the dependency list unless `AMD_COMGR_CACHE=0`; the backend never sets it, and
   the header fields are then absent. With `HIP_PATH` set, hiprtc reads the installed headers ahead
-  of an `-I` tree (its dependency list names them), so a test redirecting the SDK goes through
-  `LOCALAPPDATA/hip_path_link`. cc under the OpenMP grid keys on the runtime the loader bound: a
+  of an `-I` tree (its dependency list names them; gh-ocannl-2806). comgr puts `-isystem R/include
+  -isystem H/include` ahead of every caller option: R is `ROCM_PATH` when non-empty, else comgr's
+  own ROCm root; H is `HIP_PATH` whenever set, even empty (giving `/include`), else `R/hip`. comgr
+  reads `ROCM_PATH` once, at the process's first compile. clang drops a caller `-I` naming a
+  directory already among the system ones, so the `HIP_PATH` tree's `-I` is a no-op and that tree
+  comes after `/usr/include` on the distro stack. Setting `ROCM_PATH` to the same tree before that
+  compile is the remedy; the backend leaves the environment alone, and it warns on stderr, at most
+  once per process, at the first hiprtc compile at which `HIP_PATH` is set while `ROCM_PATH` is
+  unset or empty and `HIP_PATH` is not the root the backend resolves without it, so the fleet's
+  `HIP_PATH=/usr` stays silent (`Hip_backend.hip_path_warning_once`, pinned by
+  `arrayjit/test/test_hip_path_shadow_warning`). The warning rests on the environment alone and says
+  the root's headers may win, not that they did: three review rounds found a dependency-list probe
+  of comgr's root steerable (a forced `-include`, comgr keeping the `ROCM_PATH` it read first), so
+  it was removed. A test redirecting the SDK
+  therefore goes through
+  `LOCALAPPDATA/hip_path_link`, and one redirecting rocWMMA goes through `ROCWMMA_PATH`. Each is a
+  directory outside comgr's two. cc under the OpenMP grid keys on the runtime the loader bound: a
   library built like a kernel asks `dladdr` (Windows: `GetModuleHandleEx` on a `dllimport`
   declaration) which image owns each OpenMP entry point it imports -- `GOMP_parallel` and
   `__kmpc_fork_call` (weak), the thread queries, `omp_get_max_threads` -- since one image can

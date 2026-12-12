@@ -1,0 +1,6 @@
+with HIP_PATH naming a tree other than the default root and ROCM_PATH unset, the first check returns the warning naming HIP_PATH and a second check returns nothing: true
+with ROCM_PATH empty, or no default root at all, a HIP_PATH tree still warns at the first check: true
+with HIP_PATH naming the default root and ROCM_PATH unset, the first check is silent: true
+with ROCM_PATH set beside a HIP_PATH tree, the first check is silent: true
+with HIP_PATH unset or empty, the first check is silent: true
+the flag records an emitted warning: a silent check with HIP_PATH naming the default root leaves it, the next check with HIP_PATH switched to another tree warns, and a third check is silent: true
