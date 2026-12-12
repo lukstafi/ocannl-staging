@@ -67,7 +67,7 @@ let timing_identity =
   Some
     {
       Ir.Backend_intf.device_signature = "synthetic-device";
-      toolchain_signature = Some "synthetic-compiler";
+      toolchain_signature = Some (Sexp.Atom "synthetic-compiler");
     }
 
 (* Which backends' key computation reads a key: the predicates the code that hashes it uses. *)

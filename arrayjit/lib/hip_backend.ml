@@ -2274,9 +2274,9 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
 
   let complete_timing_identity (device : device) (identity : Backend_intf.timing_identity) =
     let recorded =
-      match Option.map identity.toolchain_signature ~f:Sexplib.Sexp.of_string with
+      match identity.toolchain_signature with
       | Some (Sexp.List (Sexp.Atom "hip_toolchain" :: fields)) -> fields
-      | _ | (exception _) -> []
+      | _ -> []
     in
     let probe_targets =
       List.find_map recorded ~f:(function
@@ -2345,8 +2345,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
       | fields ->
           {
             identity with
-            toolchain_signature =
-              Some (Sexp.to_string (Sexp.List (Sexp.Atom "hip_toolchain" :: fields)));
+            toolchain_signature = Some (Sexp.List (Sexp.Atom "hip_toolchain" :: fields));
           }
     in
     (* Last, once every observation is in: a compile racing this lookup caches its code under the
@@ -2378,7 +2377,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
         ]
     with
     | [] -> None
-    | fields -> Some (Sexp.to_string (Sexp.message "hip_toolchain" fields))
+    | fields -> Some (Sexp.message "hip_toolchain" fields)
 
   (* Conservative per-workgroup device limits for the schedule layer (schedule-ir-optops §6):
      minimum across devices, so code compiled once is valid wherever it links. *)

@@ -48,11 +48,10 @@ let clean dir =
 let schedule_entry canon backend =
   Cache_plant.entry ~backend ~source_digest:(SC.digest canon) ~best_ms:1. ~baseline_ms:2. ()
 
-(* The driver build a CUDA toolchain signature keys, read off its parsed structure [(cuda_toolchain
-   ... (driver_build <atom>))], never off its text: how a quoted atom sits beside its field name
-   differs between print layouts (gh-ocannl-2770). An empty atom keys nothing. *)
+(* The driver build a CUDA toolchain signature keys: [(cuda_toolchain ... (driver_build <atom>))].
+   An empty atom keys nothing. *)
 let driver_build_of_signature signature =
-  match Sexplib.Sexp.of_string signature with
+  match signature with
   | Sexp.List (Sexp.Atom "cuda_toolchain" :: fields) ->
       List.find_map fields ~f:(function
         | Sexp.List [ Sexp.Atom "driver_build"; Sexp.Atom build ] when not (String.is_empty build)
@@ -63,7 +62,7 @@ let driver_build_of_signature signature =
 
 let field_of signature name =
   let fields =
-    match Option.map signature ~f:Sexplib.Sexp.of_string with
+    match signature with
     | Some (Sexp.List (Sexp.Atom _ :: fields)) | Some (Sexp.List fields) -> fields
     | _ -> []
   in
@@ -134,11 +133,21 @@ let image_owning address =
 
 (* gh-ocannl-1026: fixtures that need a fresh process -- an environment the backend reads once
    (LD_PRELOAD, HIP_PATH), or a first use no earlier query has warmed. A child prints each identity
-   it observes as [identity<TAB>device<TAB>toolchain] ([-] for none) and makes no claim. *)
+   it observes as [identity<TAB>device<TAB>toolchain] ([-] for none, the toolchain signature in
+   [Sexp.to_string]'s layout) and makes no claim. *)
 let print_identity (identity : BI.timing_identity option) =
   Stdio.printf "identity\t%s\t%s\n%!"
     (Option.value_map identity ~default:"-" ~f:(fun i -> i.device_signature))
-    (Option.value (Option.bind identity ~f:(fun i -> i.toolchain_signature)) ~default:"-")
+    (Option.value_map
+       (Option.bind identity ~f:(fun i -> i.toolchain_signature))
+       ~default:"-" ~f:Sexp.to_string)
+
+let child_identity ~device ~toolchain =
+  {
+    BI.device_signature = device;
+    toolchain_signature =
+      (if String.equal toolchain "-" then None else Some (Sexplib.Sexp.of_string toolchain));
+  }
 
 let () =
   match Array.to_list Stdlib.Sys.argv with
@@ -216,13 +225,7 @@ let child_lines ?(unset = []) ~env mode =
 let child_identities ?unset ~env mode =
   List.filter_map (child_lines ?unset ~env mode) ~f:(function
     | [ "identity"; "-"; _ ] -> Some None
-    | [ "identity"; device; toolchain ] ->
-        Some
-          (Some
-             {
-               BI.device_signature = device;
-               toolchain_signature = Option.some_if (not (String.equal toolchain "-")) toolchain;
-             })
+    | [ "identity"; device; toolchain ] -> Some (Some (child_identity ~device ~toolchain))
     | _ -> None)
 
 let () =
@@ -306,8 +309,7 @@ let () =
   | None ->
       skipped ~aggregation:`Environment ~backend
         "the available identity contains concrete device facts");
-  (* A real procfs record: quoted in print, long enough that the human layout breaks the line
-     between the field name and the atom. *)
+  (* A real procfs record: spaces, parentheses and an [@] -- an atom [Sexp.to_string] quotes. *)
   let procfs_build =
     "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.70.06  Release Build  \
      (dvs-builder@U22-I3-H15-02-4)  Sat Oct 31 19:11:53 UTC 2026"
@@ -317,20 +319,10 @@ let () =
       ([ ("driver_api", [%sexp_of: int] 13000); ("nvrtc", [%sexp_of: int * int] (13, 0)) ]
       @ Option.to_list (Option.map build ~f:(fun s -> ("driver_build", Sexp.Atom s))))
   in
-  let layouts sexp = [ Sexp.to_string sexp; Sexp.to_string_hum sexp ] in
-  p "the machine and human layouts print a procfs driver build differently"
-    (not
-       (String.equal
-          (Sexp.to_string_hum (signature (Some procfs_build)))
-          (Sexp.to_string (signature (Some procfs_build)))));
-  p_all "both print layouts of a signature give one driver build"
-    (List.concat_map [ procfs_build; "620.70.06" ] ~f:(fun build ->
-         List.map (layouts (signature (Some build))) ~f:(fun text -> (build, text))))
-    ~f:(fun (build, text) ->
-      Option.equal String.equal (driver_build_of_signature text) (Some build));
-  p_none "a signature without a non-empty driver build keys none, in either layout"
-    (List.concat_map [ None; Some "" ] ~f:(fun build -> layouts (signature build)))
-    ~f:(fun text -> Option.is_some (driver_build_of_signature text));
+  p_all "a signature gives its driver build" [ procfs_build; "620.70.06" ] ~f:(fun build ->
+      Option.equal String.equal (driver_build_of_signature (signature (Some build))) (Some build));
+  p_none "a signature without a non-empty driver build keys none" [ None; Some "" ] ~f:(fun build ->
+      Option.is_some (driver_build_of_signature (signature build)));
   let cuda = Verdict.leg ~when_:(String.equal backend "cuda") ~on:backend () in
   in_leg ~leg:cuda "CUDA timing identity records the observed driver and NVRTC versions"
     (fun label ->
@@ -343,8 +335,7 @@ let () =
       in
       p label
         (Option.equal Sexp.equal
-           (Option.bind (Context.timing_identity ctx) ~f:(fun i ->
-                Option.map i.toolchain_signature ~f:Sexplib.Sexp.of_string))
+           (Option.bind (Context.timing_identity ctx) ~f:(fun i -> i.toolchain_signature))
            (Some expected)));
   (* The claim above derives its driver build through the reader the backend uses, so an absent or
      unreadable record would pass it vacuously. Where the record exists, the key must carry it. *)
@@ -437,11 +428,7 @@ let () =
     let identity =
       List.find_map lines ~f:(function
         | [ "identity"; device; toolchain ] when not (String.equal device "-") ->
-            Some
-              {
-                BI.device_signature = device;
-                toolchain_signature = Option.some_if (not (String.equal toolchain "-")) toolchain;
-              }
+            Some (child_identity ~device ~toolchain)
         | _ -> None)
     in
     let providers =
@@ -632,17 +619,17 @@ let () =
   let fixture =
     {
       BI.device_signature = "model-A:sm80:memory320";
-      toolchain_signature = Some "driver-A:compiler-A";
+      toolchain_signature = Some (Sexp.Atom "driver-A:compiler-A");
     }
   in
   let identities =
     [
       fixture;
       { fixture with device_signature = "model-B:sm40:memory160" };
-      { fixture with toolchain_signature = Some "driver-B:compiler-A" };
-      { fixture with toolchain_signature = Some "driver-A:compiler-B" };
-      { fixture with toolchain_signature = Some "driver-A:compiler-A:runtime-B" };
-      { fixture with toolchain_signature = Some "driver-A:compiler-A:headers-B" };
+      { fixture with toolchain_signature = Some (Sexp.Atom "driver-B:compiler-A") };
+      { fixture with toolchain_signature = Some (Sexp.Atom "driver-A:compiler-B") };
+      { fixture with toolchain_signature = Some (Sexp.Atom "driver-A:compiler-A:runtime-B") };
+      { fixture with toolchain_signature = Some (Sexp.Atom "driver-A:compiler-A:headers-B") };
     ]
   in
   let key timing_identity =
@@ -655,24 +642,42 @@ let () =
       ~facts:(Context.backend_facts_of_name backend)
       ~timing_identity ~limits ~capabilities canon ~backend
   in
-  (* gh-ocannl-2770: the key reads the signature's structure, so both layouts of one signature share
-     a key, while a different driver build still separates it. *)
-  let layout_keys key =
-    List.map
-      (layouts (signature (Some procfs_build)))
-      ~f:(fun text -> key (Some { fixture with toolchain_signature = Some text }))
+  (* gh-ocannl-2826: the key hashes a structured signature as the text the field carried before it
+     was typed -- [Sexp.to_string]'s machine layout, the one every backend printed it in -- so a
+     signature keys as that text's atom did, while a different driver build still separates it. *)
+  let signature_key key build =
+    key (Some { fixture with toolchain_signature = Some (signature (Some build)) })
   in
-  let other_build_key key =
+  let printed_key key build =
     key
       (Some
-         { fixture with toolchain_signature = Some (Sexp.to_string (signature (Some "620.70.06"))) })
+         {
+           fixture with
+           toolchain_signature = Some (Sexp.Atom (Sexp.to_string (signature (Some build))));
+         })
   in
-  p_all "both print layouts of a toolchain signature give one schedule key and one placement key"
+  p_all "a structured toolchain signature gives the schedule and placement keys of its printed text"
     [ key; placement_key ] ~f:(fun key ->
-      match (layout_keys key, other_build_key key) with
-      | [ Some machine; Some human ], Some other ->
-          String.equal machine human && not (String.equal machine other)
+      match
+        (signature_key key procfs_build, printed_key key procfs_build, signature_key key "620.70.06")
+      with
+      | Some structured, Some printed, Some other ->
+          String.equal structured printed && not (String.equal structured other)
       | _ -> false);
+  (* The claim above compares two keys of one encoder, which an encoder quoting the rendered text
+     once more would still pass. This value is the [device] component the base before gh-ocannl-2826
+     (388718106) computed for the procfs fixture, from its printed text: entries stored then must
+     still be found. It reads only the timing identity, so it holds on every backend. *)
+  p "a structured toolchain signature keeps the device key component it had as printed text"
+    (Option.equal String.equal
+       (Option.bind
+          (SC.cache_key_components
+             ~facts:(Context.backend_facts_of_name backend)
+             ~timing_identity:
+               (Some { fixture with toolchain_signature = Some (signature (Some procfs_build)) })
+             ~limits ~capabilities canon ~backend)
+          ~f:(fun components -> List.Assoc.find components ~equal:String.equal "device"))
+       (Some "d7c06bf93eb70f4e91b713aa22825f9fb"));
   p_pairwise_distinct
     "device, driver, compiler, runtime and header changes independently separate schedule keys"
     (List.map identities ~f:(fun i -> Option.value_exn (key (Some i))))

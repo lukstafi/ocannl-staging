@@ -644,7 +644,7 @@ module Impl = struct
   (* The OS build identifies Metal's bundled compiler/driver. A host UUID disambiguates the device's
      registry ID across machines sharing the same cache directory. *)
   let timing_identity (device : device) =
-    Option.map (Lazy.force Utils.macos_timing_environment) ~f:(fun (host, toolchain_signature) ->
+    Option.map (Lazy.force Utils.macos_timing_environment) ~f:(fun (host, os_build) ->
         let attributes = Me.Device.get_attributes device.dev in
         {
           Backend_intf.device_signature =
@@ -658,7 +658,7 @@ module Impl = struct
                      (List.map attributes.supported_gpu_families ~f:Me.Device.GPUFamily.sexp_of_t);
                    [%sexp_of: bool] attributes.has_unified_memory;
                  ]);
-          toolchain_signature;
+          toolchain_signature = Option.map os_build ~f:(fun build -> Sexp.Atom build);
         })
 
   (* gh-ocannl-1638: the IORegistry's "gpu-core-count" of the GPU with this registry ID
