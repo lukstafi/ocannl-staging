@@ -475,6 +475,72 @@ let exact_allocated_nodes () =
         false);
   p_all2 "and its values read back" !read_back [| 0.5; -2. |] ~f:Float.equal
 
+(* gh-ocannl-2846: the frontend creates every node through one recording constructor, whatever
+   initializes it. Each node a rewound window created -- a fetch-defined leaf and an operation's
+   result with their gradients, a scalar fill, a reshaped, a kept-shape and a padded host array --
+   is refused afterwards, checked node by node (a tensor's own check reads its value first, which
+   would hide an unrecorded gradient), while a node created in the same window outside the frontend
+   stays valid. *)
+let every_creation_path () =
+  Tensor.rewind_to_last_closure ();
+  let host values =
+    Ir.Ndarray.as_array Ir.Ops.Single
+      (Bigarray.genarray_of_array1 (Bigarray.Array1.of_array Float32 C_layout values))
+  in
+  let fetched = leaf ~grad_spec:Require_grad "rw_path_fetched" [| 1.; 2. |] in
+  let%op computed = relu fetched in
+  let filled =
+    Tensor.term ~init_data:(Broadcast 0.5) ~label:[ "rw_path_fill" ] ~output_dims:[ 2 ] ()
+  in
+  let reshaped =
+    Tensor.term
+      ~init_data:(Reshape (host [| 1.; 2. |]))
+      ~label:[ "rw_path_reshape" ] ~output_dims:[ 2 ] ()
+  in
+  let kept =
+    Tensor.term ~init_data:(Keep_shape_no_padding (host [| 1.; 2. |])) ~label:[ "rw_path_kept" ] ()
+  in
+  let padded =
+    Tensor.term
+      ~init_data:
+        (Padded
+           {
+             data = host [| 0.; 1.; 2.; 0. |];
+             padding = [| { left = 1; right = 1 } |];
+             padded_value = 0.;
+           })
+      ~label:[ "rw_path_padded" ] ()
+  in
+  let standalone =
+    Ir.Tnode.create (Ir.Tnode.Default Ir.Ops.single) ~id:fetched.Tensor.value.Ir.Tnode.id
+      ~label:[ "rw_path_standalone" ]
+      ~unpadded_dims:(lazy [| 2 |])
+      ~padding:(lazy None)
+      ()
+  in
+  let reason = "rw: discarding every creation path" in
+  Tensor.rewind_to_last_closure ~reason ();
+  let check tn () = Option.iter !Ir.Tnode.validity_check ~f:(fun check -> check tn) in
+  let frontend =
+    [
+      ("a fetch-defined leaf", fetched.Tensor.value);
+      ("the leaf's gradient", (Option.value_exn fetched.Tensor.diff).grad);
+      ("a computed result", computed.Tensor.value);
+      ("the result's gradient", (Option.value_exn computed.Tensor.diff).grad);
+      ("a scalar fill", filled.Tensor.value);
+      ("a reshaped host array", reshaped.Tensor.value);
+      ("a kept-shape host array", kept.Tensor.value);
+      ("a padded host array", padded.Tensor.value);
+    ]
+  in
+  p_all "every node the frontend created in the window is refused, naming the rewind" frontend
+    ~f:(fun (what, tn) ->
+      let ok = refused_with (check tn) ~substrings:[ discarded; reason ] in
+      if not ok then Stdio.eprintf "(not part of the golden) not refused: %s\n%!" what;
+      ok);
+  p "a node created in the window outside the frontend is not"
+    (Result.is_ok (outcome (check standalone)))
+
 (* gh-ocannl-1624: a node's delayed precision is sealed in Tnode, written only by its guarded
    setters, and the frontend counts each write that changes it as a session mutation -- an operation
    result's [Inferred] precision made [Specified], here. Re-setting the held precision is no write,
@@ -504,4 +570,5 @@ let () =
       retained_handles ();
       context_entry_points ();
       exact_allocated_nodes ();
+      every_creation_path ();
       precision_writes ()

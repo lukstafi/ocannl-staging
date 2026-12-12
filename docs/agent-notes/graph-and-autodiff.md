@@ -175,13 +175,14 @@ files.
   handouts (`consume_*_code`) are recorded as they happen in `handouts`, which a rewind subtracts
   from the saved roots and no rewind takes back; `with_unchanged_roots` restores it with the maps.
   A rewind discards exactly the nodes the frontend allocated since its checkpoint (gh-ocannl-1505;
-  `Tensor.open_nodes` holds them): a new `Tn.create` site in
-  `tensor.ml` must call `note_open_node`, or its node outlives the rewind as a live handle (an id or
-  uid range would refuse nodes other code created in the window). `open_node_scan` (gh-ocannl-1579)
-  enforces it over every `tensor/` module: the creators are derived from `tnode.ml` (the values
-  minting a `fresh_uid`), and a creation's node must flow, through result positions of `let`
-  bindings, into a variable passed to `note_open_node`; its header in
-  `test/support/open_node_scan.ml` lists the forms it follows and what it refuses. A new `Context` entry point over a
+  `Tensor.open_nodes` holds them): the frontend creates a node only through
+  `Tensor.create_node`, which enters it there, so no node of the open work outlives the rewind as a
+  live handle (an id or uid range would refuse nodes other code created in the window). The
+  compiler holds it (gh-ocannl-2846): the Tnode creators carry the `frontend_unrecorded` alert,
+  which `tensor/dune` compiles as an error and `create_node` alone waives (spell it with `@`, not
+  `++`: after the root's `-alert -frontend_unrecorded`, `++` reports nothing once a file holds a
+  waiver). `open_node_scan` keeps the half no type holds: every creator `tnode.mli` exports, derived
+  from `tnode.ml` (the values minting a `fresh_uid`), carries that alert. A new `Context` entry point over a
   node runs `check_node_valid` (or, over a program, `frontend_gate`) before it forces anything: a
   discarded node's dims otherwise fail as an unrelated shape error. For the prelowered registry,
   the gate checks nodes in raw source access order, with registry-only nodes following in uid

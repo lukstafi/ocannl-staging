@@ -211,12 +211,11 @@ let raw_entries =
       ] );
     ( "open_node_scan.ml",
       [
-        "[scanner-refusal:d7ba33c928dde8cf6b59d769ad3a0b85] does not parse";
+        "[scanner-refusal:711d809f4d4feea282895ee9f48739c9] does not parse";
         "[scanner-refusal:53596805b743d859cfe3bcff6c3f4cef] open-node reader raised";
-        "[scanner-refusal:734ae927ae65fe211d322172ca5b596c] among the sources";
-        "[scanner-refusal:ba81e42164f42036a795a1c48ab2f6c2] tree matches nothing";
+        "[scanner-refusal:732568e82fcce0126b958241ab5f312f] creators went unchecked";
         "[scanner-refusal:69cf046689c576d9dca494c4b411d591] Tnode.create";
-        "[scanner-refusal:aad2a5fc0b2e347174ab90714113a6f6] tensor.ml";
+        "[scanner-refusal:fa8464cec01fbb546427c3e34f0078e6] Tnode.create's";
       ] );
     ( "sweep_owner_scan.ml",
       [

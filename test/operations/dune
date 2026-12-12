@@ -13452,10 +13452,12 @@
   arrayjit.utils
   arrayjit.context))
 
-; gh-ocannl-1579: every tensor node a module of tensor/ creates reaches Tensor.note_open_node, the
-; open-node list a rewind discards by (gh-ocannl-1505). The creators are derived from arrayjit/lib/tnode.ml
-; (its top-level values minting a uid), not listed; the reader states its closed lists of recognised
-; forms in test/support/open_node_scan.ml. The corpus is tensor/ as a source tree holds it.
+; gh-ocannl-1579, narrowed by gh-ocannl-2846: every value arrayjit/lib/tnode.mli exports that
+; creates a node carries the frontend_unrecorded alert, which tensor/dune compiles as an error, so
+; the frontend creates nodes only through Tensor's recording constructor and a rewind discards them
+; (gh-ocannl-1505). The creators are derived from arrayjit/lib/tnode.ml (its top-level values
+; minting a uid), not listed; the reader's rules are in test/support/open_node_scan.ml. It reads
+; arrayjit/lib as a source tree and selects those two files from it.
 
 (executable
  (name open_node_scan)
@@ -13470,8 +13472,7 @@
   (alias runtest-env_spelling_gate)
   ocannl_config
   (sandbox always)
-  (source_tree ../../tensor)
-  ../../arrayjit/lib/tnode.ml
+  (source_tree ../../arrayjit/lib)
   open_node_scan.ml)
  (action
   (with-stdout-to
@@ -13498,8 +13499,8 @@
  (deps ocannl_config))
 
 ; The shipping scanner on a committed tree: a tnode.ml whose wrapper is a creator only by
-; derivation, an unnoted creation through it, and a creation noted by another file's look-alike.
-; It must refuse both, and its golden is the refusals, so a scanner that stopped reading cannot pass.
+; derivation, and a tnode.mli exporting that wrapper without the alert. It must refuse it, and its
+; golden is the refusal, so a scanner that stopped reading cannot pass.
 
 (rule
  ; ocannl-backend: none -- parses a committed fixture tree without running a backend.
@@ -17511,6 +17512,7 @@
   (run
    %{test}
    %{ocamlc}
+   %{dep:../../tensor/frontend_alert_flags.sexp}
    %{lib:neural_nets_lib.tensor:ocannl_tensor__Shape.cmi}
    %{lib:arrayjit.ir:ir__Indexing.cmi}
    %{lib:base:base.cmi})))

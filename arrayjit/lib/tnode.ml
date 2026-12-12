@@ -1020,8 +1020,9 @@ let validate_padded_numel_contract ~id ~label (dims : int array) =
 
 (* The one construction of a node record: every mutable field starts at its fresh-node value. [uid]
    is a parameter rather than minted here: each public creator calls [fresh_uid ()] itself, which is
-   how [test/support/open_node_scan.ml] derives the creators, and [find_namespaced]'s lookup probe
-   takes no uid at all. [size_in_bytes] defaults to the element count times the storage width. *)
+   how [test/support/open_node_scan.ml] derives the creators it holds to the [frontend_unrecorded]
+   alert, and [find_namespaced]'s lookup probe takes no uid at all. [size_in_bytes] defaults to the
+   element count times the storage width. *)
 let make ?size_in_bytes ~prec_cell ~dims ~padding ~precision_from_data ~layout_at_creation
     ~memory_mode_intent ~id ~namespace ~uid ~label () =
   let storage_prec = Prec_cell.storage prec_cell in

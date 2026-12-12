@@ -17,7 +17,7 @@ open Base
 open Stdio
 open Verdict.Claims
 
-let compile ~compiler ~include_dirs code =
+let compile ?(flags = []) ~compiler ~include_dirs code =
   let source = Stdlib.Filename.temp_file "shape_private_control" ".ml" in
   let output = Stdlib.Filename.chop_suffix source ".ml" ^ ".cmo" in
   Exn.protect
@@ -25,7 +25,7 @@ let compile ~compiler ~include_dirs code =
       Out_channel.write_all source ~data:code;
       let ((status, _, _) as child) =
         Fresh_process.run ~exe:compiler
-          ([ "-color"; "never"; "-w"; "-a" ]
+          ([ "-color"; "never"; "-w"; "-a" ] @ flags
           @ List.concat_map include_dirs ~f:(fun dir -> [ "-I"; dir ])
           @ [ "-c"; "-o"; output; source ])
       in
@@ -61,10 +61,20 @@ let private_construction = [ "Cannot"; "create"; "values"; "of"; "the"; "private
 
 let () =
   let compiler = Stdlib.Sys.argv.(1) in
+  (* The frontend library's own alert flags, from the file tensor/dune includes: the words of its
+     one list, comment lines dropped. *)
+  let frontend_flags =
+    In_channel.read_lines Stdlib.Sys.argv.(2)
+    |> List.filter ~f:(fun l -> not (String.is_prefix (String.lstrip l) ~prefix:";"))
+    |> String.concat ~sep:" "
+    |> String.map ~f:(function '(' | ')' -> ' ' | c -> c)
+    |> String.split_on_chars ~on:[ ' '; '\t' ]
+    |> List.filter ~f:(Fn.non String.is_empty)
+  in
   (* The directories of the interfaces the snippets reach: Shape's own, Ir's (for the capture
      reference's [variable_ref] and a step's projections), and Base's for field types. *)
   let include_dirs =
-    List.map (List.drop (Array.to_list Stdlib.Sys.argv) 2) ~f:Stdlib.Filename.dirname
+    List.map (List.drop (Array.to_list Stdlib.Sys.argv) 3) ~f:Stdlib.Filename.dirname
   in
   let positive, positive_log =
     compile ~compiler ~include_dirs
@@ -105,8 +115,8 @@ let () =
   (* By default the diagnostic's words must follow [Error] directly. [~anywhere:true] matches them
      anywhere in the log, apart from an [Error] that is still required: for a refusal printed among
      other lines whose wording before the run varies across compiler releases. *)
-  let rejected ?(anywhere = false) name code expected =
-    let status, log = compile ~compiler ~include_dirs (prelude ^ code) in
+  let rejected ?(anywhere = false) ?flags name code expected =
+    let status, log = compile ?flags ~compiler ~include_dirs (prelude ^ code) in
     let matched =
       if anywhere then contains_run log [ "Error" ] && contains_run log expected
       else contains_run log ("Error" :: expected)
@@ -253,4 +263,29 @@ let () =
     private_construction;
   rejected "a tensor node's before_accessibility_snapshot ref is hidden"
     "let hook = Ir.Tnode.before_accessibility_snapshot\n"
-    [ "Unbound"; "value"; "Ir"; "Tnode"; "before_accessibility_snapshot" ]
+    [ "Unbound"; "value"; "Ir"; "Tnode"; "before_accessibility_snapshot" ];
+  (* gh-ocannl-2846: the node creators carry the [frontend_unrecorded] alert, which the frontend
+     library compiles as an error, so a frontend node is created only by Tensor's recording
+     constructor, the one site that waives it. The probes compile under the root dune's silencing
+     followed by the flags the frontend library includes from [tensor/frontend_alert_flags.sexp]. A
+     reference applied or not is refused; the waived reference compiles under the same flags. *)
+  let frontend = [ "-alert"; "-frontend_unrecorded" ] @ frontend_flags in
+  let waived, waived_log =
+    compile ~flags:frontend ~compiler ~include_dirs
+      (prelude
+     ^ "let create = (Ir.Tnode.create [@alert \"-frontend_unrecorded\"])\n\
+        let padded = (Ir.Tnode.create_from_padded [@alert \"-frontend_unrecorded\"])\n\
+        let reshaped = (Ir.Tnode.create_with_reshape [@alert \"-frontend_unrecorded\"])\n")
+  in
+  if not (Poly.equal waived (Unix.WEXITED 0)) then eprintf "%s" waived_log;
+  p "a waived reference to each node creator compiles under the frontend's alert flags"
+    (Poly.equal waived (Unix.WEXITED 0));
+  rejected ~flags:frontend "an applied node creator is refused by the frontend's alert"
+    "let make d = Ir.Tnode.create d ~id:0 ~label:[] ~unpadded_dims:(lazy [||]) ~padding:(lazy \
+     None) ()\n"
+    [ "alert"; "frontend_unrecorded"; "Ir"; "Tnode"; "create" ];
+  List.iter [ "create_from_padded"; "create_with_reshape" ] ~f:(fun creator ->
+      rejected ~flags:frontend
+        (Printf.sprintf "an unapplied Tnode.%s is refused by the frontend's alert" creator)
+        (Printf.sprintf "let alias = Ir.Tnode.%s\n" creator)
+        [ "alert"; "frontend_unrecorded"; "Ir"; "Tnode"; creator ])

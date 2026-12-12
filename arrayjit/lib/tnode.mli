@@ -652,6 +652,18 @@ module Registry : Stdlib.Weak.S with type data = t
 
 val registry : Registry.t
 
+(** {2 Creators}
+
+    Each creator mints a fresh [uid] and enters the node in the weak registry. They carry the
+    [frontend_unrecorded] alert, which the frontend library [ocannl_tensor] (the only library under
+    [tensor/] that links this one) compiles as an error and every other library silences (the root
+    [dune]'s [env]; a library outside this repository silences it the same way). A node the frontend
+    creates belongs to the open inference work, which a rewind discards, and [Tensor]'s recording
+    constructor, the one site that waives the alert, enters it there. A node a compiler pass, a
+    persistence load or a test creates is no open work and stays valid across a rewind. Every
+    exported value that creates a node carries the alert ([test/operations/open_node_scan] derives
+    the creators from [fresh_uid] and checks it). *)
+
 val create :
   ?namespace:string ->
   ?stated:Ops.prec option Utils.Lazy.t ->
@@ -662,6 +674,11 @@ val create :
   padding:(Ops.axis_padding array * float) option Utils.Lazy.t ->
   unit ->
   t
+[@@alert
+  frontend_unrecorded
+    "OCANNL's frontend (tensor/) creates nodes only through Tensor's recording constructor, so \
+     that a rewind discards them; any other caller may silence this alert with -alert \
+     -frontend_unrecorded"]
 
 val create_from_padded :
   ?namespace:string ->
@@ -671,6 +688,11 @@ val create_from_padded :
   padding:(Ops.axis_padding array * float) option ->
   unit ->
   t * Ndarray.t Utils.Lazy.t
+[@@alert
+  frontend_unrecorded
+    "OCANNL's frontend (tensor/) creates nodes only through Tensor's recording constructor, so \
+     that a rewind discards them; any other caller may silence this alert with -alert \
+     -frontend_unrecorded"]
 
 val create_with_reshape :
   id:int ->
@@ -681,6 +703,11 @@ val create_with_reshape :
   from_padded:bool ->
   unit ->
   t * Ndarray.t Utils.Lazy.t
+[@@alert
+  frontend_unrecorded
+    "OCANNL's frontend (tensor/) creates nodes only through Tensor's recording constructor, so \
+     that a rewind discards them; any other caller may silence this alert with -alert \
+     -frontend_unrecorded"]
 
 val find_namespaced : namespace:string -> id:int -> t option
 val find : id:int -> t option
