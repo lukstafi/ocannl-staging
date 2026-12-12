@@ -759,7 +759,9 @@ let () =
     | Some (Some c, _) -> Some c
     | _ -> None
   in
-  let same l1 l2 = Option.equal Float.equal (compute_leg l1) (compute_leg l2) in
+  (* Both legs present and equal: a missing compute leg fails rather than ties. *)
+  let same_legs c1 c2 = match (c1, c2) with Some a, Some b -> Float.equal a b | _ -> false in
+  let same l1 l2 = same_legs (compute_leg l1) (compute_leg l2) in
   let cdna_at_32 =
     {
       cdna_limits with
@@ -768,8 +770,7 @@ let () =
     }
   in
   p "transactions: CDNA prices its 64-lane wavefront, as with 64 stated as the shuffle width"
-    (Option.is_some (compute_leg cdna_limits)
-    && same cdna_limits { cdna_limits with simdgroup_width = Some 64 });
+    (same cdna_limits { cdna_limits with simdgroup_width = Some 64 });
   p "transactions: the 64-lane count of the strided rows exceeds the same record's at 32 lanes"
     (match (compute_leg cdna_limits, compute_leg cdna_at_32) with
     | Some c64, Some c32 -> Float.(c64 > c32)
@@ -777,7 +778,7 @@ let () =
   p "transactions: devices disagreeing on the wavefront (gfx1102 + gfx90a) keep the shuffle width"
     (same hip_rdna_cdna_limits cdna_at_32);
   p "transactions: without a shuffle width nothing is counted, whatever the residency states"
-    (Option.equal Float.equal
+    (same_legs
        (compute_leg { cdna_limits with simdgroup_width = None })
        (compute_leg ~rate:None cdna_limits));
   let cell idx = Float.of_int (1 + (Array.fold idx ~init:0 ~f:( + ) % 7)) *. 0.125 in
