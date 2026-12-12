@@ -288,7 +288,30 @@ let () =
     [| 38.; 44.; 86.; 100.; 1.; 1. |] ~f:Float.equal;
   p_all2 "the contracted scoped-guard program matches the original"
     (interpreted ~inputs ~read:[ d; obs ] result.LL.llc)
-    want ~f:Float.equal
+    want ~f:Float.equal;
+  (* gh-ocannl-2827: a merge-buffer read of the accumulator between the nest's runs blocks the
+     contraction around that loop, as [Fuse_epilogue]'s sole-consumer check refuses it; one naming
+     another node does not. Structural only: the interpreter has no merge-buffer input, and a
+     declined contraction leaves the loop as it was. The tile must survive, so a refusal of the
+     whole Tensorize cannot pass for a declined contraction. *)
+  let merge_read ~src ~obs ~r =
+    set obs [| iter r |] (LL.Get_merge_buffer (src, [| fixed 0; fixed 0 |]))
+  in
+  let _, result, refused, _, _, _, _ =
+    tensorized ~name:"scw_merge" ~read_of_d:(fun ~d ~a:_ ~obs ~r -> merge_read ~src:d ~obs ~r) ()
+  in
+  p "Tensorize applies to the program merge-reading the accumulator" (Option.is_none refused);
+  p "its result keeps the tile"
+    (count_stmt result.LL.llc ~f:(function LL.Tile_mma _ -> true | _ -> false) > 0);
+  p "the accumulator is not contracted around a loop that merge-reads it" (not (contracted result));
+  let _, result, refused, _, _, _, _ =
+    tensorized ~name:"scw_merge_control"
+      ~read_of_d:(fun ~d:_ ~a ~obs ~r -> merge_read ~src:a ~obs ~r)
+      ()
+  in
+  p "control: Tensorize applies to the program merge-reading another node" (Option.is_none refused);
+  p "control: the accumulator is contracted around a loop that merge-reads another node"
+    (contracted result)
 
 (* The premise of the contraction's walkers: a write inside a condition's scope -- where a tile or
    the target's write would have to sit for those walkers to miss it -- is refused at the schedule's

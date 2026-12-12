@@ -4024,18 +4024,19 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
     | For_loop { body; _ } | If { body; _ } -> matching_tiles acc body
     | _ -> acc
   in
-  let rec touches_outside_tile target = function
-    | Tile_mma { d = tn, _; lane = l; fallback; _ } ->
-        (not (Tn.equal tn target && same_lane l)) && touches_outside_tile target fallback
-    | llc ->
-        Option.exists (direct_write llc) ~f:(Tn.equal target)
-        || exists_stmt_children ~stmt:(touches_outside_tile target) ~scalar:(scalar_touches target)
-             llc
-  (* A gather of another node still reads [target] if its [dyn_value] does (gh-ocannl-2721). *)
-  and scalar_touches target llsc =
-    Option.exists (direct_read llsc) ~f:(fun (tn, _, _) -> Tn.equal tn target)
-    || exists_scalar_children ~stmt:(touches_outside_tile target) ~scalar:(scalar_touches target)
-         llsc
+  (* Whether anything but the contracted tile itself (a same-lane [Tile_mma] into [target]) mentions
+     [target]: [code_mentions_tn] over the body with that tile erased. Scope purity keeps [Tile_mma]
+     out of scope bodies, so the erase leaves scalars alone. A merge-buffer read of [target] counts
+     (gh-ocannl-2827): it reads a [Copy]-filled staging buffer the held fragment cannot change, so
+     not counting it would be sound today, but refusing keeps contraction sound should the merge
+     buffer ever alias the node's storage again, and agrees with [Fuse_epilogue]'s sole-consumer
+     check. *)
+  let touches_outside_tile target body =
+    let rec erase = function
+      | Tile_mma { d = tn, _; lane = l; _ } when Tn.equal tn target && same_lane l -> Noop
+      | llc -> map_stmt_bodies ~stmt:erase llc
+    in
+    code_mentions_tn ~merge_buffer:true target (erase body)
   in
   let rec lane_extent = function
     | For_loop { index; from_; to_; axis = Workgroup; _ } when same_lane index ->

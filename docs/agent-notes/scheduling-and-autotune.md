@@ -2801,7 +2801,8 @@ files.
   (`Ll_test.substitute_optimized`) and pins the refusal, with the enrolled control fusing.
 - **A guard can consume the accumulator** (gh-ocannl-2621). `Fuse_epilogue` checks later
   statements with `Low_level.code_mentions_tn ~merge_buffer:true` (gh-ocannl-2771), which also
-  counts merge-buffer reads. `epilogue_fusion_guard_read` puts the only later read in an `If`
+  counts merge-buffer reads; Tensorize's `touches_outside_tile` takes the same setting
+  (gh-ocannl-2827, pinned in `schedule_condition_walkers`). `epilogue_fusion_guard_read` puts the only later read in an `If`
   condition and pins the refusal for both values of `shared`, with executed controls against a
   materialized reference, and pins the helper itself on that guard-only read and on a merge-buffer
   read.

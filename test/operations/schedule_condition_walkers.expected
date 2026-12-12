@@ -22,6 +22,11 @@ Tensorize applies to the program whose guard condition's scope binds a loop: tru
 the accumulator is contracted around a loop whose guard condition's scope binds a loop: true
 the original sums the scope's loop and takes the guard: true
 the contracted scoped-guard program matches the original: true
+Tensorize applies to the program merge-reading the accumulator: true
+its result keeps the tile: true
+the accumulator is not contracted around a loop that merge-reads it: true
+control: Tensorize applies to the program merge-reading another node: true
+control: the accumulator is contracted around a loop that merge-reads another node: true
 a schedule refuses at its entry a write inside a guard condition's scope: true
 Split refuses a loop bound only inside a guard condition's scope: true
 partition_breakpoints finds no loop bound only inside a guard condition's scope: true
