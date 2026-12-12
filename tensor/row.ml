@@ -9211,7 +9211,9 @@ let%debug4_sexp solve_proj_equations ?(clamp_padded = false) (eqs : proj_equatio
       let repr = repr_of p in
       Utils.mref_add_missing projs repr ~f:(fun () -> Idx.(Iterator (get_symbol ()))));
 
-  (* Whether two indices index alike: an [Iterator] equals the [Concat] of that one iterator. *)
+  (* Whether two indices index alike: an [Iterator] equals the [Concat] of that one iterator. Every
+     check of an existing index against a derived one -- the concat-target and shift-target passes
+     and the deferred equations -- compares by it (gh-ocannl-2803). *)
   let same_index idx1 idx2 =
     Idx.equal_axis_index idx1 idx2
     ||
@@ -9264,7 +9266,7 @@ let%debug4_sexp solve_proj_equations ?(clamp_padded = false) (eqs : proj_equatio
       let target_repr = repr_of target_pid in
       match Map.find !projs target_repr with
       | None -> projs := Map.set !projs ~key:target_repr ~data:expected_idx
-      | Some existing_idx when Idx.equal_axis_index existing_idx expected_idx -> ()
+      | Some existing_idx when same_index existing_idx expected_idx -> ()
       | Some existing_idx ->
           raise
           @@ Shape_error

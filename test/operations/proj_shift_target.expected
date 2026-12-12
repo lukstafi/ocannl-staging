@@ -1,0 +1,12 @@
+1*s + 0 normalizes to Iterator s: true
+named first, the target at Iterator s: solves, the target keeping its index: true
+named first, the target at Concat [s]: solves, the target keeping its index: true
+named first, the target at Concat [another]: Shape_error: Concat target projection 2803003 conflicts with existing index
+named first, the target at Concat [another]: the refusal is the shift pass's: true
+named first, the target at Fixed_idx 0: Shape_error: Concat target projection 2803003 conflicts with existing index
+named first, the target at Fixed_idx 0: the refusal is the shift pass's: true
+named second, the target at s + 2: solves, the target keeping its index: true
+named second, the target at Concat [s]: Shape_error: Concat target projection 2803003 conflicts with existing index
+named second, the target at Concat [s]: the refusal is the shift pass's: true
+named second, the target at Iterator s: Shape_error: Concat target projection 2803003 conflicts with existing index
+named second, the target at Iterator s: the refusal is the shift pass's: true
