@@ -1381,7 +1381,7 @@ let timing_identity () =
     if String.is_empty model then None
     else
       let host, os_build =
-        match Lazy.force Utils.macos_timing_environment with
+        match Utils.macos_timing_environment () with
         | Some environment -> environment
         | None -> (Unix.gethostname (), None)
       in

@@ -644,7 +644,7 @@ module Impl = struct
   (* The OS build identifies Metal's bundled compiler/driver. A host UUID disambiguates the device's
      registry ID across machines sharing the same cache directory. *)
   let timing_identity (device : device) =
-    Option.map (Lazy.force Utils.macos_timing_environment) ~f:(fun (host, os_build) ->
+    Option.map (Utils.macos_timing_environment ()) ~f:(fun (host, os_build) ->
         let attributes = Me.Device.get_attributes device.dev in
         {
           Backend_intf.device_signature =
@@ -881,7 +881,7 @@ module Impl = struct
       Slab.alloc_pool device ~pool_id:merge_buffer_pool_id ~size_in_bytes
 
   let device_to_device tn ~into_merge_buffer ~dst_loc ~dst ~src_loc ~src =
-    let size_in_bytes = Lazy.force tn.Tn.size_in_bytes in
+    let size_in_bytes = Tn.size_in_bytes_peek tn in
     let src_ptr = Slab.resolve_pool src.device src_loc in
 
     let memcpy ~dst_ptr ~dst_offset =
