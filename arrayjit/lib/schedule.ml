@@ -3808,6 +3808,24 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
       ~(reloop : Low_level.t -> Low_level.t) ~(body : Low_level.t) =
     match (fallback_indices target fallback, fallback_axes fallback) with
     | Some original_d_idcs, Some (i, j) ->
+        (* The accumulator's indices at the fresh fragment symbols, judged before the mints below so
+           a refused contraction leaves no fragment behind (gh-ocannl-2663). *)
+        let fi = Indexing.get_symbol () in
+        let fj = Indexing.get_symbol () in
+        let target_idcs = Array.copy d_base in
+        let rank = Array.length target_idcs in
+        if rank < 2 then refuse "Schedule.Tensorize: accumulator rank must be at least 2";
+        (* The row symbol's axis in the original accumulator indexing — the tnode's second-to-last
+           axis in the plain case, further out when interior batch axes sit between the roles
+           (gh-ocannl-528); the column is always the minor axis ([Tensorize]'s role discipline). *)
+        let row_axis =
+          let hits =
+            Array.filter_mapi original_d_idcs ~f:(fun p idx -> Option.some_if (mentions i idx) p)
+          in
+          match Array.to_list hits with [ p ] -> p | _ -> rank - 2
+        in
+        target_idcs.(row_axis) <- add_symbol target_idcs.(row_axis) fi;
+        target_idcs.(rank - 1) <- add_symbol target_idcs.(rank - 1) fj;
         let prec = Lazy.force target.Tn.storage_prec in
         let mint ~label ~site =
           let tn = new_tile (Tn.Specified prec) ~label ~owner:target [| m; n |] in
@@ -3844,22 +3862,6 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
         in
         let body = replace body in
         assert !replaced;
-        let fi = Indexing.get_symbol () in
-        let fj = Indexing.get_symbol () in
-        let target_idcs = Array.copy d_base in
-        let rank = Array.length target_idcs in
-        if rank < 2 then refuse "Schedule.Tensorize: accumulator rank must be at least 2";
-        (* The row symbol's axis in the original accumulator indexing — the tnode's second-to-last
-           axis in the plain case, further out when interior batch axes sit between the roles
-           (gh-ocannl-528); the column is always the minor axis ([Tensorize]'s role discipline). *)
-        let row_axis =
-          let hits =
-            Array.filter_mapi original_d_idcs ~f:(fun p idx -> Option.some_if (mentions i idx) p)
-          in
-          match Array.to_list hits with [ p ] -> p | _ -> rank - 2
-        in
-        target_idcs.(row_axis) <- add_symbol target_idcs.(row_axis) fi;
-        target_idcs.(rank - 1) <- add_symbol target_idcs.(rank - 1) fj;
         let local_idcs = [| Indexing.Iterator fi; Indexing.Iterator fj |] in
         let mask_cond pm =
           let role = if pm.pm_row then fi else fj in
