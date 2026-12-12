@@ -590,12 +590,16 @@ let rec mark_tail ~name (e : expression) =
       { e with pexp_desc = Pexp_letmodule (n, m, mark_tail ~name body) }
   | _ -> e
 
+(* A function's body without its parameters: its cases, as a parameterless [function]. *)
+let function_body (e : expression) = function
+  | Pfunction_body body -> body
+  | Pfunction_cases _ as cases -> { e with pexp_desc = Pexp_function ([], None, cases) }
+
 (* The function [mark_tail] reaches, as its parameters and its body: the stage a unit body returns,
    when it returns one directly or behind [let]s, sequences, constraints and opens. *)
 let rec tail_function (e : expression) =
   match e.pexp_desc with
-  | Pexp_function (params, _, Pfunction_body body) -> Some (params, body)
-  | Pexp_function (params, _, Pfunction_cases _) -> Some (params, e)
+  | Pexp_function (params, _, body) -> Some (params, function_body e body)
   | Pexp_constraint (body, _)
   | Pexp_let (_, _, body)
   | Pexp_sequence (_, body)
@@ -1145,11 +1149,7 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
             Some (List.rev acc, unit_param, rest)
         | hd :: rest -> find_unit (hd :: acc) rest
       in
-      let orig_body =
-        match body with
-        | Pfunction_body body -> body
-        | Pfunction_cases _ -> { expr with pexp_desc = Pexp_function ([], None, body) }
-      in
+      let orig_body = function_body expr body in
       let labelled_tensor_evidence ?(body = orig_body) name =
         tensor_operand_evidence name body && not (rebinds name body)
       in

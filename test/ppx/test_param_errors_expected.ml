@@ -878,3 +878,7 @@ let binding_label_returned =
   let open! TDSL.O in
     [%ocaml.error
       "ppx_ocannl %op: a ~binding_label parameter must come before the unit parameter (), where the result's label is fixed"]
+let binding_label_returned_cases =
+  let open! TDSL.O in
+    [%ocaml.error
+      "ppx_ocannl %op: a ~binding_label parameter must come before the unit parameter (), where the result's label is fixed"]

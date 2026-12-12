@@ -196,6 +196,10 @@ let%op tensor_binding_label_returned_operand () =
 
 let%op tensor_binding_label_late_operand () ~binding_label x = binding_label + x
 
+let%op tensor_binding_label_returned_cases () =
+  let apply = Fun.id in
+  fun ~binding_label -> function x -> binding_label + apply x
+
 let () =
   let x = TDSL.range ~label:[ "x" ] 3 in
   claim "a tensor named binding_label: in the function () returns"
@@ -204,6 +208,9 @@ let () =
   claim "a tensor named binding_label: an operand in the function () returns"
     (tensor_binding_label_returned_operand () ~binding_label:x x)
     [ "+"; "tensor_binding_label_returned_operand" ];
+  claim "a tensor named binding_label: an operand in the cases () returns"
+    (tensor_binding_label_returned_cases () ~binding_label:x x)
+    [ "+"; "tensor_binding_label_returned_cases" ];
   claim "a tensor named binding_label: an operand after ()"
     (tensor_binding_label_late_operand () ~binding_label:x x)
     [ "+"; "tensor_binding_label_late_operand" ]

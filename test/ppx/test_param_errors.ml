@@ -317,3 +317,9 @@ let%op binding_label_returned () =
   fun ~(binding_label : string list) x ->
     ignore binding_label;
     relu (apply x)
+
+let%op binding_label_returned_cases () =
+ fun ~(binding_label : string list) -> function
+  | x ->
+      ignore binding_label;
+      relu x
