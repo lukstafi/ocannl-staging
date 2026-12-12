@@ -21,6 +21,10 @@
    and every withdrawn or unscoped key must be stated no more: a table update racing another
    domain's update or lookup loses a statement or brings a withdrawn one back.
 
+   4. A statement is the process's, not a domain's: one domain holds a key stated inside
+   [Utils.with_stated_config] while another reads it, then leaves the scope, and the other finds the
+   key unstated. Race 3 alone would pass over a per-domain statement table.
+
    The probe keys of 1 and 2 are unregistered and unset, so each read resolves to its default; the
    keys of 3 are read only while stated. Nothing here needs a backend. *)
 
@@ -166,3 +170,32 @@ let () =
     "every domain stating, scoping and withdrawing its own keys while the others do reads back \
      each statement and finds each withdrawn key unstated"
     outcomes ~f:(fun (owned, mismatches) -> owned >= 2 && List.is_empty mismatches)
+
+let () =
+  let key = stateable_keys.(0) in
+  let stated = Atomic.make false
+  and read_done = Atomic.make false
+  and scope_left = Atomic.make false in
+  let await flag =
+    while not (Atomic.get flag) do
+      Stdlib.Domain.cpu_relax ()
+    done
+  in
+  let reader =
+    Stdlib.Domain.spawn (fun () ->
+        await stated;
+        let inside = Utils.get_global_arg_with_source ~default:"" ~arg_name:key in
+        Atomic.set read_done true;
+        await scope_left;
+        (inside, Utils.stated_config key))
+  in
+  Utils.with_stated_config
+    [ (key, "handoff") ]
+    (fun () ->
+      Atomic.set stated true;
+      await read_done);
+  Atomic.set scope_left true;
+  let inside, after = Stdlib.Domain.join reader in
+  p "a key stated inside one domain's scope reads as that statement from another domain"
+    (match inside with value, Utils.From_in_process -> String.equal value "handoff" | _ -> false);
+  p "a key whose scope one domain has left is unstated for another domain" (Option.is_none after)
