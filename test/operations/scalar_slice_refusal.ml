@@ -85,6 +85,97 @@ let () =
   Stdio.printf "ranked: slice dims [%s]\n"
     (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
 
+(* A lazy source with a leading axis and a slice stating no shape: the slice takes the source's rows
+   kind by kind, the leading axis dropped (gh-ocannl-2823). Checked by value: the slice becomes a
+   view of its source, which a host read does not reach, so a materialized copy of it is read back;
+   each launch must give the block of the materialized source its index selects, and the source's
+   two blocks differ, so a launch reading the wrong block cannot pass. *)
+let unspecified case ~batch_dims ~output_dims ~input_dims =
+  let source =
+    Ocannl.Operation.range_of_shape
+      ~label:[ case ^ "_source" ]
+      ~batch_dims ~output_dims ~input_dims ()
+  in
+  let idx, bindings = Ir.Indexing.get_static_symbol ~static_range:2 Ir.Indexing.Empty in
+  let slice =
+    Tensor.term
+      ~label:[ case ^ "_slice" ]
+      ~fetch_op:(Slice { sliced = source.Tensor.value; batch_idx = idx })
+      ~grad_spec:Prohibit_grad ()
+  in
+  p (case ^ ": the source's dims were still unforced at the slice") (dims_lazy source);
+  let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+  Stdio.printf "%s: slice dims [%s], shape %s\n" case
+    (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+    (Shape.to_string_hum slice.Tensor.shape);
+  let ctx = Ocannl.Train.forward_once (Context.auto ()) source in
+  let materialized = Context.get_values ctx source.Tensor.value in
+  let len = Array.length materialized / 2 in
+  let block k = Array.sub materialized ~pos:(k * len) ~len in
+  p (case ^ ": the source's blocks differ") (not (Array.equal Float.equal (block 0) (block 1)));
+  let copy = NTDSL.cast ~label:[ case ^ "_copy" ] slice () in
+  let ctx, routine = Ocannl.Train.to_routine ctx bindings (Ocannl.Train.forward copy) in
+  let bound = Ir.Indexing.find_exn routine.Context.bindings idx in
+  List.iter [ 0; 1 ] ~f:(fun k ->
+      bound := k;
+      let ctx = Context.run ctx routine in
+      p
+        (Printf.sprintf "%s: the slice at %d is the source's block %d" case k k)
+        (Array.equal Float.equal (Context.get_values ctx copy.Tensor.value) (block k)))
+
+let () =
+  unspecified "unspecified" ~batch_dims:[ 2 ] ~output_dims:[ 3 ] ~input_dims:[];
+  unspecified "rank3" ~batch_dims:[ 2 ] ~output_dims:[ 3; 4 ] ~input_dims:[];
+  unspecified "input_kept" ~batch_dims:[] ~output_dims:[ 2 ] ~input_dims:[ 3 ]
+
+(* A slice stating its shape is held to its source's sizes alone, whether the source's dims were
+   forced before the slice or not: a default-basis axis slices a named one. *)
+let () =
+  List.iter
+    [ ("lazy", false); ("forced", true) ]
+    ~f:(fun (state, force) ->
+      let source =
+        Tensor.term ~label:[ "named_source" ] ~batch_dims:[ 2 ] ~input_dims:[]
+          ~output_axes:[ ("rgb", 3) ]
+          ~grad_spec:Prohibit_grad ()
+      in
+      if force then ignore (Lazy.force source.Tensor.value.Ir.Tnode.dims : int array);
+      let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 3 ] source.Tensor.value in
+      let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+      Stdio.printf "named, %s source: slice dims [%s]\n" state
+        (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
+
+(* A padded hand-made node no frontend shape describes, its dims forced only after the slice is
+   built: the closure judges the slice by the node's sizes without the padding, [2; 3], not by its
+   padded dims [2; 5]. *)
+let () =
+  let node =
+    Ir.Tnode.create ~namespace:"scalar_slice_refusal" (Ir.Tnode.Default Ir.Ops.single) ~id:900_001
+      ~label:[ "padded_node" ]
+      ~unpadded_dims:(lazy [| 2; 3 |])
+      ~padding:(lazy (Some ([| { left = 0; right = 0 }; { left = 1; right = 1 } |], 0.)))
+      ()
+  in
+  let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 3 ] node in
+  let padded = Lazy.force node.Ir.Tnode.dims in
+  let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+  Stdio.printf "padded: node dims [%s], slice dims [%s]\n"
+    (String.concat ~sep:"; " (Array.to_list (Array.map padded ~f:Int.to_string)))
+    (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+
+(* The source's rank is still open when the slice is built, so only the closure relates them: a
+   slice stating axes its source does not have past the leading one is refused there
+   (gh-ocannl-2823). The rewind clears the failed closure's taint for the cases below. *)
+let () =
+  let source = Tensor.term ~label:[ "late_source" ] ~batch_dims:[ 2 ] ~grad_spec:Prohibit_grad () in
+  let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 3 ] source.Tensor.value in
+  p "late: the source's dims were still unforced at the slice" (dims_lazy source);
+  match Lazy.force slice.Tensor.value.Ir.Tnode.dims with
+  | _ -> Verdict.fail "a slice stating axes its closed source lacks unexpectedly closed"
+  | exception Row.Shape_error (msg, _) ->
+      refused "late" msg;
+      Tensor.rewind_to_last_closure ()
+
 (* A closure commits the source's shape without forcing its node's dims: the committed rows
    decide. *)
 let () =

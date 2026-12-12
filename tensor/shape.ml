@@ -1918,11 +1918,105 @@ let no_empties =
     non_zero_vars = Row.dim_var_set_empty;
   }
 
+let state = ref Row.empty_env [@@mutation_serial.fingerprinted]
+
+(* The shape a frontend node's dims are read from: a tensor's value node and its gradient node share
+   the tensor's shape. Keyed weakly and physically by the node, not by its id: a hand-made node may
+   carry a tensor's id (gh-ocannl-1505), and a gradient node has an id of its own. *)
+module Node_shapes = Stdlib.Ephemeron.K1.Make (struct
+  type t = Tn.t
+
+  let equal = phys_equal
+  let hash (tn : Tn.t) = Int.hash tn.uid
+end)
+
+let node_shapes : t Node_shapes.t = Node_shapes.create 256
+[@@mutation_serial.exempt
+  "a weak registry naming, for each frontend node, the shape of the tensor that created it: \
+   written once at the node's creation, it holds no state a rewind restores"]
+
+let register_node_shape (tn : Tn.t) (sh : t) = Node_shapes.replace node_shapes tn sh
+
 (* A slice fetch reads its source at the slice index prepended to the result's indices
    ([Assignments.to_low_level]), so a 0-D source has no axis for that index. *)
 let rank_zero_slice_error (tn : Tn.t) =
   Row.Shape_error
     ([%string "Slice requires a leading axis, but %{Tn.label_name tn} is a 0-D tensor"], [])
+
+(* The rows of the shape a slice fetch's source node reads its dims from, once none of them can
+   still gain an axis (gh-ocannl-2823) -- read, never forced, so judging a slice runs no closure.
+   The rows, not the node's dims: those include any padding, while the slice's side of the relation
+   is its own rows. [None] while the rank is open, and for a node no frontend shape describes. *)
+let slice_source_rows (tn : Tn.t) : (Row.t * Row.t * Row.t) option =
+  let closed row =
+    match Row.subst_row !state row with
+    | { Row.bcast = Broadcastable; _ } as r -> Some r
+    | _ -> None
+  in
+  Option.bind (Node_shapes.find_opt node_shapes tn) ~f:(fun sh ->
+      match (closed sh.batch, closed sh.output, closed sh.input) with
+      | Some b, Some o, Some i -> Some (b, o, i)
+      | _ -> None)
+
+(* Where no closed rows can be read, a node whose dims are forced: forcing them settled its padding,
+   which comes off, so that these are the sizes the rows would give. *)
+let slice_source_forced_dims (tn : Tn.t) : int array option =
+  if Lazy.is_val tn.dims && Lazy.is_val tn.padding then Some (Tn.dims_without_padding tn) else None
+
+let row_axes (row : Row.t) = row.beg_dims @ row.dims
+
+(* The constraints relating a slice's rows to its source's axes after the leading one: none while
+   the source's rank is open, which [derive_projections] then judges. A slice stating no shape takes
+   the source's rows kind by kind, the leading axis dropped from the first row having one; a slice
+   stating its shape is held to the source's sizes alone, the default basis standing in for a size,
+   as forced dims always held it. *)
+let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
+  let origin =
+    [
+      Row.
+        {
+          lhs_name = sh.debug_name;
+          lhs_kind = `Batch;
+          rhs_name = Tn.label_name tn;
+          rhs_kind = `Output;
+          operation = Some "Slice";
+        };
+    ]
+  in
+  let exact axes =
+    Row.Rows_constr { r = Three_rows (sh.batch, sh.output, sh.input); constr = Exact axes; origin }
+  in
+  let unstated : Row.t -> bool = function
+    | { beg_dims = []; dims = []; bcast = Row_var _; _ } -> true
+    | _ -> false
+  in
+  match slice_source_rows tn with
+  | Some (b, o, i) ->
+      let b, o, i =
+        match (row_axes b, row_axes o, row_axes i) with
+        | _ :: b, o, i -> (b, o, i)
+        | [], _ :: o, i -> ([], o, i)
+        | [], [], _ :: i -> ([], [], i)
+        | [], [], [] -> raise @@ rank_zero_slice_error tn
+      in
+      if unstated sh.batch && unstated sh.output && unstated sh.input then
+        let row_eq (r1 : Row.t) dims =
+          Row.Row_eq
+            { r1; r2 = { beg_dims = []; dims; bcast = Broadcastable; prov = r1.prov }; origin }
+        in
+        [ row_eq sh.batch b; row_eq sh.output o; row_eq sh.input i ]
+      else
+        [
+          exact
+            (List.map
+               (b @ o @ i)
+               ~f:(function Row.Dim { d; _ } -> Row.get_default_dim ~d () | dim -> dim));
+        ]
+  | None -> (
+      match Option.map (slice_source_forced_dims tn) ~f:Array.to_list with
+      | None -> []
+      | Some [] -> raise @@ rank_zero_slice_error tn
+      | Some (_ :: dims) -> [ exact (List.map dims ~f:(fun d -> Row.get_default_dim ~d ())) ])
 
 (* [projection_sizing]: given by {!derive_projections} only, the one way to ask for its constraints;
    the step's capture sizes are added there and are absent from the result
@@ -2082,29 +2176,9 @@ let%debug4_sexp get_inequalities ?projection_sizing
               ];
           }
         :: mark_terminal ~is_param )
-  | Terminal { is_param; logic = Fetch (Slice { sliced = tn; batch_idx = _ }) } -> (
-      if for_projections || not (Lazy.is_val tn.dims) then defaults @@ mark_terminal ~is_param
-      else
-        match Array.to_list (Lazy.force tn.dims) with
-        | [] -> raise @@ rank_zero_slice_error tn
-        | _ :: dims ->
-            defaults
-              (Rows_constr
-                 {
-                   r = rows_of_shape cur_sh;
-                   constr = Exact (List.map dims ~f:(fun d -> get_default_dim ~d ()));
-                   origin =
-                     [
-                       {
-                         lhs_name = cur_sh.debug_name;
-                         lhs_kind = `Batch;
-                         rhs_name = Tn.label_name tn;
-                         rhs_kind = `Output;
-                         operation = Some "Slice";
-                       };
-                     ];
-                 }
-              :: mark_terminal ~is_param))
+  | Terminal { is_param; logic = Fetch (Slice { sliced = tn; batch_idx = _ }) } ->
+      if for_projections then defaults @@ mark_terminal ~is_param
+      else defaults (slice_constraints cur_sh tn @ mark_terminal ~is_param)
   | Terminal { is_param; logic = Fetch (Embed_symbol _) } -> defaults @@ mark_terminal ~is_param
   | Terminal { is_param; logic = Fetch (Embed_dim _) } -> defaults @@ mark_terminal ~is_param
   | Terminal { is_param; logic = Fetch Embed_self_id } -> defaults @@ mark_terminal ~is_param
@@ -2718,8 +2792,6 @@ let%debug4_sexp get_inequalities ?projection_sizing
       ( proj_env,
         { discardable_vars = dim_var_set_empty; emptiable_vars; non_zero_vars },
         inequalities )
-
-let state = ref Row.empty_env [@@mutation_serial.fingerprinted]
 
 (* Depth of tensor-operation constructions in progress: [Tensor.op] raises it around its [op_asn]
    (see [with_construction_window]). While it is positive, finalizing inference is refused at the
@@ -4195,46 +4267,46 @@ let solve_with_sizing ~zero_perms:{ discardable_vars; emptiable_vars; non_zero_v
   in
   Row.solve_inequalities ~stage:Stage1 (open_sizing @ unsolved) env
 
-(* The shape a frontend node's dims are read from: a tensor's value node and its gradient node share
-   the tensor's shape. Keyed weakly and physically by the node, not by its id: a hand-made node may
-   carry a tensor's id (gh-ocannl-1505), and a gradient node has an id of its own. *)
-module Node_shapes = Stdlib.Ephemeron.K1.Make (struct
-  type t = Tn.t
+(* The sizes of a slice fetch's source, by its closed rows, else by its forced dims. *)
+let slice_source_sizes (tn : Tn.t) : int array option =
+  match slice_source_rows tn with
+  | Some (b, o, i) -> Some (Array.concat_map [| b; o; i |] ~f:row_to_dims)
+  | None -> slice_source_forced_dims tn
 
-  let equal = phys_equal
-  let hash (tn : Tn.t) = Int.hash tn.uid
-end)
-
-let node_shapes : t Node_shapes.t = Node_shapes.create 256
-[@@mutation_serial.exempt
-  "a weak registry naming, for each frontend node, the shape of the tensor that created it: \
-   written once at the node's creation, it holds no state a rewind restores"]
-
-let register_node_shape (tn : Tn.t) (sh : t) = Node_shapes.replace node_shapes tn sh
-
-(* A slice fetch whose source is 0-D (gh-ocannl-2763). Forced dims decide it; while they are lazy,
-   the shape the source node reads its dims from does, open or closed, once none of its rows can
-   still gain an axis -- read, never forced, so judging a slice runs no closure. Called from
-   [propagate_shapes], before the step writes anything, and from [derive_projections], where a
-   closure has applied its rows: a source whose rank was still open when the slice was built is
-   judged there. A node no frontend shape describes is left to its dims. *)
+(* A slice fetch whose source is 0-D (gh-ocannl-2763), judged without forcing anything. Called from
+   [propagate_shapes], before the step writes anything. *)
 let refuse_rank_zero_slice (update_step : update_step) =
   match update_step.logic with
   | Terminal { logic = Fetch (Slice { sliced = tn; _ }); _ } ->
       let rank_zero =
-        if Lazy.is_val tn.dims then Array.is_empty (Lazy.force tn.dims)
-        else
-          match Node_shapes.find_opt node_shapes tn with
-          | None -> false
-          | Some sh ->
-              let is_empty_row row =
-                match Row.subst_row !state row with
-                | { beg_dims = []; dims = []; bcast = Broadcastable; _ } -> true
-                | _ -> false
-              in
-              is_empty_row sh.batch && is_empty_row sh.input && is_empty_row sh.output
+        match slice_source_rows tn with
+        | Some (b, o, i) -> List.for_all [ b; o; i ] ~f:(fun row -> List.is_empty (row_axes row))
+        | None -> Option.exists (slice_source_forced_dims tn) ~f:Array.is_empty
       in
       if rank_zero then raise @@ rank_zero_slice_error tn
+  | _ -> ()
+
+(* The closure's side of the slice-source relation (gh-ocannl-2823), called from
+   [derive_projections], where a closure has applied the rows: a source whose rank was still open
+   when the slice was built, so that [get_inequalities] could not relate the two, is judged here --
+   refused at 0-D, else its sizes after the leading one must be the slice's. Sizes, not axes: a
+   slice stating its shape is held to the source's sizes alone ({!slice_constraints}). *)
+let refuse_unrelated_slice (update_step : update_step) =
+  match update_step.logic with
+  | Terminal { logic = Fetch (Slice { sliced = tn; _ }); _ } -> (
+      match slice_source_sizes tn with
+      | None -> ()
+      | Some [||] -> raise @@ rank_zero_slice_error tn
+      | Some sizes ->
+          let expected = Array.subo sizes ~pos:1 and own = to_dims_impl update_step.shape in
+          if not (Array.equal Int.equal expected own) then
+            let show dims = String.concat_array ~sep:"; " (Array.map dims ~f:Int.to_string) in
+            raise
+            @@ Row.Shape_error
+                 ( [%string
+                     "Slice of %{Tn.label_name tn}: its source's sizes after the leading axis are \
+                      [%{show expected}], but the slice's are [%{show own}]"],
+                   [ Shape_mismatch [ update_step.shape ] ] ))
   | _ -> ()
 
 (** Computes the indexing into subtensors given the shape information of a tensor.
@@ -4244,7 +4316,7 @@ let%debug4_sexp derive_projections (update_step : update_step) : unit =
   if Option.is_some update_step.unsafe_projections then
     raise
     @@ Utils.User_error "derive_projections: projections already computed for this update_step";
-  refuse_rank_zero_slice update_step;
+  refuse_unrelated_slice update_step;
   let original_step = update_step in
   let update_step, dealiased = dealias_operands update_step in
   let resolved_padding = fresh_proj_ids update_step in

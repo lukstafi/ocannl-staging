@@ -7,6 +7,26 @@ same id: the node's dims were still unforced at the slice: true
 same id: slice dims []
 ranked: the source's dims were still unforced at the slice: true
 ranked: slice dims [3]
+unspecified: the source's dims were still unforced at the slice: true
+unspecified: slice dims [3], shape 3
+unspecified: the source's blocks differ: true
+unspecified: the slice at 0 is the source's block 0: true
+unspecified: the slice at 1 is the source's block 1: true
+rank3: the source's dims were still unforced at the slice: true
+rank3: slice dims [3; 4], shape 3,4
+rank3: the source's blocks differ: true
+rank3: the slice at 0 is the source's block 0: true
+rank3: the slice at 1 is the source's block 1: true
+input_kept: the source's dims were still unforced at the slice: true
+input_kept: slice dims [3], shape 3->
+input_kept: the source's blocks differ: true
+input_kept: the slice at 0 is the source's block 0: true
+input_kept: the slice at 1 is the source's block 1: true
+named, lazy source: slice dims [3]
+named, forced source: slice dims [3]
+padded: node dims [2; 5], slice dims [3]
+late: the source's dims were still unforced at the slice: true
+late: Shape_error: Slice of late_source: its source's sizes after the leading axis are [], but the slice's are [3]
 closed: the source's dims were still unforced at the slice: true
 closed: Shape_error: Slice requires a leading axis, but closed_source is a 0-D tensor
 closure: the source's dims were still unforced at the slice: true
