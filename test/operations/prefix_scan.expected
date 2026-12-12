@@ -127,6 +127,22 @@ ps_narrow_f16_computed (a computed, materialized f32 source): rewritten equals t
 ps_narrow_f16_computed (a computed, materialized f32 source): rewritten equals the host oracle: true
 ps_narrow_f16_computed (a computed, materialized f32 source): the unrounded payloads' sum is more than half an ulp off somewhere: true
 ps_narrow_f16_computed (a computed, materialized f32 source): the rewrite is idempotent: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): the rewrite emits one scan: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): the scan reads the payload rounded to half, once: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): the scan survives optimization: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): rewritten equals the composed execution bitwise: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): rewritten equals the host oracle: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): the unrounded payloads' sum is more than half an ulp off somewhere: true
+ps_narrow_f16_virtual (a computed, virtual f32 source): the rewrite is idempotent: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): the rewrite emits one scan: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): the scan reads the payload rounded to half, once: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): the scan survives optimization: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): rewritten equals the composed execution bitwise: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): rewritten equals the host oracle: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): the unrounded payloads' sum is more than half an ulp off somewhere: true
+ps_narrow_f16_undecided (a computed f32 source nobody placed): the rewrite is idempotent: true
+ps_narrow_f16_bf16_virtual (a computed, virtual bf16 source): the rewrite emits one scan: true
+ps_narrow_f16_bf16_virtual (a computed, virtual bf16 source): rewritten equals the composed execution bitwise: true
 --- leg 4: near misses are left alone ---
 a shifted triangle (r <= q + 1): left alone: true
 a band (r <= q and q - r < 3): left alone: true
@@ -144,7 +160,6 @@ a rejected arm that is zero only before f32 rounding: left alone: true
 staged code ahead of the reduction (it may write what the proof read): left alone: true
 a copy unfolded through a definition written after the copy: left alone: true
 an f16 stored operand computing its payload (a rounding cannot hold the arithmetic): left alone: true
-an f16 stored operand over a virtual f32 source: left alone: true
 an f16 stored operand over an f64 payload (an f32 value arm rounds it twice): left alone: true
 a min whose rejected cells are 0, not +inf: left alone: true
 --- leg 5: an infinite payload ---

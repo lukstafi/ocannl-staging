@@ -1,0 +1,308 @@
+(* gh-ocannl-2809: a virtual node read under a [Round_prec] that reaches [Low_level.optimize] -- the
+   form [Prefix_scan] emits for a narrow stored operand it unfolds (gh-ocannl-2730).
+
+   A [Round_prec] holds a stored value: over arithmetic its annotation would also set the precision
+   the arithmetic computes at. Inlining a virtual node under one used to die in the optimizer's last
+   pass with
+
+   Operand_precision_malformed("Round_prec rounds a read: over arithmetic ...")
+
+   The inliner leaves the node's computation as a scope, whose local holds the value at the node's
+   own precision, and the rounding converts that value -- what the materialized node's store and
+   rounded load do. So the contract pinned below is executed parity: the node read rounded, left
+   undecided or declared virtual, stays virtual (it is inlined, not materialized) and executes
+   bitwise to a twin program with the node materialized, and to the host's arithmetic.
+
+   Each producer tells one misplaced rounding from the right one ([~wrong], which differs from the
+   right value in every cell): - leg 1, [u = v + v] with [v] a quarter of an f16 ulp off integers,
+   so [u] lies off the f16 grid: an OMITTED rounding. - leg 2, [u = v - c] with [v = c + m 2^-12]
+   exact in f32 and [c] integer: the difference is exact in f16, while operands narrowed to f16
+   FIRST lose [m 2^-12] and give 0. - leg 3, a producer reading ITSELF rounded in a loop ([u =
+   round16(u) + w]): inlined, its self-read is a read of the scope's local, under the rounding. -
+   leg 4, the same self-read in straight-line code after a computed first write: [simplify] must not
+   substitute the first value for the local under the rounding (it would put arithmetic there). -
+   leg 5, a first write from an f64 load: substituted, the rounding would convert the f64 value
+   directly, not the f32 one the node stores -- a value 2^-11 + 2^-30 above an f16 midpoint, which
+   the f32 store puts ON the midpoint (rounding to even, down) and the f64 value is above (up). Its
+   claims are a leg of the backends computing f64 (Metal does not). - leg 6, [3 * round32(u)] with
+   [u = v + c] f32: the rounding's target is the scope's own precision, which lets [simplify]
+   collapse the scope -- and it must not, under the rounding (there is no misplaced rounding to
+   tell: rounding to f32 is the identity here).
+
+   - leg 7, a node copied from a merge buffer: its scope collapses to the merge-buffer load, which
+   the rounding then holds (executed in a context whose merge buffer a copy filled, and pinned
+   structurally too). *)
+
+(* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
+   constant that feeds no sum *)
+
+open Base
+module LL = Ir.Low_level
+module Ops = Ir.Ops
+open Verdict.Claims
+
+let n = 8
+let half = Ops.half
+
+(* A quarter of the f16 ulp at 1: below half an ulp at every magnitude >= 1. *)
+let delta = Float.ldexp 1. (-(Ops.significand_bits half + 1))
+let round_to prec tn idcs = LL.Unop (Ops.Round_prec, (Ll_test.get tn idcs, prec))
+let round_read = round_to half
+
+(* Fresh nodes, each from its own factory so that a test can mix precisions; ids from [first_id]. *)
+type node = ?prec:Ops.prec -> ?dims:int array -> string -> Ir.Tnode.t
+
+let node_maker ~first_id : node =
+  let next = ref first_id in
+  fun ?(prec = Ops.single) ?(dims = [| n |]) label ->
+    let id = !next in
+    next := id + 1;
+    Ll_test.node_factory ~prec ~first_id:id ~dims () label
+
+(* The placement caps pinned, as in [virtual_shared_loop_replay], so that the node is inlined by the
+   walk this test is about rather than materialized by a heuristic cap. *)
+let with_pinned_virtualize_settings f =
+  Ll_test.with_virtualize_settings
+    {
+      (Ll_test.virtualize_settings_snapshot ()) with
+      max_visits = 2;
+      max_inline_reduction = 16;
+      max_inline_fanin = 8;
+    }
+    f
+
+(* [build ~node] makes a program over fresh nodes and returns [(u, inputs, out, llc)]: [u] is the
+   node read rounded, [inputs] the seeded inputs, [out] what is read back. The materialized twin
+   runs over its own nodes, so the declared-virtual leg's [u] is never materialized. *)
+let backend = Context.backend_name (Context.auto ())
+let every_backend = Verdict.leg ~when_:true ~on:backend ()
+
+(* Leg 5 seeds an f64 input, which only a backend computing f64 can hold. *)
+let f64_leg =
+  Verdict.leg ~when_:(Context.codegen_capabilities (Context.auto ())).supports_f64 ~on:backend ()
+
+(* [?ctx] makes the context each run executes in (leg 7's carries a merge buffer). *)
+let check ?wrong ?(leg = every_backend) ?ctx ~label ~first_id ~(build : node:node -> _) ~want () =
+  let run ~name ~first_id ~placement =
+    let u, inputs, out, llc = build ~node:(node_maker ~first_id) in
+    let materialized = out :: List.map inputs ~f:fst in
+    let materialized =
+      match placement with
+      | `Materialized -> u :: materialized
+      | `Undecided -> materialized
+      | `Declared_virtual ->
+          Ll_test.virtualize u;
+          materialized
+    in
+    let o, got =
+      with_pinned_virtualize_settings (fun () ->
+          Ll_test.optimize_and_execute
+            ?ctx:(Option.map ctx ~f:(fun f -> f ()))
+            ~materialized ~name llc
+            ~seed:(inputs @ [ (out, Ll_test.blank n) ])
+            ~read:[ out ])
+    in
+    (Ll_test.known_virtual o u, List.hd_exn got)
+  in
+  (* Runs are forced only inside an open leg's claims. *)
+  let oracle = lazy (snd (run ~name:(label ^ "_mat") ~first_id ~placement:`Materialized)) in
+  in_leg ~leg (label ^ ": the materialized twin equals the host's arithmetic bitwise") (fun l ->
+      p_all2 l (Lazy.force oracle) want ~f:Float.equal);
+  Option.iter wrong ~f:(fun wrong ->
+      p_all2 (label ^ ": a misplaced rounding would differ in every cell") wrong want ~f:(fun a b ->
+          Float.(a <> b)));
+  List.iteri
+    [ (`Undecided, "undecided"); (`Declared_virtual, "declared virtual") ]
+    ~f:(fun k (placement, what) ->
+      let result =
+        lazy
+          (run
+             ~name:(label ^ "_" ^ Int.to_string k)
+             ~first_id:(first_id + (10 * (k + 1)))
+             ~placement)
+      in
+      in_leg ~leg
+        (label ^ " (" ^ what ^ "): the node is inlined, not materialized")
+        (fun l -> p l (fst (Lazy.force result)));
+      in_leg ~leg
+        (label ^ " (" ^ what ^ "): the result equals the materialized twin bitwise")
+        (fun l -> p_all2 l (snd (Lazy.force result)) (Lazy.force oracle) ~f:Float.equal))
+
+(* [u = f v c], then [out[i] = reader u i]. *)
+let producer ~f ~reader ~v_seed ~c_seed ~(node : node) =
+  let v = node "v" and c = node "c" and u = node "u" and out = node "out" in
+  let k = Ll_test.sym () and i = Ll_test.sym () in
+  let at tn s = Ll_test.get tn [| Ll_test.iter s |] in
+  let llc =
+    Ll_test.seq
+      (Ll_test.loop_n k n (Ll_test.set_at u (Ll_test.iter k) (f (at v k) (at c k))))
+      (Ll_test.loop_n i n (Ll_test.set_at out (Ll_test.iter i) (reader u i)))
+  in
+  (u, [ (v, v_seed); (c, c_seed) ], out, llc)
+
+let whole i = Float.of_int (i + 1) *. if i % 2 = 0 then 1. else -1.
+let rounded u i = round_read u [| Ll_test.iter i |]
+
+let () =
+  (* === leg 1: [u = v + v], read rounded, times 3 === *)
+  let v_seed = Array.init n ~f:(fun i -> whole i +. Float.copysign delta (whole i)) in
+  let zeros = Array.create ~len:n 0. in
+  check ~label:"rrp_doubled" ~first_id:9900
+    ~build:
+      (producer
+         ~f:(fun v _ -> Ll_test.add_own v v)
+         ~reader:(fun u i -> Ll_test.mul_own (rounded u i) (Ll_test.c 3.))
+         ~v_seed ~c_seed:zeros)
+    ~want:(Array.init n ~f:(fun i -> 3. *. 2. *. whole i))
+    ~wrong:(Array.init n ~f:(fun i -> 3. *. 2. *. v_seed.(i)))
+    ();
+  (* === leg 2: [u = v - c], read rounded beside a plain read ===
+
+     [v - c = m 2^-12], exact in f32 and in f16; narrowed to f16 first, [v] rounds to [c] and the
+     difference to 0, so the sum would be 0 plus the plain read. The plain read is walked first. *)
+  let m i = Float.of_int (1 + (i % 3)) in
+  let c_seed = Array.init n ~f:whole in
+  let v_seed = Array.init n ~f:(fun i -> whole i +. (m i *. Float.ldexp 1. (-12))) in
+  check ~label:"rrp_difference" ~first_id:9940
+    ~build:
+      (producer
+         ~f:(fun v c -> Ll_test.binop_own Ops.Sub v c)
+         ~reader:(fun u i -> Ll_test.add_own (Ll_test.get u [| Ll_test.iter i |]) (rounded u i))
+         ~v_seed ~c_seed)
+    ~want:(Array.init n ~f:(fun i -> 2. *. m i *. Float.ldexp 1. (-12)))
+    ~wrong:(Array.init n ~f:(fun i -> m i *. Float.ldexp 1. (-12)))
+    ();
+  (* === leg 6: [3 * round32(u)], [u = v + c] f32: rounding to the scope's own precision === *)
+  let v_seed = Array.init n ~f:(fun i -> whole i +. delta) in
+  check ~label:"rrp_round_to_own" ~first_id:10100
+    ~build:
+      (producer
+         ~f:(fun v c -> Ll_test.add_own v c)
+         ~reader:(fun u i ->
+           Ll_test.mul_own (round_to Ops.single u [| Ll_test.iter i |]) (Ll_test.c 3.))
+         ~v_seed ~c_seed)
+    ~want:(Array.init n ~f:(fun i -> 3. *. (v_seed.(i) +. c_seed.(i))))
+    ()
+
+(* === legs 3-5: a producer reading itself rounded ===
+
+   [u[i] = first(i); then, [steps] times, u[i] = round16(u[i]) + w[i, k]], copied out. [~loop]
+   repeats the update in a loop over [k] (leg 3: the self-read stays a local's read, which the loop
+   retains); without it the updates are straight-line, one per [k] (legs 4-5: [simplify] meets two
+   assignments to the local). *)
+let self_update ~loop ~steps ~first ~x_prec ~x_seed ~w_seed ~(node : node) =
+  let x = node ~prec:x_prec "x" and u = node "u" and out = node "out" in
+  let w = node ~dims:[| n; steps |] "w" in
+  let i = Ll_test.sym () and j = Ll_test.sym () in
+  let ui = [| Ll_test.iter i |] in
+  let update k =
+    Ll_test.set u ui (Ll_test.add_own (round_read u ui) (Ll_test.get w [| Ll_test.iter i; k |]))
+  in
+  let updates =
+    if loop then
+      let k = Ll_test.sym () in
+      Ll_test.loop_n k steps (update (Ll_test.iter k))
+    else LL.unflat_lines (List.init steps ~f:(fun k -> update (Ll_test.fixed k)))
+  in
+  let llc =
+    LL.unflat_lines
+      [
+        Ll_test.loop_n i n (Ll_test.seq (Ll_test.set u ui (first ~x ~ui)) updates);
+        Ll_test.loop_n j n
+          (Ll_test.set_at out (Ll_test.iter j) (Ll_test.get u [| Ll_test.iter j |]));
+      ]
+  in
+  (u, [ (x, x_seed); (w, w_seed) ], out, llc)
+
+let () =
+  (* [x] and [w] lie a quarter of an f16 ulp above positive integers, so each step's rounding drops
+     the previous step's [delta] and the result is [sum + delta]; unrounded, it keeps them all. *)
+  let x_seed = Array.init n ~f:(fun i -> Float.of_int (i + 1) +. delta) in
+  let d i k = Float.of_int (1 + ((i + k) % 3)) in
+  let w_seed ~steps =
+    Array.init (n * steps) ~f:(fun cell -> d (cell / steps) (cell % steps) +. delta)
+  in
+  let total ~steps i =
+    Float.of_int (i + 1) +. List.sum (module Float) (List.init steps ~f:(d i)) ~f:Fn.id
+  in
+  (* === leg 3: in a loop, the first write a load === *)
+  let steps = 3 in
+  check ~label:"rrp_self_loop" ~first_id:9980
+    ~build:
+      (self_update ~loop:true ~steps
+         ~first:(fun ~x ~ui -> Ll_test.get x ui)
+         ~x_prec:Ops.single ~x_seed ~w_seed:(w_seed ~steps))
+    ~want:(Array.init n ~f:(fun i -> total ~steps i +. delta))
+    ~wrong:(Array.init n ~f:(fun i -> total ~steps i +. (Float.of_int (steps + 1) *. delta)))
+    ();
+  (* === leg 4: straight-line, the first write computed: [u = x + x] === *)
+  let steps = 1 in
+  check ~label:"rrp_self_computed" ~first_id:10020
+    ~build:
+      (self_update ~loop:false ~steps
+         ~first:(fun ~x ~ui -> Ll_test.add_own (Ll_test.get x ui) (Ll_test.get x ui))
+         ~x_prec:Ops.single ~x_seed ~w_seed:(w_seed ~steps))
+    ~want:(Array.init n ~f:(fun i -> (2. *. Float.of_int (i + 1)) +. d i 0 +. delta))
+    ~wrong:(Array.init n ~f:(fun i -> (2. *. Float.of_int (i + 1)) +. d i 0 +. (3. *. delta)))
+    ();
+  (* === leg 5: straight-line, the first write an f64 load ===
+
+     [x = s (1 + 2^-11 + 2^-30)], [s] a signed power of two, so the f32 store holds [s (1 + 2^-11)]:
+     an f16 midpoint, which rounds to even, [s]. Rounded from f64, [x] is above it: [s (1 + 2^-10)].
+     [w = s], so the result is [2 s], or [s (2 + 2^-10)] if the rounding read the f64 load. *)
+  let s i = Float.ldexp (if i % 2 = 0 then 1. else -1.) (i / 2) in
+  let x_seed =
+    Array.init n ~f:(fun i -> s i *. (1. +. Float.ldexp 1. (-11) +. Float.ldexp 1. (-30)))
+  in
+  check ~leg:f64_leg ~label:"rrp_self_f64" ~first_id:10060
+    ~build:
+      (self_update ~loop:false ~steps:1
+         ~first:(fun ~x ~ui -> Ll_test.get x ui)
+         ~x_prec:Ops.double ~x_seed ~w_seed:(Array.init n ~f:s))
+    ~want:(Array.init n ~f:(fun i -> 2. *. s i))
+    ~wrong:(Array.init n ~f:(fun i -> s i *. (2. +. Float.ldexp 1. (-10))))
+    ()
+
+(* === leg 7: a node copied from a merge buffer, read rounded in the same routine ===
+
+   [u = merge(src)], [out = round16(u)]: [u]'s scope collapses to the merge-buffer load (an exact
+   load), which the rounding then holds. Each run executes in a context whose merge buffer holds
+   [src]'s values, copied there from a seeding context. [src] lies a quarter of an f16 ulp off
+   integers, so an omitted rounding differs in every cell. *)
+let () =
+  let src = Ll_test.node_factory ~first_id:10140 ~dims:[| n |] () "rrp_msrc" in
+  Ll_test.materialize src;
+  let src_vals = Array.init n ~f:(fun i -> whole i +. Float.copysign delta (whole i)) in
+  let src_ctx =
+    let k = Ll_test.sym () in
+    let seed_llc = Ll_test.loop_n k n (Ll_test.set_at src (Ll_test.iter k) (Ll_test.c 0.)) in
+    let o = Ll_test.optimize ~materialized:[ src ] ~name:"rrp_merge_seed" seed_llc in
+    let ctx, _ = Ll_test.link ~name:"rrp_merge_seed" o in
+    Context.set_values ctx src src_vals
+  in
+  let ctx () = Context.copy ~into_merge_buffer:Copy ~src:src_ctx ~dst:(Context.auto ()) src in
+  let build ~(node : node) =
+    let u = node "mu" and out = node "mout" in
+    let k = Ll_test.sym () and i = Ll_test.sym () in
+    let llc =
+      Ll_test.seq
+        (Ll_test.loop_n k n
+           (Ll_test.set_at u (Ll_test.iter k) (LL.Get_merge_buffer (src, [| Ll_test.iter k |]))))
+        (Ll_test.loop_n i n (Ll_test.set_at out (Ll_test.iter i) (rounded u i)))
+    in
+    (u, [], out, llc)
+  in
+  check ~ctx ~label:"rrp_merge" ~first_id:10150 ~build ~want:(Array.init n ~f:whole) ~wrong:src_vals
+    ();
+  (* Before, optimizing raised [Operand_precision_malformed]: the validator admitted no merge-buffer
+     load under a rounding. *)
+  let _, _, out, llc = build ~node:(node_maker ~first_id:10190) in
+  let o =
+    with_pinned_virtualize_settings (fun () ->
+        Ll_test.optimize ~materialized:[ out ] ~name:"rrp_merge_form" llc)
+  in
+  p "rrp_merge: the rounding holds the merge-buffer load"
+    (Ll_test.count_scalar o.LL.llc ~f:(function
+       | LL.Unop (Ops.Round_prec, (LL.Get_merge_buffer _, _)) -> true
+       | _ -> false)
+    = 1)

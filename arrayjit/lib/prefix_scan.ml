@@ -598,25 +598,25 @@ let split rt dom ~pos ~op (s : LL.scalar_t) : (LL.scalar_t * triangle) option =
    narrow target. A payload whose own precision widens exactly into [y]'s needs nothing. A read (or
    literal) exact in f32 is rounded to [y]'s precision in one step, as the composed store does: its
    value arm computes at [y]'s precision or at f32, both exact for it. The read must stay a read: a
-   [Round_prec] holds nothing else, and the optimizer would inline a virtual source's computation
-   under it, so the source is declared non-virtual. Anything else declines: arithmetic, which a
-   [Round_prec] cannot hold and a native narrow backend computes narrow in the composed form; a
-   source that may be virtualized; and a wider source (f64), which an f32 value arm rounds twice. *)
+   [Round_prec] holds nothing else. A virtual source's read stays one too: the optimizer inlines its
+   computation as a scope, whose local holds the value at the source's precision (gh-ocannl-2809).
+   Anything else declines: arithmetic, which a [Round_prec] cannot hold and a native narrow backend
+   computes narrow in the composed form; and a wider source (f64), which an f32 value arm rounds
+   twice. *)
 let restore_store_rounding ~(y : Tn.t) ~unfolded (payload : LL.scalar_t) =
   let prec = Lazy.force y.Tn.storage_prec in
   let* state = state_prec y in
   if (not unfolded) || Ops.equal_prec state prec then Some payload
   else
-    let* own, stays_read =
+    let* own =
       match payload with
-      | LL.Get (src, _) | LL.Get_dynamic { tn = src; _ } ->
-          Some (Lazy.force src.Tn.storage_prec, Tn.known_non_virtual src)
+      | LL.Get (src, _) | LL.Get_dynamic { tn = src; _ } -> Some (Lazy.force src.Tn.storage_prec)
       | LL.Constant c when Float.equal (Int32.float_of_bits (Int32.bits_of_float c)) c ->
-          Some (Ops.single, true)
+          Some Ops.single
       | _ -> None
     in
     if Ops.widens_exactly ~from:own ~to_:prec then Some payload
-    else if stays_read && Ops.widens_exactly ~from:own ~to_:Ops.single then
+    else if Ops.widens_exactly ~from:own ~to_:Ops.single then
       Some (LL.Unop (Ops.Round_prec, (payload, prec)))
     else None
 

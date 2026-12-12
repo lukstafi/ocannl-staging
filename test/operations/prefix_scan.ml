@@ -345,8 +345,8 @@ let next_base = ref 175800
 let build ?(nr = n) ?(nq = n) ?(rws = 2) ?(range_prec = Ir.Ops.single) ?(order = `Row_q_r)
     ?(mask_reads_row = false) ?(payload_reads_q = false) ?(two_reduced = false)
     ?(second_mask_writer = false) ?(y_prec = Ir.Ops.single) ?(payload_shift = 0) ?(prelude = [])
-    ?(v_prec = Ir.Ops.single) ?stored_at ?(copies = 0) ?doubled_source ?(materialize_stored = true)
-    ~mask ~op ~fill ~operand () =
+    ?(v_prec = Ir.Ops.single) ?stored_at ?(copies = 0) ?doubled_source
+    ?(source_prec = Ir.Ops.single) ?(materialize_stored = true) ~mask ~op ~fill ~operand () =
   let base = !next_base in
   next_base := base + 20;
   let mk = B.node_factory ~first_id:base ~dims:[| 1 |] () in
@@ -410,15 +410,19 @@ let build ?(nr = n) ?(nq = n) ?(rws = 2) ?(range_prec = Ir.Ops.single) ?(order =
         in
         let p = mkp "p" in
         (* [doubled_source]: the stored operand reads [u = v + v], a computed source declared
-           [`Virtual] or [`Materialized]. *)
+           [`Virtual] or [`Materialized], or left [`Undecided]. *)
         let source, source_read =
           match doubled_source with
           | None -> ([], v_read)
           | Some mode ->
               let u =
-                B.node_factory ~first_id:(base + 18) ~dims:(Lazy.force v.Tn.dims) () "u_doubled"
+                B.node_factory ~prec:source_prec ~first_id:(base + 18) ~dims:(Lazy.force v.Tn.dims)
+                  () "u_doubled"
               in
-              (match mode with `Virtual -> B.virtualize u | `Materialized -> B.materialize u);
+              (match mode with
+              | `Virtual -> B.virtualize u
+              | `Materialized -> B.materialize u
+              | `Undecided -> ());
               let sw = B.sym () and sk = B.sym () in
               let at = [| B.iter sw; B.iter sk |] in
               ( [
@@ -630,7 +634,53 @@ let () =
   (* The stored operand left to the optimizer, which drops it once the scan replaces its reader: the
      scan's rounded read of the computed source is that source's only reader. *)
   narrow_unfolded ~name:"ps_narrow_f16_computed (a computed, materialized f32 source)"
-    ~prec:Ir.Ops.half ~doubled_source:`Materialized ~materialize_stored:false ()
+    ~prec:Ir.Ops.half ~doubled_source:`Materialized ~materialize_stored:false ();
+  (* gh-ocannl-2809: the same over a source declared virtual, and over one left undecided. The
+     scan's rounded read is the source's only reader, and the optimizer inlines its computation
+     under the rounding as a scope. *)
+  narrow_unfolded ~name:"ps_narrow_f16_virtual (a computed, virtual f32 source)" ~prec:Ir.Ops.half
+    ~doubled_source:`Virtual ~materialize_stored:false ();
+  narrow_unfolded ~name:"ps_narrow_f16_undecided (a computed f32 source nobody placed)"
+    ~prec:Ir.Ops.half ~doubled_source:`Undecided ~materialize_stored:false ();
+  (* A virtual source NARROWER than its scope's rendering: a bf16 [u = v + v] holding [c + 2^-9],
+     [c] the alternating wholes above. Materialized, bf16 storage would round it to [c]; virtual, it
+     is computed where it is read, under the backend's narrow-compute policy (gh-ocannl-517: cc
+     computes narrow arithmetic at f32, so [c + 2^-9] survives), in the composed program as in the
+     scan. The rewrite owes the composed program, and every partial sum is exact in f16 and f32. *)
+  let rws = 1 in
+  let llc, v, y =
+    build ~rws ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~doubled_source:`Virtual
+      ~source_prec:Ir.Ops.bfloat16 ~materialize_stored:false ~mask:le ~op:Ir.Ops.Add ~fill:0.
+      ~operand:(fun mask v -> B.where_own mask v (B.c 0.))
+      ()
+  in
+  let wholes =
+    Array.init n ~f:(fun k ->
+        if k = 0 then 1.
+        else (4. *. Ll_test.cycle_flat ~dims:[| n |] ~modulus:2 ~offset:0. ~stride:1. k) -. 2.)
+  in
+  let v_seed = Array.map wholes ~f:(fun c -> (c +. Float.ldexp 1. (-9)) /. 2.) in
+  let seed = [ (v, v_seed); (y, B.blank (rws * n)) ] in
+  let stored =
+    LL.affine_accesses llc
+    |> List.filter_map ~f:(fun (a : Tn.t Ir.Affine.access) ->
+        Option.some_if
+          (a.a_write
+          && Ir.Ops.equal_prec (Lazy.force a.a_tn.Tn.storage_prec) Ir.Ops.half
+          && not (Tn.equal a.a_tn y))
+          a.a_tn)
+    |> List.dedup_and_sort ~compare:Tn.compare
+  in
+  let rewritten = Prefix_scan.rewrite llc in
+  let _, composed =
+    B.optimize_and_execute ~materialized:stored ~name:"ps_bf16_src_comp" llc ~seed ~read:[ y ]
+  in
+  let _, scanned = B.optimize_and_execute ~name:"ps_bf16_src_scan" rewritten ~seed ~read:[ y ] in
+  let label = "ps_narrow_f16_bf16_virtual (a computed, virtual bf16 source)" in
+  report (label ^ ", rewritten") (List.hd_exn scanned);
+  pf "%s: the rewrite emits one scan" label (scans rewritten = 1);
+  pf_all2 "%s: rewritten equals the composed execution bitwise" label (List.hd_exn scanned)
+    (List.hd_exn composed) ~f:Float.equal
 
 (* {1 Leg 4: what the recognizer leaves alone} *)
 
@@ -729,12 +779,6 @@ let () =
   declined "an f16 stored operand computing its payload (a rounding cannot hold the arithmetic)"
     (build ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~mask:le ~op:add ~fill
        ~operand:(fun mask v -> B.where_own mask (B.mul_own v (B.c 3.)) (B.c 0.))
-       ());
-  (* Its computation would be inlined under the rounding, which holds only a read. *)
-  declined "an f16 stored operand over a virtual f32 source"
-    (build ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~doubled_source:`Virtual ~mask:le ~op:add
-       ~fill
-       ~operand:(fun mask v -> B.where_own mask v (B.c 0.))
        ());
   declined "an f16 stored operand over an f64 payload (an f32 value arm rounds it twice)"
     (build ~v_prec:Ir.Ops.double ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~mask:le ~op:add ~fill

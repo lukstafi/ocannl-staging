@@ -1,0 +1,42 @@
+rrp_doubled: the materialized twin equals the host's arithmetic bitwise: true
+rrp_doubled: a misplaced rounding would differ in every cell: true
+rrp_doubled (undecided): the node is inlined, not materialized: true
+rrp_doubled (undecided): the result equals the materialized twin bitwise: true
+rrp_doubled (declared virtual): the node is inlined, not materialized: true
+rrp_doubled (declared virtual): the result equals the materialized twin bitwise: true
+rrp_difference: the materialized twin equals the host's arithmetic bitwise: true
+rrp_difference: a misplaced rounding would differ in every cell: true
+rrp_difference (undecided): the node is inlined, not materialized: true
+rrp_difference (undecided): the result equals the materialized twin bitwise: true
+rrp_difference (declared virtual): the node is inlined, not materialized: true
+rrp_difference (declared virtual): the result equals the materialized twin bitwise: true
+rrp_round_to_own: the materialized twin equals the host's arithmetic bitwise: true
+rrp_round_to_own (undecided): the node is inlined, not materialized: true
+rrp_round_to_own (undecided): the result equals the materialized twin bitwise: true
+rrp_round_to_own (declared virtual): the node is inlined, not materialized: true
+rrp_round_to_own (declared virtual): the result equals the materialized twin bitwise: true
+rrp_self_loop: the materialized twin equals the host's arithmetic bitwise: true
+rrp_self_loop: a misplaced rounding would differ in every cell: true
+rrp_self_loop (undecided): the node is inlined, not materialized: true
+rrp_self_loop (undecided): the result equals the materialized twin bitwise: true
+rrp_self_loop (declared virtual): the node is inlined, not materialized: true
+rrp_self_loop (declared virtual): the result equals the materialized twin bitwise: true
+rrp_self_computed: the materialized twin equals the host's arithmetic bitwise: true
+rrp_self_computed: a misplaced rounding would differ in every cell: true
+rrp_self_computed (undecided): the node is inlined, not materialized: true
+rrp_self_computed (undecided): the result equals the materialized twin bitwise: true
+rrp_self_computed (declared virtual): the node is inlined, not materialized: true
+rrp_self_computed (declared virtual): the result equals the materialized twin bitwise: true
+rrp_self_f64: the materialized twin equals the host's arithmetic bitwise: true
+rrp_self_f64: a misplaced rounding would differ in every cell: true
+rrp_self_f64 (undecided): the node is inlined, not materialized: true
+rrp_self_f64 (undecided): the result equals the materialized twin bitwise: true
+rrp_self_f64 (declared virtual): the node is inlined, not materialized: true
+rrp_self_f64 (declared virtual): the result equals the materialized twin bitwise: true
+rrp_merge: the materialized twin equals the host's arithmetic bitwise: true
+rrp_merge: a misplaced rounding would differ in every cell: true
+rrp_merge (undecided): the node is inlined, not materialized: true
+rrp_merge (undecided): the result equals the materialized twin bitwise: true
+rrp_merge (declared virtual): the node is inlined, not materialized: true
+rrp_merge (declared virtual): the result equals the materialized twin bitwise: true
+rrp_merge: the rounding holds the merge-buffer load: true

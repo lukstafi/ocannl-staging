@@ -702,6 +702,21 @@ files.
   that check, so neither can answer a hand-built gather with a bare provenance collision. Only
   hand-built IR reaches this: `Assignments` lowering emits no `Get_dynamic`, and the pipeline's own
   comes from `rewrite_one_hot_reductions`, downstream of both arms.
+- **A virtual node read under a `Round_prec` inlines as a scope** (gh-ocannl-2809,
+  `test/operations/rounded_read_placement.ml`): the inliner leaves the computation as a
+  `Local_scope` whose local holds the value at the node's own precision, and a setter's rounded
+  self-read becomes a `Get_local`. A rounding holds a stored value (`rounds_stored_value`, shared by
+  `walk_operand_precisions` and `simplify_llc`): a tensor's or merge buffer's load, a local's read
+  or the scope computing one, a literal, another rounding -- never arithmetic, whose precision its
+  annotation would also set. So `simplify_llc` keeps a scope under a rounding when collapsing it
+  would leave anything else (a rounding to the scope's own precision lets `collapsible` through),
+  and refuses the two-assignment collapse when the second assignment rounds the local: the
+  substituted first value would be rounded from its own precision, not the scope's it was stored
+  at (an f64 load), or not be a stored value at all. A virtual NARROW node's scope computes under
+  the backend's narrow-compute policy (gh-ocannl-517: cc renders bf16 arithmetic at f32 and does not
+  round it to bf16) under a rounding as anywhere else; `Prefix_scan`'s narrow unfolded payload
+  (gh-ocannl-2730), which rounds any source read now, matches the composed program, not a
+  materialized source.
 - **`virtual_llc` owns every placement decision for a tensor read it leaves behind**
   (gh-ocannl-805, `test/operations/virtual_decision_coverage.ml`). The always-on
   `validate_virtualization_decision_coverage` seam runs immediately after the pass and before
