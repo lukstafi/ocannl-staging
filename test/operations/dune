@@ -17583,6 +17583,26 @@
  (preprocess
   (pps ppx_here ppx_ocannl)))
 
+; gh-ocannl-2791: the host timing environment is safe to ask for from several domains at once, and a
+; device-to-device transfer forces no node's size suspension.
+
+(test
+ (name shared_lazies_domains)
+ (package neural_nets_lib)
+ (deps
+  ocannl_config
+  (env_var OCANNL_BACKEND))
+ (modules shared_lazies_domains)
+ (libraries
+  base
+  ocannl
+  stdio
+  arrayjit.verdict
+  arrayjit.utils
+  arrayjit.context)
+ (preprocess
+  (pps ppx_here ppx_ocannl)))
+
 ; gh-ocannl-438 follow-up: the repository's shell scripts parse. Neither `dune build @check` nor
 ; `dune runtest` looks at shell otherwise, while `scripts/setup-ocaml-env.sh` is the SessionStart
 ; hook and `tools/test-run.sh` fronts every suite run -- so a syntax error in either is discovered
@@ -17776,7 +17796,8 @@
   (pps ppx_here ppx_ocannl)))
 
 ; gh-ocannl-2728: the CUDA and HIP slab-pool tables stay consistent while independent domains
-; allocate, resolve, free and count slabs at once (cuda and hip only).
+; allocate, resolve, free and count slabs at once (cuda and hip only). gh-ocannl-2791: the stress
+; claim runs on Metal's table too.
 
 (test
  (name slab_pools_race)
@@ -17784,7 +17805,11 @@
  (deps
   ocannl_config
   (env_var OCANNL_BACKEND))
- (modules slab_pools_race slab_pools_probe_cuda slab_pools_probe_hip)
+ (modules
+  slab_pools_race
+  slab_pools_probe_cuda
+  slab_pools_probe_hip
+  slab_pools_probe_metal)
  (libraries
   base
   stdio
@@ -17801,7 +17826,12 @@
    slab_pools_probe_hip.ml
    from
    (hipjit.hip arrayjit.hip_backend -> slab_pools_probe_hip.real.ml)
-   (-> slab_pools_probe_hip.missing.ml))))
+   (-> slab_pools_probe_hip.missing.ml))
+  (select
+   slab_pools_probe_metal.ml
+   from
+   (arrayjit.metal_backend -> slab_pools_probe_metal.real.ml)
+   (-> slab_pools_probe_metal.missing.ml))))
 
 ; gh-ocannl-2768: scalar get/set through slice-alias views conform the view's rank before its batch
 ; index is prepended, executed on hand-built records.

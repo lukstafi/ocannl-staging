@@ -357,7 +357,19 @@ val link : code -> t * routine
     routines of several links are alternatives, as sibling compiles are; their contexts share the
     lineage state the code was compiled under. Passes the frontend gate again (gh-ocannl-1301: a
     tainted session or a discarded node refuses it), and refuses a {!release}d source context like
-    {!compile}. *)
+    {!compile}.
+
+    Host domains (gh-ocannl-2791): this is not a concurrent interface. Driving contexts from several
+    host domains at once is outside it, whichever devices they are on. Contexts on one device share
+    its pool-id counter, its writer events, its constant cache and its single runner, none of them
+    synchronized: two domains linking on one device -- on Metal, any two contexts of a single-GPU
+    Mac -- can mint one pool id twice, and releases race on the runner too. Every context shares
+    process-wide first-use settings, node creation, and the [multidev_cc] scheduler's main-domain
+    task submission. Below this boundary, the backend state several domains do reach (the
+    [multidev_cc] worker domains, and backend operations driven directly) is hardened: device opens
+    (gh-ocannl-2635, gh-ocannl-2764), Metal's first-use caches (gh-ocannl-2764), every backend's
+    slab table (gh-ocannl-2728 for CUDA and HIP, this issue for Metal), the host timing environment
+    and the node sizes a transfer reads. That hardening is no promise of this interface. *)
 
 val compile_lowered_outcome :
   ?lowered_transform:(Ir.Low_level.optimized -> Ir.Low_level.optimized list) ->

@@ -708,8 +708,9 @@ val gcd : Int.t -> Int.t -> Int.t
 val macos_platform_uuid : String.t -> string option
 (** The digest of a well-formed, nonzero [IOPlatformUUID] found in [ioreg] output. *)
 
-val macos_timing_environment : (string * String.t option) Option.t lazy_t
-(** On macOS, the host's hashed platform UUID and, if available, the OS build version. *)
+val macos_timing_environment : unit -> (string * String.t option) Option.t
+(** On macOS, the host's hashed platform UUID and, if available, the OS build version. Queried once
+    per process; several domains may ask at once (gh-ocannl-2791). *)
 
 val capability_file : string -> string option
 (** The first line of a host capability file, trimmed. Absent when unreadable or blank. *)
