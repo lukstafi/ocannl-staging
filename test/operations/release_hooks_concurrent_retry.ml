@@ -40,7 +40,15 @@
    failing, proving the failed exec stays owned beside the replacement until a retry destroys both;
    and (11e, gh-ocannl-2727) a surviving fork's capture after its sibling's successful release,
    proving the survivor's own release destroys it while the sibling's repeated release leaves it
-   alone. *)
+   alone.
+
+   Scenario 12 (gh-ocannl-2807) runs single-domain through [Context] on the ambient backend and on
+   [multidev_cc]: a [Context.add_release_hook] registration belongs to the release unit it was
+   registered on, so (12a) neither the first nor a repeated release of an upload fork runs a hook
+   its live sibling registered before or after that release, (12b) a hook runs at its own unit's
+   release through any value of the unit and not at the release of a fork taken after the
+   registration, and (12c) a hook that raised is retried by its own unit's repeated release, never
+   by a sibling's. *)
 
 open Base
 open Verdict.Claims
@@ -1893,4 +1901,150 @@ let () =
           && Verdict.within ~what_ran:"f3 capture" label vals3 (expected_b_out 1) ~tol
           && Verdict.within ~what_ran:"f3 recapture" label vals3' (expected_b_out 1) ~tol))
   in
+
+  (* Scenario 12 (gh-ocannl-2807, through [Context]): a [Context.add_release_hook] registration
+     belongs to the release unit it was registered on. Sibling upload forks [f1], [f2] come from
+     [c0]: [f1] is a linear upload (one unit with [c0]), [f2] a fork. Run on the ambient backend, so
+     a device leg releases device contexts, and on [multidev_cc]. *)
+  let scenario12 ~label ctx_root =
+    let ac0 = AC.snapshot () in
+    let backend = Context.backend_name ctx_root in
+    let nd0 = make_nd ~offset:40 "rh_s12_nd0" in
+    let nd2 = make_nd ~offset:50 "rh_s12_nd2" in
+    let lineage tag =
+      let tn0 = make_node ("rh_s12_" ^ tag ^ "_c0") in
+      let tn2 = make_node ("rh_s12_" ^ tag ^ "_f2") in
+      let c0 =
+        Context.from_host (Context.decide_readings ~skip_empty:false ctx_root ([], [], [])) tn0 nd0
+      in
+      let f1 () = Context.from_host c0 (make_node ("rh_s12_" ^ tag ^ "_f1")) nd0 in
+      let f2 () = Context.from_host c0 tn2 nd2 in
+      let units_ok f1 f2 =
+        Context.same_release_unit c0 f1 && not (Context.same_release_unit f1 f2)
+      in
+      (c0, f1, f2, units_ok, tn2)
+    in
+    let counter () =
+      let n = Atomic.make 0 in
+      ((fun () -> Atomic.incr n), fun () -> Atomic.get n)
+    in
+    let eq3 (a, b, c) (x, y, z) = a = x && b = y && c = z in
+    let show (a, b, c) = Printf.sprintf "%d,%d,%d" a b c in
+    let reads_nd2 f2 tn2 =
+      match Context.get_values f2 tn2 with
+      | [| a; b; c; d |] -> Float.(a = 51. && b = 52. && c = 53. && d = 54.)
+      | _ -> false
+      | exception _ -> false
+    in
+
+    (* 12a: the issue's case. [h2] is registered on live [f2] before [f1]'s first release, [h2']
+       after it; neither may run at [f1]'s first or repeated release. A shared queue runs [h2] at
+       [f1]'s first release and [h2'] at its repeated one. *)
+    let _c0, f1, f2, units_ok, tn2 = lineage "a" in
+    let f1 = f1 () in
+    let f2 = f2 () in
+    let units_a = units_ok f1 f2 in
+    let h1, n1 = counter () and h2, n2 = counter () and h2', n2' = counter () in
+    Context.add_release_hook f1 h1;
+    Context.add_release_hook f2 h2;
+    let res_first = catch_context_release f1 in
+    let after_first = (n1 (), n2 ()) in
+    Context.add_release_hook f2 h2';
+    let res_repeat = catch_context_release f1 in
+    let after_repeat = (n1 (), n2 (), n2' ()) in
+    let f2_live = reads_nd2 f2 tn2 in
+    let res_f2 = catch_context_release f2 in
+    let after_f2 = (n1 (), n2 (), n2' ()) in
+    let res_again = Result.all_unit [ catch_context_release f1; catch_context_release f2 ] in
+    let after_again = (n1 (), n2 (), n2' ()) in
+    Stdio.eprintf
+      "(not part of the golden) scenario12a (%s on %s): first=%d,%d repeat=%s f2=%s again=%s\n%!"
+      label backend (fst after_first) (snd after_first) (show after_repeat) (show after_f2)
+      (show after_again);
+    p
+      ("scenario 12a (" ^ label
+     ^ "): a released fork's first and repeated releases run its own hook once and none its live \
+        sibling registered before or after")
+      (units_a && Result.is_ok res_first
+      && fst after_first = 1
+      && snd after_first = 0
+      && Result.is_ok res_repeat
+      && eq3 after_repeat (1, 0, 0)
+      && f2_live && Result.is_ok res_f2
+      && eq3 after_f2 (1, 1, 1)
+      && Result.is_ok res_again
+      && eq3 after_again (1, 1, 1));
+
+    (* 12b: a hook registered on [c0] belongs to [c0]'s unit, which [f1] continues: the fork [f2]
+       taken after the registration does not inherit it, so [f2]'s release leaves it alone and
+       [f1]'s runs it. *)
+    let c0, f1, f2, units_ok, _ = lineage "b" in
+    let hc, nc = counter () in
+    Context.add_release_hook c0 hc;
+    let f1 = f1 () in
+    let f2 = f2 () in
+    let units_b = units_ok f1 f2 in
+    let res_f2 = catch_context_release f2 in
+    let after_f2 = nc () in
+    let res_f1 = catch_context_release f1 in
+    let after_f1 = nc () in
+    let res_again = Result.all_unit [ catch_context_release f2; catch_context_release c0 ] in
+    let after_again = nc () in
+    Stdio.eprintf
+      "(not part of the golden) scenario12b (%s on %s): after_fork=%d after_unit=%d again=%d\n%!"
+      label backend after_f2 after_f1 after_again;
+    p
+      ("scenario 12b (" ^ label
+     ^ "): a hook runs at its own unit's release, through any value of it, and not at the release \
+        of a fork taken after the registration")
+      (units_b && Result.is_ok res_f2 && after_f2 = 0 && Result.is_ok res_f1 && after_f1 = 1
+     && Result.is_ok res_again && after_again = 1);
+
+    (* 12c: a hook that raises stays with its unit. [f1]'s [h_fail] raises on its first attempt
+       beside [h_ok]; the sibling [f2]'s release in between runs only [f2]'s own [h_sib], and [f1]'s
+       retry runs only [h_fail], which then succeeds. *)
+    let _c0, f1, f2, units_ok, _ = lineage "c" in
+    let f1 = f1 () in
+    let f2 = f2 () in
+    let units_c = units_ok f1 f2 in
+    let fail_attempts = Atomic.make 0 in
+    let h_fail () =
+      if Atomic.fetch_and_add fail_attempts 1 = 0 then failwith "rh_s12c owner hook failure"
+    in
+    let h_ok, n_ok = counter () and h_sib, n_sib = counter () in
+    Context.add_release_hook f1 h_ok;
+    Context.add_release_hook f1 h_fail;
+    Context.add_release_hook f2 h_sib;
+    let res_first = catch_context_release f1 in
+    let after_first = (Atomic.get fail_attempts, n_ok (), n_sib ()) in
+    let res_sib = catch_context_release f2 in
+    let after_sib = (Atomic.get fail_attempts, n_ok (), n_sib ()) in
+    let res_retry = catch_context_release f1 in
+    let after_retry = (Atomic.get fail_attempts, n_ok (), n_sib ()) in
+    let res_again = Result.all_unit [ catch_context_release f1; catch_context_release f2 ] in
+    let after_again = (Atomic.get fail_attempts, n_ok (), n_sib ()) in
+    Stdio.eprintf
+      "(not part of the golden) scenario12c (%s on %s): first=%s sib=%s retry=%s again=%s\n%!" label
+      backend (show after_first) (show after_sib) (show after_retry) (show after_again);
+    p
+      ("scenario 12c (" ^ label
+     ^ "): a failed hook is retried by its own unit's repeated release, never by a sibling's")
+      (units_c
+      && (match res_first with
+        | Error msg -> String.equal msg "rh_s12c owner hook failure"
+        | Ok () -> false)
+      && eq3 after_first (1, 1, 0)
+      && Result.is_ok res_sib
+      && eq3 after_sib (1, 1, 1)
+      && Result.is_ok res_retry
+      && eq3 after_retry (2, 1, 1)
+      && Result.is_ok res_again
+      && eq3 after_again (2, 1, 1));
+    let ac1 = AC.snapshot () in
+    p
+      ("scenario 12 (" ^ label ^ "): all working pools cleanly freed")
+      (ac1.AC.live_working_pools = ac0.AC.live_working_pools)
+  in
+  scenario12 ~label:"ambient backend" (Context.auto ());
+  scenario12 ~label:"multidev_cc" (Context.cpu ~threads:2 ());
   ()

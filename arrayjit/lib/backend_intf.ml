@@ -2082,10 +2082,9 @@ type ('dev, 'runner, 'event) context = {
           release dropped, so each unit's first release that reaches the hooks moves its actions
           into [release_hooks] (skipping one a sibling's failed release left queued) and runs them
           there, where a failure stays queued for retry; a repeated release of a released unit
-          contributes no routine release of its own and drains everything [release_hooks] holds now
-          (a hook a failure of any unit left queued, or one a live sibling registered since), which
-          may drop a surviving fork's captures; only an empty queue makes it a no-op. Shared by a
-          linear upload chain; copied into a fresh ref by an upload fork; fresh in
+          contributes no routine release of its own and drains the routine releases a failure of any
+          unit left queued in [release_hooks], which may drop a surviving fork's captures. Shared by
+          a linear upload chain; copied into a fresh ref by an upload fork; fresh in
           {!Device.make_context} and {!Device.make_child}. *)
   optimize_ctx : Low_level.optimize_ctx;
       (** The optimization context threaded through compilation: all OCANNL backends compile through

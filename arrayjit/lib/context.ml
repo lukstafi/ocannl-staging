@@ -360,6 +360,13 @@ type t = {
       (** The backend's device ordinal this context runs on -- what {!Backends.make_context} was
           given. NOT {!Ir.Backend_intf.device.device_id}, which is a process-global counter across
           all backends. *)
+  user_release_hooks : ((unit -> unit) list ref[@sexp.opaque]);
+      (** This release unit's {!add_release_hook} registrations not yet run successfully
+          (gh-ocannl-2807), newest first. Shared and minted exactly as [context_id] is, so a hook
+          belongs to the unit it was registered on: a sibling's release, or an upload fork taken
+          later, never runs it. Guarded by the upload lineage's
+          {!Ir.Backend_intf.field-release_hooks.hooks_mutex}, which {!Backends.finalize} holds while
+          it drains the queue and restores a failed hook to it. *)
   initialized_nodes : Set.M(Tn).t;
   frontier : (compile_frontier[@sexp.opaque]);
   ledger : (execution_ledger[@sexp.opaque]);
@@ -487,7 +494,7 @@ let derive ?frontier ctx wrapped =
              | Some { given_back = true; _ } | None -> ());
           context_id)
     in
-    { ctx with wrapped; context_id; frontier }
+    { ctx with wrapped; context_id; frontier; user_release_hooks = ref [] }
 
 let buffer_key ctx tn =
   Backends.query ctx.wrapped
@@ -567,6 +574,7 @@ let create_from_backend_name ~ordinal ~backend_name =
   {
     wrapped = Backends.make_context ~ordinal backend;
     context_id = 0;
+    user_release_hooks = ref [];
     ordinal;
     initialized_nodes = Set.empty (module Tn);
     frontier = empty_frontier;
@@ -2646,7 +2654,10 @@ let release ctx =
       {
         q =
           (fun (type d r e) ((module Backend) : (d, r, e) Backends.backend_module) c ->
-            Backends.finalize (module Backend) c ~on_retire:(fun r -> retired := r :: !retired));
+            Backends.finalize
+              (module Backend)
+              c ~user_hooks:ctx.user_release_hooks
+              ~on_retire:(fun r -> retired := r :: !retired));
       }
   with
   | () ->
@@ -2709,7 +2720,7 @@ let add_release_hook ctx hook =
         (fun _ c ->
           Stdlib.Mutex.protect c.BI.release_hooks.hooks_mutex (fun () ->
               check_live ~fn:"add_release_hook" ctx;
-              c.BI.release_hooks.hooks <- hook :: c.BI.release_hooks.hooks));
+              ctx.user_release_hooks := hook :: !(ctx.user_release_hooks)));
     }
 
 (* {2 Recompute-on-read (gh-ocannl-777)}

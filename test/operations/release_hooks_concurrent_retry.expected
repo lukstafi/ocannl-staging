@@ -35,3 +35,11 @@ scenario 11c (gpu upload-fork control): uninjected concurrent fork releases dest
 scenario 11d (gpu sibling recapture during failing destroy_graphs): the failed exec stays owned beside the sibling's same-key replacement and a retry destroys both: true
 scenario 11e (gpu surviving upload fork): a capture after the sibling's release is destroyed by the survivor's own release, and the sibling's repeated release leaves it alone: true
 scenario 11f (gpu three upload forks): a repeated release retries a sibling's queued failed release, the survivor recaptures and its own release destroys that, nothing stranded: true
+scenario 12a (ambient backend): a released fork's first and repeated releases run its own hook once and none its live sibling registered before or after: true
+scenario 12b (ambient backend): a hook runs at its own unit's release, through any value of it, and not at the release of a fork taken after the registration: true
+scenario 12c (ambient backend): a failed hook is retried by its own unit's repeated release, never by a sibling's: true
+scenario 12 (ambient backend): all working pools cleanly freed: true
+scenario 12a (multidev_cc): a released fork's first and repeated releases run its own hook once and none its live sibling registered before or after: true
+scenario 12b (multidev_cc): a hook runs at its own unit's release, through any value of it, and not at the release of a fork taken after the registration: true
+scenario 12c (multidev_cc): a failed hook is retried by its own unit's repeated release, never by a sibling's: true
+scenario 12 (multidev_cc): all working pools cleanly freed: true

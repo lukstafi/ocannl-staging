@@ -2209,7 +2209,7 @@ type retired_location = Pool of int | Location of Backend_intf.buffer_loc
 let debug_check_upload_arenas =
   lazy (Utils.get_global_flag ~default:false ~arg_name:"debug_check_upload_arenas")
 
-let finalize ?(on_retire = fun (_ : retired_location) -> ()) (type dev runner event)
+let finalize ?(on_retire = fun (_ : retired_location) -> ()) ?user_hooks (type dev runner event)
     (module Backend : Backend with type dev = dev and type runner = runner and type event = event)
     (ctx : Backend.context) : unit =
   (* The flag means "this context's pools have been freed", NOT "a free was attempted"
@@ -2280,28 +2280,39 @@ let finalize ?(on_retire = fun (_ : retired_location) -> ()) (type dev runner ev
      over them. [hooks_mutex] serializes drain, execution, and failed-hook restoration across
      concurrent releases and upload forks, so a racing domain neither drops a failed hook nor
      returns before an in-flight hook finishes. Every hook is attempted; only hooks that raise stay
-     queued in [ctx.release_hooks], so a retry [Context.release] re-attempts them without re-freeing
-     pools and succeeds as a no-op once every hook has cleared. This unit's routine releases join
-     the hooks here, once (gh-ocannl-2727): an upload fork that outlives a released sibling can
-     recapture what the sibling's release dropped, and its own release has to drop that too, while a
-     repeated release of the sibling contributes no routine release of its own and drains whatever
-     the group's queue holds now -- a hook a failure of any unit left there, or one a live sibling
-     registered since -- which may drop a survivor's captures (rebuilt on its next run); only an
-     empty queue makes it a no-op. An action a sibling's failed release left queued is not queued
-     twice. *)
+     queued, each back in the queue it was drained from, so a retry [Context.release] re-attempts
+     them without re-freeing pools and succeeds as a no-op once every hook has cleared. This unit's
+     routine releases join the group's queue here, once (gh-ocannl-2727): an upload fork that
+     outlives a released sibling can recapture what the sibling's release dropped, and its own
+     release has to drop that too, while a repeated release of the sibling contributes no routine
+     release of its own and drains whatever routine release a failure of any unit left queued, which
+     may drop a survivor's captures (rebuilt on its next run). An action a sibling's failed release
+     left queued is not queued twice. [user_hooks] is the releasing unit's own queue of
+     [Context.add_release_hook] registrations (gh-ocannl-2807): only a release of that unit drains
+     it and only it gets a failed one back, so no release runs a hook a sibling registered there.
+     Every release still drains the group's queue, including a hook pushed onto it directly
+     ([Backend_intf.add_release_hook]), which stays lineage-wide. *)
   let run_release_hooks () =
     Stdlib.Mutex.protect ctx.release_hooks.hooks_mutex (fun () ->
         let mine = !(ctx.routine_releases) in
         ctx.routine_releases := [];
-        ctx.release_hooks.hooks <-
+        let shared =
           ctx.release_hooks.hooks
           @ List.filter mine ~f:(fun r ->
-              not (List.mem ctx.release_hooks.hooks r ~equal:phys_equal));
-        let hooks = ctx.release_hooks.hooks in
-        if not (List.is_empty hooks) then (
-          ctx.release_hooks.hooks <- [];
-          let failed = ref [] in
-          let run_one hook () =
+              not (List.mem ctx.release_hooks.hooks r ~equal:phys_equal))
+        in
+        let user =
+          match user_hooks with
+          | None -> []
+          | Some queue ->
+              let hooks = !queue in
+              queue := [];
+              hooks
+        in
+        ctx.release_hooks.hooks <- [];
+        if not (List.is_empty user && List.is_empty shared) then
+          let failed_user = ref [] and failed_shared = ref [] in
+          let run_one failed hook () =
             try hook ()
             with exn ->
               let bt = Stdlib.Printexc.get_raw_backtrace () in
@@ -2309,10 +2320,12 @@ let finalize ?(on_retire = fun (_ : retired_location) -> ()) (type dev runner ev
               Stdlib.Printexc.raise_with_backtrace exn bt
           in
           Exn.protect
-            ~f:(fun () -> Backend_impl.attempt_each (List.map hooks ~f:run_one))
+            ~f:(fun () ->
+              Backend_impl.attempt_each
+                (List.map user ~f:(run_one failed_user) @ List.map shared ~f:(run_one failed_shared)))
             ~finally:(fun () ->
-              if not (List.is_empty !failed) then
-                ctx.release_hooks.hooks <- List.rev !failed @ ctx.release_hooks.hooks)))
+              Option.iter user_hooks ~f:(fun queue -> queue := List.rev !failed_user @ !queue);
+              ctx.release_hooks.hooks <- List.rev !failed_shared @ ctx.release_hooks.hooks))
   in
   (* gh-ocannl-1462: the debug self-check of the lineage's arena ownership, after a successful
      cleanup -- a point of committed ownership -- and outside it: the pools ARE freed, so a failed

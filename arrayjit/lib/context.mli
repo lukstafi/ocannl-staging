@@ -1210,13 +1210,17 @@ val adopt_ancestor : t -> ancestor:t -> unit
 *)
 
 val add_release_hook : t -> (unit -> unit) -> unit
-(** [add_release_hook ctx hook] registers a release hook on [ctx]'s release-hook group (shared by a
-    linear upload chain and its upload forks, gh-ocannl-2547). Hooks run after pool cleanup commits
-    in {!release}, serialized by {!Ir.Backend_intf.field-release_hooks.hooks_mutex}; a failing hook
-    remains queued for retry on subsequent {!release} calls. [hook] must be idempotent and must not
-    re-enter {!release} or {!add_release_hook} on any context sharing the same release-hook group
-    (including a surviving upload fork). Refuses a {!release}d or finalizing [ctx] like
-    {!adopt_ancestor}. *)
+(** [add_release_hook ctx hook] registers [hook] on [ctx]'s release unit (gh-ocannl-2807): it runs
+    once, after pool cleanup commits in the first {!release} of a value of that unit (one
+    {!same_release_unit} holds for with [ctx]). The release of a sibling upload fork never runs it,
+    first or repeated, and neither does that of an upload fork taken from the unit after the
+    registration: a fork starts with none. A [hook] that raises stays with its unit, and only a
+    later {!release} of a value of that unit retries it; so [hook] must be idempotent, since one
+    that acts and then raises acts again. Hooks run serialized by
+    {!Ir.Backend_intf.field-release_hooks.hooks_mutex}, which the whole upload lineage (a linear
+    upload chain and its upload forks, gh-ocannl-2547) shares, so [hook] must not re-enter
+    {!release} or {!add_release_hook} on any context of that lineage (including a surviving upload
+    fork). Refuses a {!release}d or finalizing [ctx] like {!adopt_ancestor}. *)
 
 val placements : t -> Ir.Tnode.Placements.t
 (** The context's compilation lineage's memory-mode resolution
