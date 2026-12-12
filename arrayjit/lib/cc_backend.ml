@@ -335,14 +335,18 @@ let with_temporaries f =
     slot := make ();
     !slot
   in
-  (* Not [Exn.protect]: its exception path allocates before it runs [~finally]. *)
-  match f temp with
-  | result ->
-      remove_slots !owned;
-      result
-  | exception exn ->
-      remove_slots !owned;
-      raise exn
+  Exn.protect
+    ~f:(fun () -> f temp)
+    ~finally:(fun () ->
+      let deferred = ref None in
+      List.iter
+        (List.map !owned ~f:(fun slot () ->
+             if not (String.is_empty !slot) then Stdlib.Sys.remove !slot))
+        ~f:(fun action ->
+          try action () with
+          | Stdlib.Sys_error _ | Unix.Unix_error _ -> ()
+          | exn -> if Option.is_none !deferred then deferred := Some exn);
+      Option.iter !deferred ~f:raise)
 
 (* Probe whether the configured compiler accepts [flags] on the translation unit [data]. [`Compile]
    is compile-only ([-c]); [`Link] builds a full executable ([data] must define [main]), catching
