@@ -584,7 +584,26 @@ let describe_leaf : leaf -> string = function
       in
       "Fetch (" ^ op ^ ") into " ^ Tn.debug_name array
 
-let%track4_sexp to_low_level ?(static_indices = []) code =
+type aliases_marked = Aliases_marked of t [@@unboxed]
+
+(* Eligibility needs forced shapes: shape inference is forced before [lower]/[to_low_level].
+   (gh-ocannl-293 subtask 293a.) *)
+let mark_aliases (c : t) : aliases_marked =
+  iter_leaves c ~f:(function
+    | Fetch { array; fetch_op = Slice { batch_idx; sliced }; dims = _ } ->
+        if slice_alias_eligible ~array ~sliced then (
+          (* The view's write semantics (a write through [array] is a write to [sliced]'s sub-range,
+             potentially observed by a later routine) require the parent to own a persistent buffer
+             in EVERY lineage that lowers this alias. Declare the intent globally, like the alias
+             mark itself -- monotone and idempotent; mirrors [guess_materialized]'s materialization
+             of slice parents. The dependency side is recorded by [collect_value_reads], whether the
+             slice aliases or copies. *)
+          Tn.update_memory_mode sliced On_device (Site "27:slice-alias-parent");
+          Tn.set_alias_of array ~parent:sliced ~batch_idx)
+    | Fetch _ | Accum_op _ | Set_vec_unop _ -> ());
+  Aliases_marked c
+
+let%track4_sexp lower_marked ?(static_indices = []) (Aliases_marked code) =
   let open Indexing in
   (* gh-490 symbolic extents: wrap a loop body in [index < value] when the loop iterates a
      symbolic-extent axis AND the extent's symbol is among the routine's bindings (so the value is a
@@ -1777,26 +1796,9 @@ let%track4_sexp to_low_level ?(static_indices = []) code =
         @@ Low_level.unroll_dims dims ~body:(fun idcs ~offset ->
             set array idcs @@ Constant values.(offset % size))
   in
-  (* Pre-pass: mark alias-eligible [Fetch.Slice]s before lowering, so [get]/[set] redirect them and
-     the [Slice] lowering emits no copy loop. Eligibility needs forced shapes, which are available
-     here (shape inference is forced before [lower]/[to_low_level]). Idempotent across re-lowerings.
-     (gh-ocannl-293 subtask 293a.) *)
-  let mark_aliases (c : t) : unit =
-    iter_leaves c ~f:(function
-      | Fetch { array; fetch_op = Slice { batch_idx; sliced }; dims = _ } ->
-          if slice_alias_eligible ~array ~sliced then (
-            (* The view's write semantics (a write through [array] is a write to [sliced]'s
-               sub-range, potentially observed by a later routine) require the parent to own a
-               persistent buffer in EVERY lineage that lowers this alias. Declare the intent
-               globally, like the alias mark itself -- monotone and idempotent; mirrors
-               [guess_materialized]'s materialization of slice parents. The dependency side is
-               recorded by [collect_value_reads], whether the slice aliases or copies. *)
-            Tn.update_memory_mode sliced On_device (Site "27:slice-alias-parent");
-            Tn.set_alias_of array ~parent:sliced ~batch_idx)
-      | Fetch _ | Accum_op _ | Set_vec_unop _ -> ())
-  in
-  mark_aliases code;
   loop code
+
+let to_low_level ?static_indices code = lower_marked ?static_indices (mark_aliases code)
 
 let get_ident_within_code ?no_dots c =
   let ident_style = Tn.get_style ~arg_name:"cd_ident_style" ?no_dots () in
@@ -2004,7 +2006,7 @@ let%track6_sexp lower ?(rewrite_target = Rewrites.conservative_target) ?blends_v
   (match cd_source with
   | None -> ()
   | Some callback -> callback (to_doc ~name ~static_indices () proc));
-  let llc : Low_level.t = to_low_level ~static_indices proc in
+  let llc : Low_level.t = lower_marked ~static_indices (mark_aliases proc) in
   (* The algebraic-rewrite tier over raw lowered code (gh-ocannl-483): ahead of the analyses, so the
      traced store and the placements see the rewritten routine. *)
   let llc = Rewrites.apply ~target:rewrite_target llc in
