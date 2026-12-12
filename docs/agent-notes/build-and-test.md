@@ -2389,7 +2389,7 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   environment is applied, since a switch's environment updates could set one too:
   `tools/test-run.sh` scrubs at startup and again in `select_dune` after sourcing
   `tools/opam-env.sh`; `tools/promote.sh` and `tools/dune-quiet.sh` after their own opam-env
-  fallback; `tools/api-drift.sh`, `tools/ppx-output-diff.sh` and `tools/draw-pins-diff.sh` at startup; `tools/ci-shard.sh` in the subshells of its `dune show`
+  fallback; `tools/api-drift.sh`, `tools/ppx-output-diff.sh`, `tools/draw-pins-diff.sh` and `tools/codegen-corpus-diff.sh` at startup; `tools/ci-shard.sh` in the subshells of its `dune show`
   calls; `tools/fmt-check.sh` at startup and inside each `opam exec` of its default command (the
   formatter, then the scans); `tools/sweep.sh` starts
   every leg's dune as `opam exec -- sh -c <scrub; exec "$@"> dune ...` (`switch_dune_cmd`), in the
@@ -4409,6 +4409,53 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   gh-ocannl-1787's fix silently changed) is expanded by `tools/typecheck-scan-cases.sh` alone, and
   over that fix's merge (staging#1599) the script reports its two edited files as `SOURCE` and no
   `EXPANSION` anywhere. Harness: `tools/test-ppx-output-diff.sh`.
+- **A behaviour-preserving codegen refactor proves its emitted text unchanged with
+  `tools/codegen-corpus-diff.sh BASE [HEAD]`** (gh-ocannl-2798), since goldens pin only a sample of
+  that text. In a throwaway worktree per revision, at one path, it builds each alias of the
+  inventory's codegen list (the section `== the aliases a codegen change runs ==` of
+  `codegen_text_inventory.expected`, at both revisions; `--targets FILE` replaces it) by its own
+  `dune build`, with debug files on and `autotune_search=false`. It moves that alias's
+  `build_files/` sources out before the next alias runs, since variants of one executable share
+  `build_files/<exe>/` and `Generated.init` sweeps it. Then it compares the two corpora file by
+  file. The verdict is byte identity: exit 0 only when every file has a byte-identical
+  counterpart, every alias's status agrees, and the files compared add up to those harvested.
+  Every other file is a difference that exits 1. stderr labels it `RENUMBERED` when it is equal
+  after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are renamed by first
+  appearance; this is a reading hint, never a pass, because the renaming is textual and a
+  verbatim label can spell a counter. Other labels are `DIFFERS`, `ADDED`, `REMOVED`, and a
+  per-alias `STATUS` (an exit status that differs, on every row, fileless failures included), and
+  `INVENTORY` (an alias one revision's inventory lists and the other's does not). Every alias is
+  built as dune builds it, and nothing is read from a build log. An alias failing alike on both
+  sides with no file contributes no corpus. It is named `NO CORPUS` and counted in the verdict,
+  because why it failed is in its log, which is not read. Exit 2 covers an inventory a revision
+  cannot supply, a `--targets` alias built at neither revision (a nonzero exit and no file on both
+  sides, whatever the two statuses), a build that did not run to its end (exit 126 or more), a
+  requested mode whose corpus is empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
+  paths), and `--out DIR` keeps both trees. The search is off because a timed
+  search's winner moves the text from run to run; what only a search emits is outside the corpus.
+  A test's own verdict is not read. Run it as a slot batch with the backend pinned
+  (`env OCANNL_BACKEND=cc`). The cc corpus is about 16,200 files per side, about 19 minutes per
+  side on macbook-pro, with `--logged` doubling that. A file named after its process
+  (`Utils.owned_artifact_name`'s `_pid<N>_n<nonce>_`) is paired across runs by that name with the
+  pid and nonce masked. Several such files with one name are named by their content's object id
+  (`git hash-object`), confirmed byte for byte.
+  It drives dune directly, with no device-health probe and no per-test cap: on a GPU backend a
+  hung device stalls it.
+  Harness: `tools/test-codegen-corpus-diff.sh`.
+- **A comment-only or doc-only change proves it with `tools/comment-only-check.sh BASE [HEAD]
+  [-- PATHSPEC...]`** (gh-ocannl-2798). Each changed `.ml`/`.mli` is parsed at both revisions
+  through ppxlib (`tools/comment_only_check.exe`, built by the script, its failures told apart by
+  `Test_scan.Scan_attempt`). The trees are compared with locations reduced to their file names
+  and doc comments dropped. Nested comments, strings, quoted
+  strings and character literals are read as the compiler reads them, and reflowed parentheses
+  compare equal. Classes: `SAME`, `MOVED` (same tree at other lines, naming what can see a position,
+  such as `[%here]` and `%op`, whose `~here` goldens can still shift), `PROSE` (`.md`), and the
+  failing `CODE` (with the first differing line on each side), `DIRECTIVE` (a `# N "file"` line
+  directive inserted, removed, edited or moved, as `Prose_lexemes.line_directives` reads them), `ADDED`, `DELETED`, `MODE`, `UNPARSED` and `UNCHECKED`. Paths
+  are printed escaped, one file per line. `UNCHECKED` is every other file: a dune comment can be a marker a
+  scan reads. A symlink, even one named `.md`, is also `UNCHECKED`. Over staging#2696 (a doc-only row) it reports four `MOVED` files and exits 0. Over
+  staging#2697 it exits 1 and names `ops.ml`'s first `open struct` line as the difference.
+  Harness: `tools/test-comment-only-check.sh`.
 - **Inline `%expect` tests get a per-MODULE alias too** (gh-ocannl-1037): the alias dune generates
   for an inline-test library, `runtest-operations_tutorials`, runs every module, so one tutorial
   checked on a GPU box used to cost the directory. Each module holding inline tests has a rule on
