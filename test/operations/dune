@@ -5499,11 +5499,14 @@
 ; not representable. Only the optimizer and the chain analysis run; nothing is compiled.
 
 (test
- ; ocannl-backend: none -- hand-built IR is optimized and its chains analyzed, never linked or executed.
+ ; ocannl-backend: cc -- the command line pins `--ocannl_backend=cc`: the defects pinned are host-side
+ ; index arithmetic, and the executed legs need 64-bit indices (values near 2^62).
  (name checked_range_folds)
  (package neural_nets_lib)
  (deps ocannl_config)
  (modules checked_range_folds)
+ (action
+  (run %{test} --ocannl_backend=cc --ocannl_large_models=true))
  (libraries base stdio arrayjit.ir arrayjit.verdict ll_test))
 
 ; gh-ocannl-903: explicit checkpoints over the open inference session -- a seeded soak of open

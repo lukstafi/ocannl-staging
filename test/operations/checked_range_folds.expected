@@ -71,12 +71,24 @@ to_ = max_int - 1                                            [461168601842738790
 to_ = max_int: no chain reports the loop (its extent is not representable): true
 control: to_ = max_int - 1: the loop chains at extent max_int: true
 
-=== inliner guard bounds ===
-crf_guard_end                                                166:guard-bound-overflow
-crf_guard_end: the node is not inlined under a wrapped guard bound: true
-crf_guard_shift                                              166:guard-bound-overflow
-crf_guard_shift: the node is not inlined under a wrapped guard bound: true
-
 === guard narrowing ===
 If statements after optimization                             2
 guard narrowing keeps the inner guard [t < 1] under [c*s + t <= c*s]: true
+guard narrowing: the executed output equals the int64/single reference: true
+control: the reference writes the t = 0 cells and leaves every t = 1 cell: true
+
+=== inliner guard bounds ===
+crf_guard_end                                                166:guard-bound-overflow
+crf_guard_end: the node is not inlined under a wrapped guard bound: true
+crf_guard_end: the materialized run reads the closed form: true
+crf_guard_end: the ordinary run reads what the materialized run reads: true
+crf_guard_shift                                              166:guard-bound-overflow
+crf_guard_shift: the node is not inlined under a wrapped guard bound: true
+crf_guard_shift: the materialized run reads the closed form: true
+crf_guard_shift: the ordinary run reads what the materialized run reads: true
+
+=== colliding scatter contributions ===
+crf_span                                                     23.
+crf_span: the destination holds the sum of both contributions: true
+crf_threshold                                                13.
+crf_threshold: the destination holds the sum of both contributions: true
