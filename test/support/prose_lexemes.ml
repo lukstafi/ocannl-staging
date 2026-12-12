@@ -56,13 +56,13 @@ let of_source content =
 
 (** [line_directives content] is every line directive ([# 12 "file.ml"]) the lexer honours in
     [content], in source order, each as the number of tokens before it (comments not counted) and
-    its text after the [#], blanks collapsed. A directive is no token: the lexer applies it to the
-    positions of what follows and skips it, so it is found where the lexer skipped. That is a line
-    lying outside every token and comment, starting with blanks and a [#] followed by a digit, which
-    a comment or a string literal holding the same characters never is. Read for
-    tools/comment_only_check.ml (gh-ocannl-2798): a directive changes positions without changing the
-    parse tree, so whether one was edited is read here. It raises the lexer's own error where
-    [content] does not lex. *)
+    its text after the [#]: the line number, the quoted file name byte for byte, and the rest of the
+    line, joined by single blanks. A directive is no token: the lexer applies it to the positions of
+    what follows and skips it, so it is found where the lexer skipped. That is a line lying outside
+    every token and comment, starting with blanks and a [#] followed by a digit, which a comment or
+    a string literal holding the same characters never is. Read for tools/comment_only_check.ml
+    (gh-ocannl-2798): a directive changes positions without changing the parse tree, so whether one
+    was edited is read here. It raises the lexer's own error where [content] does not lex. *)
 let line_directives content =
   let lexbuf = Lexing.from_string content in
   Lexer.init ();
@@ -101,11 +101,27 @@ let line_directives content =
                &&
                let rest = String.lstrip rest in
                (not (String.is_empty rest)) && Char.is_digit rest.[0] ->
-            let words =
-              String.split_on_chars rest ~on:[ ' '; '\t'; '\r' ]
-              |> List.filter ~f:(fun w -> not (String.is_empty w))
+            (* The line number, then the quoted file name byte for byte (the lexer reads it up to
+               the next quote, blanks included), then whatever follows, which the lexer ignores. *)
+            let rest = String.lstrip rest in
+            let digits =
+              Option.value
+                (String.lfindi rest ~f:(fun _ c -> not (Char.is_digit c)))
+                ~default:(String.length rest)
             in
-            (tokens_before pos, String.concat ~sep:" " words) :: acc
+            let number = String.prefix rest digits in
+            let after = String.lstrip (String.drop_prefix rest digits) in
+            let name, tail =
+              match String.chop_prefix after ~prefix:"\"" with
+              | Some quoted -> (
+                  match String.index quoted '"' with
+                  | Some i ->
+                      ( "\"" ^ String.prefix quoted (i + 1),
+                        String.strip (String.drop_prefix quoted (i + 1)) )
+                  | None -> ("", String.strip after))
+              | None -> ("", String.strip after)
+            in
+            (tokens_before pos, String.concat ~sep:" " [ number; name; tail ]) :: acc
         | _ -> acc
       in
       lines (eol + 1) acc

@@ -18,12 +18,12 @@
 # comment-only. Leg 4 narrows the diff with a pathspec and defaults HEAD to the checked-out
 # commit. Leg 5 refuses what is no verdict, exit 2: an empty diff and the usage errors. Leg 6
 # calls the engine itself with arguments it refuses, exit 2. Leg 7 holds the line directives: one
-# naming another file is CODE; one moving the lines, one alone in an otherwise empty file, and one
-# inserted restating the physical line are DIRECTIVE, exit 1; an unchanged one above a comment
-# edit leaves the file MOVED, exit 0. Leg 8 plants a
-# file whose name holds a newline followed by a class name: escaped, it is one UNCHECKED row and
-# counts as nothing else. Every leg checks the planted repository is left as it was and the
-# subject's scratch directory removed.
+# naming another file is CODE; one moving the lines, one alone in an otherwise empty file (its
+# quoted file name compared byte for byte), and one inserted restating the physical line are
+# DIRECTIVE, exit 1; an unchanged one above a comment edit leaves the file MOVED, exit 0. Leg 8
+# plants a file whose name holds a newline followed by a class name: escaped, it is one UNCHECKED
+# row and counts as nothing else. Every leg checks the planted repository is left as it was and
+# the subject's scratch directory removed.
 #
 # It needs git and dune, and the engine (ppxlib and the repository's test_scan library) built in
 # this checkout; without them every leg is a counted skip.
@@ -46,27 +46,36 @@ harness_require git dune
 . "$script_dir/credential-env.sh" || harness_abandon_run "cannot read $script_dir/credential-env.sh"
 eval "$(credential_env_scrub_text)" ||
   harness_abandon_run "cannot remove credential variables:$credential_env_left"
-# The engine the subject builds, built here first: a host that cannot build it (no project
-# dependencies, as on CI's toolchain job) skips every leg, and a dune holding the lock is no verdict.
-# The build goes to a directory of this run's own, which the subject inherits through
+# The engine the subject builds, built here first. Whether the host has the project's dependencies
+# is asked apart from the engine: the repository's own test_scan library, which the engine links,
+# is built first. Only that library failing for a library dune cannot find is a host without
+# them (CI's toolchain job), and skips every leg; with it built, any failure of the engine's own
+# build -- a type error, a misspelt dependency -- is a FAIL. A dune holding the lock is no verdict.
+# The builds go to a directory of this run's own, which the subject inherits through
 # DUNE_BUILD_DIR: a dune busy in the checkout's _build (another harness, the caller's build) holds
-# that directory's lock, and the engine is then restored from the dune cache rather than shared.
+# that directory's lock, and the libraries are then restored from the dune cache rather than shared.
 root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 export DUNE_BUILD_DIR="$TMP/engine-build-dir"
 engine_dir=$DUNE_BUILD_DIR
 engine=$engine_dir/default/tools/comment_only_check.exe
-if ! dune build --root "$root" tools/comment_only_check.exe >"$TMP/engine-build" 2>&1; then
-  if grep -qE 'Another Dune instance is currently running|instance has locked the (_build|build) directory|Build requests require a watch-mode server' "$TMP/engine-build"; then
-    harness_abandon_run "another dune holds the build directory's lock, so the engine could not be built: run this again when that dune is done"
-  fi
-  # Only a library dune cannot find is a host without the project's dependencies (CI's toolchain
-  # job); any other build failure is the engine's defect, and a FAIL.
-  if grep -qE 'Library "[^"]+" not found' "$TMP/engine-build"; then
-    skip "every leg: the engine needs ppxlib and the repository's test_scan library built" \
-      "$(grep -m1 -E 'Library "[^"]+" not found' "$TMP/engine-build")"
+lock_held() { # LOG
+  grep -qE 'Another Dune instance is currently running|instance has locked the (_build|build) directory|Build requests require a watch-mode server' "$1"
+}
+if ! dune build --root "$root" test/support/test_scan.cmxa >"$TMP/deps-build" 2>&1; then
+  lock_held "$TMP/deps-build" &&
+    harness_abandon_run "another dune holds the build directory's lock, so nothing could be built: run this again when that dune is done"
+  missing=$(harness_plain "$TMP/deps-build" | grep -m1 -E '^Error: Library "[^"]+" not found\.?$')
+  if [ -n "$missing" ]; then
+    skip "every leg: the engine needs ppxlib and the repository's test_scan library built" "$missing"
   else
-    report 1 "the engine builds" "$(tail -n 12 "$TMP/engine-build" | tr '\n' '|')"
+    report 1 "the repository's test_scan library builds" "$(tail -n 12 "$TMP/deps-build" | tr '\n' '|')"
   fi
+  finish
+fi
+if ! dune build --root "$root" tools/comment_only_check.exe >"$TMP/engine-build" 2>&1; then
+  lock_held "$TMP/engine-build" &&
+    harness_abandon_run "another dune holds the build directory's lock, so the engine could not be built: run this again when that dune is done"
+  report 1 "the engine builds" "$(tail -n 12 "$TMP/engine-build" | tr '\n' '|')"
   finish
 fi
 
@@ -147,6 +156,10 @@ from_comments unparsed 'a source that does not parse' src/a.ml 'let apply f' 'le
   commit dir_empty_a 'a source holding only a line directive'; } || fixture_ok=0
 { git -C "$R" checkout -q dir_empty_a && printf '# 1 "y.ml"\n' >"$R/src/e.ml" &&
   commit dir_empty_b 'the lone directive names another file'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_empty_a && printf '# 1 "a  b.ml"\n' >"$R/src/e.ml" &&
+  commit dir_space_a 'a lone directive whose file name holds two blanks'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_space_a && printf '# 1 "a b.ml"\n' >"$R/src/e.ml" &&
+  commit dir_space_b 'the file name holds one blank'; } || fixture_ok=0
 { git -C "$R" checkout -q comments && printf 'let n = __LINE__\n' >"$R/src/n.ml" &&
   commit line_a 'a source reading its line'; } || fixture_ok=0
 { git -C "$R" checkout -q line_a && printf '# 2 "src/n.ml"\nlet n = __LINE__\n' >"$R/src/n.ml" &&
@@ -321,6 +334,9 @@ leg7() {
   run dir_empty_a dir_empty_b
   expect_rc "a lone directive naming another file, the tree empty on both sides" 1
   has "is DIRECTIVE, not SAME" "$out" 'DIRECTIVE src/e.ml'
+  run dir_space_a dir_space_b
+  expect_rc "a lone directive's file name losing a blank" 1
+  has "is DIRECTIVE: the quoted name is compared byte for byte" "$out" 'DIRECTIVE src/e.ml'
   run line_a line_b
   expect_rc "a directive inserted that restates the physical line" 1
   has "is DIRECTIVE, not MOVED" "$out" 'DIRECTIVE src/n.ml'

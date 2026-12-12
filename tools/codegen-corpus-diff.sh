@@ -15,13 +15,13 @@
 # the last writer would hide the others. The aliases are the inventory's codegen list: the lines
 # of `test/operations/codegen_text_inventory.expected`'s section `== the aliases a codegen change
 # runs ==`, read at BASE and at HEAD each on its own (a revision without the file, the section or
-# an alias in it refuses the run) and then united. Whether a revision defines an alias is asked of
-# dune before anything is built (`dune show aliases` of its directory, which leaves out an alias
-# whose `enabled_if` this host fails), never read from a build's log, where an action's output can
-# name any alias. An alias one side does not define is recorded there as `missing` and shows in
-# the comparison; one neither side defines is UNAVAILABLE on this host, named and counted, and no
-# difference. --targets FILE replaces the inventory with its `@ALIAS` lines (blank and `#` lines
-# skipped); a target neither side defines is misspelt, and refuses the run. --logged repeats every alias in a second build directory with routine logging on
+# an alias in it refuses the run) and then united. --targets FILE replaces the inventory with its
+# `@ALIAS` lines (blank and `#` lines skipped). Every alias is built as dune builds it (recursive
+# aliases, aliases of directories dune creates and aliases enabled only under a mode's settings
+# included); an alias one side does not define fails its build there, a STATUS. One built at
+# neither revision (a nonzero exit and no file, on both sides) is UNAVAILABLE on this host when the
+# inventory lists it -- a backend's own alias, disabled here -- named and counted and no
+# difference; named by --targets, it is misspelt, and refuses the run. --logged repeats every alias in a second build directory with routine logging on
 # (`debug_log_from_routines=true`, `log_level=2`, `debug_log_to_stream_files=true`), the emitters'
 # logging paths. HEAD defaults to the commit checked out in REPO; REPO to the repository holding
 # this script. OCANNL_BACKEND and any other OCANNL_* setting in the caller's environment reach both
@@ -37,8 +37,9 @@
 # is counted by extension on stderr and not compared. A file a process names after itself
 # (Utils.owned_artifact_name: `<kernel>_pid<N>_n<nonce>_run<K>.<ext>`) is harvested with the pid
 # and the nonce, which no two runs share, written `_pidX_nX_`. Two files of one alias left with one
-# name (two processes compiling one kernel at one run id) are all renamed by the checksum of their
-# bytes, `.<crc>-<size>`, so they pair by content whatever order they were found in.
+# name (two processes compiling one kernel at one run id) are all renamed by their content's
+# object id (`git hash-object`), `.<hash>`, so they pair by content whatever order they were found
+# in; equal hashes are confirmed byte for byte.
 #
 # The verdict is byte identity: exit 0 says every corpus file has a byte-identical counterpart on
 # the other side (paired by alias, mode and path), every alias's build status agrees, and the
@@ -53,8 +54,8 @@
 #               for reading the diff, never a pass;
 #   DIFFERS     every other difference;
 #   ADDED / REMOVED  a file one side alone emits;
-#   STATUS      an alias whose `dune build` status differs between the sides (a test failing on
-#               one side only, an alias one side does not define);
+#   STATUS      an alias whose `dune build` exit status differs between the sides (a test
+#               failing on one side only, an alias one side does not define);
 # then a closing `codegen-corpus-diff:` verdict line with the counts. stdout is `diff -u` of every
 # file that is not identical (its raw text, labelled base/PATH and head/PATH) and an `Only in
 # base|head: PATH` line for each file one side lacks. PATH is `MODE/ALIAS/PATH-UNDER-_build/default`
@@ -64,8 +65,7 @@
 # the dune rules themselves that moves them shows as REMOVED and ADDED, never as silence. A tensor
 # node's id (`n<N>`) is the model's, not a counter the lowering mints, and is never renamed.
 # --out DIR keeps both trees (DIR/base, DIR/head), each side's per-alias statuses
-# (DIR/base.status, DIR/head.status: `MODE ALIAS EXIT FILES`, EXIT `missing` for an alias the
-# revision does not define), its dune logs (DIR/logs) and the diff (DIR/corpus.diff); DIR must not
+# (DIR/base.status, DIR/head.status: `MODE ALIAS EXIT FILES`), its dune logs (DIR/logs) and the diff (DIR/corpus.diff); DIR must not
 # exist yet.
 #
 # Each alias is a dune invocation of its own, so the run costs the aliases' tests plus a dune start
@@ -79,8 +79,8 @@
 #
 # Exit status: 0 the corpora are byte-identical, as above; 1 some file is RENUMBERED, DIFFERS, is
 # ADDED or REMOVED, or some STATUS differs; 2 a usage error, an unresolvable revision, a failed
-# worktree, an inventory that cannot be read or lists no alias at either revision, a dune file
-# dune cannot list the aliases of, a --targets alias neither revision defines, a mode whose
+# worktree, an inventory that cannot be read or lists no alias at either revision, a --targets
+# alias built at neither revision, a mode whose
 # corpus is empty on a side (a corpus that went blind is no verdict), or a step of the comparison
 # that failed (cmp, cksum, comm, sort, find included) or accounted for fewer files than were
 # harvested.
@@ -253,19 +253,26 @@ harvest() {
       *) case ${f##*/} in *.*) echo "${f##*.}" ;; *) echo "(none)" ;; esac >>"$tmp/other" ;;
     esac
   done <"$tmp/found"
-  # A name several processes left: each of its files is named by the checksum of its bytes, so the
-  # same multiset of contents gets the same names whatever order the files were found in, and two
-  # files with one content are the same file twice whichever is which.
-  local sum
+  # A name several processes left: each of its files is named by its content's object id (git's
+  # hash of its bytes), so the same multiset of contents gets the same names whatever order the
+  # files were found in. Files sharing an id are compared byte for byte: equal, they are one
+  # content several times, numbered `+` whichever is which; unequal (a hash collision) refuses.
+  local sum st
   while IFS= read -r rel; do
     rm -f "$dest/$rel.clash" || die "cannot clear $rel"
     for f in "$dest/$rel".clash.*; do
-      cksum <"$f" >"$tmp/clash.sum" || die "cannot checksum $f"
-      read -r sum <"$tmp/clash.sum" || die "cannot checksum $f"
-      set -- $sum
-      [ $# = 2 ] || die "cannot read the checksum of $f: '$sum'"
-      to=$rel.$1-$2
-      while [ -e "$dest/$to" ]; do to=$to+; done
+      git hash-object --no-filters -- "$f" >"$tmp/clash.sum" 2>"$tmp/clash.err" || {
+        cat "$tmp/clash.err" >&2; die "cannot hash $f"; }
+      read -r sum <"$tmp/clash.sum" || die "cannot hash $f"
+      case $sum in *[!0-9a-f]* | '') die "cannot read the hash of $f: '$sum'" ;; esac
+      to=$rel.$sum
+      while [ -e "$dest/$to" ]; do
+        st=0
+        cmp -s "$f" "$dest/$to" || st=$?
+        [ "$st" -le 1 ] || die "cmp failed (exit $st) on $f and $dest/$to"
+        [ "$st" = 0 ] || die "$f and $dest/$to share the hash $sum but differ"
+        to=$to+
+      done
       mv "$f" "$dest/$to" || die "cannot rename $f"
     done
   done <"$tmp/clashes"
@@ -283,44 +290,13 @@ build() {
   wt_added=1
   wt_admin=$(cd "$(git -C "$wt" rev-parse --absolute-git-dir)" && pwd -P) 2>/dev/null || wt_admin=
   : >"$out/$role.status"
-  # Which aliases the revision defines, asked of dune before anything is built, per directory:
-  # an alias is missing when its directory is not in the tree or `dune show aliases` does not list
-  # it there (an alias whose `enabled_if` this host fails is not listed either). Never read from a
-  # build's log, where an action's own output can name any alias.
-  : >"$tmp/$role.defined"
-  local dir a prefix
-  while IFS= read -r a; do
-    a=${a#@}
-    case $a in */*) echo "${a%/*}" ;; *) echo . ;; esac
-  done <"$tmp/aliases" >"$tmp/dirs.raw" || die "cannot list the alias directories"
-  env LC_ALL=C sort -u "$tmp/dirs.raw" >"$tmp/dirs" || die "cannot list the alias directories"
-  while IFS= read -r dir; do
-    if [ "$dir" = . ]; then prefix=@
-    else
-      git -C "$wt" cat-file -e "HEAD:$dir" 2>/dev/null || continue
-      prefix=@$dir/
-    fi
-    dune show aliases --root "$wt" --build-dir "$wt/_build_plain" --no-print-directory "$dir" >"$tmp/show.out" 2>"$tmp/show.err" ||
-      { cat "$tmp/show.err" >&2; die "$role: dune show aliases $dir failed"; }
-    # dune (3.24) prints the listing on stderr and reports a directory it cannot list there too,
-    # still exiting 0: every line must be an alias name.
-    cat "$tmp/show.out" "$tmp/show.err" >"$tmp/show" || die "cannot read dune's alias listing"
-    if grep -qvE '^[A-Za-z0-9_.+-]+$' "$tmp/show"; then
-      head -n 5 "$tmp/show" >&2
-      die "$role: cannot read dune's alias listing of $dir"
-    fi
-    awk -v p="$prefix" '{ print p $0 }' "$tmp/show" >>"$tmp/$role.defined" || die "cannot record the aliases of $dir"
-  done <"$tmp/dirs"
   for mode in $modes; do
     bdir=$wt/_build_$mode
     per_mode=0
     while IFS= read -r alias; do
       k=$((k + 1))
       rc=0
-      if ! grep -qxF -- "$alias" "$tmp/$role.defined"; then
-        printf '%s %s missing 0\n' "$mode" "$alias" >>"$out/$role.status" || die "cannot write $out/$role.status"
-        continue
-      elif [ "$mode" = logged ]; then
+      if [ "$mode" = logged ]; then
         env OCANNL_OUTPUT_DEBUG_FILES_IN_BUILD_DIRECTORY=true OCANNL_AUTOTUNE_SEARCH=false \
           OCANNL_DEBUG_LOG_FROM_ROUTINES=true OCANNL_LOG_LEVEL=2 OCANNL_DEBUG_LOG_TO_STREAM_FILES=true \
           dune build --root "$wt" --build-dir "$bdir" --cache=enabled-except-user-rules \
@@ -349,29 +325,34 @@ build() {
 build base "$base"
 build head "$head"
 
-# Every alias of every mode has one status line per side. An alias neither side defines is no
-# comparison: a target --targets names is then misspelt, and an inventory alias is one this host
-# does not enable at either revision (a backend's own), counted as UNAVAILABLE.
+# Every alias of every mode has one status line per side. An alias built at neither revision --
+# its `dune build` failed and it left no file on both sides -- is no comparison: a target --targets
+# names then refuses the run (a misspelt alias is one), and an inventory alias is one this host
+# does not build at either revision (a backend's own, its `enabled_if` false here), counted as
+# UNAVAILABLE. Nothing about it is read from a build's log, where an action can print anything.
 expected_rows=$((n_aliases * $(printf '%s\n' $modes | wc -l | tr -d ' ')))
 for role in base head; do
   rows=$(wc -l <"$out/$role.status" | tr -d ' ') || die "cannot read $out/$role.status"
   [ "$rows" = "$expected_rows" ] || die "$out/$role.status has $rows row(s), not $expected_rows"
 done
-awk 'FNR == NR { b[$1 " " $2] = $3; next }
-  { k = $1 " " $2; if (b[k] == "missing" && $3 == "missing") print k }' \
+awk 'FNR == NR { b[$1 " " $2] = $3 " " $4; next }
+  { k = $1 " " $2; split(b[k], o, " "); if (o[1] != 0 && o[2] == 0 && $3 != 0 && $4 == 0) print k, o[1], $3 }' \
   "$out/base.status" "$out/head.status" >"$tmp/nowhere" || die "cannot compare the statuses"
 unavailable=0
 if [ -s "$tmp/nowhere" ]; then
-  [ -z "$targets" ] || die "defined at neither revision: $(awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $2 }' "$tmp/nowhere")"
-  while read -r mode alias; do
-    echo "$me: UNAVAILABLE $mode $alias: defined at neither revision on this host" >&2
+  [ -z "$targets" ] || die "built at neither revision (a nonzero exit and no file on both sides): $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }' "$tmp/nowhere")"
+  while read -r mode alias bs hs; do
+    echo "$me: UNAVAILABLE $mode $alias: built at neither revision on this host (exit $bs and $hs, no file)" >&2
     unavailable=$((unavailable + 1))
   done <"$tmp/nowhere"
 fi
 # Aliases whose build status differs between the sides.
 statuses=0
-awk 'FNR == NR { b[$1 " " $2] = $3; next } { k = $1 " " $2; if (b[k] != $3) print k, b[k], $3 }' \
-  "$out/base.status" "$out/head.status" >"$tmp/statuses" || die "cannot compare the statuses"
+# (FILENAME, not FNR == NR: the first file is empty whenever nothing is UNAVAILABLE.)
+awk 'FILENAME == ARGV[1] { u[$1 " " $2] = 1; next }
+  FILENAME == ARGV[2] { b[$1 " " $2] = $3; next }
+  { k = $1 " " $2; if (!(k in u) && b[k] != $3) print k, b[k], $3 }' \
+  "$tmp/nowhere" "$out/base.status" "$out/head.status" >"$tmp/statuses" || die "cannot compare the statuses"
 while read -r mode alias bs hs; do
   echo "$me: STATUS     $mode $alias: base exit $bs, head exit $hs" >&2
   statuses=$((statuses + 1))

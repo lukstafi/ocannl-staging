@@ -27,7 +27,10 @@
 # repository's own, whose alias section the subject must still be able to read. Leg 9 interrupts
 # the comparison's enumeration (a `comm` that fails, one that stops after a line): exit 2, never a
 # verdict over part of the corpus. Every leg checks the planted repository is left as it was --
-# HEAD, status and worktree list -- and the subject's scratch directory removed.
+# HEAD, status and worktree list -- and the subject's scratch directory removed. Leg 10 holds an
+# alias whose action prints dune's unknown-alias diagnostic, and two process-owned files whose
+# POSIX cksum collides; leg 11 aliases of a directory dune creates, reached by path and
+# recursively, and an inventory alias enabled only under routine logging (`modedep`).
 #
 # It needs git, dune and perl; without them every leg is a counted skip.
 
@@ -76,8 +79,10 @@ emit_rule() { # ALIAS INPUT [PREFIX]
 { emit_rule runtest-emit kernel.txt; emit_rule runtest-emit-variant variant.txt
   # An alias whose action prints dune's own unknown-alias diagnostic, naming itself, and fails, as
   # a nested dune's failure inside an action would: it is defined all the same.
-  printf '(rule\n (alias runtest-nested)\n (action\n  (system\n   "echo %s >&2; mkdir -p build_files/nested && echo nested > build_files/nested/n.c; exit 1")))\n' \
+  printf '(rule\n (alias runtest-nested)\n (action\n  (system\n   "echo %s >&2; mkdir -p build_files/nested && echo nested > build_files/nested/n.c && printf wrgrqzxaf > build_files/nested/c_pid1_n00000001_run1.c && printf gagamunts > build_files/nested/c_pid2_n00000002_run1.c; exit 1")))\n' \
     "'Error: Alias \\\"runtest-nested\\\" specified on the command line is empty.'"
+  # An alias in a directory dune creates, reached by its own path or recursively from emit/.
+  printf '(subdir\n virt\n (rule\n  (alias vdeep)\n  (action\n   (system\n    "mkdir -p build_files/virt && echo deep > build_files/virt/d.c"))))\n'
 } >"$R/emit/dune"
 cat >"$R/emit/kernel.txt" <<'EOF'
 for (int i3 = 0; i3 < 4; ++i3) { int i3_lo = i3; float v7_acc = n12[i3]; log("i3 = %d", i3); }
@@ -112,6 +117,10 @@ for (int i4 = 0; i4 < 4; ++i4) { v7_acc += n12[i4]; log("lane i7"); /* i9 */ }' 
   printf 'let () = ()\n' >"$R/emit/elsewhere.ml" &&
   inventory @emit/runtest-emit @emit/runtest-emit-variant @emit/runtest-elsewhere &&
   commit hostonly 'the inventory lists an alias this host does not enable'; } || fixture_ok=0
+{ git -C "$R" checkout -q base &&
+  printf '(rule\n (alias runtest-logonly)\n (enabled_if\n  (= %%{env:OCANNL_DEBUG_LOG_FROM_ROUTINES=false} true))\n (action\n  (system\n   "mkdir -p build_files/lo && echo logged > build_files/lo/l.c")))\n' >>"$R/emit/dune" &&
+  inventory @emit/runtest-emit @emit/runtest-emit-variant @emit/runtest-logonly &&
+  commit modedep 'the inventory lists an alias enabled only under routine logging'; } || fixture_ok=0
 kernel padded 'a loop symbol spelled with a leading zero' \
   'for (int i3 = 0; i3 < 4; ++i3) { int i3_lo = i3; float v7_acc = n12[i3]; log("i3 = %d", i3); }
 for (int i04 = 0; i04 < 4; ++i04) { v7_acc += n12[i04]; log("lane i7"); /* i8 */ }' || fixture_ok=0
@@ -211,12 +220,11 @@ leg2() {
   named=$(cd "$TMP/kept2/base/${kfile%/k.c}" && ls k_pidX_nX_run3.c.* 2>/dev/null | wc -l | tr -d ' ')
   local f sum good=0
   for f in "$TMP/kept2/base/${kfile%/k.c}"/k_pidX_nX_run3.c.*; do
-    set -- $(cksum <"$f")
-    [ "${f##*/}" = "k_pidX_nX_run3.c.$1-$2" ] && good=$((good + 1))
+    [ "${f##*/}" = "k_pidX_nX_run3.c.$(git hash-object --no-filters -- "$f")" ] && good=$((good + 1))
   done
   if [ "$good" = 2 ]; then
-    report 0 "each is named by the checksum of its own bytes, never by the order found"
-  else report 1 "each is named by the checksum of its own bytes, never by the order found" \
+    report 0 "each is named by its own bytes' object id, never by the order found"
+  else report 1 "each is named by its own bytes' object id, never by the order found" \
     "$(ls "$TMP/kept2/base/${kfile%/k.c}" | tr '\n' ' ')"
   fi
   if [ "$named" = 2 ] && [ ! -e "$TMP/kept2/base/${kfile%/k.c}/k_pidX_nX_run3.c" ]; then
@@ -257,7 +265,7 @@ leg4() {
   fixture || return
   run base added
   expect_rc "an alias the base lacks" 1
-  has "is a STATUS" "$err" "codegen-corpus-diff: STATUS     plain @emit/runtest-new: base exit missing, head exit 0"
+  has "is a STATUS" "$err" "codegen-corpus-diff: STATUS     plain @emit/runtest-new: base exit 1, head exit 0"
   has "and its file ADDED" "$err" "codegen-corpus-diff: ADDED      plain/emit/runtest-new/emit/build_files/emit/k.c"
   has "named on stdout" "$out" "Only in head: plain/emit/runtest-new/emit/build_files/emit/k.c"
   lacks "an alias of another section is not built" "$err" 'runtest-other'
@@ -302,8 +310,8 @@ harness_leg_run '6: --logged adds a routine-logging build, --targets replaces th
 leg7() {
   fixture || return
   run base broken
-  expect_rc "a revision whose dune files dune cannot read" 2 \
-    "codegen-corpus-diff: head: cannot read dune's alias listing of emit"
+  expect_rc "a revision whose build emits nothing" 2 \
+    "codegen-corpus-diff: head ($(git -C "$R" rev-parse broken)): no emitted source under any build_files/ of 2 alias(es) in the plain build: nothing to compare"
   if [ -s "$out" ]; then report 1 "and prints no diff" "$(head -n 8 "$out" | tr '\n' '|')"
   else report 0 "and prints no diff"
   fi
@@ -322,7 +330,7 @@ leg7() {
   printf '@emit/runtest-emit\n@emit/runtest-misspelt\n' >"$TMP/misspelt"
   run --targets "$TMP/misspelt" base base
   expect_rc "a target neither revision defines, beside one that both do" 2 \
-    "codegen-corpus-diff: defined at neither revision: @emit/runtest-misspelt"
+    "codegen-corpus-diff: built at neither revision (a nonzero exit and no file on both sides): plain @emit/runtest-misspelt"
   printf '@emit/runtest-emit\nemit/runtest-emit-variant\n' >"$TMP/badtargets"
   run --targets "$TMP/badtargets" base base
   expect_rc "a targets line that is not an alias" 2 \
@@ -382,12 +390,13 @@ leg9() {
   chmod +x "$stub/comm"
   PATH="$stub:$PATH" run base base
   expect_rc "a comm that stops after one line and succeeds" 2 "codegen-corpus-diff: the file lists do not add up"
-  stub="$TMP/stub-cksum"
+  stub="$TMP/stub-hash"
   mkdir -p "$stub"
-  printf '#!/bin/sh\nexit 1\n' >"$stub/cksum"
-  chmod +x "$stub/cksum"
+  printf '#!/bin/sh\nif [ "$1" = hash-object ]; then echo 0123456789abcdef0123456789abcdef01234567; exit 0; fi\nexec "%s" "$@"\n' \
+    "$(command -v git)" >"$stub/git"
+  chmod +x "$stub/git"
   PATH="$stub:$PATH" run base base
-  expect_rc "a cksum that fails while naming two processes' files" 2 "codegen-corpus-diff: cannot checksum"
+  expect_rc "a hash shared by two processes' different files" 2 "but differ"
   stub="$TMP/stub-cmp"
   mkdir -p "$stub"
   printf '#!/bin/sh\nexit 2\n' >"$stub/cmp"
@@ -401,15 +410,50 @@ harness_leg_run '9: an interrupted enumeration exits 2, never a verdict over par
 leg10() {
   fixture || return
   printf '@emit/runtest-nested\n' >"$TMP/nested"
-  run --targets "$TMP/nested" base base
+  run --targets "$TMP/nested" --out "$TMP/kept10" base base
   expect_rc "an alias whose action prints the unknown-alias diagnostic naming it" 0
-  lacks "it is not read as missing" "$err" 'missing'
+  lacks "it is not read as missing" "$err" 'UNAVAILABLE'
+  # Two process-owned files of one name whose POSIX cksum and size collide (wrgrqzxaf, gagamunts):
+  # named by their object ids, each pairs with its own bytes whatever order they are found in.
+  local d f good=0
+  d=$TMP/kept10/base/plain/emit/runtest-nested/emit/build_files/nested
+  for f in "$d"/c_pidX_nX_run1.c.*; do
+    [ "${f##*/}" = "c_pidX_nX_run1.c.$(git hash-object --no-filters -- "$f")" ] && good=$((good + 1))
+  done
+  if [ "$good" = 2 ]; then report 0 "two colliding-cksum files are named apart by their own bytes"
+  else report 1 "two colliding-cksum files are named apart by their own bytes" "$(ls "$d" | tr '\n' ' ')"
+  fi
   run hostonly hostonly
   expect_rc "an inventory alias this host enables at neither revision" 0
   has "is UNAVAILABLE, named, not a difference" "$err" \
-    'codegen-corpus-diff: UNAVAILABLE plain @emit/runtest-elsewhere: defined at neither revision on this host'
+    'codegen-corpus-diff: UNAVAILABLE plain @emit/runtest-elsewhere: built at neither revision on this host (exit 1 and 1, no file)'
   untouched
 }
 harness_leg_run '10: whether an alias is defined is asked of dune, never read from a build log' leg10
+
+leg11() {
+  fixture || return
+  local spelling
+  for spelling in @emit/virt/vdeep @emit/vdeep; do
+    printf '%s\n' "$spelling" >"$TMP/deep"
+    rm -rf "$TMP/kept11"
+    run --targets "$TMP/deep" --out "$TMP/kept11" base base
+    expect_rc "an alias of a directory dune creates, as $spelling" 0
+    if [ -f "$TMP/kept11/base/plain/${spelling#@}/emit/virt/build_files/virt/d.c" ]; then
+      report 0 "  is built and harvested"
+    else report 1 "  is built and harvested" "$(cd "$TMP/kept11/base" && find . -type f | tr '\n' ' ')"
+    fi
+  done
+  run --logged --out "$TMP/kept11b" modedep modedep
+  expect_rc "an inventory alias enabled only under routine logging" 0
+  has "emits nothing in the plain build, on both sides alike" "$TMP/kept11b/base.status" \
+    'plain @emit/runtest-logonly 0 0'
+  if [ -f "$TMP/kept11b/head/logged/emit/runtest-logonly/emit/build_files/lo/l.c" ]; then
+    report 0 "and built and harvested in the logged one"
+  else report 1 "and built and harvested in the logged one" "$(cd "$TMP/kept11b/head" && find . -type f | tr '\n' ' ')"
+  fi
+  untouched
+}
+harness_leg_run '11: every alias is built as dune builds it: dune-made directories, recursion, modes' leg11
 
 finish
