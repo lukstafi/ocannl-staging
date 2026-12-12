@@ -447,8 +447,8 @@ files.
   nests differing only in whether the accumulated cell mentions the enclosing index peel a different
   number of levels under a different guard verdict and emit the SAME localized kernel — one scope,
   one closing store — so classifying emitted code cannot say which path ran, and a test named after
-  one of them stays green over the other. `Low_level.peel_accum_nest ~report` reports, once per
-  call, how many levels it peeled, which verdict each peeled guard earned (`Guard_confined` /
+  one of them stays green over the other. `Low_level.peel_accum_nest_reported` returns, beside each
+  peel's result, how many levels it peeled, which verdict each peeled guard earned (`Guard_confined` /
   `Guard_lane_private`) and the refusal where there was one (`Refused_cell_varies` vs
   `Refused_cell_shared` vs `Refused_not_a_nest` vs `Refused_dead_level` vs `Refused_guard_fixed`);
   `C_syntax` accumulates that per routine and `Context.routine.peel` carries the summary, exactly as

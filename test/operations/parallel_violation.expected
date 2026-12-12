@@ -1,0 +1,10 @@
+legal: no violation: true
+legal: the check asked the callback about the local: true
+legal: validate_parallel accepts it: true
+legal: the classified wrapper accepts it: true
+misannotated: the violation is returned, naming the loop's start: true
+misannotated: validate_parallel raises it, prefixed: true
+misannotated: the classified wrapper raises it as an illegal schedule: true
+broken callback: parallel_violation lets the Invalid_argument through: true
+broken callback: validate_parallel lets it through: true
+broken callback: the classified wrapper lets it through, unclassified: true

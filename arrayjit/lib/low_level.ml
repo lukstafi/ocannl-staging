@@ -10594,14 +10594,15 @@ let within_accum_box ~loop_ranges ~dominating_guards coords =
    can diverge on it; and a multi-accumulator hoist could not be a [Local_scope] value at all (scope
    purity forbids a sibling [Set] inside a scope body) — it would need the [Declare_local] statement
    form. A transform that starts minting fused reduction bodies must extend this peel alongside. *)
-let peel_accum_nest ?(extra_level = fun _ _ -> false) ?report ?(dominating_guards = []) ~loop_ranges
-    ~free_of body :
+let peel_accum_nest_reported ?(extra_level = fun _ _ -> false) ?(dominating_guards = [])
+    ~loop_ranges ~free_of body :
     (Tn.t
     * Indexing.axis_index array
     * [ `Update of scalar_t | `Scope of scope_id * t list ]
     * string
     * (t -> t))
-    option =
+    option
+    * peel_report =
   let idx_mentions sym (idx : Indexing.axis_index) =
     match idx with
     | Indexing.Iterator s -> Indexing.equal_symbol s sym
@@ -10725,9 +10726,9 @@ let peel_accum_nest ?(extra_level = fun _ _ -> false) ?report ?(dominating_guard
            refusals describe an accumulation base — a cell that varies across the peeled levels, a
            cell the lanes an admitted guard selects among share — and a statement that is not an
            accumulation at all has neither property: reporting [Refused_cell_varies] for an ordinary
-           [out[k] = x[k]] would hand a [~report] consumer a reason its own contract denies. Which
-           of the three it was is precisely what a form claim cannot see (gh-ocannl-733), so the
-           three stay distinct once the shape admits them. *)
+           [out[k] = x[k]] would hand a consumer of the report a reason its own contract denies.
+           Which of the three it was is precisely what a form claim cannot see (gh-ocannl-733), so
+           the three stay distinct once the shape admits them. *)
         let base =
           match llsc with
           | Local_scope { id; body = sbody; orig_indices = _; mint = _ } ->
@@ -10744,9 +10745,10 @@ let peel_accum_nest ?(extra_level = fun _ _ -> false) ?report ?(dominating_guard
             else reached (tn, idcs, base, debug, rebuild))
     | _ -> refuse Refused_not_a_nest
   in
-  let result, rep = peel ~free_of ~pending:[] ~levels:0 ~guards:[] ~rebuild:(fun b -> b) body in
-  Option.iter report ~f:(fun f -> f rep);
-  result
+  peel ~free_of ~pending:[] ~levels:0 ~guards:[] ~rebuild:(fun b -> b) body
+
+let peel_accum_nest ?extra_level ?dominating_guards ~loop_ranges ~free_of body =
+  fst (peel_accum_nest_reported ?extra_level ?dominating_guards ~loop_ranges ~free_of body)
 
 (* gh-ocannl-1151: the accumulator-width decision of one reduction level, extracted from code
    generation's [decide_accum_width] (c_syntax.ml, gh-ocannl-754) so that code generation and
@@ -10768,21 +10770,18 @@ type accum_decision =
     }
 
 let decide_accum_width ?dominating_guards ~extra_level ~loop_ranges ~index ~from_ ~to_ body =
-  let report = ref None in
   match
-    peel_accum_nest ~extra_level ?dominating_guards
-      ~report:(fun r -> report := Some r)
-      ~loop_ranges ~free_of:[ index ] body
+    peel_accum_nest_reported ~extra_level ?dominating_guards ~loop_ranges ~free_of:[ index ] body
   with
-  | None ->
+  | None, report ->
       Accum_not_a_nest
-        (match !report with
-        | Some { refusal = Some refusal; _ } -> refusal
-        | _ ->
-            (* [peel_accum_nest] reports exactly once, and a [None] result carries a refusal; this
-               arm exists only so a census cannot invent a verdict. *)
+        (match report.refusal with
+        | Some refusal -> refusal
+        | None ->
+            (* A [None] result carries a refusal; this arm exists only so a census cannot invent a
+               verdict. *)
             Refused_not_a_nest)
-  | Some (tn, idcs, base, debug, rebuild) ->
+  | Some (tn, idcs, base, debug, rebuild), report ->
       (* The declines, in the order the serial rendering has always applied them: routine logging
          keeps the node-addressed per-step [Set] trace (C_syntax.try_localize_serial_reduce says
          why, gh-ocannl-2111); a dead level performs no accesses (the peel's own refusal covers the
@@ -10797,7 +10796,7 @@ let decide_accum_width ?dominating_guards ~extra_level ~loop_ranges ~index ~from
           | `Update llsc when mentions_rng_conversion llsc -> Some Skip_accum_pinned
           | `Update _ | `Scope _ -> None
       in
-      Accum_base { tn; idcs; base; debug; rebuild; report = !report; pinned }
+      Accum_base { tn; idcs; base; debug; rebuild; report = Some report; pinned }
 
 (** Whether the decision holds the accumulator at the backend's residency: a base the level
     localizes ([pinned = None]) that {!accum_base_widens}. A scope-form base whose scope local an
@@ -11139,42 +11138,45 @@ let warp_reduce_cell_sites ~(reassociable : Tn.t -> bool) (llc : t) : warp_reduc
           Some { wrc_index = site.wr_index; wrc_extent = site.wr_extent; wrc_cell }
       | Wr_scope_local _ -> None)
 
-let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_join = false) plc
-    (llc : t) : unit =
+(* The walk of {!parallel_violation}. It raises [Parallel_violation] for a program the
+   hardware-annotation rules refuse, and for nothing else, so that a failure beneath it -- a Base
+   [_exn] in an analysis it calls, the internal-invariant [invalid_arg] below -- propagates as the
+   bug it is instead of reading as a refused schedule. *)
+exception Parallel_violation of string
+
+let check_parallel ~warp_size ~reassociable ~fork_join plc (llc : t) : unit =
+  let violation msg = raise (Parallel_violation msg) in
   let axes = hardware_axes llc in
   if not (List.is_empty axes) then (
     List.iter axes ~f:(fun a ->
         if a.ha_from_ <> 0 then
-          invalid_arg
-            ("Low_level.validate_parallel: annotated loop " ^ Indexing.symbol_ident a.ha_index
-           ^ " must start at 0, starts at " ^ Int.to_string a.ha_from_);
+          violation
+            ("annotated loop " ^ Indexing.symbol_ident a.ha_index ^ " must start at 0, starts at "
+           ^ Int.to_string a.ha_from_);
         (* Grid slots [>= 2] fold onto the hardware [.z] dimension (see the hardware-axis section
            comment), so any number of grid axes is renderable; workgroup slots stay capped at the
            three threadgroup dimensions. *)
         if a.ha_slot > 2 && Poly.equal a.ha_kind `Workgroup then
-          invalid_arg
-            ("Low_level.validate_parallel: more than 3 " ^ hardware_kind_label a.ha_kind
-           ^ " axes in one kernel (loop " ^ Indexing.symbol_ident a.ha_index ^ " needs slot "
-           ^ Int.to_string a.ha_slot ^ ")"));
+          violation
+            ("more than 3 " ^ hardware_kind_label a.ha_kind ^ " axes in one kernel (loop "
+           ^ Indexing.symbol_ident a.ha_index ^ " needs slot " ^ Int.to_string a.ha_slot ^ ")"));
     if scalar_scopes_have_annotated llc then
-      invalid_arg "Low_level.validate_parallel: hardware-annotated loop inside a Local_scope body";
+      violation "hardware-annotated loop inside a Local_scope body";
     if contains_barrier llc then (
       List.iter axes ~f:(fun a ->
           match a.ha_kind with
           | `Workgroup ->
               let m = slot_max_extent axes `Workgroup a.ha_slot in
               if a.ha_extent <> m then
-                invalid_arg
-                  ("Low_level.validate_parallel: kernel contains barriers but workgroup extents \
-                    differ at slot " ^ Int.to_string a.ha_slot
-                 ^ " (a barrier under divergent control flow is UB): " ^ Int.to_string a.ha_extent
-                 ^ " vs " ^ Int.to_string m)
+                violation
+                  ("kernel contains barriers but workgroup extents differ at slot "
+                 ^ Int.to_string a.ha_slot ^ " (a barrier under divergent control flow is UB): "
+                 ^ Int.to_string a.ha_extent ^ " vs " ^ Int.to_string m)
           | `Grid -> ());
       fold_statement_positions ~init:() llc ~statement:(fun _ () stmt ->
           match stmt with
           | If { body; _ } ->
-              if contains_barrier body then
-                invalid_arg "Low_level.validate_parallel: barrier under an If guard is divergent";
+              if contains_barrier body then violation "barrier under an If guard is divergent";
               Access_fold.Prune ()
           | _ -> Access_fold.Continue ()));
     (* gh-ocannl-1238 / gh-ocannl-1334: the guarded-barrier rule for the lane collectives the IR
@@ -11196,8 +11198,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
             | Warp_reduce_shuffle -> "the single-warp warp-shuffle reduction into a cell"
             | Lane_all_reduce_butterfly -> "the single-simdgroup lane butterfly"
           in
-          invalid_arg
-            (Printf.sprintf "Low_level.validate_parallel: Workgroup_reduce loop %s renders as %s "
+          violation
+            (Printf.sprintf "Workgroup_reduce loop %s renders as %s "
                (Indexing.symbol_ident ic.ic_index)
                renders
             ^
@@ -11235,8 +11237,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
         (not (List.is_empty missing))
         && Tn.Placements.is_materialized_force plc tn (Site "160:parallel-validation")
       then
-        invalid_arg
-          ("Low_level.validate_parallel: write to materialized node " ^ Tn.debug_name tn
+        violation
+          ("write to materialized node " ^ Tn.debug_name tn
          ^ " is not nested under annotated loops covering all active hardware dimensions (missing: "
           ^ String.concat ~sep:", " (List.map missing ~f:describe_pair)
           ^ "): every hardware index of an uncovered dimension executes it, racing or repeating \
@@ -11300,8 +11302,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                 && (not (List.is_empty active))
                 && Tn.Placements.is_materialized_force plc tn (Site "160:parallel-validation")
               then
-                invalid_arg
-                  ("Low_level.validate_parallel: Zero_out of materialized node " ^ Tn.debug_name tn
+                violation
+                  ("Zero_out of materialized node " ^ Tn.debug_name tn
                  ^ " in a multi-threaded kernel: whole-node zeroing is not distributed across \
                     hardware threads; zero via per-element writes under the annotated loops \
                     instead (Schedule.Expand_zero expands the init into a loop nest the same \
@@ -11323,8 +11325,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                              Indexing.equal_symbol b.index lane) ->
                       ()
                   | _ ->
-                      invalid_arg
-                        ("Low_level.validate_parallel: Tile_mma lane " ^ Indexing.symbol_ident lane
+                      violation
+                        ("Tile_mma lane " ^ Indexing.symbol_ident lane
                        ^ " must be bound by an enclosing Workgroup-typed loop"));
                   (* The tile is jointly owned by the simdgroup: per-lane element ownership is
                      architecture-opaque, so no base index may mention the lane. *)
@@ -11332,10 +11334,9 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                     (Array.concat [ d_idcs; a_idcs; b_idcs ])
                     ~f:(fun idx ->
                       if axis_index_mentions_symbol lane idx then
-                        invalid_arg
-                          ("Low_level.validate_parallel: Tile_mma base indices must not mention \
-                            the lane axis " ^ Indexing.symbol_ident lane
-                         ^ " (the tile is jointly owned)"));
+                        violation
+                          ("Tile_mma base indices must not mention the lane axis "
+                         ^ Indexing.symbol_ident lane ^ " (the tile is jointly owned)"));
                   (* The tile store covers the lane slot by decree (the statement is nested under
                      the lane loop, adding its slot to [covered]); under hardware-thread mode the
                      other active slots follow the ordinary rule, and under [fork_join] none is
@@ -11343,7 +11344,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                   if gpu_coverage_rule then
                     check_covered_write ~covered:(covered_for ctx.loops) d_tn
               | _ ->
-                  (* [classify_statement] maps only [Tile_mma] to [Cooperative_write]. *)
+                  (* [classify_statement] maps only [Tile_mma] to [Cooperative_write]: reaching this
+                     arm is a bug in that classification, not a violation of the program. *)
                   invalid_arg
                     "Low_level.validate_parallel: unexpected non-Tile_mma Cooperative_write");
               Access_fold.Prune ()
@@ -11353,14 +11355,26 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
     in
     check_writes ())
 
+let parallel_violation ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_join = false) plc
+    (llc : t) : string option =
+  match check_parallel ~warp_size ~reassociable ~fork_join plc llc with
+  | () -> None
+  | exception Parallel_violation msg -> Some msg
+
+let validate_parallel ?warp_size ?reassociable ?fork_join plc (llc : t) : unit =
+  Option.iter (parallel_violation ?warp_size ?reassociable ?fork_join plc llc) ~f:(fun msg ->
+      invalid_arg ("Low_level.validate_parallel: " ^ msg))
+
 let validate_parallel_classified ~warp_size ~reassociable ~fork_join plc llc =
-  match validate_parallel ~warp_size ~reassociable ~fork_join plc llc with
-  | () -> ()
-  | exception Invalid_argument detail ->
+  Option.iter (parallel_violation ~warp_size ~reassociable ~fork_join plc llc) ~f:(fun msg ->
       raise
         (Schedule_outcome.Cause_at
            ( Schedule_outcome.Backend_codegen,
-             Schedule_outcome.Illegal_schedule { check = "Low_level.validate_parallel"; detail } ))
+             Schedule_outcome.Illegal_schedule
+               {
+                 check = "Low_level.validate_parallel";
+                 detail = "Low_level.validate_parallel: " ^ msg;
+               } )))
 
 (* Whether [body] contains an effect whose buffer accesses or ordering are deliberately opaque to
    the affine access list. A zero store may not move through either one. [Tile_mma] is rejected as a

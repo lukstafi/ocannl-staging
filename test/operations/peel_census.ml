@@ -364,13 +364,13 @@ let () =
 
 (* {1 The report a refusal carries}
 
-   The census only ever shows the guards of a site that LOCALIZED, but [~report] is public and a
-   consumer sees the refusing reports too. A [Lane_private_if_separated] guard is admitted only once
-   the base's cell has been shown to separate the enclosing symbols it mentions — a check that
-   happens at the base — so a report that refused before reaching one must not read as though the
-   guard had been admitted (Codex P2, round 1). Asked of [peel_accum_nest] directly, over the two
-   nests that differ ONLY in the accumulated cell: per-lane, so separation holds; shared, so it does
-   not. *)
+   The census only ever shows the guards of a site that LOCALIZED, but the returned report
+   ([LL.peel_accum_nest_reported]) is public and a consumer sees the refusing reports too. A
+   [Lane_private_if_separated] guard is admitted only once the base's cell has been shown to
+   separate the enclosing symbols it mentions — a check that happens at the base — so a report that
+   refused before reaching one must not read as though the guard had been admitted (Codex P2, round
+   1). Asked of [peel_accum_nest] directly, over the two nests that differ ONLY in the accumulated
+   cell: per-lane, so separation holds; shared, so it does not. *)
 let () =
   let src =
     Tn.create (Tn.Specified prec) ~id:733_900_001 ~label:[ "pcsrc" ]
@@ -431,14 +431,12 @@ let () =
               };
         }
     in
-    let report = ref None in
-    let peeled =
-      LL.peel_accum_nest
-        ~report:(fun r -> report := Some r)
+    let peeled, report =
+      LL.peel_accum_nest_reported
         ~loop_ranges:(Ir.Affine.Loop_ranges.of_bindings [ (w, (0, 3)) ])
         ~free_of:[] nest
     in
-    (Option.is_some peeled, Option.value_exn !report)
+    (Option.is_some peeled, report)
   in
   let peeled_lane, lane_report = report_of ~cell:`Per_lane in
   let peeled_shared, shared_report = report_of ~cell:`Shared in
