@@ -290,11 +290,11 @@ type eager_choice = Eager_top | Eager_closed_row [@@deriving compare, equal, sex
     site is trace provenance. *)
 type size_fallback =
   | Fallback_default
-  | Fallback_broadcast_top of { site : site_tag; group : dim_var list; eager : eager_choice }
-      (** [group] names the deduction: the factors one quotient sized share it, as the list of their
-          variables, kept as an identity and never substituted. Two deductions sharing a factor stay
-          apart. [eager] is how the deduction bound its factors before gh-ocannl-2677, the answer
-          the solver's search tries first for it. *)
+  | Fallback_broadcast_top of { site : site_tag; deduction : int; eager : eager_choice }
+      (** [deduction] identifies the deduction: the claims one total's quotient emitted share it,
+          and two emissions stay apart, even over the same factors. It is compared, never ordered
+          (gh-ocannl-2787). [eager] is how the deduction bound its factors before gh-ocannl-2677,
+          the answer the solver's search tries first for it. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =

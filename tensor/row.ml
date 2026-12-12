@@ -1238,11 +1238,11 @@ type eager_choice = Eager_top | Eager_closed_row [@@deriving compare, equal, sex
 
 type size_fallback =
   | Fallback_default
-  | Fallback_broadcast_top of { site : site_tag; group : dim_var list; eager : eager_choice }
-      (** [group] names the deduction: the factors one quotient sized share it, as the list of their
-          variables, kept as an identity and never substituted. Two deductions sharing a factor stay
-          apart. [eager] is how the deduction bound its factors before gh-ocannl-2677, the answer
-          the solver's search tries first for it. *)
+  | Fallback_broadcast_top of { site : site_tag; deduction : int; eager : eager_choice }
+      (** [deduction] identifies the deduction: the claims one total's quotient emitted share it,
+          and two emissions stay apart, even over the same factors. It is compared, never ordered
+          (gh-ocannl-2787). [eager] is how the deduction bound its factors before gh-ocannl-2677,
+          the answer the solver's search tries first for it. *)
 [@@deriving compare, equal, sexp_of]
 
 type constraint_ =
@@ -1315,8 +1315,8 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
       equal_dim d1 d1' && equal_dim d2 d2'
   | ( Dim_size { dim; size; fallback; origin = _ },
       Dim_size { dim = dim'; size = size'; fallback = fallback'; origin = _ } ) ->
-      (* The fallback's site is trace provenance, ignored as [equal_dim] ignores a dim's; its group
-         only pairs siblings. *)
+      (* The fallback's site is trace provenance, ignored as [equal_dim] ignores a dim's; its
+         deduction only pairs siblings. *)
       let same_fallback =
         match (fallback, fallback') with
         | Fallback_default, Fallback_default | Fallback_broadcast_top _, Fallback_broadcast_top _ ->
@@ -1348,19 +1348,28 @@ let equal_constraint_up_to_origin (c1 : constraint_) (c2 : constraint_) =
    axis as a strict [1_default] (an atom, [flank_equations]); committed as [1_(bcast_if_1)], the
    quotient refused that in one order and accepted it in the other (gh-ocannl-2677). As a held claim
    it resolves after ordinary equations, and alone keeps the broadcast top. *)
-let unit_quotient ?(eager = Eager_top) ~site ~group ~origin v =
+let deduction_stamps = ref 0
+[@@mutation_serial.exempt "an identity stamp: only the equality of live claims' stamps is read"]
+
+let next_deduction () =
+  Int.incr deduction_stamps;
+  !deduction_stamps
+
+let unit_quotient ?(eager = Eager_top) ~site ~deduction ~origin v =
   Dim_size
     {
       dim = Var v;
       size = 1;
-      fallback = Fallback_broadcast_top { site = Site site; group; eager };
+      fallback = Fallback_broadcast_top { site = Site site; deduction; eager };
       origin;
     }
 
-(* The unit claims of one deduction, siblings of one group. *)
+(* The unit claims of one deduction, siblings sharing its stamp. *)
 let unit_quotients ?eager ~site ~origin = function
   | [] -> []
-  | _ :: _ as group -> List.map group ~f:(unit_quotient ?eager ~site ~group ~origin)
+  | _ :: _ as vars ->
+      let deduction = next_deduction () in
+      List.map vars ~f:(unit_quotient ?eager ~site ~deduction ~origin)
 
 (* A total's quotient [n] for its one remaining factor: a size fact at 1 ([unit_quotient]), also
    when substitution left the factor alone; the [default] atom above 1. Above 1 the [default] is
@@ -1369,7 +1378,7 @@ let unit_quotients ?eager ~site ~origin = function
    quotient, every total-derived size would wait past Stage1, moving the allocation bands and the
    Stage1 checks that read those sizes. *)
 let single_factor_quotient ~site ~origin v n =
-  if n = 1 then unit_quotient ~eager:Eager_closed_row ~site ~group:[ v ] ~origin v
+  if n = 1 then unit_quotient ~eager:Eager_closed_row ~site ~deduction:(next_deduction ()) ~origin v
   else Dim_eq { d1 = Var v; d2 = get_default_dim ~d:n (); origin }
 
 (* Stage 6 is two stages (gh-ocannl-2126). In [Stage6a], rows that resolve at their use sites take
@@ -1989,9 +1998,9 @@ let rec row_conjunction ~prov ~origin stage constr1 constr2 =
                 if reminder = 1 then
                   (* reminder is 1: equate all variables on both sides to 1 *)
                   let claims =
-                    let group = divided_by @ vars in
-                    List.map divided_by ~f:(unit_quotient ~site:43 ~group ~origin)
-                    @ List.map vars ~f:(unit_quotient ~site:44 ~group ~origin)
+                    let deduction = next_deduction () in
+                    List.map divided_by ~f:(unit_quotient ~site:43 ~deduction ~origin)
+                    @ List.map vars ~f:(unit_quotient ~site:44 ~deduction ~origin)
                   in
                   Some (claims, Exact dims)
                 else if List.is_empty divided_by && List.length vars = 1 && reminder > 0 then
@@ -7793,9 +7802,9 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
          open factors at the top, larger first, split over the factors something pending mentions
          (the rest join every subset). The order reads only what the fixpoint left open, never
          when a total or an equation arrived: ties go to the sorted targets, then the bases.
-         Boundary: a system needing tops committed together across two deductions, or a choice
-         undone after a later one, is refused in every order (pinned in
-         [solved_capture_basis]). *)
+         Boundary: a system needing tops committed together across two deductions is refused in
+         every order (pinned in [solved_capture_basis]), and so is one needing a decision undone
+         after a later one. *)
       let fold_claims env claims =
         let out, env = List.fold claims ~init:([], env) ~f in
         (List.rev out, env)
@@ -7805,16 +7814,16 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       let search_tops env open_claims =
         Int.incr decisions;
         let target = function Dim_size { dim; _ } -> subst_dim env dim | _ -> assert false in
+        (* Sorted by stamp only to gather each deduction's claims: the branch order below reads the
+           targets and bases, and two deductions with the same key commit the same bases. *)
         let deduction = function
-          | Dim_size { fallback = Fallback_broadcast_top { group; eager; _ }; _ } -> (group, eager)
+          | Dim_size { fallback = Fallback_broadcast_top { deduction; eager; _ }; _ } ->
+              (deduction, eager)
           | _ -> assert false
-        in
-        let compare_deduction (g1, e1) (g2, e2) =
-          match List.compare compare_dim_var g1 g2 with 0 -> compare_eager_choice e1 e2 | c -> c
         in
         let deductions =
           List.sort_and_group open_claims ~compare:(fun c1 c2 ->
-              compare_deduction (deduction c1) (deduction c2))
+              Int.compare (fst (deduction c1)) (fst (deduction c2)))
           |> List.map ~f:(fun claims -> (snd (deduction (List.hd_exn claims)), claims))
         in
         let compare_key =
@@ -7831,10 +7840,12 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
         let targets claims =
           List.map claims ~f:target |> List.dedup_and_sort ~compare:compare_dim
         in
+        (* As the deduction bound them: a closed row's [default] needs one open factor occurrence,
+           so a repeated or aliased factor takes the top, as before gh-ocannl-2787. *)
         let eager_branch (eager, claims) =
           let basis =
             match eager with
-            | Eager_closed_row when List.length (targets claims) = 1 -> default_basis
+            | Eager_closed_row when List.length claims = 1 -> default_basis
             | Eager_top | Eager_closed_row -> bcast_if_1
           in
           branch claims (Fn.const basis)
@@ -7846,15 +7857,19 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
               | 0 -> compare_key k1 k2
               | c -> c)
         in
-        let rec combinations k xs =
+        (* The [k]-element sublists of [xs] (of length [n]) in order; a suffix too short for [k]
+           yields nothing without being walked. *)
+        let rec combinations k xs n =
           if k = 0 then Sequence.singleton []
+          else if k > n then Sequence.empty
+          else if k = n then Sequence.singleton xs
           else
             match xs with
             | [] -> Sequence.empty
             | x :: rest ->
                 Sequence.append
-                  (Sequence.map (combinations (k - 1) rest) ~f:(fun c -> x :: c))
-                  (Sequence.of_lazy (lazy (combinations k rest)))
+                  (Sequence.map (combinations (k - 1) rest (n - 1)) ~f:(fun c -> x :: c))
+                  (Sequence.of_lazy (lazy (combinations k rest (n - 1))))
         in
         (* A factor that no pending constraint and no stored bound mentions decides nothing in this
            stage: it joins every subset at the top, so only the coupled factors are split. *)
@@ -7883,7 +7898,9 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           Sequence.concat_map
             (Sequence.range ~stride:(-1) ~stop:`inclusive (List.length split) 0)
             ~f:(fun k ->
-              Sequence.filter_map (combinations k split) ~f:(fun chosen ->
+              Sequence.filter_map
+                (combinations k split (List.length split))
+                ~f:(fun chosen ->
                   let chosen = chosen @ free in
                   Option.some_if (not (List.is_empty chosen))
                   @@ branch
@@ -7948,9 +7965,10 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                 match subst_dim env dim with Dim { d; _ } -> d = size | _ -> false)
             | _ -> false
           in
-          (* A claim an ordinary equation solved to another size refuses here, before the next
-             decision starts, so the branch whose consequence solved it is the one retried. *)
-          List.iter top_sizes ~f:(function
+          (* A claim, a quotient's or a setter's, that an ordinary equation solved to another size
+             refuses here, before the next decision starts, so the branch whose consequence solved
+             it is the one retried. An open setter still waits for the top claims. *)
+          List.iter (top_sizes @ default_sizes) ~f:(function
             | Dim_size { dim; size; _ } as claim -> (
                 match subst_dim env dim with
                 | Dim { d; _ } when d <> size ->

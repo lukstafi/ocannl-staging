@@ -554,37 +554,42 @@ let () =
   (* gh-ocannl-2787: one system staged in several orders. Each order's solution is printed, and
      [same_answer] claims every order solved, or every order refused, with the same result. The
      variables are made afresh per order, always in [names]' order. *)
+  let module Outcome = struct
+    (* A pending constraint is neither: a refusal claim needs the solver's [Shape_error]. *)
+    type t = Solved of string list | Refused of string | Pending
+
+    let equal : t -> t -> bool = Poly.equal
+  end in
   let in_orders label ~names orders =
     List.map orders ~f:(fun (order, build) ->
         let vars = List.map names ~f:(fun _ -> Row.get_var ()) in
         let outcome =
           match staged (build vars) with
-          | exception Row.Shape_error (msg, _) -> Error msg
+          | exception Row.Shape_error (msg, _) -> Outcome.Refused msg
           | pending, env when List.is_empty pending ->
-              Ok
+              Solved
                 (List.map vars ~f:(fun v ->
                      match Row.get_dim_from_env env v with
                      | Some (Dim { d; basis; _ }) -> Printf.sprintf "%d_%s" d basis
                      | _ -> "?"))
-          | _ -> Error "constraints left pending"
+          | _ -> Pending
         in
         (match outcome with
-        | Ok bases ->
+        | Solved bases ->
             Stdio.printf "%s, %s: %s\n" label order
               (String.concat ~sep:", " (List.map2_exn names bases ~f:(fun n b -> n ^ " = " ^ b)))
-        | Error msg -> Stdio.printf "%s, %s: refused: %s\n" label order msg);
+        | Refused msg -> Stdio.printf "%s, %s: refused: %s\n" label order msg
+        | Pending -> Stdio.printf "%s, %s: constraints left pending\n" label order);
         outcome)
   in
   let same_answer label outcomes =
     match outcomes with
     | [] -> p (label ^ ": every order gives the same answer") false
     | first :: rest ->
-        p_all ~min:1
-          (label ^ ": every order gives the same answer")
-          rest
-          ~f:(Result.equal (List.equal String.equal) String.equal first)
+        p_all ~min:1 (label ^ ": every order gives the same answer") rest ~f:(Outcome.equal first)
   in
-  let solved = function Ok _ -> true | Error _ -> false in
+  let solved = function Outcome.Solved _ -> true | Refused _ | Pending -> false in
+  let is_refused = function Outcome.Refused _ -> true | Solved _ | Pending -> false in
   case "the eager answer, the larger deduction first" (fun () ->
       (* Totals over [o; q] and [r], [r^o = 2_default], [w ⊑ o] and [w^q = 3_default]. The search
          takes the deduction with more open factors first: [o; q]'s eager tops, then [r]'s
@@ -735,8 +740,98 @@ let () =
         (label ^ ": r and o take the top, k the window's plain 1")
         outcomes
         ~f:
-          (Result.equal (List.equal String.equal) String.equal
-             (Ok [ "1_" ^ Row.bcast_if_1; "1_" ^ Row.bcast_if_1; "1_" ^ Row.default_basis ])));
+          (Outcome.equal
+             (Solved [ "1_" ^ Row.bcast_if_1; "1_" ^ Row.bcast_if_1; "1_" ^ Row.default_basis ])));
+  case "gh-ocannl-2787: many coupled factors beside the window" (fun () ->
+      (* [r; o; k] with twenty more factors, each under a [1_rgb] bound, so every factor is coupled
+         and [k] comes last in target order. The eager tops refuse the window, and the first subset
+         one smaller, every factor but [k], solves: the subsets of each size come without walking
+         the shorter suffixes that cannot hold them. *)
+      let extra = List.init 20 ~f:(fun i -> "e" ^ Int.to_string i) in
+      let label = "one total over r, o, twenty more and k" in
+      let outcomes =
+        in_orders label
+          ~names:(("r" :: "o" :: extra) @ [ "k" ])
+          [
+            ( "as listed",
+              fun vars ->
+                let r = List.nth_exn vars 0 and o = List.nth_exn vars 1 in
+                let k = List.last_exn vars in
+                [
+                  total_1 (List.map vars ~f:(fun v -> Row.Var v))
+                  :: Dim_eq { d1 = Concat [ Var r; Var o ]; d2 = plain 2; origin = [] }
+                  :: stride2_window o k
+                  :: List.map (List.drop_last_exn vars) ~f:(bound rgb_1);
+                ] );
+          ]
+      in
+      p_all ~min:1 (label ^ ": all but k take the top, k the window's plain 1") outcomes
+        ~f:(function
+        | Outcome.Solved bases -> (
+            match List.rev bases with
+            | k :: rest ->
+                String.equal k ("1_" ^ Row.default_basis)
+                && List.for_all rest ~f:(String.equal ("1_" ^ Row.bcast_if_1))
+            | [] -> false)
+        | Refused _ | Pending -> false));
+  case "gh-ocannl-2787: a repeated or aliased factor keeps the eager top" (fun () ->
+      (* A closed row's eager [default] needs one open factor occurrence. A total over [x; x], or
+         over [x; y] with [x = y] arriving later, has two, which the eager deduction bound to the
+         top. *)
+      let label = "a total of 1 over a repeated factor" in
+      let repeated =
+        in_orders label ~names:[ "x" ]
+          [ ("[x; x]", function [ x ] -> [ [ total_1 [ Var x; Var x ] ] ] | _ -> assert false) ]
+      in
+      let outcomes =
+        repeated
+        @ in_orders label ~names:[ "x"; "y" ]
+            [
+              ( "[x; y], then x = y",
+                function
+                | [ x; y ] ->
+                    [
+                      [ total_1 [ Var x; Var y ] ];
+                      [ Dim_eq { d1 = Var x; d2 = Var y; origin = [] } ];
+                    ]
+                | _ -> assert false );
+            ]
+      in
+      p_all ~min:2 "a repeated or aliased factor takes the top" outcomes ~f:(function
+        | Outcome.Solved (x :: _) -> String.equal x ("1_" ^ Row.bcast_if_1)
+        | Solved [] | Refused _ | Pending -> false));
+  case "gh-ocannl-2787: a setter refused by a branch's consequence" (fun () ->
+      (* Totals over [r; a; b] and [o; t], [r^o = 2_rgb], [1_rgb ⊑ r], [w ⊑ o] and a setter's 2 on
+         [w]. [r; a; b]'s tops make [o] [rgb] through the concatenation and [w] [rgb] through the
+         edge, against the setter: that refuses the branch before [o; t]'s decision, and [o; t]'s
+         tops let the concatenation name [r]. *)
+      let label = "[r; a; b], [o; t], r^o = 2_rgb, 1_rgb ⊑ r, w ⊑ o, w set to 2" in
+      let rest r o w : Row.constraint_ list =
+        [
+          Dim_eq
+            { d1 = Concat [ Var r; Var o ]; d2 = Row.get_dim ~d:2 ~basis:"rgb" (); origin = [] };
+          bound rgb_1 r;
+          Dim_ineq { res = Var w; opnd = Var o; from_ = Sexp.Atom "use site"; origin = [] };
+          Dim_size { dim = Var w; size = 2; fallback = Fallback_default; origin = [] };
+        ]
+      in
+      let outcomes =
+        in_orders label ~names:[ "r"; "o"; "w"; "a"; "b"; "t" ]
+          [
+            ( "[r; a; b]'s total first",
+              function
+              | [ r; o; w; a; b; t ] ->
+                  [ [ total_1 [ Var r; Var a; Var b ] ]; total_1 [ Var o; Var t ] :: rest r o w ]
+              | _ -> assert false );
+            ( "[o; t]'s total first",
+              function
+              | [ r; o; w; a; b; t ] ->
+                  [ [ total_1 [ Var o; Var t ] ]; total_1 [ Var r; Var a; Var b ] :: rest r o w ]
+              | _ -> assert false );
+          ]
+      in
+      p_all ~min:2 (label ^ ": solves") outcomes ~f:solved;
+      same_answer label outcomes);
   case "gh-ocannl-2787: reversed stagings" (fun () ->
       let both label ~names first second =
         let outcomes =
@@ -811,7 +906,7 @@ let () =
             ("[o; r]", function [ r; o ] -> [ system o r ] | _ -> assert false);
           ]
       in
-      p_none ~min:2 (label ^ ": no order solves") outcomes ~f:solved;
+      p_all ~min:2 (label ^ ": every order is refused") outcomes ~f:is_refused;
       same_answer label outcomes;
       (* Boundary: [r^o = 2_default] under [1_rgb] bounds with the product split into two totals,
          one per factor, needs both tops committed together across two deductions. *)
@@ -834,6 +929,7 @@ let () =
             ("[o] first", function [ r; o ] -> split o r | _ -> assert false);
           ]
       in
+      p_all ~min:2 (label ^ ": every order is refused") outcomes ~f:is_refused;
       same_answer label outcomes);
   case "a quotient above 1 commits its default at once: an intended refusal" (fun () ->
       (* gh-ocannl-2787: a total of 3 over one factor binds [3_default] when it is deduced, so a
@@ -866,9 +962,9 @@ let () =
           ]
       in
       p "the total first: refused, as intended"
-        (match outcomes with [ first; _ ] -> not (solved first) | _ -> false);
+        (match outcomes with [ first; _ ] -> is_refused first | _ -> false);
       p "the data first: v = 3_rgb"
-        (match outcomes with [ _; Ok [ "3_rgb" ] ] -> true | _ -> false));
+        (match outcomes with [ _; Solved [ "3_rgb" ] ] -> true | _ -> false));
   case "set_equal carries a closed free dimension's broadcast top" (fun () ->
       let n = Shape.get_variable_ref "n" in
       ignore (dims (capture n (leaf ())));

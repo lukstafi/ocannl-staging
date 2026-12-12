@@ -564,11 +564,14 @@ files.
   next branch, and with every branch refused the first branch's error is raised. A refusal after a
   later decision propagates: no backtracking across decisions, so a refusal costs one decision's
   branches, not a product over decisions (each deduction's choices in every order would be
-  factorial in independent totals). A claim the branch solved to another size refuses before the
-  next decision starts, so it counts as that branch's own consequence (`[o; q]`/`[r; a; b]`:
-  `[r; a; b]`'s tops solve `q` to 2). Branches: each deduction's eager answer (`eager`: the top, or
-  for a closed row's total `default` when one factor is left open; a deduction is its `group` and
-  `eager`), the deduction with the most open factors first; then the subsets of one deduction's
+  factorial in independent totals). A claim the branch solved to another size, a quotient's or a
+  setter's, refuses before the next decision starts, so it counts as that branch's own consequence
+  (`[o; q]`/`[r; a; b]`: `[r; a; b]`'s tops solve `q` to 2; a setter's 2 on `w ⊑ o` meets the `rgb`
+  a concatenation gave `o`). Branches: each deduction's eager answer (`eager`: the top, or
+  for a closed row's total `default` when one factor occurrence is left open, so a repeated or
+  aliased factor keeps the top; a deduction is the claims one emission shares a `deduction` stamp
+  with, compared and never ordered, so 15 single-factor totals over one axis, as in `bench_conv`,
+  stay 15 deductions of one open factor each), the deduction with the most open factors first; then the subsets of one deduction's
   open factors at the top, larger first, split only over the factors a pending constraint or a
   stored bound mentions (the rest join every subset: a 15-factor total of `bench_conv` would
   otherwise enumerate 2^15 branches on a refusal). Ties go to the sorted targets, then the bases,
@@ -581,8 +584,9 @@ files.
   `test/operations` the search goes past its first branch only in `solved_capture_basis` and
   `product_tie_cancellation`, and the shape-program sweep never reaches it. Boundary: a system
   needing tops committed together across two deductions (`[r]`, `[o]`, `r^o = 2_default` under
-  `1_rgb` bounds), or a choice undone after a later one, is refused in every order, pinned;
-  keeping a unit size's basis open while strict equations decide it would lift this. Thus
+  `1_rgb` bounds) is refused in every order, pinned. The search never undoes a decision after a
+  later one, so a system needing that is refused too; no pinned system needs it. Keeping a unit
+  size's basis open while strict equations decide it would lift both. Thus
   `set_dim n 1` alone closes a free axis to `default`, but two open axes with total 1 both take the broadcast
   top, and a bound `r ⊑ o` carries it to a setter-sized `o` (all pinned in
   `solved_capture_basis.ml`). A quotient above 1 still binds an eager `default`, an intended
