@@ -1453,7 +1453,23 @@ let eager_config_keys = List.fold Eager_config_keys.keys ~init:profile_ineligibl
    profile; a commandline argument contradicting it is refused at the statement, so the value stated
    is the value read, or the program stops naming the key. *)
 let stated_config_args : (string, string) Hashtbl.t = Hashtbl.create (module String)
-let stated_config key = Hashtbl.find stated_config_args key
+
+(* gh-ocannl-2748: any domain may read configuration (concurrent device opens of distinct ordinals,
+   multi-domain callers of [Context]), and [read_defaults] and [accessed_global_args] are
+   process-global [Base] tables, which are not safe to mutate from two domains. Nor is
+   [stated_config_args]: every lookup reads it, and a statement may be made, withdrawn or scoped
+   while another domain reads (gh-ocannl-2817), so its reads and writes all hold this lock too --
+   the writes for the table update alone, never around a scoped statement's body, which reads
+   configuration itself and would wait on the lock it holds. One lock spans the whole lookup, so a
+   key's first-default check-and-set refuses exactly the later disagreeing read, and its sourcing
+   trace prints once, with its two lines together. The lock is taken before
+   [record_config_resolution]'s own, never the other way round, and nothing under it reads
+   configuration back. *)
+let global_args_lock = Stdlib.Mutex.create ()
+
+(* [stated_config_args]'s lookup, for a caller already holding [global_args_lock]. *)
+let find_stated key = Hashtbl.find stated_config_args key
+let stated_config key = Stdlib.Mutex.protect global_args_lock (fun () -> find_stated key)
 
 let state_config ~key ~data =
   (* The reads look a key up as it is registered: lowercase letters, digits and underscores, without
@@ -1490,21 +1506,26 @@ let state_config ~key ~data =
               a program's statement of its configuration and its commandline must agree \
               (gh-ocannl-2354)"
              key data arg));
-  Hashtbl.set stated_config_args ~key ~data
+  Stdlib.Mutex.protect global_args_lock (fun () -> Hashtbl.set stated_config_args ~key ~data)
 
-let unstate_config key = Hashtbl.remove stated_config_args key
+let unstate_config key =
+  Stdlib.Mutex.protect global_args_lock (fun () -> Hashtbl.remove stated_config_args key)
 
 let with_stated_config settings f =
-  let saved = List.map settings ~f:(fun (key, _) -> (key, stated_config key)) in
+  let saved =
+    Stdlib.Mutex.protect global_args_lock (fun () ->
+        List.map settings ~f:(fun (key, _) -> (key, find_stated key)))
+  in
   Exn.protect
     ~f:(fun () ->
       List.iter settings ~f:(fun (key, data) -> state_config ~key ~data);
       f ())
     ~finally:(fun () ->
-      List.iter (List.rev saved) ~f:(fun (key, prior) ->
-          match prior with
-          | Some data -> Hashtbl.set stated_config_args ~key ~data
-          | None -> Hashtbl.remove stated_config_args key))
+      Stdlib.Mutex.protect global_args_lock (fun () ->
+          List.iter (List.rev saved) ~f:(fun (key, prior) ->
+              match prior with
+              | Some data -> Hashtbl.set stated_config_args ~key ~data
+              | None -> Hashtbl.remove stated_config_args key)))
 
 (* The payloads are embedded rather than installed as files: the config search walks up from the
    working directory and would find the USER's config, so a shipped preset file would need
@@ -1927,22 +1948,14 @@ let read_defaults : (string, string) Hashtbl.t =
   table
 
 (* The full resolution of one key: an in-process statement, then the precedence walk over the
-   process's commandline, environment, config file and profile. *)
+   process's commandline, environment, config file and profile. The caller holds
+   [global_args_lock]. *)
 let resolve_global_arg ~default ~arg_name =
-  match stated_config arg_name with
+  match find_stated arg_name with
   | Some value -> (value, From_in_process)
   | None ->
       resolve_config_value ~cmdline:read_cmdline_var ~env:read_env_var
         ~file:(Hashtbl.find config_file_args) ~profile:profile_lookup ~default ~arg_name
-
-(* gh-ocannl-2748: any domain may read configuration (concurrent device opens of distinct ordinals,
-   multi-domain callers of [Context]), and [read_defaults] and [accessed_global_args] are
-   process-global [Base] tables, which are not safe to mutate from two domains. One lock spans the
-   whole lookup, so a key's first-default check-and-set refuses exactly the later disagreeing read,
-   and its sourcing trace prints once, with its two lines together. The lock is taken before
-   [record_config_resolution]'s own, never the other way round, and nothing under it reads
-   configuration back. *)
-let global_args_lock = Stdlib.Mutex.create ()
 
 (* The lookup itself, for {!get_global_arg_with_source} and the typed getters below it. The lock is
    taken and released here rather than through [Stdlib.Mutex.protect], whose closure would move the
@@ -2092,9 +2105,15 @@ let registered_keyword ~arg_name ~expected ~parse =
     the profile is reported without a second list anywhere. Not logged and not recorded as an
     access: the read sites report their own reads. *)
 let profile_key_source key =
+  Stdlib.Mutex.lock global_args_lock;
   match resolve_global_arg ~default:"" ~arg_name:key with
-  | _, From_default -> None
-  | value, source -> Some (value, source)
+  | exception e ->
+      let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+      Stdlib.Mutex.unlock global_args_lock;
+      Stdlib.Printexc.raise_with_backtrace e backtrace
+  | resolution -> (
+      Stdlib.Mutex.unlock global_args_lock;
+      match resolution with _, From_default -> None | value, source -> Some (value, source))
 
 (** Every key [classify_config_key] puts in [cls] whose resolved value is not its default, as
     [key=value;] in the classification's order: an identity for the resolved settings of one class.
