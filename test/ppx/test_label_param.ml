@@ -189,8 +189,21 @@ let%op tensor_binding_label_returned () =
   let apply = Fun.id in
   fun ~(binding_label : Tensor.t) x -> binding_label + apply x
 
+(* Unannotated, by its operand use in the returned function's own body. *)
+let%op tensor_binding_label_returned_operand () =
+  let apply = Fun.id in
+  fun ~binding_label x -> binding_label + apply x
+
+let%op tensor_binding_label_late_operand () ~binding_label x = binding_label + x
+
 let () =
   let x = TDSL.range ~label:[ "x" ] 3 in
   claim "a tensor named binding_label: in the function () returns"
     (tensor_binding_label_returned () ~binding_label:x x)
-    [ "+"; "tensor_binding_label_returned" ]
+    [ "+"; "tensor_binding_label_returned" ];
+  claim "a tensor named binding_label: an operand in the function () returns"
+    (tensor_binding_label_returned_operand () ~binding_label:x x)
+    [ "+"; "tensor_binding_label_returned_operand" ];
+  claim "a tensor named binding_label: an operand after ()"
+    (tensor_binding_label_late_operand () ~binding_label:x x)
+    [ "+"; "tensor_binding_label_late_operand" ]

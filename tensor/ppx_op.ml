@@ -590,18 +590,19 @@ let rec mark_tail ~name (e : expression) =
       { e with pexp_desc = Pexp_letmodule (n, m, mark_tail ~name body) }
   | _ -> e
 
-(* The parameters of the function [mark_tail] reaches: the stage a unit body returns, when it
-   returns one directly or behind [let]s, sequences, constraints and opens. *)
-let rec tail_function_params (e : expression) =
+(* The function [mark_tail] reaches, as its parameters and its body: the stage a unit body returns,
+   when it returns one directly or behind [let]s, sequences, constraints and opens. *)
+let rec tail_function (e : expression) =
   match e.pexp_desc with
-  | Pexp_function (params, _, _) -> params
+  | Pexp_function (params, _, Pfunction_body body) -> Some (params, body)
+  | Pexp_function (params, _, Pfunction_cases _) -> Some (params, e)
   | Pexp_constraint (body, _)
   | Pexp_let (_, _, body)
   | Pexp_sequence (_, body)
   | Pexp_open (_, body)
   | Pexp_letmodule (_, _, body) ->
-      tail_function_params body
-  | _ -> []
+      tail_function body
+  | _ -> None
 
 (* The schemed form of a translated function [fn] with tensor parameters [params]: [let
    __ocannl_body = fn in let __ocannl_scheme = make ~name ~arity trace in fun params -> apply
@@ -1149,16 +1150,16 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
         | Pfunction_body body -> body
         | Pfunction_cases _ -> { expr with pexp_desc = Pexp_function ([], None, body) }
       in
-      let labelled_tensor_evidence name =
-        tensor_operand_evidence name orig_body && not (rebinds name orig_body)
+      let labelled_tensor_evidence ?(body = orig_body) name =
+        tensor_operand_evidence name body && not (rebinds name body)
       in
       (* The parameter labelled [label] is the [string list] that enriches the result's label,
          unless it is a tensor by the evidence above (gh-ocannl-1885, gh-ocannl-1987). Without [()],
          inline declarations cannot take it: they are created when the function is defined. *)
-      let is_label_list ?(shadowed = []) pat =
+      let is_label_list ?(shadowed = []) ?body pat =
         match pat.ppat_desc with
         | Ppat_var { txt; _ } ->
-            List.mem shadowed txt ~equal:String.equal || not (labelled_tensor_evidence txt)
+            List.mem shadowed txt ~equal:String.equal || not (labelled_tensor_evidence ?body txt)
         | Ppat_constraint ({ ppat_desc = Ppat_var _; _ }, t) -> Option.is_none (annotated_kind t)
         | _ -> false
       in
@@ -1201,11 +1202,12 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
       (* A tensor named [binding_label], by the evidence [is_label_list] reads, stays a tensor. A
          body operand is no evidence for a name a later parameter (or one in [shadowed]) binds
          again: the operand may read that one. *)
-      let binding_label_param ?(shadowed = []) params =
+      let binding_label_param ?(shadowed = []) ?body params =
         List.find_mapi params ~f:(fun i -> function
           | { pparam_desc = Pparam_val (Labelled "binding_label", None, pat); _ }
-            when is_label_list ~shadowed:(shadowed @ params_idents (List.drop params (i + 1))) pat
-            -> (
+            when is_label_list ?body
+                   ~shadowed:(shadowed @ params_idents (List.drop params (i + 1)))
+                   pat -> (
               let loc = pat.ppat_loc in
               match pat.ppat_desc with
               | Ppat_var { txt; _ } -> Some (i, txt, [%expr ([%e pat2expr pat] : string list)])
@@ -1274,7 +1276,10 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
                    ||
                    match (after_unit, body) with
                    | [], Pfunction_body body ->
-                       Option.is_some (binding_label_param (tail_function_params body))
+                       (* Evidence for a parameter of the returned function is read in its own body,
+                          where its uses are not rebindings. *)
+                       Option.exists (tail_function body) ~f:(fun (params, body) ->
+                           Option.is_some (binding_label_param ~body params))
                    | _ -> false ->
                 Some
                   ( no_vbs,
