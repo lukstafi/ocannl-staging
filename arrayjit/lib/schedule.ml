@@ -9659,19 +9659,36 @@ let segments_of_plan (units : funit list) (plan : segmentation) : segment list =
             } )
       | _ -> misfit_segmentation "has an empty segment")
 
-(* gh-ocannl-2443: the scatter's selector work is independent of the channel. A word of matches
-   computed once per row and packet lets the row's channel workers skip empty packets, while a
-   static row gives the usual affine proof of ownership. Packet order and bit order are the original
-   position order for each cell. *)
-let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
+(* A scatter statement {!packetize_scatter} rewrites, as its recognizer matched it: what the packet
+   nests are built from. *)
+type scatter_packet_site = {
+  sp_tn : Tn.t;
+  sp_idcs : Indexing.axis_index array;
+  sp_dyn_axis : int;
+  sp_selector : Low_level.scalar_t;
+  sp_guard : Low_level.scalar_arg option;
+  sp_debug : string;
+  sp_channel : Indexing.symbol;
+  sp_channels : int;
+  sp_position : Indexing.symbol;
+  sp_positions : int;
+  sp_outer : (Indexing.symbol * int) list;
+  sp_rows : int;
+  sp_packets : int;
+  sp_mask_dims : int array;
+  sp_update : Low_level.scalar_t -> Low_level.scalar_t;
+}
+
+(* Positions per mask word: one bit each. *)
+let scatter_packet_size = 16
+
+(* The scatter statement {!packetize_scatter} rewrites, or [None]: a read-only match that mints
+   nothing. *)
+let scatter_packet_site ~plc ~min_parallel (stmt : Low_level.t) : scatter_packet_site option =
   let open Low_level in
   let exception Decline in
-  let plc = opt.optimize_ctx.placements in
-  let packet_size = 16 in
-  let min_parallel = Utils.registered_int ~arg_name:"gpu_schedule_min_parallel" in
-  let traced_store = lazy (Hashtbl.copy opt.traced_store) in
   let independent tn = Option.is_none (Tn.slice_of tn) && Option.is_none (Tn.alias_of tn) in
-  let rewrite stmt =
+  try
     let rec peel loops = function
       | For_loop { index; from_ = 0; to_; axis = Serial; body } when to_ >= 0 && to_ < 4096 ->
           peel ((index, to_ + 1) :: loops) body
@@ -9685,7 +9702,7 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
     | ( (channel, channels) :: (position, positions) :: outer_rev,
         Set_dynamic { tn; idcs; dyn_axis; dyn_value = selector, prec; llsc; debug } )
       when List.length outer_rev <= 1
-           && channels >= 32 && channels <= 1024 && positions >= packet_size
+           && channels >= 32 && channels <= 1024 && positions >= scatter_packet_size
            && Array.length idcs = 2
            && (dyn_axis = 0 || dyn_axis = 1) ->
         let dims = Lazy.force tn.Tn.dims in
@@ -9711,7 +9728,6 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
           ->
             ()
         | _ -> raise Decline);
-        let compare_prec = Ops.index_prec () in
         let plain_index = function
           | Indexing.Fixed_idx _ | Iterator _ | Affine _ -> true
           | Concat _ | Sub_axis -> false
@@ -9760,137 +9776,189 @@ let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
               fun acc -> Binop (Ops.Add, arg, (acc, p))
           | _ -> raise Decline
         in
-        let packets = (positions + packet_size - 1) / packet_size in
+        let packets = (positions + scatter_packet_size - 1) / scatter_packet_size in
         let dims = Array.of_list (List.map outer ~f:snd @ [ packets; rows ]) in
         if Int.min (Array.fold dims ~init:1 ~f:( * )) (rows * channels) < min_parallel then
           raise Decline;
-        let masks = new_tile (Tn.Specified Ops.uint32) ~label:"scatter_mask" ~owner:tn dims in
-        (* Scratch placement belongs to this fresh node. If fission or replay declines, nothing in
-           the caller's placement table keeps the discarded node alive. *)
-        Tn.update_memory_mode masks On_device (Site "2443:scatter-mask");
-        let st = get_node (Lazy.force traced_store) masks in
-        st.has_assignment <- true;
-        st.read_by_other <- true;
-        st.is_accessing <- true;
-        let it s = Indexing.Iterator s in
-        let index s = Embed_index (it s) in
-        let loop (index, extent) body =
-          For_loop { index; from_ = 0; to_ = extent - 1; axis = Serial; body }
-        in
-        let nest loops body = List.fold_right loops ~init:body ~f:loop in
-        let word = Ops.uint32 in
-        let uint n = (Constant (Float.of_int n), word) in
-        let bin op a b = Binop (op, (a, word), (b, word)) in
-        let zero = fst (uint 0) and one = fst (uint 1) and two = fst (uint 2) in
-        let when_ cond body = If { cond = (cond, word); body } in
-        let read_word id = Get_local id in
-        let declare id = Declare_local { id; needs_init = true } in
-        let mask_idcs outer packet row =
-          Array.of_list (List.map outer ~f:(fun (s, _) -> it s) @ [ it packet; it row ])
-        in
-        let build_outer =
-          List.map outer ~f:(fun (s, extent) -> (s, (Indexing.get_symbol (), extent)))
-        in
-        let build_loops = List.map build_outer ~f:snd in
-        let packet = Indexing.get_symbol () and row = Indexing.get_symbol () in
-        let bit = Indexing.get_symbol () in
-        let back_index =
-          subst_axis_index ~sym:position
-            ~by:{ terms = [ (packet_size, packet); (-1, bit) ]; offset = packet_size - 1 }
-        in
-        let fidx idx =
-          Indexing.rename_symbols idx ~f:(fun s ->
-              List.Assoc.find build_outer s ~equal:Indexing.equal_symbol
-              |> Option.value_map ~default:s ~f:fst)
-          |> back_index
-        in
-        let match_row =
-          Binop (Ops.Cmpeq, (map_scalar ~fidx selector, compare_prec), (index row, compare_prec))
-        in
-        let hit = Ternop (Ops.Where, (match_row, compare_prec), uint 1, uint 0) in
-        let hit =
-          Option.value_map guard ~default:hit ~f:(fun (cond, p) ->
-              Ternop (Ops.Where, (map_scalar ~fidx cond, p), (hit, word), uint 0))
-        in
-        let mask = get_scope masks in
-        let set_bit = Set_local (mask, bin Ops.Add (bin Ops.Mul (read_word mask) two) hit) in
-        let set_bit =
-          if positions % packet_size = 0 then set_bit
-          else when_ (range_guard ~iprec:word (back_index (it position)) positions) set_bit
-        in
-        let idcs_mask = mask_idcs build_loops packet row in
-        let build =
-          let llsc =
-            Local_scope
-              {
-                id = mask;
-                body = Seq (Set_local (mask, zero), loop (bit, packet_size) set_bit);
-                orig_indices = idcs_mask;
-                mint = Schedule_minted;
-              }
-          in
-          nest
-            (build_loops @ [ (packet, packets); (row, rows) ])
-            (Set { tn = masks; idcs = idcs_mask; llsc; debug = "" })
-        in
-        let packet = Indexing.get_symbol () and row = Indexing.get_symbol () in
-        let idcs = Array.copy idcs in
-        idcs.(dyn_axis) <- it row;
-        let mask = get_scope masks and seen = get_scope masks and acc = get_scope tn in
-        let forward_index =
-          subst_axis_index ~sym:position
-            ~by:{ terms = [ (packet_size, packet); (1, position) ]; offset = 0 }
-        in
-        let hit = Set_local (acc, map_scalar ~fidx:forward_index (update (Get_local acc))) in
-        let hit =
-          if positions % packet_size = 0 then hit
-          else
-            (* The mask excludes tail positions, but the access proof needs the affine bound at the
-               read site. *)
-            when_ (range_guard ~iprec:word (forward_index (it position)) positions) hit
-        in
-        let decode =
-          loop (position, packet_size)
-            (Seq
-               ( when_ (bin Ops.Cmpne (bin Ops.Mod (read_word mask) two) zero) hit,
-                 Set_local (mask, bin Ops.Div (read_word mask) two) ))
-        in
-        let apply_packet =
-          unflat_lines
-            [
-              declare mask;
-              Set_local (mask, Get (masks, mask_idcs outer packet row));
-              when_
-                (bin Ops.Cmpne (read_word mask) zero)
-                (Seq
-                   ( when_
-                       (bin Ops.Cmpeq (read_word seen) zero)
-                       (Seq (Set_local (acc, Get (tn, idcs)), Set_local (seen, one))),
-                     decode ));
-            ]
-        in
-        let apply =
-          nest
-            [ (row, rows); (channel, channels) ]
-            (unflat_lines
-               [
-                 declare seen;
-                 declare acc;
-                 nest (outer @ [ (packet, packets) ]) apply_packet;
-                 when_
-                   (bin Ops.Cmpne (read_word seen) zero)
-                   (Set { tn; idcs; llsc = Get_local acc; debug });
-               ])
-        in
-        [ build; apply ]
+        Some
+          {
+            sp_tn = tn;
+            sp_idcs = idcs;
+            sp_dyn_axis = dyn_axis;
+            sp_selector = selector;
+            sp_guard = guard;
+            sp_debug = debug;
+            sp_channel = channel;
+            sp_channels = channels;
+            sp_position = position;
+            sp_positions = positions;
+            sp_outer = outer;
+            sp_rows = rows;
+            sp_packets = packets;
+            sp_mask_dims = dims;
+            sp_update = update;
+          }
     | _ -> raise Decline
+  with Decline -> None
+
+(* The mask-building nest and the per-row, per-channel apply nest replacing [sp]'s statement. The
+   mask node is minted On_device and registered in [traced_store]. *)
+let scatter_packet_nests ~traced_store (sp : scatter_packet_site) : Low_level.t list =
+  let open Low_level in
+  let {
+    sp_tn = tn;
+    sp_idcs = idcs;
+    sp_dyn_axis = dyn_axis;
+    sp_selector = selector;
+    sp_guard = guard;
+    sp_debug = debug;
+    sp_channel = channel;
+    sp_channels = channels;
+    sp_position = position;
+    sp_positions = positions;
+    sp_outer = outer;
+    sp_rows = rows;
+    sp_packets = packets;
+    sp_mask_dims = dims;
+    sp_update = update;
+  } =
+    sp
   in
+  let compare_prec = Ops.index_prec () in
+  let masks = new_tile (Tn.Specified Ops.uint32) ~label:"scatter_mask" ~owner:tn dims in
+  (* Scratch placement belongs to this fresh node. If fission or replay declines, nothing in the
+     caller's placement table keeps the discarded node alive. *)
+  Tn.update_memory_mode masks On_device (Site "2443:scatter-mask");
+  let st = get_node (Lazy.force traced_store) masks in
+  st.has_assignment <- true;
+  st.read_by_other <- true;
+  st.is_accessing <- true;
+  let it s = Indexing.Iterator s in
+  let index s = Embed_index (it s) in
+  let loop (index, extent) body =
+    For_loop { index; from_ = 0; to_ = extent - 1; axis = Serial; body }
+  in
+  let nest loops body = List.fold_right loops ~init:body ~f:loop in
+  let word = Ops.uint32 in
+  let uint n = (Constant (Float.of_int n), word) in
+  let bin op a b = Binop (op, (a, word), (b, word)) in
+  let zero = fst (uint 0) and one = fst (uint 1) and two = fst (uint 2) in
+  let when_ cond body = If { cond = (cond, word); body } in
+  let read_word id = Get_local id in
+  let declare id = Declare_local { id; needs_init = true } in
+  let mask_idcs outer packet row =
+    Array.of_list (List.map outer ~f:(fun (s, _) -> it s) @ [ it packet; it row ])
+  in
+  let build_outer = List.map outer ~f:(fun (s, extent) -> (s, (Indexing.get_symbol (), extent))) in
+  let build_loops = List.map build_outer ~f:snd in
+  let packet = Indexing.get_symbol () and row = Indexing.get_symbol () in
+  let bit = Indexing.get_symbol () in
+  let back_index =
+    subst_axis_index ~sym:position
+      ~by:{ terms = [ (scatter_packet_size, packet); (-1, bit) ]; offset = scatter_packet_size - 1 }
+  in
+  let fidx idx =
+    Indexing.rename_symbols idx ~f:(fun s ->
+        List.Assoc.find build_outer s ~equal:Indexing.equal_symbol
+        |> Option.value_map ~default:s ~f:fst)
+    |> back_index
+  in
+  let match_row =
+    Binop (Ops.Cmpeq, (map_scalar ~fidx selector, compare_prec), (index row, compare_prec))
+  in
+  let hit = Ternop (Ops.Where, (match_row, compare_prec), uint 1, uint 0) in
+  let hit =
+    Option.value_map guard ~default:hit ~f:(fun (cond, p) ->
+        Ternop (Ops.Where, (map_scalar ~fidx cond, p), (hit, word), uint 0))
+  in
+  let mask = get_scope masks in
+  let set_bit = Set_local (mask, bin Ops.Add (bin Ops.Mul (read_word mask) two) hit) in
+  let set_bit =
+    if positions % scatter_packet_size = 0 then set_bit
+    else when_ (range_guard ~iprec:word (back_index (it position)) positions) set_bit
+  in
+  let idcs_mask = mask_idcs build_loops packet row in
+  let build =
+    let llsc =
+      Local_scope
+        {
+          id = mask;
+          body = Seq (Set_local (mask, zero), loop (bit, scatter_packet_size) set_bit);
+          orig_indices = idcs_mask;
+          mint = Schedule_minted;
+        }
+    in
+    nest
+      (build_loops @ [ (packet, packets); (row, rows) ])
+      (Set { tn = masks; idcs = idcs_mask; llsc; debug = "" })
+  in
+  let packet = Indexing.get_symbol () and row = Indexing.get_symbol () in
+  let idcs = Array.copy idcs in
+  idcs.(dyn_axis) <- it row;
+  let mask = get_scope masks and seen = get_scope masks and acc = get_scope tn in
+  let forward_index =
+    subst_axis_index ~sym:position
+      ~by:{ terms = [ (scatter_packet_size, packet); (1, position) ]; offset = 0 }
+  in
+  let hit = Set_local (acc, map_scalar ~fidx:forward_index (update (Get_local acc))) in
+  let hit =
+    if positions % scatter_packet_size = 0 then hit
+    else
+      (* The mask excludes tail positions, but the access proof needs the affine bound at the read
+         site. *)
+      when_ (range_guard ~iprec:word (forward_index (it position)) positions) hit
+  in
+  let decode =
+    loop (position, scatter_packet_size)
+      (Seq
+         ( when_ (bin Ops.Cmpne (bin Ops.Mod (read_word mask) two) zero) hit,
+           Set_local (mask, bin Ops.Div (read_word mask) two) ))
+  in
+  let apply_packet =
+    unflat_lines
+      [
+        declare mask;
+        Set_local (mask, Get (masks, mask_idcs outer packet row));
+        when_
+          (bin Ops.Cmpne (read_word mask) zero)
+          (Seq
+             ( when_
+                 (bin Ops.Cmpeq (read_word seen) zero)
+                 (Seq (Set_local (acc, Get (tn, idcs)), Set_local (seen, one))),
+               decode ));
+      ]
+  in
+  let apply =
+    nest
+      [ (row, rows); (channel, channels) ]
+      (unflat_lines
+         [
+           declare seen;
+           declare acc;
+           nest (outer @ [ (packet, packets) ]) apply_packet;
+           when_
+             (bin Ops.Cmpne (read_word seen) zero)
+             (Set { tn; idcs; llsc = Get_local acc; debug });
+         ])
+  in
+  [ build; apply ]
+
+(* gh-ocannl-2443: the scatter's selector work is independent of the channel. A word of matches
+   computed once per row and packet lets the row's channel workers skip empty packets, while a
+   static row gives the usual affine proof of ownership. Packet order and bit order are the original
+   position order for each cell. *)
+let packetize_scatter (opt : Low_level.optimized) : Low_level.optimized =
+  let plc = opt.Low_level.optimize_ctx.placements in
+  let min_parallel = Utils.registered_int ~arg_name:"gpu_schedule_min_parallel" in
+  let traced_store = lazy (Hashtbl.copy opt.Low_level.traced_store) in
   let lines =
-    List.concat_map (flat_lines [ opt.llc ]) ~f:(fun stmt ->
-        try rewrite stmt with Decline -> [ stmt ])
+    List.concat_map (Low_level.flat_lines [ opt.Low_level.llc ]) ~f:(fun stmt ->
+        match scatter_packet_site ~plc ~min_parallel stmt with
+        | None -> [ stmt ]
+        | Some sp -> scatter_packet_nests ~traced_store sp)
   in
   if Lazy.is_val traced_store then
-    { opt with llc = unflat_lines lines; traced_store = Lazy.force traced_store }
+    { opt with llc = Low_level.unflat_lines lines; traced_store = Lazy.force traced_store }
   else opt
 
 let fission_segmented ?(scatter_packets = false) ?(promote_locals = false) ?(arity_cuts = false)

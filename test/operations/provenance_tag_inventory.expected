@@ -113,7 +113,7 @@ Site -- arrayjit/lib/schedule.ml, promote_crossing:
   177:fission-multi-segment
 Site -- arrayjit/lib/schedule.ml, promote_statement_crossing_locals:
   178:fission-live-range-crossing
-Site -- arrayjit/lib/schedule.ml, rewrite:
+Site -- arrayjit/lib/schedule.ml, scatter_packet_nests:
   2443:scatter-mask
 Site -- arrayjit/lib/schedule.ml, scratch:
   1736:mma-pad-scratch
