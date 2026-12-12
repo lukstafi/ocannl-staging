@@ -299,7 +299,7 @@ let component_prefix = "__op_component"
 (* Desugars a block tensor literal into a call to the named [stack] operation (which composes
    [einsum1] unsqueeze + [concat] along a fresh leading axis). [axis_kind] selects the axis the new
    dimension is inserted into: list -> output, array -> batch, top-level tuple -> input. *)
-let translate_block_tensor ~loc ~loop ~label ~opt_label:_ axis_kind elems =
+let translate_block_tensor ~loc ~loop ~label axis_kind elems =
   match elems with
   | [] ->
       ( no_vbs,
@@ -767,10 +767,10 @@ let rec tuple_arity expr =
   | Pexp_tuple elems -> Some (List.length elems)
   | _ -> None
 
-let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?scheme_name ~opt_label
-    ~late ?label expr =
+let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_label ~late ?label
+    expr =
   let loc = expr.pexp_loc in
-  let loop = translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label ~late in
+  let loop = translate ~dsl_name ~is_toplevel:false ~opt_label ~late in
   (* Payloads and application arguments keep OCaml tuple grouping, including nested tuples. *)
   let rec loop_grouping ?label expr =
     match expr.pexp_desc with
@@ -808,15 +808,12 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
   in
   (* [loop] below a binder of the body: [construct] binds the names of [pat] there. *)
   let loop_under construct pat =
-    translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label
-      ~late:(late_binder ~late construct pat)
+    translate ~dsl_name ~is_toplevel:false ~opt_label ~late:(late_binder ~late construct pat)
   in
   (* Block-element loop: like [loop] but flags that the immediate sub-expression sits in
      block-tensor element position, so a bare tuple there denotes an input-axis stack (not OCaml
      tuple grouping). Used only for the operands of a block-tensor stack. *)
-  let block_loop =
-    translate ~dsl_name ~num_configs ~is_toplevel:false ~in_block:true ~opt_label ~late
-  in
+  let block_loop = translate ~dsl_name ~is_toplevel:false ~in_block:true ~opt_label ~late in
   let dsl_fn = dsl_fn ~loc dsl_name in
   match expr with
   (* %oc anti-quotation: preserve the expression without transformation *)
@@ -1105,15 +1102,13 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
   | [%expr [%e? _] :: [%e? _]] as list_expr ->
       if is_ndarray_constant_expr list_expr then
         (no_vbs, ndarray_op ?label ~ndarray_fn:(dsl_fn "ndarray") list_expr)
-      else
-        translate_block_tensor ~loc ~loop:block_loop ~label ~opt_label `Output
-          (collect_list [] list_expr)
+      else translate_block_tensor ~loc ~loop:block_loop ~label `Output (collect_list [] list_expr)
   (* Array [|a; b|]: numeric first leaf -> ndarray constant; otherwise block tensor stacking along a
      new batch axis. *)
   | { pexp_desc = Pexp_array elems; _ } as arr_expr ->
       if is_ndarray_constant_expr arr_expr then
         (no_vbs, ndarray_op ?label ~ndarray_fn:(dsl_fn "ndarray") arr_expr)
-      else translate_block_tensor ~loc ~loop:block_loop ~label ~opt_label `Batch elems
+      else translate_block_tensor ~loc ~loop:block_loop ~label `Batch elems
   (* A tensor literal whose outermost axis container carries an axis-label annotation, e.g. [([ 1.;
      2.; 3. ] : rgb)] or [([| … |] : batch)]. *)
   | {
@@ -1124,8 +1119,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
   | { pexp_desc = Pexp_constraint (inner, typ); _ } ->
       let inner = if opted_out expr then opt_out inner else inner in
       let vbs, inner =
-        translate ~dsl_name ~num_configs ~is_toplevel ~in_block ?scheme_name ~opt_label ~late ?label
-          inner
+        translate ~dsl_name ~is_toplevel ~in_block ?scheme_name ~opt_label ~late ?label inner
       in
       (vbs, { expr with pexp_desc = Pexp_constraint (inner, typ) })
   | [%expr !.[%e? expr1]] ->
@@ -1152,7 +1146,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
   | { pexp_desc = Pexp_tuple elems; _ } when (is_toplevel || in_block) && List.length elems >= 2 ->
       if is_ndarray_constant_expr expr then
         (no_vbs, ndarray_op ?label ~ndarray_fn:(dsl_fn "ndarray") expr)
-      else translate_block_tensor ~loc ~loop:block_loop ~label ~opt_label `Input elems
+      else translate_block_tensor ~loc ~loop:block_loop ~label `Input elems
   (* A constrained tuple is still an uncurried call. Keep the type check on the translated tuple,
      evaluating it once before passing its components to the curried DSL operation. The head
      (including its result-label expression) also stays outside the generated binders' scope. *)
@@ -1367,7 +1361,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
               if opted_out expr || not (String.equal dsl_name "TDSL") then body
               else mark_tail ~name:(default_scheme_name ~loc ?name:scheme_name ()) body
             in
-            translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label ~late ?label body
+            translate ~dsl_name ~is_toplevel:false ~opt_label ~late ?label body
           in
           let inner_body = let_opt ~loc (result_vbs @ vbs) inner_body in
           ( no_vbs,
@@ -1385,7 +1379,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
              (gh-ocannl-1885): read as a tensor, [~hid_dim] failed to type-check at the parameter
              ("not a record type"), with nothing naming the missing [()]. *)
           let late = List.map (params_idents args) ~f:(fun n -> (n, No_unit)) @ late in
-          let loop = translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label ~late in
+          let loop = translate ~dsl_name ~is_toplevel:false ~opt_label ~late in
           let labels =
             Option.to_list label
             @ List.filter_map args ~f:(fun arg ->
@@ -1442,7 +1436,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
                   @@ List.map cases ~f:(fun ({ pc_lhs; pc_rhs; _ } as c) ->
                       (* Not [loop_under]: [late] here holds the parameters too. *)
                       let loop =
-                        translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label
+                        translate ~dsl_name ~is_toplevel:false ~opt_label
                           ~late:(late_binder ~late "function case" pc_lhs)
                       in
                       let vbs, pc_rhs = loop ~label pc_rhs in
@@ -1481,7 +1475,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
         | _ -> None
       in
       let late = List.map (params_idents args) ~f:(fun n -> (n, Under_function)) @ late in
-      let loop = translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label ~late in
+      let loop = translate ~dsl_name ~is_toplevel:false ~opt_label ~late in
       let vbs, body =
         match body with
         | Pfunction_body body ->
@@ -1493,7 +1487,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
               List.unzip
               @@ List.map cases ~f:(fun ({ pc_lhs; pc_rhs; _ } as c) ->
                   let loop =
-                    translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label
+                    translate ~dsl_name ~is_toplevel:false ~opt_label
                       ~late:(late_binder ~late "function case" pc_lhs)
                   in
                   let vbs, pc_rhs = loop ?label pc_rhs in
@@ -1605,7 +1599,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
             late_binder ~late "let operator" binding.pbop_pat)
       in
       let vbs, body =
-        translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label ~late:bound_late ?label body
+        translate ~dsl_name ~is_toplevel:false ~opt_label ~late:bound_late ?label body
       in
       (* The body is a callback, so captures must be fresh each time the operator invokes it. *)
       let vbs, body = bind_captures ~loc vbs body in
@@ -1620,9 +1614,7 @@ let rec translate ~dsl_name ~num_configs ~is_toplevel ?(in_block = false) ?schem
       let bound_late =
         List.fold bindings ~init:late ~f:(fun late vb -> late_binder ~late "let" vb.pvb_pat)
       in
-      let loop_bound =
-        translate ~dsl_name ~num_configs ~is_toplevel:false ~opt_label ~late:bound_late
-      in
+      let loop_bound = translate ~dsl_name ~is_toplevel:false ~opt_label ~late:bound_late in
       let loop_rhs = match recflag with Recursive -> loop_bound | Nonrecursive -> loop in
       let vbss1, bindings =
         List.unzip
@@ -1651,7 +1643,7 @@ let translate ?(dsl_name = "TDSL") ?ident_label ?(bind_vbs_under_open = true) ex
     match ident_label with Some { ppat_desc = Ppat_var { txt; _ }; _ } -> Some txt | _ -> None
   in
   let vbs, expr =
-    translate ~dsl_name ~num_configs:(ref 0) ~is_toplevel:true ?scheme_name ~opt_label:None ~late:[]
+    translate ~dsl_name ~is_toplevel:true ?scheme_name ~opt_label:None ~late:[]
       ~label:(opt_pat2string_list ~loc:expr.pexp_loc ident_label)
       expr
   in
