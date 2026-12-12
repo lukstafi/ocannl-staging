@@ -27,13 +27,24 @@ rank3_input_stated: slice dims [3; 4], shape 3,4
 rank3_input_stated: the source's blocks differ: true
 rank3_input_stated: the slice at 0 is the source's block 0: true
 rank3_input_stated: the slice at 1 is the source's block 1: true
+rank3_split_differently: the source's dims were forced at the slice: true
+rank3_split_differently: slice dims [3; 4], shape 4->3
+rank3_split_differently: the source's blocks differ: true
+rank3_split_differently: the slice at 0 is the source's block 0: true
+rank3_split_differently: the slice at 1 is the source's block 1: true
+input_kept_input_stated: the source's dims were still unforced at the slice: true
+input_kept_input_stated: slice dims [3], shape 3
+input_kept_input_stated: the source's blocks differ: true
+input_kept_input_stated: the slice at 0 is the source's block 0: true
+input_kept_input_stated: the slice at 1 is the source's block 1: true
 named, default slice, lazy source: slice dims [3]
 named, default slice, forced source: slice dims [3]
 named, rgb slice, lazy source: slice dims [3]
 named, rgb slice, forced source: slice dims [3]
 symbolic: source dims [2; 6], slice dims [6]
-late basis, slice first: slice dims [3]
-late basis, naming first: slice dims [3]
+late basis, slice first: source dims [2; 3], slice dims [3]
+late basis, naming first: source dims [2; 3], slice dims [3]
+late basis, no naming: source dims [2; 3], slice dims [3]
 padded: node dims [2; 5], slice dims [3]
 late: the source's dims were still unforced at the slice: true
 late: Shape_error: Slice of late_source: its source's sizes after the leading axis are [], but the slice's are [3]
