@@ -438,8 +438,9 @@ let random_seed : t option ref = ref None
    checkpoint records depend on when the GC ran. *)
 let random_seeds_created : int list ref = ref []
 
-(* The nodes the frontend allocated since the last closure, newest first ([note_open_node] at every
-   frontend [Tn.create]). A closure closes every shape of the open work, so it empties this. *)
+(* The nodes the frontend allocated since the last closure, newest first: [create_node], the
+   frontend's one node creator, enters each. A closure closes every shape of the open work, so it
+   empties this. *)
 let open_nodes : Tn.t list ref = ref []
 [@@mutation_serial.exempt
   "a record of what the open work allocated: an entry left by a failure that did not taint is a \
@@ -972,21 +973,68 @@ let register_constant_host_init tn values =
 let debug_gc_backprop_roots =
   lazy (Utils.get_global_flag ~default:false ~arg_name:"debug_gc_backprop_roots")
 
+(* The frontend's one node creator (gh-ocannl-2846): a node the frontend creates is open inference
+   work, so after its creator's own setup it is entered in the open work a rewind discards
+   ([note_open_node]) and its shape is registered. The Tnode creators' [frontend_unrecorded] alert
+   is an error in this library and waived only here, so no other site of it can create a node that a
+   rewind would miss. [init] is a value node's terminal data: it picks the creator and the host
+   initialization. [zero_valid] marks a gradient node, an accumulator whose correct entry value is
+   zero. *)
+let create_node ?stated delayed_prec ~id ~label ~unpadded_dims ~padding ?(zero_valid = false) ~init
+    shape =
+  let tn =
+    match (init : Asgns.init_data option) with
+    | Some (Broadcast value) ->
+        (* For ndarray-backed literals the init buffer is not stored on the tensor node
+           (gh-ocannl-333): it is registered in [Host_inits], so each context uploads it at link
+           time. *)
+        let tn =
+          (Tn.create [@alert "-frontend_unrecorded"]) ?stated delayed_prec ~id ~label ~unpadded_dims
+            ~padding ()
+        in
+        Tn.update_memory_mode tn On_device (Site "49:ndarray-backed");
+        register_constant_host_init tn [| value |];
+        tn
+    | Some (Reshape data) ->
+        let tn, init =
+          (Tn.create_with_reshape [@alert "-frontend_unrecorded"]) ~id ~label ~unpadded_dims
+            ~padding ~from_padded:false ~base_ndarray:data ()
+        in
+        Ir.Host_inits.register tn init;
+        tn
+    | Some (Keep_shape_no_padding data) ->
+        let tn, init =
+          (Tn.create_from_padded [@alert "-frontend_unrecorded"]) ~id ~label ~ndarray:data
+            ~padding:None ()
+        in
+        Ir.Host_inits.register tn init;
+        tn
+    | Some (Padded { data; padding = padding_spec; padded_value }) ->
+        let padding = Some (padding_spec, padded_value) in
+        let tn, init =
+          (Tn.create_from_padded [@alert "-frontend_unrecorded"]) ~id ~label ~ndarray:data ~padding
+            ()
+        in
+        Ir.Host_inits.register tn init;
+        tn
+    | None ->
+        (Tn.create [@alert "-frontend_unrecorded"]) ?stated delayed_prec ~id ~label ~unpadded_dims
+          ~padding ()
+  in
+  if zero_valid then Tn.mark_zero_valid tn;
+  note_open_node tn;
+  Shape.register_node_shape tn shape;
+  tn
+
 (* A fresh gradient node for the tensor labelled [label], of [shape]. A gradient is an accumulator:
    zero is its correct entry value, so a separately compiled routine may read it before any backprop
    wrote it (gh-ocannl-1462). *)
 let mint_grad_node ?stated delayed_prec ~label ~unpadded_dims shape =
   let grad_id = session_state.next_id in
   session_state.next_id <- session_state.next_id + 1;
-  let g =
-    Tn.create ?stated delayed_prec ~id:grad_id ~label:("grad" :: label) ~unpadded_dims
-      ~padding:(lazy (Shape.to_padding shape))
-      ()
-  in
-  Tn.mark_zero_valid g;
-  note_open_node g;
-  Shape.register_node_shape g shape;
-  g
+  create_node ?stated delayed_prec ~id:grad_id ~label:("grad" :: label) ~unpadded_dims
+    ~padding:(lazy (Shape.to_padding shape))
+    ~zero_valid:true ~init:None shape
 
 (* [terminal_backprop] (gh-ocannl-1724): the tensor's backprop is terminal by construction -- set by
    {!term}, whose [grad_asn] is the constant [empty_comp] -- so it owns no backprop fragment, and a
@@ -1130,35 +1178,13 @@ let%track7_sexp op ~(label : string list) ~shape_logic ?terminal_op ?(terminal_b
   let unpadded_dims = lazy_to_dims shape in
   let padding = lazy (Shape.to_padding shape) in
   let v =
-    (* For ndarray-backed literals the init buffer is no longer stored on the tensor node
-       (gh-ocannl-333); we register it in [Host_inits] so each context uploads it at link time. *)
-    match terminal_op with
-    | Some (Shape.Data (Asgns.Broadcast value)) ->
-        let tn = Tn.create ?stated delayed_prec ~id ~label ~unpadded_dims ~padding () in
-        Tn.update_memory_mode tn On_device (Site "49:ndarray-backed");
-        register_constant_host_init tn [| value |];
-        tn
-    | Some (Shape.Data (Asgns.Reshape data)) ->
-        let tn, init =
-          Tn.create_with_reshape ~id ~label ~unpadded_dims ~padding ~from_padded:false
-            ~base_ndarray:data ()
-        in
-        Ir.Host_inits.register tn init;
-        tn
-    | Some (Shape.Data (Asgns.Keep_shape_no_padding data)) ->
-        let tn, init = Tn.create_from_padded ~id ~label ~ndarray:data ~padding:None () in
-        Ir.Host_inits.register tn init;
-        tn
-    | Some (Shape.Data (Asgns.Padded { data; padding = padding_spec; padded_value })) ->
-        let padding = Some (padding_spec, padded_value) in
-        let tn, init = Tn.create_from_padded ~id ~label ~ndarray:data ~padding () in
-        Ir.Host_inits.register tn init;
-        tn
-    | Some (Shape.Fetch _) | None ->
-        Tn.create ?stated delayed_prec ~id ~label ~unpadded_dims ~padding ()
+    create_node ?stated delayed_prec ~id ~label ~unpadded_dims ~padding
+      ~init:
+        (match terminal_op with
+        | Some (Shape.Data init) -> Some init
+        | Some (Shape.Fetch _) | None -> None)
+      shape
   in
-  note_open_node v;
-  Shape.register_node_shape v shape;
   let update_infer_prec ti tn prec =
     (* A closed operand takes no new links (gh-ocannl-1301): its committed state must not depend on
        a consumer a rewind can discard. Layout readiness alone says nothing about precision

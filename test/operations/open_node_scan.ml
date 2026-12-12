@@ -1,14 +1,17 @@
-(* gh-ocannl-1579: every tensor node a module of tensor/ creates reaches Tensor.note_open_node, the
-   uid list a rewind discards by (gh-ocannl-1505). The reader, its closed lists and what it
-   deliberately does not read are in test/support/open_node_scan.ml's header. The creators are
-   derived from arrayjit/lib/tnode.ml, never listed here.
+(* gh-ocannl-1579, narrowed by gh-ocannl-2846: every value arrayjit/lib/tnode.mli exports that
+   creates a tensor node carries the frontend_unrecorded alert, which the frontend library compiles
+   as an error, so the frontend creates nodes only through Tensor's recording constructor and a
+   rewind discards them all (gh-ocannl-1505). The reader and what it deliberately does not read are
+   in test/support/open_node_scan.ml's header. The creators are derived from arrayjit/lib/tnode.ml,
+   never listed here.
 
-   Live: [open_node_scan.exe <root> <generated>...] reads a dune sandbox holding tensor/'s source
-   tree and arrayjit/lib/tnode.ml. Control: [open_node_scan.exe --fixture <root>] reads the same
-   layout under a fixture tree, each file with a [.fixture] suffix so that no other scan or build
-   reads it as a source, and ends as a negative control: its golden is the findings, and it must
-   exit 1. Refusal control: [open_node_scan.exe --refusal-control] routes each of this file's own
-   refusals through a synthetic input and claims exactly that refusal fired (gh-ocannl-800). *)
+   Live: [open_node_scan.exe <root> <generated>...] reads a dune sandbox holding arrayjit/lib's
+   source tree, of which it selects tnode.ml and tnode.mli. Control: [open_node_scan.exe --fixture
+   <root>] reads the same layout under a fixture tree, each file with a [.fixture] suffix so that no
+   other scan or build reads it as a source, and ends as a negative control: its golden is the
+   findings, and it must exit 1. Refusal control: [open_node_scan.exe --refusal-control] routes each
+   of this file's own refusals through a synthetic input and claims exactly that refusal fired
+   (gh-ocannl-800). *)
 open Base
 open Stdio
 open Verdict.Claims
@@ -16,7 +19,7 @@ module Scan = Test_scan.Open_node_scan
 module Inventory = Test_scan.Source_inventory
 
 let tnode_path = "arrayjit/lib/tnode.ml"
-let in_corpus path = String.is_prefix path ~prefix:"tensor/" && String.is_suffix path ~suffix:".ml"
+let tnode_mli_path = "arrayjit/lib/tnode.mli"
 
 (* One reading, its failures told apart (gh-ocannl-1292): a source that does not parse is the
    source's to fix, and any other exception is the reader's own defect. [read] is a thunk so the
@@ -26,7 +29,7 @@ let reading_or_refusal ~fail ~what read =
   | Scanned result -> Some result
   | Unparsed why ->
       fail
-        (Printf.sprintf "%s does not parse as OCaml (%s), so its creations went unchecked" what why);
+        (Printf.sprintf "%s does not parse as OCaml (%s), so its creators went unchecked" what why);
       None
   | Raised exn ->
       fail
@@ -36,32 +39,33 @@ let reading_or_refusal ~fail ~what read =
            exn what);
       None
 
-(* [sources] maps each relative path to its content; the tnode.ml entry derives the creators. *)
+(* [sources] maps each relative path to its content: tnode.ml derives the creators, tnode.mli
+   declares the exported ones. *)
 let run ~fail sources =
-  match List.Assoc.find sources tnode_path ~equal:String.equal with
-  | None ->
-      fail
-        (Printf.sprintf "%s is not among the sources read, so no creator can be derived" tnode_path);
-      None
-  | Some tnode -> (
+  let source path =
+    let found = List.Assoc.find sources path ~equal:String.equal in
+    if Option.is_none found then
+      fail (Printf.sprintf "%s is not among the sources read, so the creators went unchecked" path);
+    found
+  in
+  match (source tnode_path, source tnode_mli_path) with
+  | Some tnode, Some tnode_mli -> (
       match
         reading_or_refusal ~fail ~what:tnode_path (fun () ->
             Scan.derive_creators ~file:tnode_path tnode)
       with
       | None -> None
-      | Some creators ->
+      | Some creators -> (
           List.iter creators.derivation_findings ~f:fail;
-          let corpus = List.filter sources ~f:(fun (path, _) -> in_corpus path) in
-          if List.is_empty corpus then
-            fail
-              "no tensor/ source is among the sources read -- the rule's source tree matches \
-               nothing";
-          let reports =
-            List.filter_map corpus ~f:(fun (file, source) ->
-                reading_or_refusal ~fail ~what:file (fun () -> Scan.scan ~file ~creators source))
-          in
-          List.iter reports ~f:(fun (report : Scan.report) -> List.iter report.findings ~f:fail);
-          Some (creators, List.concat_map reports ~f:(fun report -> report.inventory)))
+          match
+            reading_or_refusal ~fail ~what:tnode_mli_path (fun () ->
+                Scan.check_exports ~file:tnode_mli_path ~creators tnode_mli)
+          with
+          | None -> None
+          | Some exports ->
+              List.iter exports.findings ~f:fail;
+              Some (creators, exports)))
+  | _ -> None
 
 let read_fixture root =
   let rec walk relative =
@@ -91,10 +95,11 @@ let refusal_control () =
     p label routed
   in
   let tnode = "let fresh_uid () = 0\nlet create () = fresh_uid ()\n" in
+  let tnode_mli = "val create : unit -> int [@@alert frontend_unrecorded \"x\"]\n" in
   routed_case "an invalid OCaml source reaches the parse refusal"
-    ~format:"%s does not parse as OCaml (%s), so its creations went unchecked"
-    ~fragment:"tensor/bad.ml does not parse as OCaml" (fun fail ->
-      ignore (run ~fail [ (tnode_path, tnode); ("tensor/bad.ml", "let =") ] : _ option));
+    ~format:"%s does not parse as OCaml (%s), so its creators went unchecked"
+    ~fragment:"arrayjit/lib/tnode.mli does not parse as OCaml" (fun fail ->
+      ignore (run ~fail [ (tnode_path, tnode); (tnode_mli_path, "val =") ] : _ option));
   routed_case
     "a reader exception on a source that parses reaches the scanner-defect refusal, not the parse \
      one"
@@ -104,14 +109,10 @@ let refusal_control () =
     (fun fail ->
       ignore
         (reading_or_refusal ~fail ~what:"good.ml" (fun () -> invalid_arg "planted") : unit option));
-  routed_case "a run without tnode.ml reaches the missing-derivation refusal"
-    ~format:"%s is not among the sources read, so no creator can be derived"
+  routed_case "a run without tnode.ml reaches the missing-source refusal"
+    ~format:"%s is not among the sources read, so the creators went unchecked"
     ~fragment:"arrayjit/lib/tnode.ml is not among the sources read" (fun fail ->
-      ignore (run ~fail [ ("tensor/tensor.ml", "let x = 1") ] : _ option));
-  routed_case "a run without tensor/ sources reaches the empty-corpus refusal"
-    ~format:"no tensor/ source is among the sources read -- the rule's source tree matches nothing"
-    ~fragment:"no tensor/ source is among the sources read" (fun fail ->
-      ignore (run ~fail [ (tnode_path, tnode) ] : _ option));
+      ignore (run ~fail [ (tnode_mli_path, tnode_mli) ] : _ option));
   Test_scan.Refusal_control_manifest.print source
 
 let () =
@@ -123,23 +124,24 @@ let () =
   | _ :: root :: generated ->
       let inventory = Inventory.of_dune_sandbox ~workspace_root:root ~generated in
       let sources =
-        Inventory.select inventory ~f:(fun path -> String.equal path tnode_path || in_corpus path)
+        Inventory.select inventory ~f:(fun path ->
+            String.equal path tnode_path || String.equal path tnode_mli_path)
         |> List.map ~f:(fun (file : Inventory.file) ->
             (file.path, In_channel.read_all file.on_disk))
       in
       (match run ~fail:Verdict.fail sources with
       | None -> ()
-      | Some (creators, followed) ->
-          List.iter creators.names ~f:(fun name -> printf "creator: Tnode.%s\n" name);
-          List.iter followed ~f:print_endline;
-          (* Canaries: a scan gone blind and an intact tree print the same nothing. The issue's
-             creator must be derived, and a creation must be followed through a pattern binding a
-             pair and on through a match arm into the variable that is noted. *)
+      | Some (creators, exports) ->
+          List.iter exports.exported ~f:(fun { Scan.creator; alerted } ->
+              printf "creator: Tnode.%s, exported, %s\n" creator
+                (if alerted then "alerted" else "NOT alerted"));
+          List.iter exports.internal ~f:(fun creator ->
+              printf "creator: Tnode.%s, internal to tnode.ml\n" creator);
+          (* Canaries: a scan gone blind and an intact tree print the same nothing. The creator the
+             frontend calls must be derived, and its alert read from the interface. *)
           p_exists "the scan derives Tnode.create as a creator" creators.names ~f:(fun name ->
               String.equal name "create");
-          p_exists "the scan follows a pair-returning creation into a noted variable of tensor.ml"
-            followed ~f:(fun line ->
-              String.is_prefix line
-                ~prefix:"tensor/tensor.ml: in op, Tnode.create_from_padded -> tn, init: noted"));
+          p_exists "the scan reads Tnode.create's alert in tnode.mli" exports.exported
+            ~f:(fun { Scan.creator; alerted } -> String.equal creator "create" && alerted));
       Test_scan.Refusal_control_manifest.print "open_node_scan.ml"
   | _ -> Stdlib.exit 2
