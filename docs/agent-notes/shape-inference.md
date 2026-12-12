@@ -422,7 +422,16 @@ files.
   node, oracle and solver shapes and cause, every accepted program's per-node shapes, and every
   refused program's case and solver message (gh-ocannl-2705), so a before/after `diff` needs no
   patched copy), and record the runs and what they establish in the
-  PR. `@test/operations/runtest-shape_program_sweep-list-known` runs the same flag in `runtest`
+  PR. The before/after comparison is one command, `tools/draw-pins-diff.sh --base <ref> [--head
+  <ref>] [--out DIR]` (gh-ocannl-2799), under `fleet-worker.sh execution slot --cpu --` on a fleet
+  box: it builds both revisions in one throwaway worktree, runs the three pins (the sweep with
+  `--list-known`) from `_build/default/test/operations` with the ambient `OCANNL_*` settings
+  removed and `OCANNL_BACKEND=cc` pinned, refuses a side whose `ocannl_config` or resolved
+  backend is not that pin, and diffs each pin's stdout, stderr and exit status with only the
+  sweep's wall time normalized (exit 0 identical, 1 differ, 2 no verdict). A hand-rolled base
+  side once found no `ocannl_config` and ran on CUDA while the head ran cc. Cite its verdict lines
+  and `--out` directory in the PR.
+  `@test/operations/runtest-shape_program_sweep-list-known` runs the same flag in `runtest`
   (gh-ocannl-2307). The alias uses the listing's claims and exit status, so a solver fix
   that changes the known entries needs only the usual sweep golden promotion.
   `test/operations/dropout_mask_varies.ml` pins both a mask that keeps some entries and drops
