@@ -4428,17 +4428,15 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
         }
       else { opt with llc; simdgroup_fragments = Set.add opt.simdgroup_fragments fragment }
 
-let apply_tensorize op (opt : Low_level.optimized) : Low_level.optimized =
-  match op with
-  | Tensorize { i; j; k; lane; simd_width; tile } ->
-      let llc, masks =
-        tensorize_llc
-          ~zero_fringe:(Set.mem opt.Low_level.zero_fringe)
-          ~i ~j ~k ~lane ~simd_width ~tile opt.Low_level.llc
-      in
-      let opt = { opt with Low_level.llc } in
-      contract_tensorized_accumulator ~lane ~masks opt
-  | _ -> assert false
+let apply_tensorize ~i ~j ~k ~lane ~simd_width ~tile (opt : Low_level.optimized) :
+    Low_level.optimized =
+  let llc, masks =
+    tensorize_llc
+      ~zero_fringe:(Set.mem opt.Low_level.zero_fringe)
+      ~i ~j ~k ~lane ~simd_width ~tile opt.Low_level.llc
+  in
+  let opt = { opt with Low_level.llc } in
+  contract_tensorized_accumulator ~lane ~masks opt
 
 (* Whether [tn]'s placement is settled [On_device] in this lineage: the one placement the shared
    epilogue placement below leaves alone. The device-memory floor's [may_keep_off_device] asks the
@@ -5511,7 +5509,8 @@ let apply_opt_op_unchecked ~app (opt : Low_level.optimized) (op : optop) : Low_l
       apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_stride
         ~pipeline_depth ~tile_prec opt
   | Privatize { target; over; acc_prec } -> apply_privatize ~app ~target ~over ~acc_prec opt
-  | Tensorize _ -> apply_tensorize op opt
+  | Tensorize { i; j; k; lane; simd_width; tile } ->
+      apply_tensorize ~i ~j ~k ~lane ~simd_width ~tile opt
   | Fold_mma { query; lane; block; width } -> apply_fold_mma ~query ~lane ~block ~width opt
   | Fuse_epilogue { target; shared } -> apply_fuse_epilogue ~target ~shared opt
   | Split_reduce { axis; target; num_blocks; block_index; inner_index; combine_indices } -> (
@@ -6305,10 +6304,7 @@ let loop_iterations_independent ~plc (loop : Low_level.t) : op_verdict =
    uniformity validated downstream by [Low_level.validate_parallel], and hoisted staging on the
    link-time host-side packing program — neither is modeled by the queries, so those report
    [Op_unknown] (never a rejection). *)
-let stage_legality (opt : Low_level.optimized) (op : optop) : op_verdict =
-  let shared, hoisted =
-    match op with Stage { shared; hoisted; _ } -> (shared, hoisted) | _ -> assert false
-  in
+let stage_legality ~shared ~hoisted (opt : Low_level.optimized) (op : optop) : op_verdict =
   let hermetic = Low_level.hermetic_copy opt in
   match probe_opt_op hermetic op with
   | exception Schedule_outcome.Cause_at (_, cause) ->
@@ -6442,7 +6438,7 @@ type fragment_scope_violation =
   | Tile_replicated of { fragment : Tn.t; tiles : int }
   | Scope_not_leading of { fragment : Tn.t }
   | Tile_unbracketed of { fragment : Tn.t }
-[@@deriving sexp_of, variants]
+[@@deriving sexp_of, variants, equal]
 
 let fragment_scope_violation_message = function
   | Tile_replicated { fragment; tiles } ->
@@ -6600,19 +6596,18 @@ let scope_verdict (opt : Low_level.optimized) (op : optop) : op_verdict option =
                   let after = fragment_scope_violations applied in
                   if List.length after <= List.length before then None
                   else
-                    (* The first violation the op added: [after] minus [before], as multisets of
-                       messages. *)
+                    (* The first violation the op added: [after] minus [before], as multisets. *)
                     let added =
-                      List.fold before ~init:(List.map after ~f:fragment_scope_violation_message)
-                        ~f:(fun remaining v ->
-                          let msg = fragment_scope_violation_message v in
+                      List.fold before ~init:after ~f:(fun remaining v ->
                           let rec drop = function
                             | [] -> []
-                            | x :: xs -> if String.equal x msg then xs else x :: drop xs
+                            | x :: xs ->
+                                if equal_fragment_scope_violation x v then xs else x :: drop xs
                           in
                           drop remaining)
                     in
-                    Option.map (List.hd added) ~f:(fun msg -> Op_illegal msg)))
+                    Option.map (List.hd added) ~f:(fun v ->
+                        Op_illegal (fragment_scope_violation_message v))))
 
 let access_legality (opt : Low_level.optimized) (op : optop) : op_verdict =
   let open Low_level in
@@ -6709,7 +6704,7 @@ let access_legality (opt : Low_level.optimized) (op : optop) : op_verdict =
              the lane is a hardware axis, so cross-statement node sharing downgrades to [Op_unknown]
              exactly as for hardware retypes. *)
           loops_independent opt ~syms:[ i; j ] ~cross_nest:true ~licensed:rmw_license)
-  | Stage _ -> stage_legality opt op
+  | Stage { shared; hoisted; _ } -> stage_legality ~shared ~hoisted opt op
   | Split_reduce _ -> (
       (* Probe hermetically like [Stage]: the recognition in [apply_split_reduce] is a pure function
          of the code, so a raising apply is a proven [Op_illegal]. On structural success the op is
