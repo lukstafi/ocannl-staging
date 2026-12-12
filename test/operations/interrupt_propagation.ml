@@ -124,3 +124,53 @@ let () =
   if not Stdlib.Sys.win32 then Stdlib.Sys.remove link;
   Unix.rmdir dangling_dir;
   Unix.rmdir dir
+
+(* --- the cc probes' temporaries ([Cc_backend.with_temporaries]) --- *)
+
+(* Three entries: two files, and between them a directory, which the cleanup's [remove] refuses --
+   the raise of that refusal from C is a point inside the cleanup itself. Swept: the allocations the
+   cc backend's own code makes, acquiring the slots and cleaning up. After every interrupted run
+   both files must be gone. *)
+let () =
+  let dir = scratch_dir "ocannl_interrupt_temps_" in
+  let path name = Stdlib.Filename.concat dir name in
+  Unix.mkdir (path "refused") 0o700;
+  let acquire temp =
+    ignore
+      (temp (fun () ->
+           Stdio.Out_channel.write_all (path "first") ~data:"";
+           path "first")
+        : string);
+    ignore (temp (fun () -> path "refused") : string);
+    ignore
+      (temp (fun () ->
+           Stdio.Out_channel.write_all (path "last") ~data:"";
+           path "last")
+        : string)
+  in
+  let files_gone ~fired_at:_ =
+    let gone =
+      (not (Stdlib.Sys.file_exists (path "first"))) && not (Stdlib.Sys.file_exists (path "last"))
+    in
+    List.iter [ "first"; "last" ] ~f:(fun name ->
+        if Stdlib.Sys.file_exists (path name) then Stdlib.Sys.remove (path name));
+    gone
+  in
+  let backend_code = function
+    | frame :: _ -> String.is_substring frame ~substring:"Cc_backend."
+    | [] -> false
+  in
+  let result =
+    Sweep.run ~within:backend_code ~after:files_gone (fun () ->
+        Context.Cc_backend.with_temporaries acquire)
+  in
+  Sweep.report "cc temporaries" result;
+  let site = "cc temporaries, cleaned up through a refused removal" in
+  p (branch_claim site)
+    (Result.is_ok result.Sweep.uninterrupted
+    && files_gone ~fired_at:[]
+    && Stdlib.Sys.is_directory (path "refused"));
+  p (escape_claim site) (Sweep.escapes result);
+  p (site ^ ": every interrupted run left neither file behind") (result.Sweep.unclean = 0);
+  Unix.rmdir (path "refused");
+  Unix.rmdir dir

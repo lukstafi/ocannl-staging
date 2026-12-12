@@ -23,6 +23,12 @@ val compiler_executable_identity : string -> string
     modification time. Exposed for the generated-kernel census's persistent listing identity: an
     in-place toolchain replacement must not replay assembly from the previous executable. *)
 
+val with_temporaries : (((unit -> string) -> string) -> 'a) -> 'a
+(** [with_temporaries f] is [f temp], where [temp make] creates a temporary by [make]. Every
+    temporary [make] has returned is removed whether [f] answers or raises, and an interrupt during
+    that removal is held until the rest are removed (gh-ocannl-2793). The cc probes' temporaries go
+    through it. Exposed for tests. *)
+
 val pool_parallel_grid : unit -> bool
 (** Whether this backend renders the outermost [Grid] loops it proves safe as concurrent chunks of
     the native pool — the gate of [C_syntax.collect_parallel_grid]: a pool syntax was probed, more
