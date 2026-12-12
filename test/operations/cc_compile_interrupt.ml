@@ -55,8 +55,8 @@ let run directory =
     Cc_backend.with_split_settings { part_weight = 1; jobs = 3; unit_min_bytes = 0 } (fun () ->
         ignore (Context.compile ~name ctx comp Ir.Indexing.Empty : Context.t * Context.routine))
   in
-  (* One compile first: the probe cache directory, and whatever else the first compile of a process
-     creates for good, is there before the snapshot. *)
+  (* One compile first: whatever the first compile of a process creates for good is there before the
+     snapshot. *)
   compile ();
   let before = snapshot directory in
   (* The one window no caller can close: [Unix.open_process_out] has started the process and is
@@ -87,12 +87,13 @@ let run directory =
     else clean
   in
   let units_before = Cc_backend.translation_units_compiled () in
-  let sweep within = lazy (Sweep.run ~within:(Sweep.in_function within) ~after:clean compile) in
-  let starting = sweep "Unix.open_process_out" and reaping = sweep "Unix.close_process_out" in
+  let sweep within = lazy (Sweep.run ~within ~after:clean compile) in
+  let starting = sweep (Sweep.in_function "Unix.open_process_out")
+  and reaping = sweep (Sweep.in_function "Unix.close_process_out") in
   List.iter
     [ ("a compiler starting", starting); ("a compiler being reaped", reaping) ]
     ~f:(fun (what, result) ->
-      in_legf ~leg:split_leg "%s: uninterrupted, the split compile succeeds" what (fun label ->
+      in_legf ~leg:split_leg "%s: uninterrupted, the compile succeeds" what (fun label ->
           p label (Result.is_ok (Lazy.force result).Sweep.uninterrupted));
       in_legf ~leg:split_leg "%s: a Break at each of its sampled allocations escapes the compile"
         what (fun label ->
@@ -122,6 +123,11 @@ let () =
     ~f:(fun () -> run dir)
     ~finally:(fun () ->
       Stdlib.Filename.set_temp_dir_name original;
-      Array.iter (Stdlib.Sys.readdir dir) ~f:(fun file ->
-          try Stdlib.Sys.remove (Stdlib.Filename.concat dir file) with Sys_error _ -> ());
-      try Unix.rmdir dir with Unix.Unix_error _ -> ())
+      let rec remove_tree path =
+        if Stdlib.Sys.is_directory path then (
+          Array.iter (Stdlib.Sys.readdir path) ~f:(fun entry ->
+              remove_tree (Stdlib.Filename.concat path entry));
+          Unix.rmdir path)
+        else Stdlib.Sys.remove path
+      in
+      remove_tree dir)

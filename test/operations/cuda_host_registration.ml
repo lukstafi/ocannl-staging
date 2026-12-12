@@ -134,7 +134,8 @@ let () =
               (fun () -> ignore (Context.global_debug_info ctx : Sexp.t))
           in
           Interrupt_sweep.report "cuda pool queries" result;
-          p label (Interrupt_sweep.escapes result));
+          p label
+            (Interrupt_sweep.escapes result && Result.is_ok result.Interrupt_sweep.uninterrupted));
 
       (* 1. Small recurring array (4 KiB < 4 MiB stated threshold). *)
       let ctx, small_routine, small_x, small_y =

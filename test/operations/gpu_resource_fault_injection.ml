@@ -812,12 +812,14 @@ let () =
         && ac_after_third.AC.pools_freed = ac_after_exec_fail.AC.pools_freed
         && mods_unloaded_delta >= mods_loaded_delta));
   (* gh-ocannl-2793: a failed capture's teardown ends and destroys the capture, absorbing only the
-     driver's own error; a Ctrl-C during the teardown propagates. Last: a [Break] there can leave
-     the stream capturing, which no later claim should meet. *)
+     driver's own error; a Ctrl-C during the teardown propagates. Each point runs a fresh routine on
+     a fresh context, so a [Break] that left a capture open is not met by the next point; the
+     uninterrupted run must reach the injected failure, so the sweep ends where the teardown ends.
+     Last: a [Break] there can leave the stream capturing, which no later claim should meet. *)
   in_leg ~leg:gpu_graph_leg
     "gpu graph capture: a Break at each sampled allocation of a failed capture's teardown escapes"
     (fun label ->
-      let ctx, routine = make_graph_routine ~name:"grfi_gc_interrupt" seg_comp in
+      let runs = ref 0 and reached = ref false in
       let result =
         Interrupt_sweep.run
           ~within:
@@ -825,11 +827,22 @@ let () =
                  String.is_substring frame ~substring:"Graph.end_capture"
                  || String.is_substring frame ~substring:"Graph.destroy"))
           (fun () ->
+            Int.incr runs;
+            reached := false;
+            let ctx, routine =
+              make_graph_routine ~name:(Printf.sprintf "grfi_gc_interrupt_%d" !runs) seg_comp
+            in
             FI.with_callback
               (fun seen ->
-                if FI.equal_point seen FI.Graph_capture_end then
-                  failwith "gh2793 injected graph capture failure")
+                if FI.equal_point seen FI.Graph_capture_end then (
+                  reached := true;
+                  failwith "gh2793 injected graph capture failure"))
               ~f:(fun () -> ignore (Context.run ctx routine : Context.t)))
       in
       Interrupt_sweep.report "graph capture teardown" result;
-      p label (Interrupt_sweep.escapes result))
+      p label
+        (Interrupt_sweep.escapes result && !reached
+        &&
+        match result.Interrupt_sweep.uninterrupted with
+        | Error (Failure m) -> String.is_substring m ~substring:"gh2793 injected"
+        | Ok () | Error _ -> false))

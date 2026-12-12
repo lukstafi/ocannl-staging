@@ -85,4 +85,4 @@ let () =
             | Ok _ | Error (SO.Classified _) -> ())
       in
       Interrupt_sweep.report "free-memory query" result;
-      p label (Interrupt_sweep.escapes result))
+      p label (Interrupt_sweep.escapes result && Result.is_ok result.Interrupt_sweep.uninterrupted))

@@ -297,20 +297,34 @@ let attempt_all actions =
   Option.iter !deferred ~f:(fun (exn, backtrace) ->
       Stdlib.Printexc.raise_with_backtrace exn backtrace)
 
+(* A compiler process a multi-unit compile starts: allocated before the start, so that the store
+   recording a started process allocates nothing and cannot be interrupted. *)
+type compiler_slot = {
+  mutable channel : Stdlib.out_channel;
+  mutable pid : int;
+  mutable running : bool;
+}
+
 (* [f temp], where [temp make] allocates a temporary by [make] and owns it from the moment [make]
    returns: every owned temporary is removed whether [f] answers or raises. The probes contain only
    the filesystem's and the process layer's refusals, so an interrupt propagates through them
    (gh-ocannl-2793) and must not leave their files behind. *)
 let with_temporaries f =
+  (* The slot exists before the temporary does, and is filled by a store that cannot be interrupted:
+     a temporary [make] has returned is never unowned. *)
   let owned = ref [] in
   let temp make =
-    let path = make () in
-    owned := path :: !owned;
-    path
+    let slot = ref "" in
+    owned := slot :: !owned;
+    slot := make ();
+    !slot
   in
   Exn.protect
     ~f:(fun () -> f temp)
-    ~finally:(fun () -> attempt_all (List.map !owned ~f:(fun path () -> Stdlib.Sys.remove path)))
+    ~finally:(fun () ->
+      attempt_all
+        (List.map !owned ~f:(fun slot () ->
+             if not (String.is_empty !slot) then Stdlib.Sys.remove !slot)))
 
 (* Probe whether the configured compiler accepts [flags] on the translation unit [data]. [`Compile]
    is compile-only ([-c]); [`Link] builds a full executable ([data] must define [main]), catching
@@ -1671,113 +1685,137 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
      source a failure names. *)
   let _rc, _cmdline, temp_log, source_note =
     match f_paths with
-    | [ f_path ] ->
-        let temp_log = Stdlib.Filename.temp_file "ocannl_cc_" ".log" in
-        let _cmdline : string =
-          (* Quoted for the same reason as the probes': these paths sit under the build or the
-             system temp directory, either of which can contain whitespace, and an unquoted one
-             splits into arguments and fails every compile with a "this is a bug in OCANNL" report
-             against a command the shell never saw whole. *)
-          Printf.sprintf "%s %s %s -o %s %s > %s 2>&1" (compiler_command ())
-            (Stdlib.Filename.quote f_path) (kernel_compiler_flags ())
-            (Stdlib.Filename.quote libname) kernel_link_flags (Stdlib.Filename.quote temp_log)
-        in
-        (* Debug: log the command if debugging is enabled *)
-        [%log3 "command", _cmdline];
-        let _rc : int = Stdlib.Sys.command _cmdline in
-        (* The compiler was the source's only reader: without debug files nothing else needs it. *)
-        if not retain_debug then remove f_path;
-        (_rc, _cmdline, temp_log, source_note_of f_path)
+    | [ f_path ] -> (
+        (* The same ownership as the multi-unit case below (gh-ocannl-2793). *)
+        let log_slot = ref "" in
+        match
+          log_slot := Stdlib.Filename.temp_file "ocannl_cc_" ".log";
+          let temp_log = !log_slot in
+          let _cmdline : string =
+            (* Quoted for the same reason as the probes': these paths sit under the build or the
+               system temp directory, either of which can contain whitespace, and an unquoted one
+               splits into arguments and fails every compile with a "this is a bug in OCANNL" report
+               against a command the shell never saw whole. *)
+            Printf.sprintf "%s %s %s -o %s %s > %s 2>&1" (compiler_command ())
+              (Stdlib.Filename.quote f_path) (kernel_compiler_flags ())
+              (Stdlib.Filename.quote libname) kernel_link_flags (Stdlib.Filename.quote temp_log)
+          in
+          (* Debug: log the command if debugging is enabled *)
+          [%log3 "command", _cmdline];
+          let _rc : int = Stdlib.Sys.command _cmdline in
+          (* The compiler was the source's only reader: without debug files nothing else needs
+             it. *)
+          if not retain_debug then remove f_path;
+          (_rc, _cmdline, temp_log, source_note_of f_path)
+        with
+        | result -> result
+        | exception exn ->
+            let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+            attempt_all
+              ((fun () -> if not (String.is_empty !log_slot) then remove !log_slot)
+               :: (if retain_debug then [] else [ (fun () -> remove f_path) ])
+              @ if library_owned then [ (fun () -> remove libname) ] else []);
+            Stdlib.Printexc.raise_with_backtrace exn backtrace)
     | _ -> (
         (* gh-ocannl-1603: several translation units, each compiled to an object by its own compiler
            process, all at once, then linked into the one library. Everything a process needs is
            prepared before the first starts; the objects and the compile logs are this compilation's
            temporaries, removed on every path. *)
-        let owned = ref []
-        and running = ref [] in
+        (* Ownership (gh-ocannl-2793): each temporary and each compiler process gets its slot
+           before it is acquired, and the slot is filled by a store that cannot be interrupted,
+           so an exception -- an interrupt propagates through this compile -- arriving at any
+           point after an acquisition returns finds what was acquired: the unwind closes and reaps
+           the compilers still running, then removes every temporary, sources included unless
+           debug files keep them. The one window left is inside the standard library's own
+           acquisition, which has not handed the resource back. *)
+        let files = ref []
+        and compilers = ref [] in
         let temp suffix =
-          let path = Stdlib.Filename.temp_file "ocannl_cc_" suffix in
-          owned := path :: !owned;
-          path
+          let slot = ref "" in
+          files := slot :: !files;
+          slot := Stdlib.Filename.temp_file "ocannl_cc_" suffix;
+          !slot
         in
-        let reap process =
-          match Unix.close_process_out process with
-          | Unix.WEXITED rc -> rc
-          | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 255
-          | exception Unix.Unix_error _ -> 255
+        let start command =
+          let slot = { channel = Stdlib.stdout; pid = -1; running = false } in
+          compilers := slot :: !compilers;
+          match Unix.open_process_out command with
+          | process ->
+              slot.channel <- process;
+              slot.running <- true;
+              slot.pid <- Unix.process_out_pid process;
+              Some slot
+          | exception Unix.Unix_error _ -> None
         in
-        (* On the unwind, by pid: an interrupted [close_process_out] may already have forgotten the
-           process, and a compiler left running would write its log after the log is removed. *)
-        let reap_by_pid (process, pid) () =
-          Stdlib.close_out_noerr process;
-          ignore (Unix.waitpid [] pid : int * Unix.process_status)
+        let reap slot =
+          let status = Unix.close_process_out slot.channel in
+          slot.running <- false;
+          match status with Unix.WEXITED rc -> rc | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 255
         in
-        let units, exits =
-          try
-            let units =
-              List.map f_paths ~f:(fun f_path ->
-                  let obj = temp ".o" in
-                  let log = temp ".log" in
-                  let command =
-                    Printf.sprintf "%s -c %s %s -fPIC -o %s > %s 2>&1" (compiler_command ())
-                      (Stdlib.Filename.quote f_path) (kernel_compiler_flags ())
-                      (Stdlib.Filename.quote obj) (Stdlib.Filename.quote log)
-                  in
-                  [%log3 "command", command];
-                  (f_path, obj, log, command))
-            in
-            let started =
-              List.map units ~f:(fun (_, _, _, command) ->
-                  match Unix.open_process_out command with
-                  | process ->
-                      running := (process, Unix.process_out_pid process) :: !running;
-                      Some process
-                  | exception Unix.Unix_error _ -> None)
-            in
-            let exits =
-              List.map started ~f:(function
-                | None -> 127
-                | Some process ->
-                    let rc = reap process in
-                    running := List.filter !running ~f:(fun (p, _) -> not (phys_equal p process));
-                    rc)
-            in
-            (units, exits)
-          with exn ->
-            (* Preparing or running the compilers raised -- an interrupt propagates through them
-               (gh-ocannl-2793): the compilers already started are reaped before the files they
-               write are removed, and every temporary is. *)
+        let reap_on_unwind slot () =
+          if slot.running then (
+            slot.running <- false;
+            match Unix.close_process_out slot.channel with
+            | _ -> ()
+            (* An interrupted [close_process_out] already took the process out of the table: only
+               its pid is left to wait for. *)
+            | exception Unix.Unix_error (Unix.EBADF, _, _) when slot.pid > 0 ->
+                ignore (Unix.waitpid [] slot.pid : int * Unix.process_status))
+        in
+        let remove_all paths = attempt_all (List.map paths ~f:(fun path () -> remove path)) in
+        match
+          let units =
+            List.map f_paths ~f:(fun f_path ->
+                let obj = temp ".o" in
+                let log = temp ".log" in
+                let command =
+                  Printf.sprintf "%s -c %s %s -fPIC -o %s > %s 2>&1" (compiler_command ())
+                    (Stdlib.Filename.quote f_path) (kernel_compiler_flags ())
+                    (Stdlib.Filename.quote obj) (Stdlib.Filename.quote log)
+                in
+                [%log3 "command", command];
+                (f_path, obj, log, command))
+          in
+          let started = List.map units ~f:(fun (_, _, _, command) -> start command) in
+          let exits =
+            List.map started ~f:(function
+              | None -> 127
+              | Some slot -> ( try reap slot with Unix.Unix_error _ -> 255))
+          in
+          Translation_units.record (List.length units);
+          if not retain_debug then remove_all (List.map units ~f:(fun (f_path, _, _, _) -> f_path));
+          let objects = List.map units ~f:(fun (_, obj, _, _) -> obj) in
+          match List.find (List.zip_exn units exits) ~f:(fun (_, rc) -> rc <> 0) with
+          | Some ((f_path, _, log, command), rc) ->
+              remove_all
+                (objects
+                @ List.filter_map units ~f:(fun (_, _, other, _) ->
+                    Option.some_if (not (String.equal other log)) other));
+              (rc, command, log, source_note_of f_path)
+          | None ->
+              remove_all (List.map units ~f:(fun (_, _, log, _) -> log));
+              let temp_log = temp ".log" in
+              let command =
+                Printf.sprintf "%s %s %s -o %s %s > %s 2>&1" (compiler_command ())
+                  (String.concat ~sep:" " (List.map objects ~f:Stdlib.Filename.quote))
+                  (kernel_compiler_flags ()) (Stdlib.Filename.quote libname) kernel_link_flags
+                  (Stdlib.Filename.quote temp_log)
+              in
+              [%log3 "command", command];
+              let rc = Stdlib.Sys.command command in
+              remove_all objects;
+              (rc, command, temp_log, source_note_of (List.hd_exn f_paths))
+        with
+        (* The log a failure reports is handed to the caller, which reads and removes it. *)
+        | result -> result
+        | exception exn ->
             let backtrace = Stdlib.Printexc.get_raw_backtrace () in
             attempt_all
-              (List.map !running ~f:reap_by_pid
-              @ List.map !owned ~f:(fun path () -> remove path)
-              @ if retain_debug then [] else List.map f_paths ~f:(fun path () -> remove path));
-            Stdlib.Printexc.raise_with_backtrace exn backtrace
-        in
-        Translation_units.record (List.length units);
-        if not retain_debug then List.iter units ~f:(fun (f_path, _, _, _) -> remove f_path);
-        let remove_objects () = List.iter units ~f:(fun (_, obj, _, _) -> remove obj) in
-        let failed = List.find (List.zip_exn units exits) ~f:(fun (_, rc) -> rc <> 0) in
-        match failed with
-        | Some ((f_path, _, log, command), rc) ->
-            List.iter units ~f:(fun (_, _, other, _) ->
-                if not (String.equal other log) then remove other);
-            remove_objects ();
-            (rc, command, log, source_note_of f_path)
-        | None ->
-            List.iter units ~f:(fun (_, _, log, _) -> remove log);
-            let temp_log = Stdlib.Filename.temp_file "ocannl_cc_" ".log" in
-            let command =
-              Printf.sprintf "%s %s %s -o %s %s > %s 2>&1" (compiler_command ())
-                (String.concat ~sep:" "
-                   (List.map units ~f:(fun (_, obj, _, _) -> Stdlib.Filename.quote obj)))
-                (kernel_compiler_flags ()) (Stdlib.Filename.quote libname) kernel_link_flags
-                (Stdlib.Filename.quote temp_log)
-            in
-            [%log3 "command", command];
-            let rc = Stdlib.Sys.command command in
-            remove_objects ();
-            (rc, command, temp_log, source_note_of (List.hd_exn f_paths)))
+              (List.map !compilers ~f:reap_on_unwind
+              @ List.map !files ~f:(fun slot () -> if not (String.is_empty !slot) then remove !slot)
+              @ (if retain_debug then [] else List.map f_paths ~f:(fun path () -> remove path))
+              @ if library_owned then [ (fun () -> remove libname) ] else []);
+            Stdlib.Printexc.raise_with_backtrace exn backtrace)
   in
   if _rc <> 0 then (
     let compiler_output =

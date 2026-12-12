@@ -3935,7 +3935,10 @@
   arrayjit.ir
   arrayjit.context)
  (preprocess
-  (pps ppx_here ppx_ocannl)))
+  (pps ppx_here ppx_ocannl))
+ ; The probe cache would put its directory in the private temp directory.
+ (action
+  (run %{test} --ocannl_cc_backend_probe_cache=false)))
 
 ; gh-ocannl-1077: a cc kernel that compiles but fails at dlopen surfaces as a typed Backend_link
 ; cause, and autotune does not absorb it. The compiler command renames `expf` to a symbol nothing
