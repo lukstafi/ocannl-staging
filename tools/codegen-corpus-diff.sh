@@ -32,11 +32,14 @@
 # is counted by extension on stderr and not compared. A file a process names after itself
 # (Utils.owned_artifact_name: `<kernel>_pid<N>_n<nonce>_run<K>.<ext>`) is harvested with the pid
 # and the nonce, which no two runs share, written `_pidX_nX_`; two files of one alias left with one
-# name (two processes compiling one kernel at one run id) keep both, the later ones suffixed
-# `.dup<K>` in the order found. Each corpus file is compared byte for byte;
+# name (two processes compiling one kernel at one run id) are all renamed by the checksum of their
+# text with the counters below renamed, `.<crc>-<size>`, so they pair by content whatever order
+# they were found in. Each corpus file is compared byte for byte;
 # a file that differs is compared again with the counters the lowering mints renamed canonically,
 # by first appearance, in each file: loop symbols `i<N>` (also inside the Grid rendering's
-# `i<N>_chunk`, `i<N>_lo`, `i<N>_hi`) and scope-local ids `v<N>_`. Equal after that, a bijective
+# `i<N>_chunk`, `i<N>_lo`, `i<N>_hi`) and scope-local ids `v<N>_`. Only a counter the code itself
+# names is renamed, wherever it appears (a routine log's label spells its symbol); one that appears
+# only inside a string literal or a comment keeps its digits. Equal after that, a bijective
 # renaming of those counters relates the two: the file is RENUMBERED, not a difference. A tensor
 # node's id (`n<N>`) is the model's, not a counter the lowering mints, and is not renamed.
 #
@@ -49,7 +52,10 @@
 #               on one side only, an alias one side lacks);
 # then a closing `codegen-corpus-diff:` verdict line with the counts. PATH is
 # `MODE/ALIAS/PATH-UNDER-_build/default` (MODE `plain` or `logged`). A test's own verdict is
-# otherwise not read: the environment above can fail a golden on both sides alike.
+# otherwise not read: the environment above can fail a golden on both sides alike. A rule two
+# aliases share (a target both depend on) runs once, under the first alias in sorted order, so
+# its files are that alias's on both sides; a change to the dune rules themselves that moves them
+# shows as REMOVED and ADDED, never as silence.
 # --out DIR keeps both trees (DIR/base, DIR/head), each side's per-alias statuses
 # (DIR/base.status, DIR/head.status: `MODE ALIAS EXIT FILES`), its dune logs (DIR/logs) and the
 # diff (DIR/corpus.diff); DIR must not exist yet.
@@ -57,7 +63,9 @@
 # Each alias is a dune invocation of its own, so the run costs the aliases' tests plus a dune start
 # per alias, on each side, twice with --logged; it takes no fleet slot itself: on a fleet box run
 # it under `fleet-worker.sh execution slot` (with `--cpu` when the backend holds no GPU). -j N is
-# passed to dune. Library builds are shared through the dune cache; `--cache=enabled-except-user-
+# passed to dune. It drives dune directly, without tools/test-run.sh's device-health probe or
+# per-test and width caps: the corpus the rows owe is cc's, and a GPU backend's run in a GPU slot
+# stalls on a hung device as a bare dune would. Library builds are shared through the dune cache; `--cache=enabled-except-user-
 # rules` keeps a rule running a test from being restored from it instead of run.
 #
 # Exit status: 0 every corpus file is identical or RENUMBERED and every alias's status agrees;
@@ -181,11 +189,28 @@ mkdir -p "$out/logs" || die "cannot create $out"
 modes=plain
 [ "$logged" = 0 ] || modes="plain logged"
 
+# canon FILE: FILE with the minted counters renamed canonically, by first appearance.
+canon() {
+  perl -0777 -ne 'my (%i, %v, $n);
+    (my $code = $_) =~ s{"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*}{ }gs;
+    $n = 0; $i{$1} //= $n++ while $code =~ /\bi(\d+)(?=\b|_(?:chunk|lo|hi)\b)/g;
+    $n = 0; $v{$1} //= $n++ while $code =~ /\bv(\d+)_/g;
+    s/\bi(\d+)(?=\b|_(?:chunk|lo|hi)\b)/exists $i{$1} ? "i#$i{$1}" : "i$1"/ge;
+    s/\bv(\d+)_/exists $v{$1} ? "v#$v{$1}_" : "v$1_"/ge;
+    print' "$1"
+}
+
 # harvest BUILD-DEFAULT DEST: move every file under a build_files directory of BUILD-DEFAULT into
 # DEST (path-preserving) when its extension is in the corpus, delete the others after counting
 # them in $tmp/other; print how many moved.
 harvest() {
-  local src=$1 dest=$2 f rel to k n=0
+  local src=$1 dest=$2 f rel to n=0
+  : >"$tmp/found"
+  if [ -d "$src" ]; then
+    find "$src" -path '*/build_files/*' -type f -print0 >"$tmp/found" 2>"$tmp/find.err" || {
+      cat "$tmp/find.err" >&2; die "cannot list the files under $src"; }
+  fi
+  : >"$tmp/clashes"
   while IFS= read -r -d '' f; do
     rel=${f#"$src"/}
     case $f in
@@ -195,20 +220,38 @@ harvest() {
             rel=$(printf '%s\n' "$rel" | sed -E 's/_pid[0-9]+_n[0-9a-f]+_run([0-9]+)/_pidX_nX_run\1/g') ||
               die "cannot rename $f" ;;
         esac
-        to=$rel k=1
-        while [ -e "$dest/$to" ]; do k=$((k + 1)); to=$rel.dup$k; done
+        to=$rel
+        if [ -e "$dest/$rel" ] || [ -e "$dest/$rel.clash" ]; then
+          # Two processes left one name: every file of the name is renamed below by its content.
+          [ -e "$dest/$rel.clash" ] || { mv "$dest/$rel" "$dest/$rel.clash.0" && : >"$dest/$rel.clash" &&
+            printf '%s\n' "$rel" >>"$tmp/clashes"; } || die "cannot set $rel aside"
+          to=$rel.clash.$n
+        fi
         mkdir -p "$dest/$(dirname -- "$to")" && mv "$f" "$dest/$to" || die "cannot move $f"
         n=$((n + 1)) ;;
       *) case ${f##*/} in *.*) echo "${f##*.}" ;; *) echo "(none)" ;; esac >>"$tmp/other" ;;
     esac
-  done < <(find "$src" -path '*/build_files/*' -type f -print0 2>/dev/null)
-  find "$src" -type d -name build_files -prune -exec rm -rf {} + 2>/dev/null
+  done <"$tmp/found"
+  # A name several processes left: each of its files is named by the checksum of its canonical
+  # text (canon below), so the same multiset of contents, up to renumbering, gets the same names
+  # whatever order the files were found in.
+  while IFS= read -r rel; do
+    rm -f "$dest/$rel.clash" || die "cannot clear $rel"
+    for f in "$dest/$rel".clash.*; do
+      to=$rel.$(canon "$f" | cksum | awk '{ print $1 "-" $2 }')
+      while [ -e "$dest/$to" ]; do to=$to+; done
+      mv "$f" "$dest/$to" || die "cannot rename $f"
+    done
+  done <"$tmp/clashes"
+  if [ -d "$src" ]; then
+    find "$src" -type d -name build_files -prune -exec rm -rf {} + || die "cannot clear the build_files/ under $src"
+  fi
   echo "$n"
 }
 
 # build ROLE SHA: build every alias of every mode at SHA, harvesting each into $out/ROLE/MODE/ALIAS.
 build() {
-  local role=$1 sha=$2 mode alias bdir rc n total=0 k=0
+  local role=$1 sha=$2 mode alias bdir rc n total=0 k=0 per_mode
   git -C "$repo" -c core.hooksPath=/dev/null worktree add --detach --quiet "$wt" "$sha" \
     >"$tmp/log" 2>&1 || { cat "$tmp/log" >&2; die "$role: cannot check $sha out in a worktree"; }
   wt_added=1
@@ -216,6 +259,7 @@ build() {
   : >"$out/$role.status"
   for mode in $modes; do
     bdir=$wt/_build_$mode
+    per_mode=0
     while IFS= read -r alias; do
       k=$((k + 1))
       rc=0
@@ -231,12 +275,15 @@ build() {
       fi
       n=$(harvest "$bdir/default" "$out/$role/$mode/${alias#@}") || exit 2
       printf '%s %s %s %s\n' "$mode" "$alias" "$rc" "$n" >>"$out/$role.status"
-      total=$((total + n))
+      per_mode=$((per_mode + n))
     done <"$tmp/aliases"
+    # Each mode asked for is a corpus of its own: one that went blind is no verdict, whatever the
+    # other mode found.
+    [ "$per_mode" -gt 0 ] || {
+      tail -n 30 "$out/logs/$role.$k.log" >&2
+      die "$role ($sha): no emitted source under any build_files/ of $n_aliases alias(es) in the $mode build: nothing to compare"; }
+    total=$((total + per_mode))
   done
-  [ "$total" -gt 0 ] || {
-    tail -n 30 "$out/logs/$role.1.log" >&2
-    die "$role ($sha): no emitted source under any build_files/ of $n_aliases alias(es): nothing to compare"; }
   echo "$me: $role ${sha:0:12}: $total file(s) from $n_aliases alias(es), modes: $modes" >&2
   remove_tree
 }
@@ -254,13 +301,6 @@ while read -r mode alias bs hs; do
   statuses=$((statuses + 1))
 done <"$tmp/statuses"
 
-# canon FILE: FILE with the minted counters renamed canonically, by first appearance.
-canon() {
-  perl -0777 -ne 'my (%i, %v);
-    s/\bi(\d+)(?=\b|_(?:chunk|lo|hi)\b)/"i#" . ($i{$1} \/\/= scalar keys %i)/ge;
-    s/\bv(\d+)_/"v#" . ($v{$1} \/\/= scalar keys %v) . "_"/ge;
-    print' "$1"
-}
 (cd "$out/base" && find . -type f) | sed 's|^\./||' | env LC_ALL=C sort >"$tmp/base.files"
 (cd "$out/head" && find . -type f) | sed 's|^\./||' | env LC_ALL=C sort >"$tmp/head.files"
 env LC_ALL=C comm -23 "$tmp/base.files" "$tmp/head.files" >"$tmp/removed"

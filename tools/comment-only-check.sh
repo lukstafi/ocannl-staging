@@ -14,13 +14,15 @@
 #             names what in the file can see a position: `__LOC__`-family identifiers, `assert`, and
 #             each extension node by name (`%here`, `%op`, ... may embed their own location, so a
 #             golden printing one, a `~here` file:line, can still move);
-#   PROSE     a Markdown file (`.md`): documentation by definition, not compared;
+#   PROSE     a Markdown file (`.md`), a regular file before and after: documentation by
+#             definition, not compared;
 #   CODE      an OCaml source whose trees differ; the line names where the first differing
 #             top-level item starts at BASE and at HEAD;
 #   ADDED / DELETED  an OCaml source on one side only;
-#   MODE      the file's mode changed;
+#   MODE      the file's mode changed (a Markdown file's too);
 #   UNPARSED  an OCaml source one side of which does not parse;
-#   UNCHECKED every other file: a dune file, a script, a golden, C, a symlink... -- nothing outside
+#   UNCHECKED every other file: a dune file, a script, a golden, C, a symlink or submodule (even
+#             one named `.md`), a file type change... -- nothing outside
 #             the allowlist is shown comment-only, since comments there can carry meaning (a dune
 #             file's `; ocannl-backend:` marker is a comment a scan reads).
 # The tree comparison is tools/comment_only_check.ml's, run under the toplevel with the compiler's
@@ -77,6 +79,9 @@ trap 'rm -rf "${tmp:?}"' EXIT
 git -C "$repo" diff --raw -z --no-renames --no-abbrev --no-ext-diff --no-textconv "$base" "$head" \
   -- ${scope[@]+"${scope[@]}"} >"$tmp/raw" 2>"$tmp/err" || { cat "$tmp/err" >&2; die "git diff failed"; }
 
+# A file's type and mode come before its extension: a symlink, a submodule or a mode change is
+# never prose or comment-only, whatever the path says.
+regular() { case $1 in 100644 | 100755) return 0 ;; *) return 1 ;; esac; }
 # Each `--raw -z` record is `:OLDMODE NEWMODE OLDSHA NEWSHA STATUS` and the path, NUL-terminated.
 : >"$tmp/report"
 args=() n=0 k=0
@@ -85,21 +90,27 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
   set -- $meta
   [ $# = 5 ] || die "cannot read git's raw diff record '$meta'"
   omode=${1#:} nmode=$2 osha=$3 nsha=$4 status=$5
-  case $path in
-    *.md) printf 'PROSE\t%s\n' "$path" >>"$tmp/report"; continue ;;
-    *.ml | *.mli) ;;
-    *) printf 'UNCHECKED\t%s\n' "$path" >>"$tmp/report"; continue ;;
+  class=
+  case $path in *.md) kind=prose ;; *.ml | *.mli) kind=ocaml ;; *) kind=other ;; esac
+  case $kind/$status in
+    other/*) class=UNCHECKED ;;
+    */A) regular "$nmode" || class=UNCHECKED ;;
+    */D) regular "$omode" || class=UNCHECKED ;;
+    */M) if ! regular "$omode" || ! regular "$nmode"; then class=UNCHECKED
+         elif [ "$omode" != "$nmode" ]; then class=MODE
+         fi ;;
+    *) class=UNCHECKED ;;
   esac
-  case $status in
-    A) printf 'ADDED\t%s\n' "$path" >>"$tmp/report"; continue ;;
-    D) printf 'DELETED\t%s\n' "$path" >>"$tmp/report"; continue ;;
-    M) ;;
-    *) printf 'UNCHECKED\t%s\n' "$path" >>"$tmp/report"; continue ;;
-  esac
-  if [ "$omode" != "$nmode" ]; then
-    printf 'MODE\t%s\n' "$path" >>"$tmp/report"; continue
+  if [ -z "$class" ]; then
+    case $kind/$status in
+      prose/*) class=PROSE ;;
+      ocaml/A) class=ADDED ;;
+      ocaml/D) class=DELETED ;;
+    esac
   fi
-  case $nmode in 100644 | 100755) ;; *) printf 'UNCHECKED\t%s\n' "$path" >>"$tmp/report"; continue ;; esac
+  if [ -n "$class" ]; then
+    printf '%s\t%s\n' "$class" "$path" >>"$tmp/report"; continue
+  fi
   k=$((k + 1))
   git -C "$repo" cat-file blob "$osha" >"$tmp/$k.base" 2>"$tmp/err" &&
     git -C "$repo" cat-file blob "$nsha" >"$tmp/$k.head" 2>>"$tmp/err" || {
