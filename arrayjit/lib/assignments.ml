@@ -603,1200 +603,1216 @@ let mark_aliases (c : t) : aliases_marked =
     | Fetch _ | Accum_op _ | Set_vec_unop _ -> ());
   Aliases_marked c
 
-let%track4_sexp lower_marked ?(static_indices = []) (Aliases_marked code) =
-  let open Indexing in
-  (* gh-490 symbolic extents: wrap a loop body in [index < value] when the loop iterates a
-     symbolic-extent axis AND the extent's symbol is among the routine's bindings (so the value is a
-     kernel parameter). An unbound extent symbol keeps the maximum-extent semantics: the loop covers
-     the whole (max-sized) buffer, exactly as if the extent were written concretely. *)
-  let bound_extent ~(projections : Indexing.projections) iter =
-    match
-      List.Assoc.find projections.extent_syms
-        ~equal:(Option.equal Indexing.equal_symbol)
-        (Some iter)
-    with
-    | Some sym when List.mem static_indices sym ~equal:Indexing.equal_static_symbol -> Some sym
-    | _ -> None
-  in
-  let guard_below_extent ~index (sym : Indexing.static_symbol) body =
-    let iprec = Ops.index_prec () in
-    let cond =
-      Low_level.Binop
-        ( Ops.Cmplt,
-          (Low_level.Embed_index (Indexing.Iterator index), iprec),
-          (Low_level.Embed_index (Indexing.Iterator sym.Indexing.static_symbol), iprec) )
-    in
-    Low_level.If { cond = (cond, iprec); body }
-  in
-  let extent_guard ~(projections : Indexing.projections) ~index ~iter body =
-    match bound_extent ~projections iter with
-    | Some sym -> guard_below_extent ~index sym body
-    | None -> body
-  in
-  (* Apply left padding offsets to convert from semantic to buffer indices. Semantic indices can be
-     negative (e.g., -1 for convolution padding), but buffer indices must be non-negative. Adding
-     left_padding converts semantic to buffer space.
+(* The lowering of {!to_low_level}, as named stages. The loop-nest half, from here to
+   [with_product_loops], builds loop nests from [Indexing.projections] and names no type of this
+   file ([t], [leaf], [buffer], [accum_rhs]) in any signature: it is the projection-to-nest builder
+   gh-ocannl-852 can move below the assignments layer. The comp half, from [get] on, lowers the
+   leaves of [t] through it. [static_indices] -- the routine's bindings -- is the one parameter the
+   stages share. *)
 
-     A [Concat] axis cannot arrive here: the loop nest around this access iterates a concatenation's
-     segments one at a time, so what reaches an access index is the segment's own iterator. Shifting
-     the axis would have to shift every segment's loop bounds instead, which is not a rewrite of one
-     index -- hence the explicit refusal rather than a guess. *)
-  let apply_padding_offset (tn : Tn.t) (idcs : Indexing.axis_index array) :
-      Indexing.axis_index array =
-    match Tn.get_padding tn with
-    | None -> idcs
-    | Some (padding_arr, _) ->
-        Array.mapi idcs ~f:(fun i idx ->
-            if i >= Array.length padding_arr then idx
+(* gh-490 symbolic extents: wrap a loop body in [index < value] when the loop iterates a
+   symbolic-extent axis AND the extent's symbol is among the routine's bindings (so the value is a
+   kernel parameter). An unbound extent symbol keeps the maximum-extent semantics: the loop covers
+   the whole (max-sized) buffer, exactly as if the extent were written concretely. *)
+let bound_extent ~static_indices ~(projections : Indexing.projections) iter =
+  match
+    List.Assoc.find projections.extent_syms ~equal:(Option.equal Indexing.equal_symbol) (Some iter)
+  with
+  | Some sym when List.mem static_indices sym ~equal:Indexing.equal_static_symbol -> Some sym
+  | _ -> None
+
+let guard_below_extent ~index (sym : Indexing.static_symbol) body =
+  let iprec = Ops.index_prec () in
+  let cond =
+    Low_level.Binop
+      ( Ops.Cmplt,
+        (Low_level.Embed_index (Indexing.Iterator index), iprec),
+        (Low_level.Embed_index (Indexing.Iterator sym.Indexing.static_symbol), iprec) )
+  in
+  Low_level.If { cond = (cond, iprec); body }
+
+let extent_guard ~static_indices ~(projections : Indexing.projections) ~index ~iter body =
+  match bound_extent ~static_indices ~projections iter with
+  | Some sym -> guard_below_extent ~index sym body
+  | None -> body
+
+(* Apply left padding offsets to convert from semantic to buffer indices. Semantic indices can be
+   negative (e.g., -1 for convolution padding), but buffer indices must be non-negative. Adding
+   left_padding converts semantic to buffer space.
+
+   A [Concat] axis cannot arrive here: the loop nest around this access iterates a concatenation's
+   segments one at a time, so what reaches an access index is the segment's own iterator. Shifting
+   the axis would have to shift every segment's loop bounds instead, which is not a rewrite of one
+   index -- hence the explicit refusal rather than a guess. *)
+let apply_padding_offset (tn : Tn.t) (idcs : Indexing.axis_index array) : Indexing.axis_index array
+    =
+  match Tn.get_padding tn with
+  | None -> idcs
+  | Some (padding_arr, _) ->
+      Array.mapi idcs ~f:(fun i idx ->
+          if i >= Array.length padding_arr then idx
+          else
+            let left_pad = padding_arr.(i).Ops.left in
+            if left_pad = 0 then idx
             else
-              let left_pad = padding_arr.(i).Ops.left in
-              if left_pad = 0 then idx
-              else
-                match idx with
-                | Fixed_idx n -> Fixed_idx (n + left_pad)
-                | Iterator s -> affine ~symbols:[ (1, s) ] ~offset:left_pad
-                | Affine { symbols; offset } -> affine ~symbols ~offset:(offset + left_pad)
-                | Sub_axis -> Sub_axis
-                | Concat _ ->
-                    raise
-                    @@ Utils.User_error
-                         [%string
-                           "Assignments.to_low_level: a concatenated axis cannot carry a padding \
-                            shift (node %{Tn.debug_name tn}, axis %{i#Int}); the segments of a \
-                            concatenation are iterated one loop each, so an access index is always \
-                            a segment's own iterator"])
-  in
-  let is_padded tn = Option.is_some (Tn.get_padding tn) in
-  (* gh-504 clamped windows: a padded ([=]-mode) max-family window spec registers no margin demand
-     (see [Row.solve_proj_equations]'s [clamp_padded]), so its semantic indices can escape the
-     operand's valid region; the clamp is rendered here as a range guard on the accumulation
-     statement — an out-of-range position contributes the accumulation identity, which is the same
-     as not visiting it. [index_interval] bounds a semantic index over the loop ranges of its
-     symbols; [`Unbounded] when a symbol's range is unknown (e.g. a static routine binding), leaving
-     the access unguarded (conservative: such accesses are in-range by construction). A bound the
-     host integer cannot represent is [`Overflow], never a wrapped range: a wrapped bound can look
-     in range and drop a guard the access needs, so the caller keeps both guards. *)
-  let index_interval ~sizes (idx : Indexing.axis_index) =
-    let exception Range_overflow in
-    let add a b =
-      let c = a + b in
-      if Bool.equal (a >= 0) (b >= 0) && not (Bool.equal (c >= 0) (a >= 0)) then
-        raise Range_overflow
-      else c
-    in
-    let mul a b =
-      if a = 0 || b = 0 then 0
-      else
-        let c = a * b in
-        if c / a <> b || (a = -1 && b = Int.min_value) || (b = -1 && a = Int.min_value) then
-          raise Range_overflow
-        else c
-    in
-    match
-      Option.bind (Indexing.affine_terms idx)
-        ~f:
-          (Indexing.affine_range ~add ~mul ~range:(fun s ->
-               Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
-    with
-    | Some range -> `Bounded range
-    | None -> `Unbounded
-    | exception Range_overflow -> `Overflow
-  in
-  (* Range-guard conditions for the axes of an access at (semantic, pre-padding-shift) [idcs] that
-     can escape the operand's valid region [0, N) — unless the escape is covered by committed
-     margins holding this accumulation's neutral element (the physical-halo mechanism). A covered
-     READ is exact: the margins hold the neutral element, so the escaped positions contribute the
-     identity. A covered WRITE (a padded window's transpose: a padded convolution's input gradient)
-     stores the padding positions' contributions into the margins; it stays unguarded so the hot
-     loop carries no per-element test, and sets [covered_write], whose writer re-establishes the
-     committed value after its loop nest (gh-ocannl-1496, [margin_restores]). *)
-  let clamp_conds ?covered_write ~accum ~sizes (tn : Tn.t) (idcs : Indexing.axis_index array) :
-      Low_level.scalar_arg list =
-    let padding = Tn.get_padding tn in
-    let sem_dims = Tn.dims_without_padding tn in
-    let idcs, sem_dims =
-      if Array.exists idcs ~f:(function Indexing.Sub_axis -> true | _ -> false) then (
-        (* Sub_axis indices describe one flat address, not independently bounded coordinates. The
-           renderer retains each axis's stride while dropping Sub_axis's contribution. *)
-        (match padding with
-        | Some (pads, _) when Array.exists pads ~f:(fun p -> p.Ops.left <> 0 || p.Ops.right <> 0) ->
-            raise
-            @@ Utils.User_error
-                 "Flattened Sub_axis access to a padded tensor has no supported \
-                  logical-to-physical layout; materialize an unpadded copy before flattening"
-        | _ -> ());
-        ( [| Indexing.reflect_projection ~dims:sem_dims ~projection:idcs |],
-          [| Array.fold sem_dims ~init:1 ~f:( * ) |] ))
-      else (idcs, sem_dims)
-    in
-    let iprec = Ops.index_prec () in
-    let embed idx = (Low_level.Embed_index idx, iprec) in
-    Array.to_list
-    @@ Array.filter_mapi idcs ~f:(fun i idx ->
-        if i >= Array.length sem_dims then None
-        else
-          match index_interval ~sizes idx with
-          | `Unbounded -> None
-          | (`Bounded _ | `Overflow) as range -> (
-              let n = sem_dims.(i) in
-              let below, above =
-                match range with `Bounded (lo, hi) -> (lo < 0, hi >= n) | `Overflow -> (true, true)
-              in
-              if not (below || above) then None
-              else
-                let covered =
-                  match (padding, range) with
-                  | Some (pads, v), `Bounded (lo, hi) ->
-                      i < Array.length pads
-                      && Float.(v = Ops.neutral_elem accum)
-                      && lo >= -pads.(i).Ops.left
-                      && hi < n + pads.(i).Ops.right
-                  | _ -> false
-                in
-                if covered then (
-                  Option.iter covered_write ~f:(fun r -> r := true);
-                  None)
-                else
-                  (* One canonical shape per role: a lower bound is a direct [0 <= idx], an upper
-                     bound the strict [idx < n]. *)
-                  let lower =
-                    if below then
-                      Some (Low_level.Binop (Ops.Cmple, embed (Indexing.Fixed_idx 0), embed idx))
-                    else None
-                  in
-                  let upper =
-                    if above then
-                      Some (Low_level.Binop (Ops.Cmplt, embed idx, embed (Indexing.Fixed_idx n)))
-                    else None
-                  in
-                  match (lower, upper) with
-                  | Some l, Some u -> Some (Low_level.Binop (Ops.And, (l, iprec), (u, iprec)), iprec)
-                  | Some c, None | None, Some c -> Some (c, iprec)
-                  | None, None -> None))
-  in
-  let and_all (conds : Low_level.scalar_arg list) : Low_level.scalar_arg =
-    List.reduce_exn conds ~f:(fun a b -> (Low_level.Binop (Ops.And, a, b), Ops.index_prec ()))
-  in
-  (* Redirect a slice-alias view to its parent: a read/write of the alias at [idcs] becomes a
-     read/write of the parent at [batch_idx :: idcs] -- exactly the index the materializing copy
-     loop used to build for its RHS. Recursive to cover (currently impossible) alias chains. The
-     parent is unpadded by alias eligibility, so the downstream padding logic runs correctly against
-     it (gh-ocannl-293 293a). *)
-  let rec resolve_alias (tn : Tn.t) (idcs : Indexing.axis_index array) :
-      Tn.t * Indexing.axis_index array =
-    match Tn.alias_of tn with
-    | Some (parent, { static_symbol; _ }) ->
-        resolve_alias parent (Array.append [| Iterator static_symbol |] idcs)
-    | None -> (tn, idcs)
-  in
-  (* Scalar projections can spell the one cell as [] or [0]. Lowered accesses use the rank of the
-     resolved buffer, so consumers can compare or substitute their indices. *)
-  let conform_rank (tn : Tn.t) (idcs : Indexing.axis_index array) =
-    let dims = Lazy.force tn.dims in
-    let idcs =
-      match (idcs, dims) with
-      | [||], [| 1 |] -> [| Indexing.Fixed_idx 0 |]
-      | [| Fixed_idx 0 |], [||] -> [||]
-      | _ -> idcs
-    in
-    (if Array.length idcs <> Array.length dims then
-       let dims = Indexing.dims_to_string dims in
-       let idcs = Sexp.to_string_hum ([%sexp_of: Indexing.axis_index array] idcs) in
-       invalid_arg
-         [%string
-           "Assignments.to_low_level: indexing mismatch for %{Tn.debug_name tn}: shape %{dims} vs. \
-            %{idcs}"]);
-    idcs
-  in
-  (* Conform at the view, before [resolve_alias] prepends its batch index: the parent's rank is the
-     view's plus one ([slice_alias_eligible]), so the empty projection on a [1] view of a [3; 1]
-     parent addresses parent[batch, 0], and [0] on a rank-0 view of a [3] parent addresses
-     parent[batch]. On a node that is no view this is [conform_rank] alone. *)
-  let resolve_view (tn : Tn.t) (idcs : Indexing.axis_index array) =
-    resolve_alias tn (conform_rank tn idcs)
-  in
-  (* [clamp] (gh-504): when [Some (accum, sizes, conds)], prepend to [conds] the clamp range guards
-     of this access, computed on the semantic (pre-padding-shift) indices. *)
-  let get ?clamp (buffer : buffer) (idcs : Indexing.axis_index array) : Low_level.scalar_t =
-    (* Only [Node] buffers can be slice-alias views; [Merge_buffer] is never redirected. *)
-    let buffer, idcs =
-      match buffer with
-      | Node tn ->
-          let parent, idcs = resolve_view tn idcs in
-          (Node parent, idcs)
-      | Merge_buffer tn -> (buffer, conform_rank tn idcs)
-    in
-    let tn = match buffer with Node tn -> tn | Merge_buffer tn -> tn in
-    Option.iter clamp ~f:(fun (accum, sizes, conds) ->
-        conds := clamp_conds ~accum ~sizes tn idcs @ !conds);
-    (* The same projection can be used to access a padded or a non-padded tensor. *)
-    let idcs = if is_padded tn then apply_padding_offset tn idcs else idcs in
-    match buffer with
-    | Node tn -> Low_level.Get (tn, idcs)
-    | Merge_buffer tn -> Low_level.Get_merge_buffer (tn, idcs)
-  in
-  let set ?clamp ?margin_writes (tn : Tn.t) (idcs : Indexing.axis_index array)
-      (llsc : Low_level.scalar_t) : Low_level.t =
-    (* Write-through a slice-alias view goes to the parent buffer (gh-ocannl-293 293a). *)
-    let tn, idcs = resolve_view tn idcs in
-    Option.iter clamp ~f:(fun (accum, sizes, conds) ->
-        let covered_write = ref false in
-        conds := clamp_conds ~covered_write ~accum ~sizes tn idcs @ !conds;
-        if !covered_write then
-          Option.iter margin_writes ~f:(fun r ->
-              if not (List.mem !r tn ~equal:Tn.equal) then r := tn :: !r));
-    let idcs = if is_padded tn then apply_padding_offset tn idcs else idcs in
-    Low_level.Set { tn; idcs; llsc; debug = "" }
-  in
-  let reset_padding_regions tn neutral_value : Low_level.t list =
-    match Tn.get_padding tn with
-    | None -> []
-    | Some (padding_arr, _) ->
-        Low_level.Comment
-          ("reset padding margins of " ^ Tnode.debug_name tn ^ " to "
-         ^ Float.to_string neutral_value)
-        :: [
-             Low_level.loop_over_padding_region ~dims:(Lazy.force tn.dims) ~padding:padding_arr
-               ~body:(fun idcs ->
-                 Low_level.Set
-                   {
-                     tn;
-                     idcs;
-                     llsc = Low_level.Constant neutral_value;
-                     debug = Tn.debug_name tn ^ " padding := " ^ Float.to_string neutral_value;
-                   });
-           ]
-  in
-  (* The fill of a padded node's margins with its committed value; nothing for an unpadded node. *)
-  let margin_fill tn =
-    match Tn.get_padding tn with Some (_, v) -> reset_padding_regions tn v | None -> []
-  in
-  (* gh-ocannl-1496: the margins a writer stored into through a covered (unguarded) window write --
-     the padding positions' contributions of a padded window's transpose -- are restored to the
-     committed value right after its loop nest, so that the contract the leading resets serve holds
-     after the writer too: a padded node's margins hold its padding value whenever no writer is
-     running. Without it a reader of the node through the same padded window (a [%cd] assignment
-     reading a gradient through a padded convolution) read the contributions as data. Each node is
-     restored once, with fresh loop symbols (a second [reset_padding_regions] call, never the
-     leading resets' statements again: a binder shared by sibling loops is misread, gh-ocannl-1384),
-     in the order the writes were lowered (gh-ocannl-1974: [margin_writes] is consed; a uid sort
-     made the statements follow the order the nodes were created in). *)
-  let margin_restores (margin_writes : Tn.t list ref) : Low_level.t list =
-    List.stable_dedup (List.rev !margin_writes) ~compare:Tn.compare
-    |> List.concat_map ~f:margin_fill
-  in
-  (* An accumulation's nest between the margin fills of the nodes it writes ([padding_resets]) and
-     the restores of the margins its window writes landed in. *)
-  let with_margin_fills ~padding_resets ~margin_writes for_loops =
-    let restores = margin_restores margin_writes in
-    if List.is_empty padding_resets && List.is_empty restores then for_loops
-    else Low_level.unflat_lines (padding_resets @ [ for_loops ] @ restores)
-  in
-  let default_padding_before array llc = Low_level.unflat_lines @@ margin_fill array @ [ llc ] in
-  (* [fill array dims value] stores [value idcs] at every cell of [array], after its margin fill. *)
-  let fill array dims value =
-    default_padding_before array
-    @@ Low_level.loop_over_dims dims ~body:(fun idcs -> set array idcs (value idcs))
-  in
-  (* The two accumulation walkers' statement, [loop_accum]'s and [loop_accum_rev]'s alike. A read
-     clamped out of range ([rhs_conds]) contributes the accumulation identity: exactly the semantics
-     of a padded window spec, so clamping is semantically exact (gh-504). The target [tn] is stored
-     to when [store_only], else read ([current]) and accumulated into; an out-of-range write target
-     ([lhs_conds], the transposed clamp of a backward scatter) skips the whole statement. *)
-  let accumulate ~accum ~fresh_sizes ~lhs_conds ~rhs_conds ~margin_writes ~store_only tn idcs
-      ~current value : Low_level.t =
-    let value =
-      match !rhs_conds with
-      | [] -> value
-      | conds ->
-          let cond, _ = and_all conds in
-          Low_level.apply_op (Ops.Ternop Ops.Where)
-            [| cond; value; Low_level.neutral_scalar (Lazy.force tn.Tn.storage_prec) accum |]
-    in
-    let clamp = (accum, fresh_sizes, lhs_conds) in
-    let stmt =
-      if store_only then set ~clamp ~margin_writes tn idcs value
-      else
-        set ~clamp ~margin_writes tn idcs
-        @@ Low_level.apply_op (Ops.Binop accum) [| current (); value |]
-    in
-    match !lhs_conds with [] -> stmt | conds -> Low_level.If { cond = and_all conds; body = stmt }
-  in
-  (* gh-ocannl-764: the product-loop machinery, written once. [Empty_block] is raised while
-     substituting an index that needs a product iterator the current block did not descend into --
-     the index belongs to a different concat segment, so this block contributes no statement for it.
-     That is what a partial block is, and it cannot define an access that needs two segments at
-     once: [loop_accum] refuses an operand no block reached (gh-ocannl-2017). A [Concat] index that
-     does not list the block's segment is the same case (gh-ocannl-2087): [a^b^c => a^c] writes
-     nothing from the [b] block, [a^c => a^b^c] has no operand there. *)
-  let exception Empty_block in
-  (* The per-block substitution from product iterators to this block's fresh loop symbols, plus the
-     loop widths of those fresh symbols (the gh-504 clamp bounds). Fresh loop symbols are needed
-     because product iterators may be shared across different operations/tensors, but each lowered
-     operation needs private loop symbols to avoid conflicts in low_level.ml's symbol-to-tensor
-     tracking. [block_iters] are the product iterators of the segments descended into, [rev_iters]
-     their loop symbols in reverse (innermost-first) order.
-
-     [on_concat] is the one policy the three walkers below legitimately disagree on: the two
-     accumulation walkers RESOLVE a [Concat] index to its active segment plus that segment's offset
-     (this is what eliminates [Concat] during lowering), while [Set_vec_unop] REJECTS one. Each
-     index resolves by its own symbols, so two sides of an assignment may list the segments of one
-     product component in different orders ([a^b^c => c^b^a]) or list different subsets of them
-     ([a^b^c => c^a]): a segment an index does not list is a block that index takes no part in. *)
-  let block_subst ~(iter_sizes : int Map.M(Indexing.Symbol).t) ~all_prod_iters ~on_concat
-      ~(block_iters : Indexing.symbol array) ~(rev_iters : Indexing.symbol list) =
-    let subst_map =
-      let loop_iters = Array.of_list_rev rev_iters in
-      Array.map2_exn block_iters loop_iters ~f:(fun block_iter loop_iter -> (block_iter, loop_iter))
-      |> Array.to_list
-      |> Map.of_alist_exn (module Indexing.Symbol)
-    in
-    (* The flat offset at which [active]'s segment starts within its concatenated axis. *)
-    let concat_offset_for syms active =
-      let _, offset =
-        List.fold syms ~init:(0, None) ~f:(fun (cumul, found) s ->
-            let size =
-              match Map.find iter_sizes s with
-              | Some v -> v
-              | None ->
+              match idx with
+              | Fixed_idx n -> Fixed_idx (n + left_pad)
+              | Iterator s -> Indexing.affine ~symbols:[ (1, s) ] ~offset:left_pad
+              | Affine { symbols; offset } -> Indexing.affine ~symbols ~offset:(offset + left_pad)
+              | Sub_axis -> Sub_axis
+              | Concat _ ->
                   raise
                   @@ Utils.User_error
-                       ("concat_offset_for: iterator symbol " ^ Indexing.symbol_ident s
-                      ^ " absent from projection iter_sizes; a projection component was dropped")
+                       [%string
+                         "Assignments.to_low_level: a concatenated axis cannot carry a padding \
+                          shift (node %{Tn.debug_name tn}, axis %{i#Int}); the segments of a \
+                          concatenation are iterated one loop each, so an access index is always a \
+                          segment's own iterator"])
+
+let is_padded tn = Option.is_some (Tn.get_padding tn)
+
+(* gh-504 clamped windows: a padded ([=]-mode) max-family window spec registers no margin demand
+   (see [Row.solve_proj_equations]'s [clamp_padded]), so its semantic indices can escape the
+   operand's valid region; the clamp is rendered here as a range guard on the accumulation statement
+   — an out-of-range position contributes the accumulation identity, which is the same as not
+   visiting it. [index_interval] bounds a semantic index over the loop ranges of its symbols;
+   [`Unbounded] when a symbol's range is unknown (e.g. a static routine binding), leaving the access
+   unguarded (conservative: such accesses are in-range by construction). A bound the host integer
+   cannot represent is [`Overflow], never a wrapped range: a wrapped bound can look in range and
+   drop a guard the access needs, so the caller keeps both guards. *)
+let index_interval ~sizes (idx : Indexing.axis_index) =
+  let exception Range_overflow in
+  let add a b =
+    let c = a + b in
+    if Bool.equal (a >= 0) (b >= 0) && not (Bool.equal (c >= 0) (a >= 0)) then raise Range_overflow
+    else c
+  in
+  let mul a b =
+    if a = 0 || b = 0 then 0
+    else
+      let c = a * b in
+      if c / a <> b || (a = -1 && b = Int.min_value) || (b = -1 && a = Int.min_value) then
+        raise Range_overflow
+      else c
+  in
+  match
+    Option.bind (Indexing.affine_terms idx)
+      ~f:
+        (Indexing.affine_range ~add ~mul ~range:(fun s ->
+             Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
+  with
+  | Some range -> `Bounded range
+  | None -> `Unbounded
+  | exception Range_overflow -> `Overflow
+
+(* Range-guard conditions for the axes of an access at (semantic, pre-padding-shift) [idcs] that can
+   escape the operand's valid region [0, N) — unless the escape is covered by committed margins
+   holding this accumulation's neutral element (the physical-halo mechanism). A covered READ is
+   exact: the margins hold the neutral element, so the escaped positions contribute the identity. A
+   covered WRITE (a padded window's transpose: a padded convolution's input gradient) stores the
+   padding positions' contributions into the margins; it stays unguarded so the hot loop carries no
+   per-element test, and sets [covered_write], whose writer re-establishes the committed value after
+   its loop nest (gh-ocannl-1496, [margin_restores]). *)
+let clamp_conds ?covered_write ~accum ~sizes (tn : Tn.t) (idcs : Indexing.axis_index array) :
+    Low_level.scalar_arg list =
+  let padding = Tn.get_padding tn in
+  let sem_dims = Tn.dims_without_padding tn in
+  let idcs, sem_dims =
+    if Array.exists idcs ~f:(function Indexing.Sub_axis -> true | _ -> false) then (
+      (* Sub_axis indices describe one flat address, not independently bounded coordinates. The
+         renderer retains each axis's stride while dropping Sub_axis's contribution. *)
+      (match padding with
+      | Some (pads, _) when Array.exists pads ~f:(fun p -> p.Ops.left <> 0 || p.Ops.right <> 0) ->
+          raise
+          @@ Utils.User_error
+               "Flattened Sub_axis access to a padded tensor has no supported logical-to-physical \
+                layout; materialize an unpadded copy before flattening"
+      | _ -> ());
+      ( [| Indexing.reflect_projection ~dims:sem_dims ~projection:idcs |],
+        [| Array.fold sem_dims ~init:1 ~f:( * ) |] ))
+    else (idcs, sem_dims)
+  in
+  let iprec = Ops.index_prec () in
+  let embed idx = (Low_level.Embed_index idx, iprec) in
+  Array.to_list
+  @@ Array.filter_mapi idcs ~f:(fun i idx ->
+      if i >= Array.length sem_dims then None
+      else
+        match index_interval ~sizes idx with
+        | `Unbounded -> None
+        | (`Bounded _ | `Overflow) as range -> (
+            let n = sem_dims.(i) in
+            let below, above =
+              match range with `Bounded (lo, hi) -> (lo < 0, hi >= n) | `Overflow -> (true, true)
             in
-            if Indexing.equal_symbol s active then (cumul + size, Some cumul)
-            else (cumul + size, found))
-      in
-      Option.value ~default:0 offset
-    in
-    let inactive s =
-      Set.mem all_prod_iters s && not (Array.mem ~equal:Indexing.equal_symbol block_iters s)
-    in
-    let subst_index = function
-      | (Indexing.Fixed_idx _ | Indexing.Sub_axis) as idx -> idx
-      | Indexing.Iterator s when inactive s -> raise Empty_block
-      | Indexing.Affine { symbols; _ } when List.exists symbols ~f:(fun (_, s) -> inactive s) ->
-          raise Empty_block
-      | (Indexing.Iterator _ | Indexing.Affine _) as idx ->
-          Indexing.rename_symbols idx ~f:(fun s -> Option.value ~default:s (Map.find subst_map s))
-      | Indexing.Concat syms -> (
-          match on_concat with
-          | `Reject who -> raise @@ Utils.User_error ("Concat indexing not supported in " ^ who)
-          | `Resolve (role, (components : Indexing.component array)) -> (
-              let owner s =
-                Array.find_mapi components ~f:(fun i comp ->
-                    Option.some_if
-                      (List.exists comp ~f:(fun (_, s') -> Indexing.equal_symbol s s'))
-                      i)
+            if not (below || above) then None
+            else
+              let covered =
+                match (padding, range) with
+                | Some (pads, v), `Bounded (lo, hi) ->
+                    i < Array.length pads
+                    && Float.(v = Ops.neutral_elem accum)
+                    && lo >= -pads.(i).Ops.left
+                    && hi < n + pads.(i).Ops.right
+                | _ -> false
               in
-              (* A segment has one loop symbol, so a concatenation listing it twice would read or
-                 write one of its copies only, at the last copy's offset. Shape refuses the spec;
-                 this refuses any other route to such an index. *)
-              if List.contains_dup syms ~compare:Indexing.compare_symbol then
+              if covered then (
+                Option.iter covered_write ~f:(fun r -> r := true);
+                None)
+              else
+                (* One canonical shape per role: a lower bound is a direct [0 <= idx], an upper
+                   bound the strict [idx < n]. *)
+                let lower =
+                  if below then
+                    Some (Low_level.Binop (Ops.Cmple, embed (Indexing.Fixed_idx 0), embed idx))
+                  else None
+                in
+                let upper =
+                  if above then
+                    Some (Low_level.Binop (Ops.Cmplt, embed idx, embed (Indexing.Fixed_idx n)))
+                  else None
+                in
+                match (lower, upper) with
+                | Some l, Some u -> Some (Low_level.Binop (Ops.And, (l, iprec), (u, iprec)), iprec)
+                | Some c, None | None, Some c -> Some (c, iprec)
+                | None, None -> None))
+
+let and_all (conds : Low_level.scalar_arg list) : Low_level.scalar_arg =
+  List.reduce_exn conds ~f:(fun a b -> (Low_level.Binop (Ops.And, a, b), Ops.index_prec ()))
+
+(* Redirect a slice-alias view to its parent: a read/write of the alias at [idcs] becomes a
+   read/write of the parent at [batch_idx :: idcs] -- exactly the index the materializing copy loop
+   used to build for its RHS. Recursive to cover (currently impossible) alias chains. The parent is
+   unpadded by alias eligibility, so the downstream padding logic runs correctly against it
+   (gh-ocannl-293 293a). *)
+let rec resolve_alias (tn : Tn.t) (idcs : Indexing.axis_index array) :
+    Tn.t * Indexing.axis_index array =
+  match Tn.alias_of tn with
+  | Some (parent, { static_symbol; _ }) ->
+      resolve_alias parent (Array.append [| Indexing.Iterator static_symbol |] idcs)
+  | None -> (tn, idcs)
+
+(* Scalar projections can spell the one cell as [] or [0]. Lowered accesses use the rank of the
+   resolved buffer, so consumers can compare or substitute their indices. *)
+let conform_rank (tn : Tn.t) (idcs : Indexing.axis_index array) =
+  let dims = Lazy.force tn.dims in
+  let idcs =
+    match (idcs, dims) with
+    | [||], [| 1 |] -> [| Indexing.Fixed_idx 0 |]
+    | [| Fixed_idx 0 |], [||] -> [||]
+    | _ -> idcs
+  in
+  (if Array.length idcs <> Array.length dims then
+     let dims = Indexing.dims_to_string dims in
+     let idcs = Sexp.to_string_hum ([%sexp_of: Indexing.axis_index array] idcs) in
+     invalid_arg
+       [%string
+         "Assignments.to_low_level: indexing mismatch for %{Tn.debug_name tn}: shape %{dims} vs. \
+          %{idcs}"]);
+  idcs
+
+(* Conform at the view, before [resolve_alias] prepends its batch index: the parent's rank is the
+   view's plus one ([slice_alias_eligible]), so the empty projection on a [1] view of a [3; 1]
+   parent addresses parent[batch, 0], and [0] on a rank-0 view of a [3] parent addresses
+   parent[batch]. On a node that is no view this is [conform_rank] alone. *)
+let resolve_view (tn : Tn.t) (idcs : Indexing.axis_index array) =
+  resolve_alias tn (conform_rank tn idcs)
+
+let set ?clamp ?margin_writes (tn : Tn.t) (idcs : Indexing.axis_index array)
+    (llsc : Low_level.scalar_t) : Low_level.t =
+  (* Write-through a slice-alias view goes to the parent buffer (gh-ocannl-293 293a). *)
+  let tn, idcs = resolve_view tn idcs in
+  Option.iter clamp ~f:(fun (accum, sizes, conds) ->
+      let covered_write = ref false in
+      conds := clamp_conds ~covered_write ~accum ~sizes tn idcs @ !conds;
+      if !covered_write then
+        Option.iter margin_writes ~f:(fun r ->
+            if not (List.mem !r tn ~equal:Tn.equal) then r := tn :: !r));
+  let idcs = if is_padded tn then apply_padding_offset tn idcs else idcs in
+  Low_level.Set { tn; idcs; llsc; debug = "" }
+
+let reset_padding_regions tn neutral_value : Low_level.t list =
+  match Tn.get_padding tn with
+  | None -> []
+  | Some (padding_arr, _) ->
+      Low_level.Comment
+        ("reset padding margins of " ^ Tnode.debug_name tn ^ " to " ^ Float.to_string neutral_value)
+      :: [
+           Low_level.loop_over_padding_region ~dims:(Lazy.force tn.dims) ~padding:padding_arr
+             ~body:(fun idcs ->
+               Low_level.Set
+                 {
+                   tn;
+                   idcs;
+                   llsc = Low_level.Constant neutral_value;
+                   debug = Tn.debug_name tn ^ " padding := " ^ Float.to_string neutral_value;
+                 });
+         ]
+
+(* The fill of a padded node's margins with its committed value; nothing for an unpadded node. *)
+let margin_fill tn =
+  match Tn.get_padding tn with Some (_, v) -> reset_padding_regions tn v | None -> []
+
+(* gh-ocannl-1496: the margins a writer stored into through a covered (unguarded) window write --
+   the padding positions' contributions of a padded window's transpose -- are restored to the
+   committed value right after its loop nest, so that the contract the leading resets serve holds
+   after the writer too: a padded node's margins hold its padding value whenever no writer is
+   running. Without it a reader of the node through the same padded window (a [%cd] assignment
+   reading a gradient through a padded convolution) read the contributions as data. Each node is
+   restored once, with fresh loop symbols (a second [reset_padding_regions] call, never the leading
+   resets' statements again: a binder shared by sibling loops is misread, gh-ocannl-1384), in the
+   order the writes were lowered (gh-ocannl-1974: [margin_writes] is consed; a uid sort made the
+   statements follow the order the nodes were created in). *)
+let margin_restores (margin_writes : Tn.t list ref) : Low_level.t list =
+  List.stable_dedup (List.rev !margin_writes) ~compare:Tn.compare |> List.concat_map ~f:margin_fill
+
+(* An accumulation's nest between the margin fills of the nodes it writes ([padding_resets]) and the
+   restores of the margins its window writes landed in. *)
+let with_margin_fills ~padding_resets ~margin_writes for_loops =
+  let restores = margin_restores margin_writes in
+  if List.is_empty padding_resets && List.is_empty restores then for_loops
+  else Low_level.unflat_lines (padding_resets @ [ for_loops ] @ restores)
+
+let default_padding_before array llc = Low_level.unflat_lines @@ margin_fill array @ [ llc ]
+
+(* [fill array dims value] stores [value idcs] at every cell of [array], after its margin fill. *)
+let fill array dims value =
+  default_padding_before array
+  @@ Low_level.loop_over_dims dims ~body:(fun idcs -> set array idcs (value idcs))
+
+(* The two accumulation walkers' statement, [loop_accum]'s and [loop_accum_rev]'s alike. A read
+   clamped out of range ([rhs_conds]) contributes the accumulation identity: exactly the semantics
+   of a padded window spec, so clamping is semantically exact (gh-504). The target [tn] is stored to
+   when [store_only], else read ([current]) and accumulated into; an out-of-range write target
+   ([lhs_conds], the transposed clamp of a backward scatter) skips the whole statement. *)
+let accumulate ~accum ~fresh_sizes ~lhs_conds ~rhs_conds ~margin_writes ~store_only tn idcs ~current
+    value : Low_level.t =
+  let value =
+    match !rhs_conds with
+    | [] -> value
+    | conds ->
+        let cond, _ = and_all conds in
+        Low_level.apply_op (Ops.Ternop Ops.Where)
+          [| cond; value; Low_level.neutral_scalar (Lazy.force tn.Tn.storage_prec) accum |]
+  in
+  let clamp = (accum, fresh_sizes, lhs_conds) in
+  let stmt =
+    if store_only then set ~clamp ~margin_writes tn idcs value
+    else
+      set ~clamp ~margin_writes tn idcs
+      @@ Low_level.apply_op (Ops.Binop accum) [| current (); value |]
+  in
+  match !lhs_conds with [] -> stmt | conds -> Low_level.If { cond = and_all conds; body = stmt }
+
+(* gh-ocannl-764: the product-loop machinery, written once. [Empty_block] is raised while
+   substituting an index that needs a product iterator the current block did not descend into -- the
+   index belongs to a different concat segment, so this block contributes no statement for it. That
+   is what a partial block is, and it cannot define an access that needs two segments at once:
+   [loop_accum] refuses an operand no block reached (gh-ocannl-2017). A [Concat] index that does not
+   list the block's segment is the same case (gh-ocannl-2087): [a^b^c => a^c] writes nothing from
+   the [b] block, [a^c => a^b^c] has no operand there. *)
+exception Empty_block
+
+(* The per-block substitution from product iterators to this block's fresh loop symbols, plus the
+   loop widths of those fresh symbols (the gh-504 clamp bounds). Fresh loop symbols are needed
+   because product iterators may be shared across different operations/tensors, but each lowered
+   operation needs private loop symbols to avoid conflicts in low_level.ml's symbol-to-tensor
+   tracking. [block_iters] are the product iterators of the segments descended into, [rev_iters]
+   their loop symbols in reverse (innermost-first) order.
+
+   [on_concat] is the one policy the three walkers below legitimately disagree on: the two
+   accumulation walkers RESOLVE a [Concat] index to its active segment plus that segment's offset
+   (this is what eliminates [Concat] during lowering), while [Set_vec_unop] REJECTS one. Each index
+   resolves by its own symbols, so two sides of an assignment may list the segments of one product
+   component in different orders ([a^b^c => c^b^a]) or list different subsets of them ([a^b^c =>
+   c^a]): a segment an index does not list is a block that index takes no part in. *)
+let block_subst ~(iter_sizes : int Map.M(Indexing.Symbol).t) ~all_prod_iters ~on_concat
+    ~(block_iters : Indexing.symbol array) ~(rev_iters : Indexing.symbol list) =
+  let subst_map =
+    let loop_iters = Array.of_list_rev rev_iters in
+    Array.map2_exn block_iters loop_iters ~f:(fun block_iter loop_iter -> (block_iter, loop_iter))
+    |> Array.to_list
+    |> Map.of_alist_exn (module Indexing.Symbol)
+  in
+  (* The flat offset at which [active]'s segment starts within its concatenated axis. *)
+  let concat_offset_for syms active =
+    let _, offset =
+      List.fold syms ~init:(0, None) ~f:(fun (cumul, found) s ->
+          let size =
+            match Map.find iter_sizes s with
+            | Some v -> v
+            | None ->
                 raise
                 @@ Utils.User_error
-                     ("Concat index lists a segment twice during " ^ role
-                    ^ " lowering: a segment has one loop symbol, so only one copy would be used");
-              (* Find the active segment (the one this block descended into) and resolve to its loop
-                 symbol, shifted by the segment's offset within the concatenated axis. *)
-              let active =
-                List.find_map syms ~f:(fun s ->
-                    if Array.mem ~equal:Indexing.equal_symbol block_iters s then
-                      Option.map (Map.find subst_map s) ~f:(fun s' ->
-                          (s', concat_offset_for syms s))
-                    else None)
-              in
-              match active with
-              | Some (s', 0) -> Indexing.Iterator s'
-              | Some (s', offset) -> Indexing.affine ~symbols:[ (1, s') ] ~offset
-              | None -> (
-                  (* The index's segments are those of one product component, and the block
-                     descended into another of its segments, which the index does not list: the
-                     index takes no part in this block (gh-ocannl-2087). Any other unresolved
-                     [Concat] -- symbols of several components, or of none -- is a projection
-                     inference got wrong, and turning it into a skipped write would hide that. *)
-                  match List.map syms ~f:owner with
-                  | Some i :: rest when List.for_all rest ~f:(Option.equal Int.equal (Some i)) ->
-                      raise Empty_block
-                  | _ ->
-                      raise
-                      @@ Utils.User_error
-                           ("Concat index could not be resolved to an active component during "
-                          ^ role
-                          ^ " lowering: its segments are not the segments of one product component"
-                           ))))
-    in
-    let fresh_sizes =
-      Map.fold subst_map
-        ~init:(Map.empty (module Indexing.Symbol))
-        ~f:(fun ~key ~data acc ->
-          match Map.find iter_sizes key with Some d -> Map.set acc ~key:data ~data:d | None -> acc)
-    in
-    (subst_index, fresh_sizes)
-  in
-  let segment_width (projections : Indexing.projections) sym =
-    Array.find_map projections.components
-      ~f:(List.find_map ~f:(fun (d, s) -> Option.some_if (Indexing.equal_symbol s sym) d))
-  in
-  (* Which operand each segment of a single LHS [Concat] selects, when there is one per operand: the
-     operand at the segment's position (Shape refuses operands out of order). An operand that names
-     no segment is a width-1 one, whose axis indexes at [Fixed_idx 0]. Any other operand -- naming
-     another segment, or none where its position's segment is wider -- makes the positions
-     meaningless, and every operand takes part, so that blocks are told apart by what they can
-     substitute and two viable operands are refused as ambiguous. *)
-  let block_selector ~arity (projections : Indexing.projections) =
-    match
-      Array.filter_map projections.project_lhs ~f:(function
-        | Indexing.Concat syms -> Some syms
-        | _ -> None)
-    with
-    | [| syms |] when List.length syms = arity ->
-        let syms = Array.of_list syms in
-        let selects i idcs =
-          let names s = Array.exists idcs ~f:(Indexing.axis_index_mentions_symbol s) in
-          (names syms.(i) || Option.equal Int.equal (segment_width projections syms.(i)) (Some 1))
-          && not (Array.existsi syms ~f:(fun j s -> j <> i && names s))
-        in
-        Option.some_if (Array.for_alli projections.project_rhs ~f:selects) syms
-    | _ -> None
-  in
-  (* The block a refusal names, for a user who knows the spec rather than the product space: the
-     segment it descended into of each concatenated component, counted within the first slot whose
-     index lists that component's segments -- the result's, else an operand's -- so that the count
-     points at a label of that slot in the spec. *)
-  let describe_block ~(projections : Indexing.projections) block_iters =
-    let slots =
-      ("the result", projections.project_lhs)
-      :: Array.to_list
-           (Array.mapi projections.project_rhs ~f:(fun i idcs ->
-                ("operand " ^ Int.to_string (i + 1), idcs)))
-    in
-    let segment active =
-      List.find_map slots ~f:(fun (slot, idcs) ->
-          Array.find_map idcs ~f:(function
-            | Indexing.Concat syms ->
-                Option.map
-                  (List.findi syms ~f:(fun _ s -> Indexing.equal_symbol s active))
-                  ~f:(fun (k, _) ->
-                    [%string
-                      "segment %{k + 1#Int} of %{List.length syms#Int} of %{slot}'s concatenated \
-                       axis"])
-            | _ -> None))
-    in
-    Array.to_list projections.components
-    |> List.filter_map ~f:(fun comp ->
-        if List.length comp < 2 then None
-        else
-          List.find_mapi comp ~f:(fun k (_, s) ->
-              if Array.mem ~equal:Indexing.equal_symbol block_iters s then
-                Some
-                  (Option.value (segment s)
-                     ~default:
-                       [%string
-                         "segment %{k + 1#Int} of %{List.length comp#Int} of a concatenated \
-                          product component"])
-              else None))
-    |> String.concat ~sep:" and "
-  in
-  (* The product-space loop nest of one assignment: one loop per SEGMENT of each component (a fresh
-     symbol each, gh-ocannl-765), extent-guarded, calling [f] at the innermost level of every block
-     -- i.e. once per choice of concat segments. [f] receives the block's substitution, the fresh
-     symbols' loop widths, and [is_allowed i], which says whether block buffer [i] is the one this
-     block selects: a single LHS [Concat] whose segment count matches [arity] selects among the
-     buffers, otherwise every buffer participates, and [describe_block] names the block in a
-     refusal. [f] raising [Empty_block] -- directly, or from [subst_index] -- means this block
-     contributes nothing. *)
-  let with_product_loops ~(projections : Indexing.projections) ~lhs ~arity ~role ~f : Low_level.t =
-    let all_prod_iters =
-      Set.of_list (module Indexing.Symbol) (Indexing.all_iterators projections)
-    in
-    (* gh-ocannl-878: [extent_guard] above is per-iterator, so a bound extent whose axis has NO
-       product iterator gets no guard at all -- the axis is indexed at [Fixed_idx 0] whatever the
-       runtime extent is. A maximum-one symbolic axis is exactly that shape (gh-ocannl-817 retains
-       its metadata under [None]), and it is reachable from ordinary [%op] code: reducing over a
-       maximum-one axis bound to zero yields the operand instead of the accumulation's neutral
-       element, a wrong value in an in-extent output cell.
-
-       An enclosing [0 < extent] guard around the nest is NOT a local repair: with no product
-       iterator the assignment is surjective and injective, so [can_skip_accumulation] drops the
-       neutral-element initialization, and skipping the write would leave the target holding
-       whatever preceded it rather than the empty reduction's zero. Making that sound means coupling
-       the guard to the accumulation-elision decision, for a declaration whose symbol can only ever
-       take the values 0 and 1. Refuse it loudly instead, as [Set_vec_unop] below does for its own
-       unguardable extents. An extent absent from [static_indices] keeps the standing maximum-shape
-       semantics. *)
-    let unguardable =
-      List.filter_map projections.extent_syms ~f:(fun (iter, extent) ->
-          if
-            List.mem static_indices extent ~equal:Indexing.equal_static_symbol
-            && not (Option.exists iter ~f:(Set.mem all_prod_iters))
-          then Some (Indexing.symbol_ident extent.Indexing.static_symbol)
-          else None)
-    in
-    if not (List.is_empty unguardable) then
-      raise
-      @@ Utils.User_error
-           [%string
-             "Accum_op (%{role} lowering) of %{Tn.debug_name lhs}: bound symbolic extent(s) \
-              %{String.concat ~sep:\", \" unguardable} have no iterator, so the runtime extent \
-              cannot be guarded and the axis is read and written at element zero whatever the \
-              extent is bound to. This is the maximum-one symbolic axis: use a concrete dimension \
-              of 1, or leave the extent unbound to generate the declared maximum shape"];
-    let iter_sizes = Indexing.iterator_sizes projections in
-    let selector = block_selector ~arity projections in
-    let basecase block_iters rev_iters =
-      let block_iters = Array.of_list_rev block_iters in
-      let subst_index, fresh_sizes =
-        block_subst ~iter_sizes ~all_prod_iters
-          ~on_concat:(`Resolve (role, projections.components))
-          ~block_iters ~rev_iters
-      in
-      let is_allowed i =
-        match selector with
-        | None -> true
-        | Some syms -> Array.mem ~equal:Indexing.equal_symbol block_iters syms.(i)
-      in
-      try
-        f ~subst_index ~fresh_sizes ~is_allowed ~describe_block:(fun () ->
-            describe_block ~projections block_iters)
-      with Empty_block -> Low_level.Noop
-    in
-    let rec for_loop block_iters rev_iters = function
-      | [] -> basecase block_iters rev_iters
-      | comp :: product ->
-          Low_level.unflat_lines
-          @@ List.map comp ~f:(fun (d, iter) ->
-              (* One fresh symbol per SEGMENT, not per component: a concatenation component's
-                 segments become sibling loops with DIFFERENT bounds, and a shared binder makes
-                 every flat symbol-keyed scanner misread them -- [def_loop_ranges] keeps only the
-                 last segment's width, [affine_accesses] collects two ranges for one symbol, and the
-                 canonical render reports the second binder as shadowed, declining the routine for
-                 both digest caches (gh-ocannl-765). *)
-              let index = Indexing.get_symbol () in
-              Low_level.For_loop
-                {
-                  index;
-                  from_ = 0;
-                  to_ = d - 1;
-                  body =
-                    extent_guard ~projections ~index ~iter
-                      (for_loop (iter :: block_iters) (index :: rev_iters) product);
-                  axis = Serial;
-                })
-    in
-    for_loop [] [] (Array.to_list projections.components)
-  in
-  let rec loop_accum ~initialize_neutral ~accum ~(op : Ops.op) ~lhs ~rhses projections : Low_level.t
-      =
-    let projections : Indexing.projections = Lazy.force projections in
-    let margin_writes = ref [] in
-    let reached = Array.create ~len:(Array.length rhses) false in
-    let for_loops =
-      with_product_loops ~projections ~lhs ~arity:(Array.length rhses) ~role:"Block"
-        ~f:(fun ~subst_index ~fresh_sizes ~is_allowed ~describe_block ->
-          let lhs_idcs : Indexing.axis_index array =
-            Array.map projections.project_lhs ~f:subst_index
+                     ("concat_offset_for: iterator symbol " ^ Indexing.symbol_ident s
+                    ^ " absent from projection iter_sizes; a projection component was dropped")
           in
-          let open Low_level in
-          let lhs_conds = ref [] and rhs_conds = ref [] in
-          let lhs_ll = get (Node lhs) lhs_idcs in
-          let present = Array.create ~len:(Array.length rhses) false in
-          let rhses_ll =
-            Array.filter_mapi projections.project_rhs ~f:(fun i rhs_idcs ->
-                try
-                  if not (is_allowed i) then None
-                  else
-                    let rhs_idcs = Array.map ~f:subst_index rhs_idcs in
-                    reached.(i) <- true;
-                    present.(i) <- true;
-                    Some (get ~clamp:(accum, fresh_sizes, rhs_conds) rhses.(i) rhs_idcs)
-                with Empty_block -> None)
-          in
-          if Array.is_empty rhses_ll then raise Empty_block;
-          (* The operands present in a block are the ones that use its segment, so their count can
-             miss the operation's arity both ways. More than it takes is a concatenation whose
-             operands can fill one segment alike. Fewer is an operation combining operands that
-             concatenation keeps apart (gh-ocannl-2088): a position of the axis lies in one segment,
-             and an absent operand has nothing there to combine. It stays a refusal: dropping the
-             block as empty would leave the result at its initialization, a silent wrong value. *)
-          let arity = match op with Ops.Ternop _ -> 3 | Binop _ -> 2 | Unop _ -> 1 in
-          let rhs2 =
-            if Array.length rhses_ll < arity then
-              let missing =
-                Array.filter_mapi present ~f:(fun i present ->
-                    Option.some_if (not present) (Int.to_string (i + 1)))
-                |> String.concat_array ~sep:", "
-              in
+          if Indexing.equal_symbol s active then (cumul + size, Some cumul)
+          else (cumul + size, found))
+    in
+    Option.value ~default:0 offset
+  in
+  let inactive s =
+    Set.mem all_prod_iters s && not (Array.mem ~equal:Indexing.equal_symbol block_iters s)
+  in
+  let subst_index = function
+    | (Indexing.Fixed_idx _ | Indexing.Sub_axis) as idx -> idx
+    | Indexing.Iterator s when inactive s -> raise Empty_block
+    | Indexing.Affine { symbols; _ } when List.exists symbols ~f:(fun (_, s) -> inactive s) ->
+        raise Empty_block
+    | (Indexing.Iterator _ | Indexing.Affine _) as idx ->
+        Indexing.rename_symbols idx ~f:(fun s -> Option.value ~default:s (Map.find subst_map s))
+    | Indexing.Concat syms -> (
+        match on_concat with
+        | `Reject who -> raise @@ Utils.User_error ("Concat indexing not supported in " ^ who)
+        | `Resolve (role, (components : Indexing.component array)) -> (
+            let owner s =
+              Array.find_mapi components ~f:(fun i comp ->
+                  Option.some_if (List.exists comp ~f:(fun (_, s') -> Indexing.equal_symbol s s')) i)
+            in
+            (* A segment has one loop symbol, so a concatenation listing it twice would read or
+               write one of its copies only, at the last copy's offset. Shape refuses the spec; this
+               refuses any other route to such an index. *)
+            if List.contains_dup syms ~compare:Indexing.compare_symbol then
               raise
               @@ Utils.User_error
-                   [%string
-                     "Concatenation in einsum spec \"%{projections.debug_info.spec}\" of \
-                      %{Tn.debug_name lhs}: operand(s) %{missing} (counted from 1) take no part in \
-                      the block of %{describe_block ()}, but the operation combines %{arity#Int} \
-                      operands at every position it writes. A position of a concatenated axis lies \
-                      in one segment, and an operand that does not use that segment has nothing \
-                      there to combine. To place tensors side by side along the axis, concatenate \
-                      them: (x, y) ++^ \"a; b => a^b\"; to combine them, have every operand use \
-                      each segment the result writes: x +* \"a^b; a^b => a^b\" y"]
-            else if Array.length rhses_ll > arity then
-              raise
-              @@ Utils.User_error
-                   "Ambiguous indices in concatenation: multiple blocks viable for same position"
-            else apply_op op rhses_ll
-          in
-          accumulate ~accum ~fresh_sizes ~lhs_conds ~rhs_conds ~margin_writes
-            ~store_only:(initialize_neutral && can_skip_accumulation ~projections)
-            lhs lhs_idcs
-            ~current:(fun () -> lhs_ll)
-            rhs2)
-    in
-    (* A block that substitutes neither the result nor an operand contributes nothing, and an
-       assignment can be partial that way: a replacement leaves segments unwritten. But an operand
-       no block reached was silently never read, and the result stayed at its initialization
-       wherever it should have depended on it (gh-ocannl-2017): the access needs two segments, or
-       the result and the operand need different ones. *)
-    (match Array.filter_mapi reached ~f:(fun i reached -> Option.some_if (not reached) (i + 1)) with
-    | [||] -> ()
-    | unreached ->
-        let unreached = String.concat_array ~sep:", " (Array.map unreached ~f:Int.to_string) in
-        raise
-        @@ Utils.User_error
-             [%string
-               "Concatenation in einsum spec \"%{projections.debug_info.spec}\" of %{Tn.debug_name \
-                lhs}: no segment of a concatenated axis reaches operand(s) %{unreached} (counted \
-                from 1). A position of that axis lies in one segment, and the result and each \
-                operand can only use the segment it lies in: the result or the operand needs \
-                another one, or two at once, so the operand would never be read"]);
-    (* Need initialization if: initialize_neutral is true AND (not surjective OR not injective)
+                   ("Concat index lists a segment twice during " ^ role
+                  ^ " lowering: a segment has one loop symbol, so only one copy would be used");
+            (* Find the active segment (the one this block descended into) and resolve to its loop
+               symbol, shifted by the segment's offset within the concatenated axis. *)
+            let active =
+              List.find_map syms ~f:(fun s ->
+                  if Array.mem ~equal:Indexing.equal_symbol block_iters s then
+                    Option.map (Map.find subst_map s) ~f:(fun s' -> (s', concat_offset_for syms s))
+                  else None)
+            in
+            match active with
+            | Some (s', 0) -> Indexing.Iterator s'
+            | Some (s', offset) -> Indexing.affine ~symbols:[ (1, s') ] ~offset
+            | None -> (
+                (* The index's segments are those of one product component, and the block descended
+                   into another of its segments, which the index does not list: the index takes no
+                   part in this block (gh-ocannl-2087). Any other unresolved [Concat] -- symbols of
+                   several components, or of none -- is a projection inference got wrong, and
+                   turning it into a skipped write would hide that. *)
+                match List.map syms ~f:owner with
+                | Some i :: rest when List.for_all rest ~f:(Option.equal Int.equal (Some i)) ->
+                    raise Empty_block
+                | _ ->
+                    raise
+                    @@ Utils.User_error
+                         ("Concat index could not be resolved to an active component during " ^ role
+                        ^ " lowering: its segments are not the segments of one product component")))
+        )
+  in
+  let fresh_sizes =
+    Map.fold subst_map
+      ~init:(Map.empty (module Indexing.Symbol))
+      ~f:(fun ~key ~data acc ->
+        match Map.find iter_sizes key with Some d -> Map.set acc ~key:data ~data:d | None -> acc)
+  in
+  (subst_index, fresh_sizes)
 
-       Not surjective: some positions never written (need init to avoid garbage)
+let segment_width (projections : Indexing.projections) sym =
+  Array.find_map projections.components
+    ~f:(List.find_map ~f:(fun (d, s) -> Option.some_if (Indexing.equal_symbol s sym) d))
 
-       Not injective: accumulation needed (need init for first += operation) *)
-    let needs_init =
-      initialize_neutral && not (Affine.is_surjective projections && Affine.is_injective projections)
-    in
-    (* The padding neutral element is part of a padded tensor's identity: margins permanently hold
-       the committed value (conflicting margin-touching demands are rejected at shape-inference
-       time, and valid-window readers never see the margins), so operands need no resets here.
-       Establish the committed neutral element in the lhs margins: only hosted / host-initialized
-       buffers are creation-filled, device buffers are allocated raw — so the (idempotent) fill
-       accompanies every writer of a padded node. A writer whose unguarded window write lands in the
-       margins (a padded convolution's input gradient) fills them again after its loop nest
-       ([margin_restores], gh-ocannl-1496). *)
-    let for_loops_with_resets =
-      with_margin_fills ~padding_resets:(margin_fill lhs) ~margin_writes for_loops
-    in
-    if needs_init then
-      let init = neutral_init ~projections lhs accum in
-      Low_level.Seq (init, for_loops_with_resets)
-    else for_loops_with_resets
-  (* An initialization pass fills only the cells the accumulation can reach. An axis of [tn] indexed
-     by a product iterator with a bound symbolic extent gets the body's own [iterator < extent]
-     guard, so a run at extent [e] initializes the in-extent cells -- every cell the guarded body
-     reads -- and leaves the cells past the extent untouched. Stores, and the loops nested under a
-     guarded axis, scale with the extent; the guarded axis's own loop still spans the declared
-     maximum (bounds are static), exactly as the body's does. Those cells are unspecified after an
-     initializing accumulation (docs/shape_inference.md, "Symbolic extents: cells past a bound
-     extent"), so this changes no promise. It is deliberately NOT a [Fetch]: a fill covers the
-     materialized buffer, a promise [zero_grads] keeps for gradient accumulation across extents, and
-     the guarded initialization must stay distinguishable from it. A [tn] with no bound-extent axis
-     keeps the [Fetch] (whose lowering redirects a slice-alias view to its parent). [projections] is
-     [tn]'s view as the written side: [lhs_dims] its dims and [project_lhs] its index per axis --
-     for a [Rev_sides] target, that target's own projections. The unguarded [Fetch] also establishes
-     a padded target's margins; the guarded nest stores only semantic cells, and leaves them to the
-     margin resets both callers emit for every node they write ([loop_accum]'s [lhs],
-     [loop_accum_rev]'s targets). *)
-  and neutral_init ~(projections : Indexing.projections) tn accum : Low_level.t =
-    let prec = Lazy.force tn.storage_prec in
-    let extents =
-      Array.map projections.project_lhs ~f:(function
-        | Indexing.Iterator iter -> bound_extent ~projections iter
-        | _ -> None)
-    in
-    if Array.for_all extents ~f:Option.is_none then
-      let dims = lazy projections.lhs_dims in
-      let fetch_op =
-        Either.value_map (Ops.neutral_elem_at prec accum)
-          ~first:(fun c -> Constant c)
-          ~second:(fun bits -> Constant_bits bits)
+(* Which operand each segment of a single LHS [Concat] selects, when there is one per operand: the
+   operand at the segment's position (Shape refuses operands out of order). An operand that names no
+   segment is a width-1 one, whose axis indexes at [Fixed_idx 0]. Any other operand -- naming
+   another segment, or none where its position's segment is wider -- makes the positions
+   meaningless, and every operand takes part, so that blocks are told apart by what they can
+   substitute and two viable operands are refused as ambiguous. *)
+let block_selector ~arity (projections : Indexing.projections) =
+  match
+    Array.filter_map projections.project_lhs ~f:(function
+      | Indexing.Concat syms -> Some syms
+      | _ -> None)
+  with
+  | [| syms |] when List.length syms = arity ->
+      let syms = Array.of_list syms in
+      let selects i idcs =
+        let names s = Array.exists idcs ~f:(Indexing.axis_index_mentions_symbol s) in
+        (names syms.(i) || Option.equal Int.equal (segment_width projections syms.(i)) (Some 1))
+        && not (Array.existsi syms ~f:(fun j s -> j <> i && names s))
       in
-      lower_leaf (Fetch { array = tn; fetch_op; dims })
-    else
-      let rec init_loop rev_idcs = function
-        | [] -> set tn (Array.of_list_rev rev_idcs) (Low_level.neutral_scalar prec accum)
-        | (d, _) :: axes when not (Indexing.iterated d) ->
-            init_loop (Indexing.Fixed_idx 0 :: rev_idcs) axes
-        | (d, extent) :: axes ->
+      Option.some_if (Array.for_alli projections.project_rhs ~f:selects) syms
+  | _ -> None
+
+(* The block a refusal names, for a user who knows the spec rather than the product space: the
+   segment it descended into of each concatenated component, counted within the first slot whose
+   index lists that component's segments -- the result's, else an operand's -- so that the count
+   points at a label of that slot in the spec. *)
+let describe_block ~(projections : Indexing.projections) block_iters =
+  let slots =
+    ("the result", projections.project_lhs)
+    :: Array.to_list
+         (Array.mapi projections.project_rhs ~f:(fun i idcs ->
+              ("operand " ^ Int.to_string (i + 1), idcs)))
+  in
+  let segment active =
+    List.find_map slots ~f:(fun (slot, idcs) ->
+        Array.find_map idcs ~f:(function
+          | Indexing.Concat syms ->
+              Option.map
+                (List.findi syms ~f:(fun _ s -> Indexing.equal_symbol s active))
+                ~f:(fun (k, _) ->
+                  [%string
+                    "segment %{k + 1#Int} of %{List.length syms#Int} of %{slot}'s concatenated axis"])
+          | _ -> None))
+  in
+  Array.to_list projections.components
+  |> List.filter_map ~f:(fun comp ->
+      if List.length comp < 2 then None
+      else
+        List.find_mapi comp ~f:(fun k (_, s) ->
+            if Array.mem ~equal:Indexing.equal_symbol block_iters s then
+              Some
+                (Option.value (segment s)
+                   ~default:
+                     [%string
+                       "segment %{k + 1#Int} of %{List.length comp#Int} of a concatenated product \
+                        component"])
+            else None))
+  |> String.concat ~sep:" and "
+
+(* The product-space loop nest of one assignment: one loop per SEGMENT of each component (a fresh
+   symbol each, gh-ocannl-765), extent-guarded, calling [f] at the innermost level of every block --
+   i.e. once per choice of concat segments. [f] receives the block's substitution, the fresh
+   symbols' loop widths, and [is_allowed i], which says whether block buffer [i] is the one this
+   block selects: a single LHS [Concat] whose segment count matches [arity] selects among the
+   buffers, otherwise every buffer participates, and [describe_block] names the block in a refusal.
+   [f] raising [Empty_block] -- directly, or from [subst_index] -- means this block contributes
+   nothing. *)
+let%track4_sexp with_product_loops ~static_indices ~(projections : Indexing.projections) ~lhs ~arity
+    ~role ~f : Low_level.t =
+  let all_prod_iters = Set.of_list (module Indexing.Symbol) (Indexing.all_iterators projections) in
+  (* gh-ocannl-878: [extent_guard] above is per-iterator, so a bound extent whose axis has NO
+     product iterator gets no guard at all -- the axis is indexed at [Fixed_idx 0] whatever the
+     runtime extent is. A maximum-one symbolic axis is exactly that shape (gh-ocannl-817 retains its
+     metadata under [None]), and it is reachable from ordinary [%op] code: reducing over a
+     maximum-one axis bound to zero yields the operand instead of the accumulation's neutral
+     element, a wrong value in an in-extent output cell.
+
+     An enclosing [0 < extent] guard around the nest is NOT a local repair: with no product iterator
+     the assignment is surjective and injective, so [can_skip_accumulation] drops the
+     neutral-element initialization, and skipping the write would leave the target holding whatever
+     preceded it rather than the empty reduction's zero. Making that sound means coupling the guard
+     to the accumulation-elision decision, for a declaration whose symbol can only ever take the
+     values 0 and 1. Refuse it loudly instead, as [Set_vec_unop] below does for its own unguardable
+     extents. An extent absent from [static_indices] keeps the standing maximum-shape semantics. *)
+  let unguardable =
+    List.filter_map projections.extent_syms ~f:(fun (iter, extent) ->
+        if
+          List.mem static_indices extent ~equal:Indexing.equal_static_symbol
+          && not (Option.exists iter ~f:(Set.mem all_prod_iters))
+        then Some (Indexing.symbol_ident extent.Indexing.static_symbol)
+        else None)
+  in
+  if not (List.is_empty unguardable) then
+    raise
+    @@ Utils.User_error
+         [%string
+           "Accum_op (%{role} lowering) of %{Tn.debug_name lhs}: bound symbolic extent(s) \
+            %{String.concat ~sep:\", \" unguardable} have no iterator, so the runtime extent \
+            cannot be guarded and the axis is read and written at element zero whatever the extent \
+            is bound to. This is the maximum-one symbolic axis: use a concrete dimension of 1, or \
+            leave the extent unbound to generate the declared maximum shape"];
+  let iter_sizes = Indexing.iterator_sizes projections in
+  let selector = block_selector ~arity projections in
+  let basecase block_iters rev_iters =
+    let block_iters = Array.of_list_rev block_iters in
+    let subst_index, fresh_sizes =
+      block_subst ~iter_sizes ~all_prod_iters
+        ~on_concat:(`Resolve (role, projections.components))
+        ~block_iters ~rev_iters
+    in
+    let is_allowed i =
+      match selector with
+      | None -> true
+      | Some syms -> Array.mem ~equal:Indexing.equal_symbol block_iters syms.(i)
+    in
+    try
+      f ~subst_index ~fresh_sizes ~is_allowed ~describe_block:(fun () ->
+          describe_block ~projections block_iters)
+    with Empty_block -> Low_level.Noop
+  in
+  let rec for_loop block_iters rev_iters = function
+    | [] -> basecase block_iters rev_iters
+    | comp :: product ->
+        Low_level.unflat_lines
+        @@ List.map comp ~f:(fun (d, iter) ->
+            (* One fresh symbol per SEGMENT, not per component: a concatenation component's segments
+               become sibling loops with DIFFERENT bounds, and a shared binder makes every flat
+               symbol-keyed scanner misread them -- [def_loop_ranges] keeps only the last segment's
+               width, [affine_accesses] collects two ranges for one symbol, and the canonical render
+               reports the second binder as shadowed, declining the routine for both digest caches
+               (gh-ocannl-765). *)
             let index = Indexing.get_symbol () in
-            let body = init_loop (Indexing.Iterator index :: rev_idcs) axes in
             Low_level.For_loop
               {
                 index;
                 from_ = 0;
                 to_ = d - 1;
                 body =
-                  Option.value_map extent ~default:body ~f:(fun sym ->
-                      guard_below_extent ~index sym body);
+                  extent_guard ~static_indices ~projections ~index ~iter
+                    (for_loop (iter :: block_iters) (index :: rev_iters) product);
                 axis = Serial;
-              }
+              })
+  in
+  for_loop [] [] (Array.to_list projections.components)
+
+(* [clamp] (gh-504): when [Some (accum, sizes, conds)], prepend to [conds] the clamp range guards of
+   this access, computed on the semantic (pre-padding-shift) indices. *)
+let get ?clamp (buffer : buffer) (idcs : Indexing.axis_index array) : Low_level.scalar_t =
+  (* Only [Node] buffers can be slice-alias views; [Merge_buffer] is never redirected. *)
+  let buffer, idcs =
+    match buffer with
+    | Node tn ->
+        let parent, idcs = resolve_view tn idcs in
+        (Node parent, idcs)
+    | Merge_buffer tn -> (buffer, conform_rank tn idcs)
+  in
+  let tn = match buffer with Node tn -> tn | Merge_buffer tn -> tn in
+  Option.iter clamp ~f:(fun (accum, sizes, conds) ->
+      conds := clamp_conds ~accum ~sizes tn idcs @ !conds);
+  (* The same projection can be used to access a padded or a non-padded tensor. *)
+  let idcs = if is_padded tn then apply_padding_offset tn idcs else idcs in
+  match buffer with
+  | Node tn -> Low_level.Get (tn, idcs)
+  | Merge_buffer tn -> Low_level.Get_merge_buffer (tn, idcs)
+
+let%track4_sexp lower_fetch ~array ~(fetch_op : fetch_op) ~dims : Low_level.t =
+  match fetch_op with
+  | Constant 0.0 when not (Tn.is_alias array) ->
+      (* [Zero_out] covers the whole buffer including the margins, so a nonzero committed neutral
+         element must be re-established after it (a zero neutral is already correct). A slice-alias
+         view owns no buffer, so a [Zero_out] of it would write nothing: it takes the [set] nest
+         below, which [resolve_alias] redirects to the parent's slice, as every other write through
+         a view (gh-ocannl-1475). *)
+      let padding_after =
+        match Tn.get_padding array with
+        | Some (_, v) when Float.( <> ) v 0.0 -> reset_padding_regions array v
+        | _ -> []
       in
-      init_loop [] (List.zip_exn (Array.to_list projections.lhs_dims) (Array.to_list extents))
-  and loop_accum_rev ~initialize_neutral ~accum ~(op : Ops.op) ~lhs ~lhses projections : Low_level.t
-      =
-    let projections : Indexing.projections = Lazy.force projections in
-    let selector = block_selector ~arity:(Array.length lhses) projections in
-    let target_projections =
-      Array.mapi projections.project_rhs ~f:(fun i project_lhs ->
-          Option.bind lhses.(i) ~f:(fun target ->
-              let target_dims = projections.rhs_dims.(i) in
-              (* Keep inactive symbols in the domain: removing one would make the source availability
-                 proof mistake it for an always-available static parameter. *)
-              (* Each target's queries judge that target's writes alone, so they are sound only when no
-                 other target writes the same storage: [(t, t) ++^ ...] scatters both segments into one
-                 gradient, and two plain stores would keep only the later contribution. Storage is
-                 compared after [resolve_alias], as [set] and [get] resolve it, so two slice-alias
-                 views of one parent count as one. A storage named by more than one target keeps the
-                 read-add-write form and its init. *)
-              let storage = function Node tn | Merge_buffer tn -> fst (resolve_alias tn [||]) in
-              let shared =
-                Array.existsi lhses ~f:(fun j buf ->
-                    j <> i
-                    && Option.exists buf ~f:(fun buf -> Tn.equal (storage buf) (storage target)))
-              in
-              let attributed =
-                match selector with
-                | _ when shared -> None
-                | None -> Some project_lhs
-                | Some syms ->
-                    let selected = syms.(i) in
-                    (* A segment of dimension 1 iterates its symbol over [0] alone, so the target
-                       indexes that axis at [Fixed_idx 0] and never mentions the symbol. [Iterator
-                       selected] at that axis is the same index -- the writes are unchanged -- and
-                       it lets the analyses below see that only the blocks choosing this segment
-                       write the target. Without it, every block of the component looked like a
-                       writer, so the target was never proven injective: a read-add-write plus an
-                       init where a store would do. Any dimension-1 [Fixed_idx 0] axis is the same
-                       index for a symbol ranging over [0]; with none, the target keeps the
-                       conservative path. *)
-                    let project_lhs =
-                      if Array.exists project_lhs ~f:(Indexing.axis_index_mentions_symbol selected)
-                      then Some project_lhs
-                      else if Option.equal Int.equal (segment_width projections selected) (Some 1)
-                      then
-                        Array.findi project_lhs ~f:(fun ax idx ->
-                            match idx with
-                            | Indexing.Fixed_idx 0 -> target_dims.(ax) = 1
-                            | _ -> false)
-                        |> Option.map ~f:(fun (ax, _) ->
-                            Array.mapi project_lhs ~f:(fun ax' idx ->
-                                if ax' = ax then Indexing.Iterator selected else idx))
-                      else None
-                    in
-                    Option.filter project_lhs ~f:(fun project_lhs ->
-                        Array.for_all projections.components ~f:(fun comp ->
-                            if List.exists comp ~f:(fun (_, s) -> Indexing.equal_symbol s selected)
-                            then
-                              let others =
-                                List.filter_map comp ~f:(fun (_, s) ->
-                                    if Indexing.equal_symbol s selected then None else Some s)
-                              in
-                              not
-                                (Array.exists project_lhs
-                                   ~f:(Indexing.axis_index_mentions_any others))
-                            else true))
-              in
-              Option.map attributed ~f:(fun project_lhs ->
-                  {
-                    projections with
-                    lhs_dims = target_dims;
-                    project_lhs;
-                    rhs_dims = [| projections.lhs_dims |];
-                    project_rhs = [| projections.project_lhs |];
-                  })))
-    in
-    let target_can_skip =
-      Array.map target_projections ~f:(fun proj ->
-          Option.value_map proj ~default:false ~f:(fun projections ->
-              can_skip_accumulation ~projections))
-    in
-    let target_needs_init =
-      Array.map target_projections ~f:(fun proj ->
-          initialize_neutral
-          && Option.value_map proj ~default:true ~f:(fun proj ->
-              not (Affine.is_surjective proj && Affine.is_injective proj)))
-    in
-    let target_tn_exn = function
-      | Node tn -> tn
-      | Merge_buffer _ -> raise @@ Utils.User_error "Rev_sides cannot write to merge buffers"
-    in
-    (* Same walker as [loop_accum], the roles swapped: the assignment's [lhs] is read at
-       [project_lhs] and the [lhses] are written at their [project_rhs]. *)
-    let margin_writes = ref [] in
-    let for_loops =
-      with_product_loops ~projections ~lhs ~arity:(Array.length lhses) ~role:"Rev_sides"
-        ~f:(fun ~subst_index ~fresh_sizes ~is_allowed ~describe_block:_ ->
-          let rhs_idcs : Indexing.axis_index array =
-            Array.map projections.project_lhs ~f:subst_index
-          in
-          let open Low_level in
-          let lhs_conds = ref [] and rhs_conds = ref [] in
-          let rhs_ll = get ~clamp:(accum, fresh_sizes, rhs_conds) (Node lhs) rhs_idcs in
-          let targets =
-            Array.filter_mapi projections.project_rhs ~f:(fun i lhs_idcs ->
-                try
-                  match lhses.(i) with
-                  | None -> None
-                  | Some buf ->
-                      if not (is_allowed i) then None
-                      else
-                        let lhs_idcs = Array.map ~f:subst_index lhs_idcs in
-                        Some (i, buf, lhs_idcs)
-                with Empty_block -> None)
-          in
-          if Array.is_empty targets then raise Empty_block;
-          if Array.length targets > 1 then
+      Low_level.unflat_lines (Low_level.Zero_out array :: padding_after)
+  | Constant c -> fill array (Lazy.force dims) (fun _ -> Low_level.Constant c)
+  | Constant_bits i -> fill array (Lazy.force dims) (fun _ -> Low_level.Constant_bits i)
+  | Slice { batch_idx = { static_symbol = idx; _ }; sliced } ->
+      if Tn.is_alias array then
+        (* Zero-copy alias view: no materialization. Reads/writes of [array] are redirected to
+           [sliced] (with [idx] prepended) by [get]/[set] (gh-ocannl-293 293a). *)
+        Low_level.Noop
+      else
+        fill array (Lazy.force dims) (fun idcs ->
+            get (Node sliced) @@ Array.append [| Indexing.Iterator idx |] idcs)
+  | Embed_symbol s ->
+      fill array (Lazy.force dims) (fun _ -> Low_level.Embed_index (Iterator s.static_symbol))
+  | Embed_self_id ->
+      fill array (Lazy.force dims) (fun _ -> Low_level.Constant_bits (Int64.of_int array.id))
+  | Embed_dim variable_ref ->
+      (* Forcing [dims] first forces shape inference to complete, which is what fills in
+         [variable_ref]: it must happen before reading the solved dimension (this fetch may be the
+         first statement lowered in the routine). *)
+      let dims = Lazy.force dims in
+      let dim_value =
+        match (variable_ref.Indexing.solved_dim, variable_ref.Indexing.solved_sym) with
+        | Some d, _ -> d
+        | None, Some { Indexing.static_range = Some range; _ } ->
+            (* A symbolic extent (gh-490) materializes at its declared maximum. *)
+            range
+        | None, Some { Indexing.static_range = None; _ } | None, None ->
             raise
             @@ Utils.User_error
-                 "Ambiguous indices in concatenation: multiple blocks viable for same position";
-          let i, target_buf, lhs_idcs = targets.(0) in
-          let rhs2 = apply_op op [| rhs_ll |] in
-          let target_tn = target_tn_exn target_buf in
-          accumulate ~accum ~fresh_sizes ~lhs_conds ~rhs_conds ~margin_writes
-            ~store_only:(initialize_neutral && target_can_skip.(i))
-            target_tn lhs_idcs
-            ~current:(fun () -> get target_buf lhs_idcs)
-            rhs2)
+                 ("Embed_dim: variable reference " ^ variable_ref.Indexing.ref_label
+                ^ " has no solved dimension")
+      in
+      fill array dims (fun _ -> Low_level.Constant (Float.of_int dim_value))
+  | Range_over_offsets ->
+      let dims = Lazy.force dims in
+      fill array dims (fun idcs ->
+          Low_level.Embed_index (Indexing.reflect_projection ~dims ~projection:idcs))
+  | Constant_fill values ->
+      let dims = Lazy.force dims in
+      (* TODO: consider failing here and strengthening shape inference. *)
+      let size = Array.length values in
+      let limit_constant_fill_size = limit_constant_fill_size () in
+      if size > limit_constant_fill_size then
+        raise
+        @@ Utils.User_error
+             [%string
+               "Constant_fill size is too large to unroll for %{Tn.debug_name array} (size: \
+                %{size#Int}, limit: %{limit_constant_fill_size#Int}): either increase \
+                ocannl_limit_constant_fill_size, or build the values as host data -- a literal \
+                built while the limit is below its size is host-backed, and a node to be set with \
+                Context.set_values is built as mutable data (Operation.init ~mutable_:true)"];
+      default_padding_before array
+      @@ Low_level.unroll_dims dims ~body:(fun idcs ~offset ->
+          set array idcs @@ Low_level.Constant values.(offset % size))
+
+(* gh-ocannl-1485: each assignment's lowering is held to the slice-alias invariant where it is
+   produced, so a write or read path that forgets [resolve_alias] is refused naming the assignment,
+   rather than lowering to an access of a bufferless view (gh-ocannl-1475).
+   [Low_level.optimize_proc] repeats the check on the whole routine for code built elsewhere. *)
+let check_lowered (leaf : leaf) (llc : Low_level.t) : Low_level.t =
+  Option.iter (Low_level.slice_alias_violation llc) ~f:(fun msg ->
+      invalid_arg ("Assignments.to_low_level: in the lowering of " ^ describe_leaf leaf ^ ", " ^ msg));
+  llc
+
+(* An initialization pass fills only the cells the accumulation can reach. An axis of [tn] indexed
+   by a product iterator with a bound symbolic extent gets the body's own [iterator < extent] guard,
+   so a run at extent [e] initializes the in-extent cells -- every cell the guarded body reads --
+   and leaves the cells past the extent untouched. Stores, and the loops nested under a guarded
+   axis, scale with the extent; the guarded axis's own loop still spans the declared maximum (bounds
+   are static), exactly as the body's does. Those cells are unspecified after an initializing
+   accumulation (docs/shape_inference.md, "Symbolic extents: cells past a bound extent"), so this
+   changes no promise. It is deliberately NOT a [Fetch]: a fill covers the materialized buffer, a
+   promise [zero_grads] keeps for gradient accumulation across extents, and the guarded
+   initialization must stay distinguishable from it. A [tn] with no bound-extent axis keeps the
+   [Fetch] (whose lowering redirects a slice-alias view to its parent). [projections] is [tn]'s view
+   as the written side: [lhs_dims] its dims and [project_lhs] its index per axis -- for a
+   [Rev_sides] target, that target's own projections. The unguarded [Fetch] also establishes a
+   padded target's margins; the guarded nest stores only semantic cells, and leaves them to the
+   margin resets both callers emit for every node they write ([loop_accum]'s [lhs],
+   [loop_accum_rev]'s targets). The [Fetch] is lowered and checked as a leaf of its own, by
+   [lower_fetch] directly: an initialization is never an accumulation, so it needs no way back into
+   [lower_leaf]. *)
+let%track4_sexp neutral_init ~static_indices ~(projections : Indexing.projections) (tn : Tn.t) accum
+    : Low_level.t =
+  let prec = Lazy.force tn.storage_prec in
+  let extents =
+    Array.map projections.project_lhs ~f:(function
+      | Indexing.Iterator iter -> bound_extent ~static_indices ~projections iter
+      | _ -> None)
+  in
+  if Array.for_all extents ~f:Option.is_none then
+    let dims = lazy projections.lhs_dims in
+    let fetch_op =
+      Either.value_map (Ops.neutral_elem_at prec accum)
+        ~first:(fun c -> Constant c)
+        ~second:(fun bits -> Constant_bits bits)
     in
-    (* The padding contract, as [loop_accum] keeps it for its [lhs]: every writer of a padded node
-       carries the (idempotent) fill of its margins, since device buffers are allocated raw. Here
-       the written nodes are the targets, on every path: an initializing scatter whose init is
-       elided or guarded stores only semantic cells, and so does a non-initializing one (a backprop
-       [=+]), which used to lean on the target's own initializer -- [zero_grads]' [Fetch] -- for the
-       margins. The node the scatter READS gets no resets: no reader resets its operand's margins
-       ([loop_accum]'s comment), and writing it would make the lowered code write a node
-       {!collect_written} says this assignment does not (gh-ocannl-1474). A node named by several
-       targets ([(w, w) ++^ ...]) is reset once, at its first position among them (gh-ocannl-1974:
-       not in uid order, which is the order the nodes were created in). *)
-    let padding_resets =
-      Array.to_list lhses
-      |> List.filter_map ~f:(function
-        | Some (Node tn) -> Some tn
-        | None | Some (Merge_buffer _) -> None)
-      |> List.stable_dedup ~compare:Tn.compare
-      |> List.concat_map ~f:margin_fill
+    check_lowered (Fetch { array = tn; fetch_op; dims }) (lower_fetch ~array:tn ~fetch_op ~dims)
+  else
+    let rec init_loop rev_idcs = function
+      | [] -> set tn (Array.of_list_rev rev_idcs) (Low_level.neutral_scalar prec accum)
+      | (d, _) :: axes when not (Indexing.iterated d) ->
+          init_loop (Indexing.Fixed_idx 0 :: rev_idcs) axes
+      | (d, extent) :: axes ->
+          let index = Indexing.get_symbol () in
+          let body = init_loop (Indexing.Iterator index :: rev_idcs) axes in
+          Low_level.For_loop
+            {
+              index;
+              from_ = 0;
+              to_ = d - 1;
+              body =
+                Option.value_map extent ~default:body ~f:(fun sym ->
+                    guard_below_extent ~index sym body);
+              axis = Serial;
+            }
     in
-    let for_loops_with_resets = with_margin_fills ~padding_resets ~margin_writes for_loops in
-    let init_ops =
-      Array.filter_mapi lhses ~f:(fun i buf ->
-          match buf with
-          | None -> None
-          | Some _ when not target_needs_init.(i) -> None
-          | Some buf ->
-              let array =
-                match buf with
-                | Node tn -> tn
-                | Merge_buffer _ ->
-                    raise @@ Utils.User_error "Rev_sides cannot initialize merge buffers"
-              in
-              (* The target's own view as the written side, built whether or not the selector
-                 attributes the target ([target_projections] drops one that mentions another segment
-                 of its component, or whose width-1 segment has no dimension-1 [Fixed_idx 0] axis):
-                 the initialization needs only its dims, its index per axis and the extent table,
-                 and the body's writes to it are guarded by the same bound extents. *)
-              let projections =
-                {
-                  projections with
-                  lhs_dims = projections.rhs_dims.(i);
-                  project_lhs = projections.project_rhs.(i);
-                }
-              in
-              Some (neutral_init ~projections array accum))
-      |> Array.to_list
-    in
-    if List.is_empty init_ops then for_loops_with_resets
-    else Low_level.unflat_lines (init_ops @ [ for_loops_with_resets ])
-  and loop (code : t) : Low_level.t =
-    match code with
-    | Noop -> Low_level.Noop
-    | Block_comment (s, c) -> Low_level.unflat_lines [ Comment s; loop c; Comment "end" ]
-    | Seq (c1, c2) ->
-        let c1 = loop c1 in
-        let c2 = loop c2 in
-        Low_level.Seq (c1, c2)
-    | Leaf leaf -> lower_leaf leaf
-  and lower_leaf (leaf : leaf) : Low_level.t =
-    let llc = lower_leaf_unchecked leaf in
-    (* gh-ocannl-1485: each assignment's lowering is held to the slice-alias invariant where it is
-       produced, so a write or read path that forgets [resolve_alias] is refused naming the
-       assignment, rather than lowering to an access of a bufferless view (gh-ocannl-1475).
-       [Low_level.optimize_proc] repeats the check on the whole routine for code built elsewhere. *)
-    Option.iter (Low_level.slice_alias_violation llc) ~f:(fun msg ->
-        invalid_arg
-          ("Assignments.to_low_level: in the lowering of " ^ describe_leaf leaf ^ ", " ^ msg));
-    llc
-  and lower_leaf_unchecked (leaf : leaf) : Low_level.t =
-    match leaf with
-    | Accum_op { initialize_neutral; accum; lhs; rhs; projections; _ } -> (
-        match rhs with
-        | Rev_sides { op; lhses } ->
-            loop_accum_rev ~initialize_neutral ~accum ~op:(Ops.Unop op) ~lhs ~lhses projections
-        | Unop { op; rhs } ->
-            loop_accum ~initialize_neutral ~accum ~op:(Ops.Unop op) ~lhs ~rhses:[| rhs |]
-              projections
-        | Binop { op; rhs1; rhs2 } ->
-            loop_accum ~initialize_neutral ~accum ~op:(Ops.Binop op) ~lhs ~rhses:[| rhs1; rhs2 |]
-              projections
-        | Ternop { op; rhs1; rhs2; rhs3 } ->
-            loop_accum ~initialize_neutral ~accum ~op:(Ops.Ternop op) ~lhs
-              ~rhses:[| rhs1; rhs2; rhs3 |] projections
-        | Block { op; rhses } ->
-            loop_accum ~initialize_neutral ~accum ~op:(Ops.Unop op) ~lhs ~rhses projections)
-    | Set_vec_unop { op; lhs; rhs; projections; _ } ->
-        (* Handle vector unary operations *)
-        let projections = Lazy.force projections in
-        let full_length =
-          match op with
-          | Ops.Uint4x32_to_prec_uniform ->
-              (* Forces [dims] before this site's own [storage_prec] read. For a frontend packed
-                 draw, resolving the [projections] forced above can already have read [storage_prec]
-                 for the packing coefficient, settling it before this site. *)
-              ignore (Lazy.force lhs.dims);
-              Ops.vec_unop_lanes (Lazy.force lhs.storage_prec)
+    init_loop [] (List.zip_exn (Array.to_list projections.lhs_dims) (Array.to_list extents))
+
+let%track4_sexp loop_accum ~static_indices ~initialize_neutral ~accum ~(op : Ops.op) ~lhs ~rhses
+    projections : Low_level.t =
+  let projections : Indexing.projections = Lazy.force projections in
+  let margin_writes = ref [] in
+  let reached = Array.create ~len:(Array.length rhses) false in
+  let for_loops =
+    with_product_loops ~static_indices ~projections ~lhs ~arity:(Array.length rhses) ~role:"Block"
+      ~f:(fun ~subst_index ~fresh_sizes ~is_allowed ~describe_block ->
+        let lhs_idcs : Indexing.axis_index array =
+          Array.map projections.project_lhs ~f:subst_index
         in
-        (* [Set_from_vec] stores [length] lanes at flat consecutive offsets; a padded (halo) target
-           breaks that assumption across rows, and would make the random stream layout-dependent.
-           Reject explicitly with a remedy. *)
-        (match Tn.get_padding lhs with
-        | None -> ()
-        | Some (pads, _) when Array.for_all pads ~f:(fun p -> p.Ops.left = 0 && p.Ops.right = 0) ->
-            ()
-        | Some _ ->
+        let open Low_level in
+        let lhs_conds = ref [] and rhs_conds = ref [] in
+        let lhs_ll = get (Node lhs) lhs_idcs in
+        let present = Array.create ~len:(Array.length rhses) false in
+        let rhses_ll =
+          Array.filter_mapi projections.project_rhs ~f:(fun i rhs_idcs ->
+              try
+                if not (is_allowed i) then None
+                else
+                  let rhs_idcs = Array.map ~f:subst_index rhs_idcs in
+                  reached.(i) <- true;
+                  present.(i) <- true;
+                  Some (get ~clamp:(accum, fresh_sizes, rhs_conds) rhses.(i) rhs_idcs)
+              with Empty_block -> None)
+        in
+        if Array.is_empty rhses_ll then raise Empty_block;
+        (* The operands present in a block are the ones that use its segment, so their count can
+           miss the operation's arity both ways. More than it takes is a concatenation whose
+           operands can fill one segment alike. Fewer is an operation combining operands that
+           concatenation keeps apart (gh-ocannl-2088): a position of the axis lies in one segment,
+           and an absent operand has nothing there to combine. It stays a refusal: dropping the
+           block as empty would leave the result at its initialization, a silent wrong value. *)
+        let arity = match op with Ops.Ternop _ -> 3 | Binop _ -> 2 | Unop _ -> 1 in
+        let rhs2 =
+          if Array.length rhses_ll < arity then
+            let missing =
+              Array.filter_mapi present ~f:(fun i present ->
+                  Option.some_if (not present) (Int.to_string (i + 1)))
+              |> String.concat_array ~sep:", "
+            in
             raise
             @@ Utils.User_error
                  [%string
-                   "Set_vec_unop (packed uniform): target %{Tn.debug_name lhs} is padded; \
-                    materialize the random tensor into an unpadded node and copy it into the \
-                    padded one instead"]);
-        (* gh-ocannl-817: a packed vector store cannot be clipped at a runtime extent one lane at a
-           time. Shape inference currently rejects this combination earlier because the packed
-           sampler's round-up [Total_elems] relation cannot include [Row.Sym], but keep the lowering
-           boundary loud: a future projection path must not make the combination reachable as an
-           unguarded wrong-write. An extent absent from [static_indices] deliberately retains the
-           standing maximum-extent semantics, just as [extent_guard] does above. *)
-        let bound_extent_symbols =
-          List.filter_map projections.extent_syms ~f:(fun (_, extent) ->
-              if List.mem static_indices extent ~equal:Indexing.equal_static_symbol then
-                Some (Indexing.symbol_ident extent.static_symbol)
-              else None)
+                   "Concatenation in einsum spec \"%{projections.debug_info.spec}\" of \
+                    %{Tn.debug_name lhs}: operand(s) %{missing} (counted from 1) take no part in \
+                    the block of %{describe_block ()}, but the operation combines %{arity#Int} \
+                    operands at every position it writes. A position of a concatenated axis lies \
+                    in one segment, and an operand that does not use that segment has nothing \
+                    there to combine. To place tensors side by side along the axis, concatenate \
+                    them: (x, y) ++^ \"a; b => a^b\"; to combine them, have every operand use each \
+                    segment the result writes: x +* \"a^b; a^b => a^b\" y"]
+          else if Array.length rhses_ll > arity then
+            raise
+            @@ Utils.User_error
+                 "Ambiguous indices in concatenation: multiple blocks viable for same position"
+          else apply_op op rhses_ll
         in
-        if not (List.is_empty bound_extent_symbols) then
+        accumulate ~accum ~fresh_sizes ~lhs_conds ~rhs_conds ~margin_writes
+          ~store_only:(initialize_neutral && can_skip_accumulation ~projections)
+          lhs lhs_idcs
+          ~current:(fun () -> lhs_ll)
+          rhs2)
+  in
+  (* A block that substitutes neither the result nor an operand contributes nothing, and an
+     assignment can be partial that way: a replacement leaves segments unwritten. But an operand no
+     block reached was silently never read, and the result stayed at its initialization wherever it
+     should have depended on it (gh-ocannl-2017): the access needs two segments, or the result and
+     the operand need different ones. *)
+  (match Array.filter_mapi reached ~f:(fun i reached -> Option.some_if (not reached) (i + 1)) with
+  | [||] -> ()
+  | unreached ->
+      let unreached = String.concat_array ~sep:", " (Array.map unreached ~f:Int.to_string) in
+      raise
+      @@ Utils.User_error
+           [%string
+             "Concatenation in einsum spec \"%{projections.debug_info.spec}\" of %{Tn.debug_name \
+              lhs}: no segment of a concatenated axis reaches operand(s) %{unreached} (counted \
+              from 1). A position of that axis lies in one segment, and the result and each \
+              operand can only use the segment it lies in: the result or the operand needs another \
+              one, or two at once, so the operand would never be read"]);
+  (* Need initialization if: initialize_neutral is true AND (not surjective OR not injective)
+
+     Not surjective: some positions never written (need init to avoid garbage)
+
+     Not injective: accumulation needed (need init for first += operation) *)
+  let needs_init =
+    initialize_neutral && not (Affine.is_surjective projections && Affine.is_injective projections)
+  in
+  (* The padding neutral element is part of a padded tensor's identity: margins permanently hold the
+     committed value (conflicting margin-touching demands are rejected at shape-inference time, and
+     valid-window readers never see the margins), so operands need no resets here. Establish the
+     committed neutral element in the lhs margins: only hosted / host-initialized buffers are
+     creation-filled, device buffers are allocated raw — so the (idempotent) fill accompanies every
+     writer of a padded node. A writer whose unguarded window write lands in the margins (a padded
+     convolution's input gradient) fills them again after its loop nest ([margin_restores],
+     gh-ocannl-1496). *)
+  let for_loops_with_resets =
+    with_margin_fills ~padding_resets:(margin_fill lhs) ~margin_writes for_loops
+  in
+  if needs_init then
+    let init = neutral_init ~static_indices ~projections lhs accum in
+    Low_level.Seq (init, for_loops_with_resets)
+  else for_loops_with_resets
+
+(* Each [Rev_sides] target's own view as the written side of the scatter, for the analyses that
+   decide its initialization and accumulation: [None] for an absent target, and for a target whose
+   writes cannot be attributed to it alone ([attributed] below), which keeps the read-add-write form
+   (and, when initializing, its init). *)
+let rev_target_projections ~(projections : Indexing.projections) ~lhses =
+  let selector = block_selector ~arity:(Array.length lhses) projections in
+  Array.mapi projections.project_rhs ~f:(fun i project_lhs ->
+      Option.bind lhses.(i) ~f:(fun target ->
+          let target_dims = projections.rhs_dims.(i) in
+          (* Keep inactive symbols in the domain: removing one would make the source availability
+             proof mistake it for an always-available static parameter. *)
+          (* Each target's queries judge that target's writes alone, so they are sound only when no
+             other target writes the same storage: [(t, t) ++^ ...] scatters both segments into one
+             gradient, and two plain stores would keep only the later contribution. Storage is
+             compared after [resolve_alias], as [set] and [get] resolve it, so two slice-alias
+             views of one parent count as one. A storage named by more than one target keeps the
+             read-add-write form and its init. *)
+          let storage = function Node tn | Merge_buffer tn -> fst (resolve_alias tn [||]) in
+          let shared =
+            Array.existsi lhses ~f:(fun j buf ->
+                j <> i && Option.exists buf ~f:(fun buf -> Tn.equal (storage buf) (storage target)))
+          in
+          let attributed =
+            match selector with
+            | _ when shared -> None
+            | None -> Some project_lhs
+            | Some syms ->
+                let selected = syms.(i) in
+                (* A segment of dimension 1 iterates its symbol over [0] alone, so the target
+                   indexes that axis at [Fixed_idx 0] and never mentions the symbol. [Iterator
+                   selected] at that axis is the same index -- the writes are unchanged -- and it
+                   lets the analyses below see that only the blocks choosing this segment write the
+                   target. Without it, every block of the component looked like a writer, so the
+                   target was never proven injective: a read-add-write plus an init where a store
+                   would do. Any dimension-1 [Fixed_idx 0] axis is the same index for a symbol
+                   ranging over [0]; with none, the target keeps the conservative path. *)
+                let project_lhs =
+                  if Array.exists project_lhs ~f:(Indexing.axis_index_mentions_symbol selected) then
+                    Some project_lhs
+                  else if Option.equal Int.equal (segment_width projections selected) (Some 1) then
+                    Array.findi project_lhs ~f:(fun ax idx ->
+                        match idx with Indexing.Fixed_idx 0 -> target_dims.(ax) = 1 | _ -> false)
+                    |> Option.map ~f:(fun (ax, _) ->
+                        Array.mapi project_lhs ~f:(fun ax' idx ->
+                            if ax' = ax then Indexing.Iterator selected else idx))
+                  else None
+                in
+                Option.filter project_lhs ~f:(fun project_lhs ->
+                    Array.for_all projections.components ~f:(fun comp ->
+                        if List.exists comp ~f:(fun (_, s) -> Indexing.equal_symbol s selected) then
+                          let others =
+                            List.filter_map comp ~f:(fun (_, s) ->
+                                if Indexing.equal_symbol s selected then None else Some s)
+                          in
+                          not
+                            (Array.exists project_lhs ~f:(Indexing.axis_index_mentions_any others))
+                        else true))
+          in
+          Option.map attributed ~f:(fun project_lhs ->
+              {
+                projections with
+                lhs_dims = target_dims;
+                project_lhs;
+                rhs_dims = [| projections.lhs_dims |];
+                project_rhs = [| projections.project_lhs |];
+              })))
+
+let%track4_sexp loop_accum_rev ~static_indices ~initialize_neutral ~accum ~(op : Ops.op) ~lhs ~lhses
+    projections : Low_level.t =
+  let projections : Indexing.projections = Lazy.force projections in
+  let target_projections = rev_target_projections ~projections ~lhses in
+  let target_can_skip =
+    Array.map target_projections ~f:(fun proj ->
+        Option.value_map proj ~default:false ~f:(fun projections ->
+            can_skip_accumulation ~projections))
+  in
+  let target_needs_init =
+    Array.map target_projections ~f:(fun proj ->
+        initialize_neutral
+        && Option.value_map proj ~default:true ~f:(fun proj ->
+            not (Affine.is_surjective proj && Affine.is_injective proj)))
+  in
+  let target_tn_exn = function
+    | Node tn -> tn
+    | Merge_buffer _ -> raise @@ Utils.User_error "Rev_sides cannot write to merge buffers"
+  in
+  (* Same walker as [loop_accum], the roles swapped: the assignment's [lhs] is read at [project_lhs]
+     and the [lhses] are written at their [project_rhs]. *)
+  let margin_writes = ref [] in
+  let for_loops =
+    with_product_loops ~static_indices ~projections ~lhs ~arity:(Array.length lhses)
+      ~role:"Rev_sides" ~f:(fun ~subst_index ~fresh_sizes ~is_allowed ~describe_block:_ ->
+        let rhs_idcs : Indexing.axis_index array =
+          Array.map projections.project_lhs ~f:subst_index
+        in
+        let open Low_level in
+        let lhs_conds = ref [] and rhs_conds = ref [] in
+        let rhs_ll = get ~clamp:(accum, fresh_sizes, rhs_conds) (Node lhs) rhs_idcs in
+        let targets =
+          Array.filter_mapi projections.project_rhs ~f:(fun i lhs_idcs ->
+              try
+                match lhses.(i) with
+                | None -> None
+                | Some buf ->
+                    if not (is_allowed i) then None
+                    else
+                      let lhs_idcs = Array.map ~f:subst_index lhs_idcs in
+                      Some (i, buf, lhs_idcs)
+              with Empty_block -> None)
+        in
+        if Array.is_empty targets then raise Empty_block;
+        if Array.length targets > 1 then
+          raise
+          @@ Utils.User_error
+               "Ambiguous indices in concatenation: multiple blocks viable for same position";
+        let i, target_buf, lhs_idcs = targets.(0) in
+        let rhs2 = apply_op op [| rhs_ll |] in
+        let target_tn = target_tn_exn target_buf in
+        accumulate ~accum ~fresh_sizes ~lhs_conds ~rhs_conds ~margin_writes
+          ~store_only:(initialize_neutral && target_can_skip.(i))
+          target_tn lhs_idcs
+          ~current:(fun () -> get target_buf lhs_idcs)
+          rhs2)
+  in
+  (* The padding contract, as [loop_accum] keeps it for its [lhs]: every writer of a padded node
+     carries the (idempotent) fill of its margins, since device buffers are allocated raw. Here the
+     written nodes are the targets, on every path: an initializing scatter whose init is elided or
+     guarded stores only semantic cells, and so does a non-initializing one (a backprop [=+]), which
+     used to lean on the target's own initializer -- [zero_grads]' [Fetch] -- for the margins. The
+     node the scatter READS gets no resets: no reader resets its operand's margins ([loop_accum]'s
+     comment), and writing it would make the lowered code write a node {!collect_written} says this
+     assignment does not (gh-ocannl-1474). A node named by several targets ([(w, w) ++^ ...]) is
+     reset once, at its first position among them (gh-ocannl-1974: not in uid order, which is the
+     order the nodes were created in). *)
+  let padding_resets =
+    Array.to_list lhses
+    |> List.filter_map ~f:(function
+      | Some (Node tn) -> Some tn
+      | None | Some (Merge_buffer _) -> None)
+    |> List.stable_dedup ~compare:Tn.compare
+    |> List.concat_map ~f:margin_fill
+  in
+  let for_loops_with_resets = with_margin_fills ~padding_resets ~margin_writes for_loops in
+  let init_ops =
+    Array.filter_mapi lhses ~f:(fun i buf ->
+        match buf with
+        | None -> None
+        | Some _ when not target_needs_init.(i) -> None
+        | Some buf ->
+            let array =
+              match buf with
+              | Node tn -> tn
+              | Merge_buffer _ ->
+                  raise @@ Utils.User_error "Rev_sides cannot initialize merge buffers"
+            in
+            (* The target's own view as the written side, built whether or not the selector
+               attributes the target ([target_projections] drops one that mentions another segment
+               of its component, or whose width-1 segment has no dimension-1 [Fixed_idx 0] axis):
+               the initialization needs only its dims, its index per axis and the extent table, and
+               the body's writes to it are guarded by the same bound extents. *)
+            let projections =
+              {
+                projections with
+                lhs_dims = projections.rhs_dims.(i);
+                project_lhs = projections.project_rhs.(i);
+              }
+            in
+            Some (neutral_init ~static_indices ~projections array accum))
+    |> Array.to_list
+  in
+  if List.is_empty init_ops then for_loops_with_resets
+  else Low_level.unflat_lines (init_ops @ [ for_loops_with_resets ])
+
+(* The product axis whose last iteration a packed vector store peels into a tail store of the
+   remaining lanes, or [-1] when no axis is peeled: the target size is a multiple of the lane count,
+   or one partial block is the whole target. *)
+let vec_peel_axis ~(projections : Indexing.projections) ~total_elems ~full_length =
+  if total_elems % full_length = 0 then -1
+  else if total_elems <= full_length then
+    (* A single (partial) block: the counter axis is dim-1 and typically has no iterator in the
+       projections; every store is the tail store (handled by starting in tail mode below). *)
+    -1
+  else begin
+    (* The counter operand is a single axis: exactly one product axis drives the argument's
+       projection, and it is the one to peel. *)
+    let rhs_symbols =
+      Array.to_list projections.project_rhs.(0)
+      |> List.concat_map ~f:(function
+        | Indexing.Iterator s -> [ s ]
+        | Indexing.Affine { symbols; _ } -> List.map symbols ~f:snd
+        | Indexing.Fixed_idx _ | Indexing.Sub_axis | Indexing.Concat _ -> [])
+    in
+    let driving =
+      Array.filter_mapi projections.components ~f:(fun i comp ->
+          match comp with
+          | [ (_, s) ] when List.mem rhs_symbols s ~equal:Indexing.Symbol.equal -> Some i
+          | _ -> None)
+    in
+    match Array.to_list driving with
+    | [ i ] ->
+        (* The peel below assumes the flat store offset is driven solely by the peeled counter axis:
+           every other product axis must be degenerate. *)
+        let others_product =
+          Array.foldi projections.components ~init:1 ~f:(fun j acc comp ->
+              if j = i then acc else List.fold comp ~init:acc ~f:(fun acc (d, _) -> acc * d))
+        in
+        if others_product <> 1 then
           raise
           @@ Utils.User_error
                [%string
-                 "Set_vec_unop (packed uniform): target %{Tn.debug_name lhs} has bound symbolic \
-                  extent(s) %{String.concat ~sep:\", \" bound_extent_symbols}; packed vector \
-                  stores cannot honor a runtime extent safely. Use a concrete extent or leave the \
-                  extent unbound to generate the declared maximum shape"];
-        (* Tail peel: when the target's total element count is not a multiple of [full_length], the
-           final counter iteration stores only the remaining lanes of its 128-bit block. *)
-        let total_elems = Tn.num_elems lhs in
-        let rem = total_elems % full_length in
-        (* The third product-loop walker (gh-ocannl-764). It reuses [block_subst] -- so an index
-           form is substituted in ONE place for all three -- but keeps its own loop nest, and the
-           four ways it differs from [with_product_loops] are decisions, not drift:
+                 "Set_vec_unop (packed uniform): non-divisible target size %{total_elems#Int} \
+                  (lanes per block: %{full_length#Int}) requires a 1-D counter iteration"]
+        else i
+    | _ ->
+        raise
+        @@ Utils.User_error
+             [%string
+               "Set_vec_unop (packed uniform): non-divisible target size %{total_elems#Int} (lanes \
+                per block: %{full_length#Int}) but could not identify the counter axis to peel"]
+  end
 
-           1. The nest is SPLIT, not uniform: the counter axis's last iteration is peeled into its
-           own loop so the tail store writes only [rem] lanes. A shared walker would have to take a
-           per-component split policy to express that, which is the whole of what is specific here.
-           2. [Concat] is REJECTED, not resolved ([`Reject]): [Set_from_vec] stores [length] lanes
-           at flat consecutive offsets from one base index, which a segment offset would make
-           straddle two segments. The non-singleton component is refused by [for_loop] below, and
-           this refuses a [Concat] index arriving by any other route. 3. [Empty_block] cannot fire
-           here: every component is a singleton (2) and every level is entered, so [block_iters]
-           covers all product iterators. Going through the shared policy anyway means an iterator
-           that somehow escaped that would fail the lowering rather than survive as a silently
-           unsubstituted symbol. 4. No [extent_guard] and no gh-504 clamp: a bound symbolic extent
-           is rejected above, while padded-window clamping reaches the accumulation walkers only.
-           Wiring either in here would be a behavior change, not a dedup. *)
-        let all_prod_iters =
-          Set.of_list (module Indexing.Symbol) (Indexing.all_iterators projections)
-        in
-        let iter_sizes = Indexing.iterator_sizes projections in
-        let basecase ~length block_iters rev_iters =
-          let subst_index, _fresh_sizes =
-            block_subst ~iter_sizes ~all_prod_iters ~on_concat:(`Reject "Set_vec_unop")
-              ~block_iters:(Array.of_list_rev block_iters) ~rev_iters
-          in
-          let lhs_idcs = Array.map projections.project_lhs ~f:subst_index in
-          let rhs_idcs = Array.map projections.project_rhs.(0) ~f:subst_index in
-          let open Low_level in
-          let rhs_ll = get rhs rhs_idcs in
-          (* Redirect a vector store through a slice-alias view to the parent, mirroring [set] for
-             scalar stores (gh-ocannl-293 293a). Without this the alias [lhs] -- which owns no
-             buffer and is excluded from [ctx_buffers] -- would be a write target the backend cannot
-             link. The parent is unpadded by alias eligibility, and its precision matches the
-             slice's, so [length] (computed from [lhs.storage_prec] above) stays correct. *)
-          let lhs, lhs_idcs = resolve_view lhs lhs_idcs in
-          Set_from_vec
+(* The targets a packed vector store refuses: [Set_from_vec] stores whole lane blocks at flat
+   offsets, which neither a padded layout nor a runtime extent can clip. *)
+let refuse_unclippable_vec_target ~static_indices ~(lhs : Tn.t)
+    ~(projections : Indexing.projections) =
+  (* [Set_from_vec] stores [length] lanes at flat consecutive offsets; a padded (halo) target breaks
+     that assumption across rows, and would make the random stream layout-dependent. Reject
+     explicitly with a remedy. *)
+  (match Tn.get_padding lhs with
+  | None -> ()
+  | Some (pads, _) when Array.for_all pads ~f:(fun p -> p.Ops.left = 0 && p.Ops.right = 0) -> ()
+  | Some _ ->
+      raise
+      @@ Utils.User_error
+           [%string
+             "Set_vec_unop (packed uniform): target %{Tn.debug_name lhs} is padded; materialize \
+              the random tensor into an unpadded node and copy it into the padded one instead"]);
+  (* gh-ocannl-817: a packed vector store cannot be clipped at a runtime extent one lane at a time.
+     Shape inference currently rejects this combination earlier because the packed sampler's
+     round-up [Total_elems] relation cannot include [Row.Sym], but keep the lowering boundary loud:
+     a future projection path must not make the combination reachable as an unguarded wrong-write.
+     An extent absent from [static_indices] deliberately retains the standing maximum-extent
+     semantics, just as [extent_guard] does above. *)
+  let bound_extent_symbols =
+    List.filter_map projections.extent_syms ~f:(fun (_, extent) ->
+        if List.mem static_indices extent ~equal:Indexing.equal_static_symbol then
+          Some (Indexing.symbol_ident extent.static_symbol)
+        else None)
+  in
+  if not (List.is_empty bound_extent_symbols) then
+    raise
+    @@ Utils.User_error
+         [%string
+           "Set_vec_unop (packed uniform): target %{Tn.debug_name lhs} has bound symbolic \
+            extent(s) %{String.concat ~sep:\", \" bound_extent_symbols}; packed vector stores \
+            cannot honor a runtime extent safely. Use a concrete extent or leave the extent \
+            unbound to generate the declared maximum shape"]
+
+let%track4_sexp lower_set_vec_unop ~static_indices ~(op : Ops.vec_unop) ~(lhs : Tn.t)
+    ~(rhs : buffer) (projections : Indexing.projections Lazy.t) : Low_level.t =
+  let projections = Lazy.force projections in
+  let full_length =
+    match op with
+    | Ops.Uint4x32_to_prec_uniform ->
+        (* Forces [dims] before this site's own [storage_prec] read. For a frontend packed draw,
+           resolving the [projections] forced above can already have read [storage_prec] for the
+           packing coefficient, settling it before this site. *)
+        ignore (Lazy.force lhs.dims);
+        Ops.vec_unop_lanes (Lazy.force lhs.storage_prec)
+  in
+  refuse_unclippable_vec_target ~static_indices ~lhs ~projections;
+  (* Tail peel: when the target's total element count is not a multiple of [full_length], the final
+     counter iteration stores only the remaining lanes of its 128-bit block. *)
+  let total_elems = Tn.num_elems lhs in
+  let rem = total_elems % full_length in
+  (* The third product-loop walker (gh-ocannl-764). It reuses [block_subst] -- so an index form is
+     substituted in ONE place for all three -- but keeps its own loop nest, and the four ways it
+     differs from [with_product_loops] are decisions, not drift:
+
+     1. The nest is SPLIT, not uniform: the counter axis's last iteration is peeled into its own
+     loop so the tail store writes only [rem] lanes. A shared walker would have to take a
+     per-component split policy to express that, which is the whole of what is specific here. 2.
+     [Concat] is REJECTED, not resolved ([`Reject]): [Set_from_vec] stores [length] lanes at flat
+     consecutive offsets from one base index, which a segment offset would make straddle two
+     segments. The non-singleton component is refused by [for_loop] below, and this refuses a
+     [Concat] index arriving by any other route. 3. [Empty_block] cannot fire here: every component
+     is a singleton (2) and every level is entered, so [block_iters] covers all product iterators.
+     Going through the shared policy anyway means an iterator that somehow escaped that would fail
+     the lowering rather than survive as a silently unsubstituted symbol. 4. No [extent_guard] and
+     no gh-504 clamp: a bound symbolic extent is rejected above, while padded-window clamping
+     reaches the accumulation walkers only. Wiring either in here would be a behavior change, not a
+     dedup. *)
+  let all_prod_iters = Set.of_list (module Indexing.Symbol) (Indexing.all_iterators projections) in
+  let iter_sizes = Indexing.iterator_sizes projections in
+  let basecase ~length block_iters rev_iters =
+    let subst_index, _fresh_sizes =
+      block_subst ~iter_sizes ~all_prod_iters ~on_concat:(`Reject "Set_vec_unop")
+        ~block_iters:(Array.of_list_rev block_iters) ~rev_iters
+    in
+    let lhs_idcs = Array.map projections.project_lhs ~f:subst_index in
+    let rhs_idcs = Array.map projections.project_rhs.(0) ~f:subst_index in
+    let open Low_level in
+    let rhs_ll = get rhs rhs_idcs in
+    (* Redirect a vector store through a slice-alias view to the parent, mirroring [set] for scalar
+       stores (gh-ocannl-293 293a). Without this the alias [lhs] -- which owns no buffer and is
+       excluded from [ctx_buffers] -- would be a write target the backend cannot link. The parent is
+       unpadded by alias eligibility, and its precision matches the slice's, so [length] (computed
+       from [lhs.storage_prec] above) stays correct. *)
+    let lhs, lhs_idcs = resolve_view lhs lhs_idcs in
+    Set_from_vec
+      {
+        tn = lhs;
+        idcs = lhs_idcs;
+        length;
+        vec_unop = op;
+        arg = (rhs_ll, Low_level.scalar_precision rhs_ll);
+        debug = "";
+      }
+  in
+  let peel_axis = vec_peel_axis ~projections ~total_elems ~full_length in
+  let rec for_loop ~tail block_iters rev_iters = function
+    | [] -> basecase ~length:(if tail then rem else full_length) block_iters rev_iters
+    | (i, [ (d, iter) ]) :: product when i = peel_axis ->
+        (* Peel the final counter iteration: interior stores stay full-width and guard-free, the
+           last store writes the [rem] remaining lanes. *)
+        let make ~tail ~from_ ~to_ =
+          let index = Indexing.get_symbol () in
+          Low_level.For_loop
             {
-              tn = lhs;
-              idcs = lhs_idcs;
-              length;
-              vec_unop = op;
-              arg = (rhs_ll, Low_level.scalar_precision rhs_ll);
-              debug = "";
+              index;
+              from_;
+              to_;
+              body = for_loop ~tail (iter :: block_iters) (index :: rev_iters) product;
+              axis = Serial;
             }
         in
-        let peel_axis =
-          if rem = 0 then -1
-          else if total_elems <= full_length then
-            (* A single (partial) block: the counter axis is dim-1 and typically has no iterator in
-               the projections; every store is the tail store (handled by starting in tail mode
-               below). *)
-            -1
-          else begin
-            (* The counter operand is a single axis: exactly one product axis drives the argument's
-               projection, and it is the one to peel. *)
-            let rhs_symbols =
-              Array.to_list projections.project_rhs.(0)
-              |> List.concat_map ~f:(function
-                | Indexing.Iterator s -> [ s ]
-                | Indexing.Affine { symbols; _ } -> List.map symbols ~f:snd
-                | Indexing.Fixed_idx _ | Indexing.Sub_axis | Indexing.Concat _ -> [])
-            in
-            let driving =
-              Array.filter_mapi projections.components ~f:(fun i comp ->
-                  match comp with
-                  | [ (_, s) ] when List.mem rhs_symbols s ~equal:Indexing.Symbol.equal -> Some i
-                  | _ -> None)
-            in
-            match Array.to_list driving with
-            | [ i ] ->
-                (* The peel below assumes the flat store offset is driven solely by the peeled
-                   counter axis: every other product axis must be degenerate. *)
-                let others_product =
-                  Array.foldi projections.components ~init:1 ~f:(fun j acc comp ->
-                      if j = i then acc else List.fold comp ~init:acc ~f:(fun acc (d, _) -> acc * d))
-                in
-                if others_product <> 1 then
-                  raise
-                  @@ Utils.User_error
-                       [%string
-                         "Set_vec_unop (packed uniform): non-divisible target size \
-                          %{total_elems#Int} (lanes per block: %{full_length#Int}) requires a 1-D \
-                          counter iteration"]
-                else i
-            | _ ->
-                raise
-                @@ Utils.User_error
-                     [%string
-                       "Set_vec_unop (packed uniform): non-divisible target size \
-                        %{total_elems#Int} (lanes per block: %{full_length#Int}) but could not \
-                        identify the counter axis to peel"]
-          end
-        in
-        let rec for_loop ~tail block_iters rev_iters = function
-          | [] -> basecase ~length:(if tail then rem else full_length) block_iters rev_iters
-          | (i, [ (d, iter) ]) :: product when i = peel_axis ->
-              (* Peel the final counter iteration: interior stores stay full-width and guard-free,
-                 the last store writes the [rem] remaining lanes. *)
-              let make ~tail ~from_ ~to_ =
-                let index = Indexing.get_symbol () in
-                Low_level.For_loop
-                  {
-                    index;
-                    from_;
-                    to_;
-                    body = for_loop ~tail (iter :: block_iters) (index :: rev_iters) product;
-                    axis = Serial;
-                  }
-              in
-              let tail_loop = make ~tail:true ~from_:(d - 1) ~to_:(d - 1) in
-              if d = 1 then tail_loop
-              else Low_level.Seq (make ~tail:false ~from_:0 ~to_:(d - 2), tail_loop)
-          | (_, [ (d, iter) ]) :: product ->
-              let index = Indexing.get_symbol () in
-              Low_level.For_loop
-                {
-                  index;
-                  from_ = 0;
-                  to_ = d - 1;
-                  body = for_loop ~tail (iter :: block_iters) (index :: rev_iters) product;
-                  axis = Serial;
-                }
-          | _ -> raise @@ Utils.User_error "Concat indexing not supported in Set_vec_unop"
-        in
-        for_loop
-          ~tail:(rem <> 0 && total_elems <= full_length)
-          [] []
-          (List.mapi ~f:(fun i comp -> (i, comp)) (Array.to_list projections.components))
-    | Fetch { array; fetch_op = Constant 0.0; dims = _ } when not (Tn.is_alias array) ->
-        (* [Zero_out] covers the whole buffer including the margins, so a nonzero committed neutral
-           element must be re-established after it (a zero neutral is already correct). A
-           slice-alias view owns no buffer, so a [Zero_out] of it would write nothing: it takes the
-           [set] nest below, which [resolve_alias] redirects to the parent's slice, as every other
-           write through a view (gh-ocannl-1475). *)
-        let padding_after =
-          match Tn.get_padding array with
-          | Some (_, v) when Float.( <> ) v 0.0 -> reset_padding_regions array v
-          | _ -> []
-        in
-        Low_level.unflat_lines (Low_level.Zero_out array :: padding_after)
-    | Fetch { array; fetch_op = Constant c; dims } ->
-        fill array (Lazy.force dims) (fun _ -> Constant c)
-    | Fetch { array; fetch_op = Constant_bits i; dims } ->
-        fill array (Lazy.force dims) (fun _ -> Constant_bits i)
-    | Fetch { array; fetch_op = Slice { batch_idx = { static_symbol = idx; _ }; sliced }; dims } ->
-        if Tn.is_alias array then
-          (* Zero-copy alias view: no materialization. Reads/writes of [array] are redirected to
-             [sliced] (with [idx] prepended) by [get]/[set] (gh-ocannl-293 293a). *)
-          Low_level.Noop
-        else
-          fill array (Lazy.force dims) (fun idcs ->
-              get (Node sliced) @@ Array.append [| Iterator idx |] idcs)
-    | Fetch { array; fetch_op = Embed_symbol s; dims } ->
-        fill array (Lazy.force dims) (fun _ -> Embed_index (Iterator s.static_symbol))
-    | Fetch { array; fetch_op = Embed_self_id; dims } ->
-        fill array (Lazy.force dims) (fun _ -> Constant_bits (Int64.of_int array.id))
-    | Fetch { array; fetch_op = Embed_dim variable_ref; dims } ->
-        (* Forcing [dims] first forces shape inference to complete, which is what fills in
-           [variable_ref]: it must happen before reading the solved dimension (this fetch may be the
-           first statement lowered in the routine). *)
-        let dims = Lazy.force dims in
-        let dim_value =
-          match (variable_ref.Indexing.solved_dim, variable_ref.Indexing.solved_sym) with
-          | Some d, _ -> d
-          | None, Some { Indexing.static_range = Some range; _ } ->
-              (* A symbolic extent (gh-490) materializes at its declared maximum. *)
-              range
-          | None, Some { Indexing.static_range = None; _ } | None, None ->
-              raise
-              @@ Utils.User_error
-                   ("Embed_dim: variable reference " ^ variable_ref.Indexing.ref_label
-                  ^ " has no solved dimension")
-        in
-        fill array dims (fun _ -> Constant (Float.of_int dim_value))
-    | Fetch { array; fetch_op = Range_over_offsets; dims = (lazy dims) } ->
-        fill array dims (fun idcs ->
-            Embed_index (Indexing.reflect_projection ~dims ~projection:idcs))
-    | Fetch { array; fetch_op = Constant_fill values; dims = (lazy dims) } ->
-        (* TODO: consider failing here and strengthening shape inference. *)
-        let size = Array.length values in
-        let limit_constant_fill_size = limit_constant_fill_size () in
-        if size > limit_constant_fill_size then
-          raise
-          @@ Utils.User_error
-               [%string
-                 "Constant_fill size is too large to unroll for %{Tn.debug_name array} (size: \
-                  %{size#Int}, limit: %{limit_constant_fill_size#Int}): either increase \
-                  ocannl_limit_constant_fill_size, or build the values as host data -- a literal \
-                  built while the limit is below its size is host-backed, and a node to be set \
-                  with Context.set_values is built as mutable data (Operation.init ~mutable_:true)"];
-        default_padding_before array
-        @@ Low_level.unroll_dims dims ~body:(fun idcs ~offset ->
-            set array idcs @@ Constant values.(offset % size))
+        let tail_loop = make ~tail:true ~from_:(d - 1) ~to_:(d - 1) in
+        if d = 1 then tail_loop
+        else Low_level.Seq (make ~tail:false ~from_:0 ~to_:(d - 2), tail_loop)
+    | (_, [ (d, iter) ]) :: product ->
+        let index = Indexing.get_symbol () in
+        Low_level.For_loop
+          {
+            index;
+            from_ = 0;
+            to_ = d - 1;
+            body = for_loop ~tail (iter :: block_iters) (index :: rev_iters) product;
+            axis = Serial;
+          }
+    | _ -> raise @@ Utils.User_error "Concat indexing not supported in Set_vec_unop"
   in
-  loop code
+  for_loop
+    ~tail:(rem <> 0 && total_elems <= full_length)
+    [] []
+    (List.mapi ~f:(fun i comp -> (i, comp)) (Array.to_list projections.components))
+
+let%track4_sexp lower_leaf ~static_indices (leaf : leaf) : Low_level.t =
+  check_lowered leaf
+  @@
+  match leaf with
+  | Accum_op { initialize_neutral; accum; lhs; rhs; projections; _ } -> (
+      match rhs with
+      | Rev_sides { op; lhses } ->
+          loop_accum_rev ~static_indices ~initialize_neutral ~accum ~op:(Ops.Unop op) ~lhs ~lhses
+            projections
+      | Unop { op; rhs } ->
+          loop_accum ~static_indices ~initialize_neutral ~accum ~op:(Ops.Unop op) ~lhs
+            ~rhses:[| rhs |] projections
+      | Binop { op; rhs1; rhs2 } ->
+          loop_accum ~static_indices ~initialize_neutral ~accum ~op:(Ops.Binop op) ~lhs
+            ~rhses:[| rhs1; rhs2 |] projections
+      | Ternop { op; rhs1; rhs2; rhs3 } ->
+          loop_accum ~static_indices ~initialize_neutral ~accum ~op:(Ops.Ternop op) ~lhs
+            ~rhses:[| rhs1; rhs2; rhs3 |] projections
+      | Block { op; rhses } ->
+          loop_accum ~static_indices ~initialize_neutral ~accum ~op:(Ops.Unop op) ~lhs ~rhses
+            projections)
+  | Set_vec_unop { op; lhs; rhs; projections; _ } ->
+      lower_set_vec_unop ~static_indices ~op ~lhs ~rhs projections
+  | Fetch { array; fetch_op; dims } -> lower_fetch ~array ~fetch_op ~dims
+
+let rec lower_code ~static_indices (code : t) : Low_level.t =
+  match code with
+  | Noop -> Low_level.Noop
+  | Block_comment (s, c) ->
+      Low_level.unflat_lines [ Comment s; lower_code ~static_indices c; Comment "end" ]
+  | Seq (c1, c2) ->
+      let c1 = lower_code ~static_indices c1 in
+      let c2 = lower_code ~static_indices c2 in
+      Low_level.Seq (c1, c2)
+  | Leaf leaf -> lower_leaf ~static_indices leaf
+
+let%track4_sexp lower_marked ?(static_indices = []) (Aliases_marked code) =
+  lower_code ~static_indices code
 
 let to_low_level ?static_indices code = lower_marked ?static_indices (mark_aliases code)
 
