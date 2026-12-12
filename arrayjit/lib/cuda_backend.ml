@@ -1767,8 +1767,7 @@ end = struct
                    [free] runs a fault-injection hook as well as the driver call, so any ordinary
                    failure of it is dropped, keeping the failure being propagated; a process-fatal
                    one propagates in its place (gh-ocannl-2793). *)
-                (try free ()
-                 with cleanup when not (Schedule_outcome.is_process_fatal cleanup) -> ());
+                (try free () with Cu.Cuda_error _ -> ());
                 Stdlib.Printexc.raise_with_backtrace exn backtrace));
         match capture with
         | Some largest -> largest := max !largest (Lazy.force depot)
