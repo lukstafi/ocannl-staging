@@ -23,10 +23,11 @@
    substitute the first value for the local under the rounding (it would put arithmetic there). -
    leg 5, a first write from an f64 load: substituted, the rounding would convert the f64 value
    directly, not the f32 one the node stores -- a value 2^-11 + 2^-30 above an f16 midpoint, which
-   the f32 store puts ON the midpoint (rounding to even, down) and the f64 value is above (up). -
-   leg 6, [3 * round32(u)] with [u = v + c] f32: the rounding's target is the scope's own precision,
-   which lets [simplify] collapse the scope -- and it must not, under the rounding (there is no
-   misplaced rounding to tell: rounding to f32 is the identity here).
+   the f32 store puts ON the midpoint (rounding to even, down) and the f64 value is above (up). Its
+   claims are a leg of the backends computing f64 (Metal does not). - leg 6, [3 * round32(u)] with
+   [u = v + c] f32: the rounding's target is the scope's own precision, which lets [simplify]
+   collapse the scope -- and it must not, under the rounding (there is no misplaced rounding to
+   tell: rounding to f32 is the identity here).
 
    Leg 7 is structural: a rounded read of a node copied from a merge buffer, which [Ll_test] cannot
    execute. The copy's scope collapses to the merge-buffer load, which the rounding holds. *)
@@ -72,7 +73,14 @@ let with_pinned_virtualize_settings f =
 (* [build ~node] makes a program over fresh nodes and returns [(u, inputs, out, llc)]: [u] is the
    node read rounded, [inputs] the seeded inputs, [out] what is read back. The materialized twin
    runs over its own nodes, so the declared-virtual leg's [u] is never materialized. *)
-let check ?wrong ~label ~first_id ~(build : node:node -> _) ~want () =
+let backend = Context.backend_name (Context.auto ())
+let every_backend = Verdict.leg ~when_:true ~on:backend ()
+
+(* Leg 5 seeds an f64 input, which only a backend computing f64 can hold. *)
+let f64_leg =
+  Verdict.leg ~when_:(Context.codegen_capabilities (Context.auto ())).supports_f64 ~on:backend ()
+
+let check ?wrong ?(leg = every_backend) ~label ~first_id ~(build : node:node -> _) ~want () =
   let run ~name ~first_id ~placement =
     let u, inputs, out, llc = build ~node:(node_maker ~first_id) in
     let materialized = out :: List.map inputs ~f:fst in
@@ -92,23 +100,29 @@ let check ?wrong ~label ~first_id ~(build : node:node -> _) ~want () =
     in
     (Ll_test.known_virtual o u, List.hd_exn got)
   in
-  let _, oracle = run ~name:(label ^ "_mat") ~first_id ~placement:`Materialized in
-  p_all2
-    (label ^ ": the materialized twin equals the host's arithmetic bitwise")
-    oracle want ~f:Float.equal;
+  (* Runs are forced only inside an open leg's claims. *)
+  let oracle = lazy (snd (run ~name:(label ^ "_mat") ~first_id ~placement:`Materialized)) in
+  in_leg ~leg (label ^ ": the materialized twin equals the host's arithmetic bitwise") (fun l ->
+      p_all2 l (Lazy.force oracle) want ~f:Float.equal);
   Option.iter wrong ~f:(fun wrong ->
       p_all2 (label ^ ": a misplaced rounding would differ in every cell") wrong want ~f:(fun a b ->
           Float.(a <> b)));
   List.iteri
     [ (`Undecided, "undecided"); (`Declared_virtual, "declared virtual") ]
     ~f:(fun k (placement, what) ->
-      let inlined, got =
-        run ~name:(label ^ "_" ^ Int.to_string k) ~first_id:(first_id + (10 * (k + 1))) ~placement
+      let result =
+        lazy
+          (run
+             ~name:(label ^ "_" ^ Int.to_string k)
+             ~first_id:(first_id + (10 * (k + 1)))
+             ~placement)
       in
-      p (label ^ " (" ^ what ^ "): the node is inlined, not materialized") inlined;
-      p_all2
+      in_leg ~leg
+        (label ^ " (" ^ what ^ "): the node is inlined, not materialized")
+        (fun l -> p l (fst (Lazy.force result)));
+      in_leg ~leg
         (label ^ " (" ^ what ^ "): the result equals the materialized twin bitwise")
-        got oracle ~f:Float.equal)
+        (fun l -> p_all2 l (snd (Lazy.force result)) (Lazy.force oracle) ~f:Float.equal))
 
 (* [u = f v c], then [out[i] = reader u i]. *)
 let producer ~f ~reader ~v_seed ~c_seed ~(node : node) =
@@ -236,7 +250,7 @@ let () =
   let x_seed =
     Array.init n ~f:(fun i -> s i *. (1. +. Float.ldexp 1. (-11) +. Float.ldexp 1. (-30)))
   in
-  check ~label:"rrp_self_f64" ~first_id:10060
+  check ~leg:f64_leg ~label:"rrp_self_f64" ~first_id:10060
     ~build:
       (self_update ~loop:false ~steps:1
          ~first:(fun ~x ~ui -> Ll_test.get x ui)
