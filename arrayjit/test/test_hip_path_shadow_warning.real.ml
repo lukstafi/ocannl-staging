@@ -55,13 +55,15 @@ let run_child ~mode ~extra_env =
   let err = Stdlib.Filename.temp_file "ocannl-hip-path-shadow-" ".err" in
   let open_w path = Unix.openfile path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
   let fd_out = open_w out and fd_err = open_w err in
+  (* comgr's compilation cache (default from ROCm 7.2) hides the dependency list the backend's check
+     reads, and the check then stays silent, so the children turn it off. *)
   let inherited =
     Array.filter (Unix.environment ()) ~f:(fun binding ->
         not
-          (String.is_prefix binding ~prefix:"HIP_PATH="
-          || String.is_prefix binding ~prefix:"ROCM_PATH="))
+          (List.exists [ "HIP_PATH="; "ROCM_PATH="; "AMD_COMGR_CACHE=" ] ~f:(fun prefix ->
+               String.is_prefix binding ~prefix)))
   in
-  let env = Array.append (Array.of_list extra_env) inherited in
+  let env = Array.append (Array.of_list ("AMD_COMGR_CACHE=0" :: extra_env)) inherited in
   let pid = Unix.create_process_env exe [| exe; "child" |] env Unix.stdin fd_out fd_err in
   Unix.close fd_out;
   Unix.close fd_err;
