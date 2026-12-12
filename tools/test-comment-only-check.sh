@@ -17,8 +17,10 @@
 # mode change or replacement by a symlink, and a source that no longer parses are not
 # comment-only. Leg 4 narrows the diff with a pathspec and defaults HEAD to the checked-out
 # commit. Leg 5 refuses what is no verdict, exit 2: an empty diff and the usage errors. Leg 6
-# calls the engine itself with arguments it refuses, exit 2. Leg 7 holds the line directive: one
-# naming another file is CODE, one moving the lines is DIRECTIVE, both exit 1. Leg 8 plants a
+# calls the engine itself with arguments it refuses, exit 2. Leg 7 holds the line directives: one
+# naming another file is CODE; one moving the lines, one alone in an otherwise empty file, and one
+# inserted restating the physical line are DIRECTIVE, exit 1; an unchanged one above a comment
+# edit leaves the file MOVED, exit 0. Leg 8 plants a
 # file whose name holds a newline followed by a class name: escaped, it is one UNCHECKED row and
 # counts as nothing else. Every leg checks the planted repository is left as it was and the
 # subject's scratch directory removed.
@@ -57,8 +59,14 @@ if ! dune build --root "$root" tools/comment_only_check.exe >"$TMP/engine-build"
   if grep -qE 'Another Dune instance is currently running|instance has locked the (_build|build) directory|Build requests require a watch-mode server' "$TMP/engine-build"; then
     harness_abandon_run "another dune holds the build directory's lock, so the engine could not be built: run this again when that dune is done"
   fi
-  skip "every leg: the engine needs ppxlib and the repository's test_scan library built" \
-    "$(grep -m1 -E '^Error' "$TMP/engine-build" || head -n 1 "$TMP/engine-build")"
+  # Only a library dune cannot find is a host without the project's dependencies (CI's toolchain
+  # job); any other build failure is the engine's defect, and a FAIL.
+  if grep -qE 'Library "[^"]+" not found' "$TMP/engine-build"; then
+    skip "every leg: the engine needs ppxlib and the repository's test_scan library built" \
+      "$(grep -m1 -E 'Library "[^"]+" not found' "$TMP/engine-build")"
+  else
+    report 1 "the engine builds" "$(tail -n 12 "$TMP/engine-build" | tr '\n' '|')"
+  fi
   finish
 fi
 
@@ -135,6 +143,16 @@ from_comments unparsed 'a source that does not parse' src/a.ml 'let apply f' 'le
   commit dir_b 'the directive names another file'; } || fixture_ok=0
 { git -C "$R" checkout -q dir_a && printf '# 5 "a.ml"\nlet source = __FILE__\n' >"$R/src/d.ml" &&
   commit dir_c 'the directive moves the lines'; } || fixture_ok=0
+{ git -C "$R" checkout -q comments && printf '# 1 "x.ml"\n' >"$R/src/e.ml" &&
+  commit dir_empty_a 'a source holding only a line directive'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_empty_a && printf '# 1 "y.ml"\n' >"$R/src/e.ml" &&
+  commit dir_empty_b 'the lone directive names another file'; } || fixture_ok=0
+{ git -C "$R" checkout -q comments && printf 'let n = __LINE__\n' >"$R/src/n.ml" &&
+  commit line_a 'a source reading its line'; } || fixture_ok=0
+{ git -C "$R" checkout -q line_a && printf '# 2 "src/n.ml"\nlet n = __LINE__\n' >"$R/src/n.ml" &&
+  commit line_b 'a directive inserted, restating the physical line'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_a && printf '# 1 "a.ml"\n(* a comment *)\nlet source = __FILE__\n' >"$R/src/d.ml" &&
+  commit dir_moved 'a comment under an unchanged directive'; } || fixture_ok=0
 { git -C "$R" checkout -q comments && printf 'x\n' >"$R/notes
 PROSE" && commit newline_path 'a file whose name holds a newline'; } || fixture_ok=0
 git -C "$R" checkout -q comments || fixture_ok=0
@@ -300,9 +318,18 @@ leg7() {
   run dir_a dir_c
   expect_rc "a line directive moving the lines" 1
   has "is DIRECTIVE, not MOVED" "$out" 'DIRECTIVE src/d.ml'
+  run dir_empty_a dir_empty_b
+  expect_rc "a lone directive naming another file, the tree empty on both sides" 1
+  has "is DIRECTIVE, not SAME" "$out" 'DIRECTIVE src/e.ml'
+  run line_a line_b
+  expect_rc "a directive inserted that restates the physical line" 1
+  has "is DIRECTIVE, not MOVED" "$out" 'DIRECTIVE src/n.ml'
+  run dir_a dir_moved
+  expect_rc "a comment added under an unchanged directive" 0
+  has "is MOVED: the directive itself did not change" "$out" 'MOVED     src/d.ml  (position readers: __FILE__ x1)'
   untouched
 }
-harness_leg_run '7: an edited line directive is no comment edit, exit 1' leg7
+harness_leg_run '7: a line directive edited, inserted or emptied is no comment edit; one kept is' leg7
 
 leg8() {
   fixture || return

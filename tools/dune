@@ -31,12 +31,12 @@
 
 ; tools/comment-only-check.sh's engine: whether two versions of an OCaml source parse to the same
 ; tree once comments are dropped, read through ppxlib and Test_scan.Scan_attempt as the repository
-; scans read sources.
+; scans read sources, and whether their line directives agree (Prose_lexemes, the compiler's lexer).
 
 (executable
  (name comment_only_check)
  (modules comment_only_check)
- (libraries ppxlib test_scan))
+ (libraries ppxlib prose_lexemes test_scan))
 
 (executable
  (name fit_envelope)

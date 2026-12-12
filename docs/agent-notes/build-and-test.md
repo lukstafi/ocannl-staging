@@ -4423,16 +4423,18 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are renamed by first
   appearance; this is a reading hint, never a pass, because the renaming is textual and a
   verbatim label can spell a counter. Other labels are `DIFFERS`, `ADDED`, `REMOVED`, and a
-  per-alias `STATUS` (`missing` for an alias a revision does not define). Exit 2 covers an
-  inventory a revision cannot supply, an alias neither revision defines, a requested mode whose
-  corpus is empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
+  per-alias `STATUS` (`missing` for an alias a revision does not define). Whether an alias is
+  defined is asked of `dune show aliases`, never read from a build log. An inventory alias neither
+  revision enables on this host (a backend's own) is `UNAVAILABLE`, named and no difference. Exit 2
+  covers an inventory a revision cannot supply, a `--targets` alias neither revision defines, a
+  requested mode whose corpus is empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
   paths), and `--out DIR` keeps both trees. The search is off because a timed
   search's winner moves the text from run to run; what only a search emits is outside the corpus.
   A test's own verdict is not read. Run it as a slot batch with the backend pinned
   (`env OCANNL_BACKEND=cc`). The cc corpus is about 16,200 files per side, about 19 minutes per
   side on macbook-pro, with `--logged` doubling that. A file named after its process
   (`Utils.owned_artifact_name`'s `_pid<N>_n<nonce>_`) is paired across runs by that name with the
-  pid and nonce masked. Several such files with one name are named by their canonical content.
+  pid and nonce masked. Several such files with one name are named by the checksum of their bytes.
   It drives dune directly, with no device-health probe and no per-test cap: on a GPU backend a
   hung device stalls it.
   Harness: `tools/test-codegen-corpus-diff.sh`.
@@ -4444,8 +4446,8 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   strings and character literals are read as the compiler reads them, and reflowed parentheses
   compare equal. Classes: `SAME`, `MOVED` (same tree at other lines, naming what can see a position,
   such as `[%here]` and `%op`, whose `~here` goldens can still shift), `PROSE` (`.md`), and the
-  failing `CODE` (with the first differing line on each side), `DIRECTIVE` (positions moved under
-  a `# N "file"` line directive), `ADDED`, `DELETED`, `MODE`, `UNPARSED` and `UNCHECKED`. Paths
+  failing `CODE` (with the first differing line on each side), `DIRECTIVE` (a `# N "file"` line
+  directive inserted, removed, edited or moved, as `Prose_lexemes.line_directives` reads them), `ADDED`, `DELETED`, `MODE`, `UNPARSED` and `UNCHECKED`. Paths
   are printed escaped, one file per line. `UNCHECKED` is every other file: a dune comment can be a marker a
   scan reads. A symlink, even one named `.md`, is also `UNCHECKED`. Over staging#2696 (a doc-only row) it reports four `MOVED` files and exits 0. Over
   staging#2697 it exits 1 and names `ops.ml`'s first `open struct` line as the difference.

@@ -973,6 +973,16 @@ jobs:
       env:
         OCANNL_TOOL_HARNESS_STRICT: 1
       run: opam exec -- tools/test-typecheck-scan-cases.sh --only '#project'
+    # The comment-only check's harness (gh-ocannl-2798): its engine links the repository's
+    # test_scan library, which the fmt job's toolchain step cannot build (it expects this
+    # harness's skip). Strict, so a skip here is red; after the @check above, the engine's
+    # libraries are built.
+    - name: Run the comment-only check's harness
+      if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && matrix.ocaml-compiler == '5.5.x' && matrix.suite == 'main' && startsWith(matrix.shard, '1/') }}
+      shell: bash
+      env:
+        OCANNL_TOOL_HARNESS_STRICT: 1
+      run: opam exec -- tools/test-comment-only-check.sh
     # cc_march_census writes its per-row table to a file rather than to stderr,
     # which dune truncates in the middle -- one per piece, in the piece's own
     # directory; the files live in `_build` and die with the runner, so a

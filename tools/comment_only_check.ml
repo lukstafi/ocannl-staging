@@ -4,25 +4,37 @@
    comments, string, quoted-string and character literals are read exactly as the compiler reads
    them. Two versions are code-identical when their parse trees are equal once every location is
    reduced to its file name and every documentation attribute ([(** ... *)], i.e. [ocaml.doc] /
-   [ocaml.text]) is dropped. Parentheses the parser does not keep in the tree compare equal too.
+   [ocaml.text]) is dropped, and their line directives agree. Parentheses the parser does not keep
+   in the tree compare equal too.
 
    Usage: comment_only_check.exe (PATH BASE-FILE HEAD-FILE)...
 
    PATH ends in [.ml] (an implementation) or [.mli] (an interface); BASE-FILE and HEAD-FILE hold its
    two versions. PATH is echoed as given, so it may hold no tab or newline. One tab-separated line
-   per PATH on stdout, in argument order: - [SAME PATH] the trees are equal, and so is every
-   position (line and column) in them; - [MOVED PATH READERS] the trees are equal, the positions are
-   not. READERS counts what in the head version can see a position: [__LOC__]-family identifiers,
-   [assert], and every extension node by name (a ppx such as [%here] or [%op] may embed its
-   location), as [name xN] items joined by [", "], or [-] for none; - [DIRECTIVE PATH] the trees are
-   equal, the positions are not, and a line directive ([# 1 "file.ml"]) is in effect in either
-   version: what moved them is no comment; - [CODE PATH BASE-LINE HEAD-LINE] the trees differ; the
-   lines are where the first differing top-level item starts on each side ([-] past the end of that
-   side); - [UNPARSED PATH SIDE MESSAGE] a version does not parse: the parser's own one-line report.
+   per PATH goes to stdout, in argument order, and its first field is one of the classes below.
+
+   SAME PATH: the trees are equal, and so is every position (line and column) in them.
+
+   MOVED PATH READERS: the trees are equal, the positions are not. READERS counts what in the head
+   version can see a position: [__LOC__]-family identifiers, [assert], and every extension node by
+   name (a ppx such as [%here] or [%op] may embed its location), as [name xN] items joined by [",
+   "], or [-] for none.
+
+   DIRECTIVE PATH: the trees are equal, the line directives ([# 1 "file.ml"]) are not. They are the
+   ones the lexer honours (Prose_lexemes.line_directives), compared by text and by the number of
+   tokens before each, so a directive inserted, removed, edited or moved is no comment edit even
+   where the tree holds no position it changes (an empty file, a directive restating the physical
+   line).
+
+   CODE PATH BASE-LINE HEAD-LINE: the trees differ; the lines are where the first differing
+   top-level item starts on each side ([-] past the end of that side).
+
+   UNPARSED PATH SIDE MESSAGE: a version does not lex or parse; the message is the parser's own
+   one-line report.
 
    Exit status: 0 every PATH was classified; 2 a usage error, an unreadable file, or an exception
-   other than the parser's own errors (Test_scan.Scan_attempt tells them apart): the engine's
-   failure, never the source's. *)
+   other than the parser's or the lexer's own errors (Test_scan.Scan_attempt tells them apart): the
+   engine's failure, never the source's. *)
 
 open Ppxlib
 
@@ -112,30 +124,6 @@ let readers iterate =
   | [] -> "-"
   | l -> String.concat ", " (List.map (fun (k, n) -> Printf.sprintf "%s x%d" k n) l)
 
-(* Whether a line directive is in effect anywhere in the tree: some position's file is not [path],
-   or its line is not the physical line of its character offset in [src]. *)
-let directive_in_effect ~path ~src iterate =
-  let n = String.length src in
-  let line_of = Array.make (n + 1) 1 in
-  for i = 1 to n do
-    line_of.(i) <- (line_of.(i - 1) + if Char.equal src.[i - 1] '\n' then 1 else 0)
-  done;
-  let found = ref false in
-  let check (p : Lexing.position) =
-    if p.pos_cnum >= 0 && p.pos_cnum <= n then
-      if (not (String.equal p.pos_fname path)) || p.pos_lnum <> line_of.(p.pos_cnum) then
-        found := true
-  in
-  iterate
-    object
-      inherit Ast_traverse.iter
-
-      method! location l =
-        check l.loc_start;
-        check l.loc_end
-    end;
-  !found
-
 type 'a source = {
   parse : Lexing.lexbuf -> 'a list;
   normalize : Ast_traverse.map -> 'a list -> 'a list;
@@ -169,28 +157,34 @@ let read_file path =
 let one_line s = String.trim (String.map (function '\t' | '\n' | '\r' -> ' ' | c -> c) s)
 
 let classify src path base_file head_file =
+  let attempt side what f =
+    match Test_scan.Scan_attempt.run f with
+    | Scanned x -> Ok x
+    | Unparsed report -> Error (side, report)
+    | Raised exn -> fail (Printf.sprintf "the %s of %s (%s) raised %s" what path side exn)
+  in
   let parse side file =
     let text = read_file file in
     let lexbuf = Lexing.from_string text in
     Lexing.set_filename lexbuf path;
-    match Test_scan.Scan_attempt.run (fun () -> src.parse lexbuf) with
-    | Scanned tree -> Ok (tree, text)
-    | Unparsed report -> Error (side, report)
-    | Raised exn -> fail (Printf.sprintf "the parse of %s (%s) raised %s" path side exn)
+    Result.bind
+      (attempt side "parse" (fun () -> src.parse lexbuf))
+      (fun tree ->
+        Result.map
+          (fun directives -> (tree, directives))
+          (attempt side "lexing" (fun () -> Prose_lexemes.line_directives text)))
   in
   match (parse "base" base_file, parse "head" head_file) with
   | Error (side, msg), _ | _, Error (side, msg) ->
       Printf.printf "UNPARSED\t%s\t%s\t%s\n" path side (one_line msg)
-  | Ok (base, base_src), Ok (head, head_src) ->
+  | Ok (base, base_directives), Ok (head, head_directives) ->
       let erased = normalizer ~keep_positions:false in
       let kept = normalizer ~keep_positions:true in
       let b = src.normalize erased base and h = src.normalize erased head in
       if b = h then
-        if src.normalize kept base = src.normalize kept head then Printf.printf "SAME\t%s\n" path
-        else if
-          directive_in_effect ~path ~src:base_src (src.iterate base)
-          || directive_in_effect ~path ~src:head_src (src.iterate head)
-        then Printf.printf "DIRECTIVE\t%s\n" path
+        if base_directives <> head_directives then Printf.printf "DIRECTIVE\t%s\n" path
+        else if src.normalize kept base = src.normalize kept head then
+          Printf.printf "SAME\t%s\n" path
         else Printf.printf "MOVED\t%s\t%s\n" path (readers (src.iterate head))
       else
         (* Doc attributes are dropped item by item, so the normalized lists and the parsed ones need
