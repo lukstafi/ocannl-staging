@@ -2289,7 +2289,9 @@ let finalize ?(on_retire = fun (_ : retired_location) -> ()) ?user_hooks (type d
      may drop a survivor's captures (rebuilt on its next run). An action a sibling's failed release
      left queued is not queued twice. [user_hooks] is the releasing unit's own queue of
      [Context.add_release_hook] registrations (gh-ocannl-2807): only a release of that unit drains
-     it and only it gets a failed one back, so no release runs a hook a sibling registered. *)
+     it and only it gets a failed one back, so no release runs a hook a sibling registered there.
+     Every release still drains the group's queue, including a hook pushed onto it directly
+     ([Backend_intf.add_release_hook]), which stays lineage-wide. *)
   let run_release_hooks () =
     Stdlib.Mutex.protect ctx.release_hooks.hooks_mutex (fun () ->
         let mine = !(ctx.routine_releases) in

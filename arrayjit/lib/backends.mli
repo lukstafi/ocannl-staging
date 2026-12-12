@@ -101,8 +101,10 @@ val finalize :
     surviving fork's captures (the fork rebuilds them on its next run). [user_hooks] is the
     releasing unit's own queue of [Context.add_release_hook] registrations (gh-ocannl-2807): it is
     drained beside the group's queue, and a hook of it that raises goes back to it, not to the
-    group's, so no release runs a hook a sibling registered. A repeated release is a no-op once both
-    queues are empty.
+    group's, so no release runs a hook a sibling registered through [Context.add_release_hook].
+    Every release, first or repeated, still drains the group's queue whatever it holds: routine
+    releases, and hooks pushed there directly with [Ir.Backend_intf.add_release_hook], which stay
+    lineage-wide. A repeated release is a no-op once both queues are empty.
 
     This is NOT optional if the memory matters (gh-ocannl-550, correcting the note that used to
     stand here). A pool's backend buffer is never garbage-collected, because the backend's private
