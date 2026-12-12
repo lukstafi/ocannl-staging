@@ -6471,7 +6471,14 @@ let search_setting () = Utils.registered_flag ~arg_name:"autotune_search"
    two reads under two defaults resolved one defaulted key two ways, which the
    resolved-configuration stream records as two records and [benchmarks/config_records.py] refuses.
    It is read even when the caller passes [cache_dir], so the stream reports the key whichever way
-   the call went. *)
+   the call went.
+
+   gh-ocannl-2797: a pin directory ([pin_dir_setting]) takes precedence over both, passed or
+   configured, search or no search: it is where every crown of the process is kept and replayed
+   from, so a caller's own directory -- which a test empties before its search -- must not stand
+   between a call and its pin. The placement-decision store follows, by the same resolver. *)
+let pin_dir_setting () = Utils.get_global_arg ~default:"" ~arg_name:"autotune_pin_dir"
+
 let resolve_cache_dir ?cache_dir ~search () =
   let configured, source =
     Utils.get_global_arg_with_source ~arg_name:"autotune_cache_dir" ~default:"autotune_cache"
@@ -6480,8 +6487,11 @@ let resolve_cache_dir ?cache_dir ~search () =
     Option.is_some cache_dir || match source with Utils.From_default -> false | _ -> true
   in
   let cache_dir = Option.value cache_dir ~default:configured in
-  (* A search-less [tune] replays only a cache someone asked for. *)
-  if search || cache_dir_chosen then cache_dir else ""
+  match pin_dir_setting () with
+  | "" ->
+      (* A search-less [tune] replays only a cache someone asked for. *)
+      if search || cache_dir_chosen then cache_dir else ""
+  | pin_dir -> pin_dir
 
 (* gh-ocannl-1421: how a lowering's code accesses each tensor node -- ["r"], ["w"], ["rw"], or ["-"]
    for not at all. Stable under the drift between two lowerings of one lineage (folding a gather
@@ -8264,6 +8274,10 @@ module Make (D : Driver) = struct
     in
     let seed_block_sizes = Option.value seed_block_sizes ~default:[ 64; 128; 256; 512 ] in
     let cache_dir = resolve_cache_dir ?cache_dir ~search () in
+    (* gh-ocannl-2797: [cache_dir] is the pin directory. Its entries are the crowns this process and
+       earlier ones pinned: one is replayed strictly, and a search keeps its crown there even when
+       some of its windows were refused. *)
+    let pinning = not (String.is_empty (pin_dir_setting ())) in
     let keep_fraction =
       Option.value_or_thunk keep_fraction ~default:(fun () ->
           Utils.registered_float ~arg_name:"autotune_keep_fraction")
@@ -8865,8 +8879,9 @@ module Make (D : Driver) = struct
         && String.equal entry.SC.numerics (SC.numerics_tag ())
         && String.equal entry.SC.codegen codegen_tag
         && String.equal entry.SC.objective objective
-        (* gh-ocannl-1409: a budget-cut crown answers only a call that has a budget too. *)
-        && (Option.is_some budget || not entry.SC.budget_cut)
+        (* gh-ocannl-1409: a budget-cut crown answers only a call that has a budget too -- unless it
+           is pinned (gh-ocannl-2797): a pin is the crown, however its search was cut. *)
+        && (Option.is_some budget || pinning || not entry.SC.budget_cut)
       in
       (* gh-ocannl-1614: the base lowering reads node value bounds (gh-ocannl-1560's audit), so a
          base lowered after a link that proposed some -- a [Host_inits] upload of an index tensor --
@@ -9180,6 +9195,21 @@ module Make (D : Driver) = struct
       if Option.is_none lineage_refusal then
         probe_for_baseline
           (if Lazy.force shared_replay then Ir.Backend_intf.Every_schedule else Seeded_search);
+      (* gh-ocannl-2797: a pinned crown that no longer replays is the call's failure, typed by the
+         refusal [cache_replay_refusal] holds: a fresh search would overwrite the pin with whatever
+         this process's windows crown, the very coin flip the pin exists to remove. *)
+      let refuse_pinned_replay () =
+        match !cache_replay_refusal with
+        | Some classified when pinning ->
+            Stdio.eprintf
+              "autotune: routine %S: its pinned crown in %s does not replay (%s): failing the call \
+               rather than searching over the pin (gh-ocannl-2797)\n\
+               %!"
+              (Lazy.force routine_name) cache_dir
+              (Outcome.detail_of_cause classified.cause);
+            raise_pre_search ~base:(census ()) (Outcome.Classified classified)
+        | Some _ | None -> ()
+      in
       let cached =
         if use_cache && Option.is_none lineage_refusal then
           match Lazy.force replay_entry with
@@ -9238,6 +9268,7 @@ module Make (D : Driver) = struct
                   (* gh-ocannl-550: rejected, so its buffers are dead — and the fresh search below
                      is about to want them. *)
                   release_quietly ~what:"a rejected cache replay" c.cctx;
+                  refuse_pinned_replay ();
                   None
               | Ok c ->
                   logf "cache hit: %s (best %.4f ms, baseline %.4f ms)" (spec_label spec)
@@ -9250,10 +9281,19 @@ module Make (D : Driver) = struct
                          entry under this key was measured under this objective. *)
                       timing;
                       candidates_timed = 0;
-                      timings_contended = 0;
+                      (* gh-ocannl-2797: the storing search's refusals by cause, not this call's
+                         (which timed nothing): a pinned crown recorded with refused windows replays
+                         with them, so [Train]'s placement store, flip twins and family
+                         profitability decide as the recording did, and [contention_refusals]
+                         attributes them as it did. Zero for every ordinary entry, which only a
+                         search without any stores. *)
+                      timings_contended =
+                        Option.value_map entry.SC.refusals ~default:0 ~f:(fun r -> r.SC.refused);
                       timings_retried = 0;
-                      timings_unbatched = 0;
-                      timings_unreadable = 0;
+                      timings_unbatched =
+                        Option.value_map entry.SC.refusals ~default:0 ~f:(fun r -> r.SC.unbatched);
+                      timings_unreadable =
+                        Option.value_map entry.SC.refusals ~default:0 ~f:(fun r -> r.SC.unreadable);
                       timings_dispersed = 0;
                       timings_hopeless = 0;
                       timings_retimed = 0;
@@ -9395,6 +9435,17 @@ module Make (D : Driver) = struct
                           failwith "Autotune: a cache replay compiled without retaining its code"
                     with
                     | Ok result -> As_reported result
+                    | Error (Outcome.Classified classified) when pinning ->
+                        (* gh-ocannl-2797: strict like the replay itself. The report went out before
+                           this compile, so the failure raises without one of its own. *)
+                        Stdio.eprintf
+                          "autotune: routine %S: its pinned crown's deferred link was refused \
+                           (%s): failing the compile rather than shipping the untuned default \
+                           (gh-ocannl-2797)\n\
+                           %!"
+                          (Lazy.force routine_name)
+                          (Outcome.detail_of_cause classified.cause);
+                        Outcome.raise_failure (Outcome.Classified classified)
                     | Error (Outcome.Classified classified) ->
                         logf
                           "the deferred cache replay's link FAILED (%s), compiling the untuned \
@@ -9421,6 +9472,7 @@ module Make (D : Driver) = struct
                   logf "cache entry replay FAILED, re-searching: %s"
                     (Outcome.detail_of_cause classified.cause);
                   cache_replay_refusal := Some classified;
+                  refuse_pinned_replay ();
                   None
               | Error (Outcome.Fatal _ as failure) -> raise_pre_search ~base:(census ()) failure)
           | Some entry when entry.SC.budget_cut && String.equal entry.SC.source_digest base_digest
@@ -12162,60 +12214,174 @@ module Make (D : Driver) = struct
                 ~floor_measured:(Option.is_some (default_ms ()) || Option.is_some (seeded_ms ()))
             in
             let budget_fallback = floor_unmeasured && not nothing_timed in
-            (if use_cache then
-               if floor_unmeasured then
-                 logf
-                   "the budget cut the search before it measured the untuned default: storing no \
-                    cache entry (gh-ocannl-1409)"
-               else if
-                 not
-                   (search_measurements_cacheable ~nothing_timed
-                      ~timings_contended:!n_timings_contended)
-               then
-                 if nothing_timed then
-                   logf "nothing was timed: storing no cache entry (gh-ocannl-532)"
-                 else
-                   logf "%d timing window(s) were refused as unusable: storing no cache entry"
-                     !n_timings_contended
-               else
-                 let saved, segments =
-                   let best_c = Option.value_exn best_c ~message:timed_winner_exists in
-                   match best_c.form with
-                   | Whole_saved saved -> (saved, None)
-                   | Fiss_saved segs -> ([], Some segs)
-                   | Split_saved (prelude, segs) -> (prelude, Some segs)
-                 in
-                 SC.store ~dir:cache_dir ~key
-                   {
-                     SC.version = SC.entry_version;
-                     backend;
-                     numerics = SC.numerics_tag ();
-                     codegen = codegen_tag;
-                     objective;
-                     source_digest = base_digest;
-                     saved;
-                     segments;
-                     best_ms;
-                     baseline_ms;
-                     (* gh-ocannl-579: a measurement of the program, stored like the two above so
-                        the flip chain's profitability term reads the same evidence on a warm cache
-                        as on the cold run that measured it. Absent when nothing tensorized was
-                        timed. *)
-                     mma_best_ms =
-                       (if Float.is_finite !mma_best_ms then Some !mma_best_ms else None);
-                     best_spread = winner_spread best_c;
-                     default_ms = default_ms ();
-                     default_fingerprint =
-                       Option.map (default_ms ()) ~f:(fun _ ->
-                           Sched.default_schedule_fingerprint ~facts);
-                     best_steps =
-                       Some
-                         { SC.search_shape = Lazy.force search_shape; steps = List.rev !best_steps };
-                     budget_cut = !budget_cut;
-                     (* gh-ocannl-1725: what explains [best_ms] against the other readings above, so
-                        the replay can explain it too. *)
-                     finals = Some { SC.outcome = !finals_outcome; contenders = !finals_record };
-                   });
+            (* gh-ocannl-2797: under a pin directory the entry waits for a validating replay of the
+               winner's saved form, when the search ships it ([publish_pin]): a pin that does not
+               replay would fail every later call strictly, where an unpinned process falls back. *)
+            let pin_crown = ref None in
+            if use_cache then
+              if floor_unmeasured then
+                logf
+                  "the budget cut the search before it measured the untuned default: storing no \
+                   cache entry (gh-ocannl-1409)"
+              else if nothing_timed then
+                logf "nothing was timed: storing no cache entry (gh-ocannl-532)"
+              else if
+                (not pinning)
+                && not
+                     (search_measurements_cacheable ~nothing_timed
+                        ~timings_contended:!n_timings_contended)
+              then
+                logf "%d timing window(s) were refused as unusable: storing no cache entry"
+                  !n_timings_contended
+              else (
+                (* gh-ocannl-2797: a pin directory keeps the crown of a search whose other windows
+                   were refused: the crown was timed in an admitted window, and what the pin
+                   promises is that every later call ships it, not that its search was clean. An
+                   ordinary cache must not hold such an entry, which is why the directory never
+                   doubles as one. *)
+                if pinning && !n_timings_contended > 0 then
+                  logf "%d timing window(s) were refused as unusable: pinning the crown anyway"
+                    !n_timings_contended;
+                let saved, segments =
+                  let best_c = Option.value_exn best_c ~message:timed_winner_exists in
+                  match best_c.form with
+                  | Whole_saved saved -> (saved, None)
+                  | Fiss_saved segs -> ([], Some segs)
+                  | Split_saved (prelude, segs) -> (prelude, Some segs)
+                in
+                let entry =
+                  {
+                    SC.version = SC.entry_version;
+                    backend;
+                    numerics = SC.numerics_tag ();
+                    codegen = codegen_tag;
+                    objective;
+                    source_digest = base_digest;
+                    saved;
+                    segments;
+                    best_ms;
+                    baseline_ms;
+                    (* gh-ocannl-579: a measurement of the program, stored like the two above so the
+                       flip chain's profitability term reads the same evidence on a warm cache as on
+                       the cold run that measured it. Absent when nothing tensorized was timed. *)
+                    mma_best_ms = (if Float.is_finite !mma_best_ms then Some !mma_best_ms else None);
+                    best_spread = winner_spread best_c;
+                    default_ms = default_ms ();
+                    default_fingerprint =
+                      Option.map (default_ms ()) ~f:(fun _ ->
+                          Sched.default_schedule_fingerprint ~facts);
+                    best_steps =
+                      Some
+                        { SC.search_shape = Lazy.force search_shape; steps = List.rev !best_steps };
+                    budget_cut = !budget_cut;
+                    (* gh-ocannl-1725: what explains [best_ms] against the other readings above, so
+                       the replay can explain it too. *)
+                    finals = Some { SC.outcome = !finals_outcome; contenders = !finals_record };
+                    (* gh-ocannl-2797: nonzero only in a pin directory, the one store that keeps a
+                       search with refused windows. *)
+                    refusals =
+                      (if !n_timings_contended > 0 then
+                         Some
+                           {
+                             SC.refused = !n_timings_contended;
+                             unbatched = !n_timings_unbatched;
+                             unreadable = !n_timings_unreadable;
+                           }
+                       else None);
+                  }
+                in
+                if pinning then pin_crown := Some entry else SC.store ~dir:cache_dir ~key entry);
+            (* Validated as the search ends, not as the shipped routine compiles: a deferred call's
+               compile may never run -- [Train.tune_placements] compiles only the arm it ships, and
+               the arm it does not ship must be pinned too, or the next process re-times it.
+               Published never over a pin another process committed while this one searched, decided
+               under the cache's write lock ([SC.publish]): the first pin stays every later call's
+               answer. A published pin ships as a cache hit does: {!tune} the validating compile
+               itself, and {!tune_deferred} its kept code linked again, strictly -- so the process
+               that pinned a schedule never ships another in its place. [None]: nothing was
+               published, and the winner ships by its ordinary compile. *)
+            let publish_pin ~label spec =
+              Option.bind !pin_crown ~f:(fun entry ->
+                  let not_pinned why =
+                    Stdio.eprintf
+                      "autotune: routine %S: the crown %s did not replay (%s): not pinning it \
+                       (gh-ocannl-2797)\n\
+                       %!"
+                      (Lazy.force routine_name) label why;
+                    None
+                  in
+                  Ir.Resource_fault_injection.hit
+                    ~artifact:(Routine { name = label })
+                    Ir.Resource_fault_injection.Autotune_before_winner_replay;
+                  let kept_code = ref None in
+                  match
+                    compile_spec_real ~label
+                      ~keep_code:(fun code -> kept_code := Some code)
+                      Outcome.Candidate spec
+                  with
+                  | Error (Outcome.Fatal fatal) -> emit_partial_and_raise fatal
+                  | Error (Outcome.Classified classified) ->
+                      not_pinned (Outcome.detail_of_cause classified.cause)
+                  | Ok c when not (shipped_dispatchable ~is_gpu c) ->
+                      release_quietly ~what:"the pinned crown's validating replay" c.cctx;
+                      not_pinned "an unparallelized routine"
+                  | Ok c -> (
+                      let unpublished () =
+                        release_quietly ~what:"the pinned crown's validating replay" c.cctx;
+                        None
+                      in
+                      (* The validating compile is this call's until it is handed back as the
+                         shipped replay: a publication that raises releases it. *)
+                      match
+                        SC.publish ~dir:cache_dir ~key
+                          ~keep:(entry_replayable ~digest:base_digest)
+                          entry
+                      with
+                      | exception exn ->
+                          let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+                          release_quietly ~what:"the pinned crown's validating replay" c.cctx;
+                          Stdlib.Printexc.raise_with_backtrace exn backtrace
+                      | SC.Published ->
+                          let kept_code = !kept_code in
+                          let relink () =
+                            match
+                              match kept_code with
+                              | Some code ->
+                                  D.link_outcome ~provenance:Outcome.Candidate ~candidate:label code
+                              | None ->
+                                  failwith
+                                    "Autotune: a pinned crown compiled without retaining its code"
+                            with
+                            | Ok result -> As_reported result
+                            | Error (Outcome.Classified classified) ->
+                                Stdio.eprintf
+                                  "autotune: routine %S: its pinned crown's deferred link was \
+                                   refused (%s): failing the compile rather than shipping the \
+                                   untuned default (gh-ocannl-2797)\n\
+                                   %!"
+                                  (Lazy.force routine_name)
+                                  (Outcome.detail_of_cause classified.cause);
+                                Outcome.raise_failure (Outcome.Classified classified)
+                            | Error (Outcome.Fatal _ as failure) -> Outcome.raise_failure failure
+                          in
+                          Some (Replayed { replay = (c.cctx, c.routine); relink })
+                      | SC.Not_published None -> unpublished ()
+                      | SC.Kept_existing ->
+                          Stdio.eprintf
+                            "autotune: routine %S: another process pinned a crown in %s while this \
+                             one searched; keeping that pin (gh-ocannl-2797)\n\
+                             %!"
+                            (Lazy.force routine_name) cache_dir;
+                          unpublished ()
+                      | SC.Not_published (Some why) ->
+                          Stdio.eprintf
+                            "autotune: routine %S: the crown could not be pinned in %s (%s) \
+                             (gh-ocannl-2797)\n\
+                             %!"
+                            (Lazy.force routine_name) cache_dir why;
+                          unpublished ()))
+            in
+            let pinned_ship = ref None in
             (* Diagnostic control (config [autotune_log], or [tune]'s [?log]): compile and time the
                UNTUNED default pipeline in this very process, on the search context — discriminates
                a genuinely slow winner from process-state effects when the winner's code nominally
@@ -12396,6 +12562,7 @@ module Make (D : Driver) = struct
                    schedule — so whatever the search still owns goes before the compile that
                    reproduces it (gh-ocannl-550). *)
                 release_all_candidates ();
+                pinned_ship := publish_pin ~label spec;
                 fun () ->
                   progress_stage "winner_compile";
                   Ir.Resource_fault_injection.hit
@@ -12452,7 +12619,11 @@ module Make (D : Driver) = struct
               try ship ()
               with exn when not !sealed -> escaped exn (Stdlib.Printexc.get_raw_backtrace ())
             in
-            { report = completed_report; ship = Compile ship; deliver }
+            {
+              report = completed_report;
+              ship = (match !pinned_ship with Some pinned -> pinned | None -> Compile ship);
+              deliver;
+            }
           in
           try search () with
           | Abandon_now ab ->

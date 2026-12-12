@@ -1,0 +1,40 @@
+every child ran to completion: true
+record: the search ran, and its scripted refusals were counted: true
+record: the crown was kept in the pin directory despite the refused windows: true
+record: the pin directory was the only store it used: true
+control: unpinned, the reversed ranking crowns another schedule: true
+control: its crown is stored in the ordinary directory, a competing winner: true
+replay (tune): the pinned crown is replayed: true
+replay (tune): nothing past the base lowering was attempted, and no window timed: true
+replay (tune): only the pin directory was read, never the one the caller passed: true
+replay (tune): the shipped routine computes the untuned output bit for bit: true
+replay (tune_deferred): the pinned crown is replayed: true
+replay (tune_deferred): nothing past the base lowering was attempted, and no window timed: true
+replay (tune_deferred): only the pin directory was read, never the one the caller passed: true
+replay (tune_deferred): the shipped routine computes the untuned output bit for bit: true
+replay (tune_deferred): what shipped is the replayed crown, not a substitute: true
+record and control: their routines compute the untuned output bit for bit: true
+placements: every child ran to completion: true
+placements: unpinned, the reversed ranking ships arm B: true
+placements: the recording ranking ships arm A, with a refused window: true
+placements: the refused window kept the decision out of the placement store: true
+placements: both arms are pinned, the losing one included: true
+placements: the reversed-ranking replay ships arm A's recorded schedule, timing nothing: true
+placements: the replay reports the recording's refused windows by cause: true
+placements: reading the same evidence, the replay records no decision either: true
+placements: none of those refusals is host contention, on the recording or on the replay: true
+strict (search on): a pinned crown that does not replay fails the call: true
+strict (search on): nothing past the base lowering was attempted, and nothing was stored over the pin: true
+strict (search off): a pinned crown that does not replay fails the call: true
+strict (search off): nothing past the base lowering was attempted, and nothing was stored over the pin: true
+race: a pin committed after the search, before its publication, stays: true
+unreplayed: a crown whose validating replay was refused is not pinned: true
+deferred relink: a refused link of the pinned replay fails the compile, shipping no substitute: true
+budget: the budgeted search was cut and crowned: true
+budget: an unbudgeted pinned call replays the cut crown, timing nothing: true
+cold (tune): the pinned crown ships from the compile that validated it, compiled once: true
+cold (tune_deferred): a refused link of the freshly pinned crown fails the compile, shipping no substitute: true
+raising publication: the injected failure fired, the call fails, and every context it created was released: true
+the pin directory: the children's stores were not all refused: true
+the ordinary directory: the controls' stores were not all refused: true
+the legs' directory: the in-process legs' stores were not all refused: true

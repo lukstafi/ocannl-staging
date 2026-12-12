@@ -713,6 +713,9 @@ type finals_contender = {
 type finals_record = { outcome : finals_outcome; contenders : finals_contender list }
 [@@deriving sexp, equal]
 
+(* gh-ocannl-2797: a storing search's refused timing windows, by cause. See the interface. *)
+type refusals = { refused : int; unbatched : int; unreadable : int } [@@deriving sexp]
+
 type entry = {
   version : int;
   backend : string;
@@ -731,6 +734,7 @@ type entry = {
   best_steps : trajectory option; [@sexp.option]
   budget_cut : bool; [@sexp.bool]
   finals : finals_record option; [@sexp.option]
+  refusals : refusals option; [@sexp.option]
 }
 [@@deriving sexp]
 
@@ -1184,6 +1188,68 @@ let lookup_sexp ~dir ~key ~of_sexp ~current =
       match opened with Ok (Ok entry) -> entry | Ok (Error _) | Error _ -> None)
 
 let store ~dir ~key entry = store_sexp ~dir ~key (sexp_of_entry entry)
+
+type publication = Published | Kept_existing | Not_published of string option
+
+(* gh-ocannl-2797: [store]'s commit, but decided under the same write lock as a read of the entry
+   already there: an existing current entry [keep] accepts stays, and a read the filesystem refuses
+   publishes nothing (an entry this process cannot read is not one it may assume absent). *)
+let publish ~dir ~key ~keep entry =
+  match key with
+  | None -> Not_published None
+  | Some key ->
+      ensure_dir dir;
+      let decided =
+        open_cache ~mode:Write ~dir (fun () ->
+            Utils.Atomic_file.cleanup_stale_once dir;
+            let file = cache_file ~dir ~key in
+            let existing =
+              match probe file with
+              | Error msg -> Error msg
+              | Ok false -> Ok None
+              | Ok true -> (
+                  try
+                    let stored = stored_entry_of_sexp (Sexplib.Sexp.load_sexp file) in
+                    if not (String.equal stored.key key) then Ok None
+                    else
+                      let e = entry_of_sexp stored.payload in
+                      Ok (if e.version = entry_version then Some e else None)
+                  with
+                  | Stdlib.Sys_error msg -> Error msg
+                  | exn when not (process_level exn) -> Ok None)
+            in
+            match existing with
+            | Error msg -> Not_published (Some msg)
+            | Ok (Some e) when keep e -> Kept_existing
+            | Ok (Some _ | None) -> (
+                try
+                  Utils.Atomic_file.write_all ~path:file
+                    ~data:
+                      (Sexp.to_string_hum
+                         (sexp_of_stored_entry { key; payload = sexp_of_entry entry }))
+                    ~before_commit:(fun () ->
+                      Resource_fault_injection.hit
+                        ~artifact:(Cache_file { path = file })
+                        Schedule_cache_before_commit)
+                    ();
+                  Published
+                with Stdlib.Sys_error msg -> Not_published (Some msg)))
+      in
+      let result =
+        match decided with
+        | Ok r -> r
+        | Error Missing_dir ->
+            Not_published (Some (dir ^ ": the cache directory could not be created"))
+        | Error Superseded_regime ->
+            Not_published (Some (dir ^ ": a superseded regime was left unswept"))
+        | Error (Refused_open msg) -> Not_published (Some msg)
+      in
+      (* A kept entry is what this call read, admitted: no store committed. *)
+      (match result with
+      | Kept_existing -> note_io { op = Lookup; dir; key; refusal = None }
+      | Published -> note_io { op = Store; dir; key; refusal = None }
+      | Not_published refusal -> note_io { op = Store; dir; key; refusal });
+      result
 
 let lookup ~dir ~key =
   lookup_sexp ~dir ~key ~of_sexp:entry_of_sexp ~current:(fun e -> e.version = entry_version)
