@@ -1992,7 +1992,7 @@ let slice_split (tn : Tn.t) : (Row.dim list * Row.dim list * Row.dim list) optio
    rows split the tail differently: the slice's rows are the flattened tail, as basis-free variables
    holding the source's sizes, so that the solver places the axes no row states; with every row of
    the slice closed, its axes size the unresolved source axes aligned with them. *)
-let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
+let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ list =
   let unstated : Row.t -> bool = function
     | { beg_dims = []; dims = []; bcast = Row_var _; _ } -> true
     | _ -> false
@@ -2003,7 +2003,7 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
     else List.length (row_axes row) <= List.length split
   in
   match slice_split tn with
-  | None -> []
+  | None -> (Row.dim_var_set_empty, [])
   | Some (b, o, i) ->
       let origin =
         [
@@ -2025,18 +2025,19 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
       in
       let rows = [ (sh.batch, b); (sh.output, o); (sh.input, i) ] in
       if List.for_all rows ~f:(fun (row, split) -> fits row split) then
-        List.concat_map rows ~f:(fun ((row : Row.t), split) ->
-            if unstated row then
-              [
-                Row.Row_eq
-                  {
-                    r1 = row;
-                    r2 = { beg_dims = []; dims = split; bcast = Broadcastable; prov = row.prov };
-                    origin;
-                  };
-              ]
-            else if closed row then sizing_source (row_axes row) split
-            else [])
+        ( Row.dim_var_set_empty,
+          List.concat_map rows ~f:(fun ((row : Row.t), split) ->
+              if unstated row then
+                [
+                  Row.Row_eq
+                    {
+                      r1 = row;
+                      r2 = { beg_dims = []; dims = split; bcast = Broadcastable; prov = row.prov };
+                      origin;
+                    };
+                ]
+              else if closed row then sizing_source (row_axes row) split
+              else []) )
       else
         let tail = b @ o @ i in
         let own = List.concat_map rows ~f:(fun (row, _) -> row_axes row) in
@@ -2045,26 +2046,30 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
           | Sym s -> Some (Row.sym_dim_extent_exn s)
           | Var _ | Affine _ | Concat _ -> None
         in
-        (* A held size cannot state 0 for a variable no one made emptiable ([Row.stated_zero]), so a
-           zero extent enters as the concrete axis. *)
-        let axes, sized_vars =
-          List.unzip
-          @@ List.map tail ~f:(fun axis ->
-              match size_of axis with
-              | Some 0 -> (Row.get_default_dim ~d:0 (), [])
-              | size ->
-                  let var = Row.Var (Row.get_var ~name:"slice" ()) in
-                  (var, Option.to_list (Option.map size ~f:(held_size var))))
+        let vars = List.map tail ~f:(fun _ -> Row.get_var ~name:"slice" ()) in
+        let sized_vars =
+          List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
+              Option.map (size_of axis) ~f:(held_size (Row.Var var)))
         in
-        let sized_vars = List.concat sized_vars in
+        (* A held size states 0 only for a variable made emptiable ([Row.stated_zero]): the source's
+           zero extents make theirs so. *)
+        let emptiable =
+          List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
+              Option.some_if (Option.equal Int.equal (size_of axis) (Some 0)) var)
+        in
         let sized_source =
           if List.for_all rows ~f:(fun (row, _) -> closed row) && List.length own = List.length tail
           then sizing_source own tail
           else []
         in
-        Row.Rows_constr
-          { r = Three_rows (sh.batch, sh.output, sh.input); constr = Exact axes; origin }
-        :: (sized_vars @ sized_source)
+        ( List.fold emptiable ~init:Row.dim_var_set_empty ~f:Set.add,
+          Row.Rows_constr
+            {
+              r = Three_rows (sh.batch, sh.output, sh.input);
+              constr = Exact (List.map vars ~f:(fun var -> Row.Var var));
+              origin;
+            }
+          :: (sized_vars @ sized_source) )
 
 (* [projection_sizing]: given by {!derive_projections} only, the one way to ask for its constraints;
    the step's capture sizes are added there and are absent from the result
@@ -2226,7 +2231,9 @@ let%debug4_sexp get_inequalities ?projection_sizing
         :: mark_terminal ~is_param )
   | Terminal { is_param; logic = Fetch (Slice { sliced = tn; batch_idx = _ }) } ->
       if for_projections then defaults @@ mark_terminal ~is_param
-      else defaults (slice_constraints cur_sh tn @ mark_terminal ~is_param)
+      else
+        let emptiable_vars, constraints = slice_constraints cur_sh tn in
+        (dim_map_empty, { no_empties with emptiable_vars }, constraints @ mark_terminal ~is_param)
   | Terminal { is_param; logic = Fetch (Embed_symbol _) } -> defaults @@ mark_terminal ~is_param
   | Terminal { is_param; logic = Fetch (Embed_dim _) } -> defaults @@ mark_terminal ~is_param
   | Terminal { is_param; logic = Fetch Embed_self_id } -> defaults @@ mark_terminal ~is_param

@@ -8,10 +8,10 @@ open Verdict.Claims
 
 let batch_idx () = fst (Ir.Indexing.get_static_symbol ~static_range:1 Ir.Indexing.Empty)
 
-let slice_of ?batch_dims ?input_dims ?output_dims ?output_axes sliced =
+let slice_of ?batch_dims ?input_dims ?output_dims ?input_axes ?output_axes sliced =
   Tensor.term
     ~fetch_op:(Slice { sliced; batch_idx = batch_idx () })
-    ?batch_dims ?input_dims ?output_dims ?output_axes ~grad_spec:Prohibit_grad ()
+    ?batch_dims ?input_dims ?output_dims ?input_axes ?output_axes ~grad_spec:Prohibit_grad ()
 
 let dims_lazy t = not (Lazy.is_val t.Tensor.value.Ir.Tnode.dims)
 let refused case msg = Stdio.printf "%s: Shape_error: %s\n%!" case msg
@@ -230,32 +230,47 @@ let () =
         (String.concat ~sep:"; " (Array.to_list (Array.map source_dims ~f:Int.to_string)))
         (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
 
-(* A zero extent in a tail the stated rows split differently still reaches the row they leave
-   open. *)
+(* A zero extent in a tail the stated rows split differently still reaches the row they leave open,
+   and an axis stating it under its own basis keeps that basis. *)
 let () =
-  let source =
-    Tensor.term ~label:[ "zero_source" ] ~batch_dims:[ 2 ] ~output_dims:[ 0 ] ~input_dims:[]
-      ~grad_spec:Prohibit_grad ()
-  in
-  ignore (Lazy.force source.Tensor.value.Ir.Tnode.dims : int array);
-  let slice = slice_of ~batch_dims:[] ~output_dims:[] source.Tensor.value in
-  let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
-  Stdio.printf "zero extent: slice dims [%s], shape %s\n"
-    (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
-    (Shape.to_string_hum slice.Tensor.shape)
+  List.iter
+    [ ("open input", None); ("rgb input", Some [ ("rgb", 0) ]) ]
+    ~f:(fun (case, input_axes) ->
+      let source =
+        Tensor.term ~label:[ "zero_source" ] ~batch_dims:[ 2 ] ~output_dims:[ 0 ] ~input_dims:[]
+          ~grad_spec:Prohibit_grad ()
+      in
+      ignore (Lazy.force source.Tensor.value.Ir.Tnode.dims : int array);
+      let slice = slice_of ~batch_dims:[] ~output_dims:[] ?input_axes source.Tensor.value in
+      let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+      Stdio.printf "zero extent, %s: slice dims [%s], shape %s\n" case
+        (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+        (Shape.to_string_hum slice.Tensor.shape))
 
-(* A stated axis whose size the source's aligned axis already holds, and disagrees with, is refused
-   when the slice is built: the held size meets the stated one in the construction's solve. *)
+(* Where a stated axis disagrees with its source is decided by what construction can see. A held
+   source size meeting a different stated size in the construction's solve is refused there; a
+   disagreement no construction constraint carries -- stated rows the source's split fits, their
+   axes concrete on both sides -- is refused at closure. Both refusals taint the session. *)
 let () =
-  let source =
-    Ocannl.Operation.range_of_shape ~label:[ "mismatch_source" ] ~batch_dims:[ 2 ]
-      ~output_dims:[ 3; 4 ] ()
+  let mismatch case ~output_dims ~input_dims ~force_slice =
+    let source =
+      Ocannl.Operation.range_of_shape ~label:[ "mismatch_source" ] ~batch_dims:[ 2 ]
+        ~output_dims:[ 3; 4 ] ()
+    in
+    match slice_of ~batch_dims:[] ~input_dims ~output_dims source.Tensor.value with
+    | exception Row.Shape_error (msg, _) ->
+        refused (case ^ ", at construction") msg;
+        Tensor.rewind_to_last_closure ()
+    | slice when force_slice -> (
+        match Lazy.force slice.Tensor.value.Ir.Tnode.dims with
+        | _ -> Verdict.fail (case ^ ": a mismatched slice unexpectedly closed")
+        | exception Row.Shape_error (msg, _) ->
+            refused (case ^ ", at closure") msg;
+            Tensor.rewind_to_last_closure ())
+    | _ -> Verdict.fail (case ^ ": a mismatched slice was unexpectedly built")
   in
-  match slice_of ~batch_dims:[] ~input_dims:[ 4 ] ~output_dims:[ 9 ] source.Tensor.value with
-  | _ -> Verdict.fail "a slice stating [9] where its source holds 3 was unexpectedly built"
-  | exception Row.Shape_error (msg, _) ->
-      refused "construction mismatch" msg;
-      Tensor.rewind_to_last_closure ()
+  mismatch "split differently" ~output_dims:[ 9 ] ~input_dims:[ 4 ] ~force_slice:false;
+  mismatch "split fits" ~output_dims:[ 9; 4 ] ~input_dims:[] ~force_slice:true
 
 (* Known limits (gh-ocannl-2823 follow-up): no constraint relates two unresolved extents by size
    alone, nor lets a held size accept a symbol supplied later, so these are refused -- loudly, at
