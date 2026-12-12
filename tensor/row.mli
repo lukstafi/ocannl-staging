@@ -106,9 +106,6 @@ val commit_symbol_roles : commit:(Ir.Indexing.static_symbol -> [ `Extent | `Slic
 
 val drop_symbol_roles : unit -> unit
 
-val reset_transient : unit -> unit
-(** Clears the solver's transient work state between solver calls. *)
-
 type globals
 (** The solver's module-level inference state -- the pending role claims, the safe-to-guess,
     use-site-resolution and concatenation-component sets, parameter-output checks, the rank graph

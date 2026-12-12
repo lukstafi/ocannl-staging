@@ -59,7 +59,6 @@ let raises_shape_error f =
   with Row.Shape_error _ -> true
 
 let check ~stage ~round_up =
-  Row.reset_transient ();
   let label = stage_name stage ^ if round_up then ", round-up" else ", exact" in
   let c = Row.get_var () and p = Row.get_var () in
   let rv = Row.get_row_var () in
@@ -98,7 +97,6 @@ let check ~stage ~round_up =
    [close_dim_terminal] leaves [p] open at Stage6a/6b and Stage7's fixed-index prepass closes [p =
    2], turning [c] into [Dim (stride * 2)]. *)
 let check_affine_at_least_dim ~round_up =
-  Row.reset_transient ();
   let label = "affine At_least_dim" ^ if round_up then ", round-up" else ", exact" in
   let c = Row.get_var () and p = Row.get_var () in
   let rv = Row.get_row_var () in
@@ -137,7 +135,6 @@ let check_affine_at_least_dim ~round_up =
 
 (* Case 2: same stale-[Strided_var] path through [Shape_row] ([process_shape_row]). *)
 let check_shape_row_affine_at_least_dim ~round_up =
-  Row.reset_transient ();
   let label = "Shape_row affine At_least_dim" ^ if round_up then ", round-up" else ", exact" in
   let c = Row.get_var () and p = Row.get_var () in
   let rv = Row.get_row_var () in
@@ -170,7 +167,6 @@ let check_shape_row_affine_at_least_dim ~round_up =
 (* Case 3: [Concat] composite counter stays open at Stage6a/6b and closes (if discardable) or
    refuses (if non-discardable) at Stage7. *)
 let check_concat_composite ~discardable ~round_up =
-  Row.reset_transient ();
   let label =
     (if discardable then "concat discardable" else "concat non-discardable")
     ^ if round_up then ", round-up" else ", exact"
@@ -218,7 +214,6 @@ let check_concat_composite ~discardable ~round_up =
    [Terminal_row] on that handoff avoids duplicating [Rows_constr] across passes while closing once
    the window resolves. *)
 let check_affine_deferred_window ~round_up =
-  Row.reset_transient ();
   let label = "affine deferred window" ^ if round_up then ", round-up" else ", exact" in
   let c = Row.get_var () and p = Row.get_var () in
   let o = Row.get_var () and k = Row.get_var () in
@@ -275,7 +270,6 @@ let check_affine_deferred_window ~round_up =
    on the Stage7 [Rows_constr] handoff, each pass would duplicate [Rows_constr] and livelock before
    reaching [at_fixpoint]. *)
 let check_affine_deferred_window_next_guess ~round_up =
-  Row.reset_transient ();
   let label = "affine deferred window next_guess" ^ if round_up then ", round-up" else ", exact" in
   let c = Row.get_var () and p = Row.get_var () in
   let o = Row.get_var () and k = Row.get_var () in
@@ -331,7 +325,6 @@ let check_affine_deferred_window_next_guess ~round_up =
    [Terminal_row] past Stage6a lets Stage7 refuse it instead of returning silently with empty
    [pending] and an open row. *)
 let check_affine_param_part ~round_up =
-  Row.reset_transient ();
   let label = "affine param part" ^ if round_up then ", round-up" else ", exact" in
   let c = Row.get_var () and p = Row.get_var () in
   let rv = Row.get_row_var () in
@@ -361,7 +354,6 @@ let check_affine_param_part ~round_up =
 (* Case 6: genuinely underdetermined divisor list keeps [Terminal_row] pending at Stage7 so
    [Shape.refuse_unsolved] sees it rather than letting an open row variable escape. *)
 let check_unclosable_divided_by () =
-  Row.reset_transient ();
   let a = Row.get_var () and b = Row.get_var () in
   let rv = Row.get_row_var () in
   let total =
@@ -384,7 +376,6 @@ let check_unclosable_divided_by () =
 (* Case 7: [Row_eq]-emitting elimination on a parameter [Terminal_row] at Stage6a closes the row,
    marks its newly exposed dim as [is_in_param], and drops [Terminal_row]. *)
 let check_exact_param_marks_dims () =
-  Row.reset_transient ();
   let d = Row.get_var () in
   let rv = Row.get_row_var () in
   let stored, env =
@@ -411,7 +402,6 @@ let check_exact_param_marks_dims () =
    [Range_elems { lo = 1; hi = 4 }]). [refuted_flank] must accept the compatible flank [3] rather
    than falling back to the upper endpoint [4] and contradicting [3]. *)
 let check_refuted_glb_solved_round_up () =
-  Row.reset_transient ();
   let rv = Row.get_row_var () and rw = Row.get_row_var () in
   let c = Row.get_var () in
   let total =

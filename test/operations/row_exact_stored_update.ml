@@ -53,7 +53,6 @@ let report ~label ~v ~expect_v ~expect_vars run =
             (Option.equal Int.equal (Row.get_dim_val env x) (Some n)))
 
 let check ~label ~stage ~stored ~solve_first ~flank ~incoming ~expect_v ~expect_vars =
-  Row.reset_transient ();
   let label = label ^ " at " ^ stage_name stage in
   let v = Row.get_row_var () in
   let a = Row.get_var () in
@@ -115,7 +114,6 @@ let check_steps ~label ~stage ~first ~second ~v ~expect_v ~expect_vars =
    whose store phase conjoins the reduced [Exact [3]] with [Exact [x]] -- at every stage, since this
    route bypasses elimination. *)
 let check_row_eq ~stage =
-  Row.reset_transient ();
   let v = Row.get_row_var () and w = Row.get_row_var () and x = Row.get_var () in
   check_steps ~label:"w holds Exact [3; 5], v holds Exact [x], then w = { dims = [5]; ..v.. }"
     ~stage
@@ -132,7 +130,6 @@ let check_row_eq ~stage =
    data terminal's [Exact [3; 5]] arrives over [{ dims = [5]; ..v.. }]. The conjunction of the
    reduced [Exact [3]] with the total is [Exact [3]], replacing the total. *)
 let check_total ~stage =
-  Row.reset_transient ();
   let v = Row.get_row_var () in
   check_steps ~label:"v holds Total_elems 3, then { dims = [5]; ..v.. } gets Exact [3; 5]" ~stage
     ~first:

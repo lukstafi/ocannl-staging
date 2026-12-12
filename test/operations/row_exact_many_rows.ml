@@ -38,7 +38,6 @@ let show = function
 let constr = Row.Exact [ Row.get_default_dim ~d:size () ]
 
 let check_two_outputs ~peel_kind ~label =
-  Row.reset_transient ();
   let first, a = empty_var ~sh_id:1 `Output in
   let last, b = empty_var ~sh_id:2 `Output in
   let rows, peeled_var =
@@ -72,7 +71,6 @@ let check_two_outputs ~peel_kind ~label =
    peeled inputs close empty at Stage1 and the surviving output variable receives [Exact [size]],
    closing to [size] through the closing stages. *)
 let check_peel_to_single ~mid_kind ~label =
-  Row.reset_transient ();
   let out, o = empty_var ~sh_id:1 `Output in
   let inp_last, i_last = empty_var ~sh_id:3 `Input in
   let rows, mid_var =
@@ -106,7 +104,6 @@ let check_peel_to_single ~mid_kind ~label =
 
 (* The [Shape] layout: [Three_rows (batch, output, input)]. *)
 let check_shape_triple () =
-  Row.reset_transient ();
   let batch, b = empty_var ~sh_id:1 `Batch in
   let out, o = empty_var ~sh_id:2 `Output in
   let inp, i = empty_var ~sh_id:3 `Input in

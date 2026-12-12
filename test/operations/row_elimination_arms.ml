@@ -34,7 +34,6 @@ let solved_sizes env v =
    when an unresolved flank divisor skips the earlier [divided_by = []] arms and a stored
    [Range_elems] leaves [stored = false]. *)
 let check_stage5_lazy_force () =
-  Row.reset_transient ();
   let v = Row.get_row_var () in
   let flank = Row.get_var () and counter = Row.get_var () in
   let coeff = Utils.safe_lazy "gh-ocannl-2678-c4" (fun () -> 4) in
@@ -82,7 +81,6 @@ let check_stage5_lazy_force () =
 (* Arm 2a: a deferred closed-row total at Stage3 previously bounced between [keep_constr] and
    [eliminate_rows_constraint] until [depth > 4] stopped it. *)
 let check_deferred_closed_total () =
-  Row.reset_transient ();
   let a = Row.get_var () and b = Row.get_var () in
   let pending, env =
     Row.solve_inequalities ~stage:Stage3
@@ -103,7 +101,6 @@ let check_deferred_closed_total () =
 (* Arm 2b: a duplicate output [Row_var] in a multi-row [Total_elems] at Stage5 previously looped in
    [flatten_now] until [depth > 4] stopped it. *)
 let check_duplicate_row_var_flatten () =
-  Row.reset_transient ();
   let v1 = Row.get_row_var () in
   let r_v1 : Row.t =
     { beg_dims = []; dims = []; bcast = Row_var v1; prov = Row.provenance ~sh_id:1 ~kind:`Output }
@@ -123,7 +120,6 @@ let check_duplicate_row_var_flatten () =
   p "duplicate row_var total=1: row closes empty"
     ([%equal: int option list option] (solved_sizes env v1) (Some []));
   p_empty "duplicate row_var total=1: no residual" ~over:[ v1 ] pending;
-  Row.reset_transient ();
   let v2 = Row.get_row_var () in
   let r_v2 : Row.t =
     { beg_dims = []; dims = []; bcast = Row_var v2; prov = Row.provenance ~sh_id:2 ~kind:`Output }
@@ -147,7 +143,6 @@ let check_duplicate_row_var_flatten () =
     with Row.Shape_error _ -> true
   in
   p "duplicate row_var total=6: raises Shape_error" refused;
-  Row.reset_transient ();
   let v3 = Row.get_row_var () and x = Row.get_var () in
   let prov3 = Row.provenance ~sh_id:3 ~kind:`Output in
   let r_v3 : Row.t = { beg_dims = []; dims = []; bcast = Row_var v3; prov = prov3 } in
@@ -178,7 +173,6 @@ let check_duplicate_row_var_flatten () =
    The repeated total still needs checking after that equation closes the row. *)
 let check_duplicate_row_total_at_stage3 () =
   let solve numerator =
-    Row.reset_transient ();
     let v = Row.get_row_var () in
     let row = Row.get_row_for_var (Row.provenance ~sh_id:1 ~kind:`Output) v in
     let pending, env =
@@ -207,7 +201,6 @@ let check_duplicate_row_total_at_stage3 () =
   p "Stage3 duplicate row_var total=1: row closes empty"
     ([%equal: int option list option] sizes (Some []));
   p_empty "Stage3 duplicate row_var total=1: no residual" ~over:[ v ] pending;
-  Row.reset_transient ();
   let v = Row.get_row_var () and x = Row.get_var () in
   let row = Row.get_row_for_var (Row.provenance ~sh_id:1 ~kind:`Output) v in
   let pending, env =
@@ -234,7 +227,6 @@ let check_duplicate_row_total_at_stage3 () =
 (* Arm 2c: a chain of 6 composite-part closes in [eliminate_row_constraint] (exceeding the old depth
    4 bound) terminates by solving one dimension variable per step. *)
 let check_composite_revisit_chain () =
-  Row.reset_transient ();
   let hops = 6 in
   let stride = 2 in
   let leaf_size = 2 in
@@ -296,7 +288,6 @@ let check_composite_revisit_chain () =
 let check_num_elems_with_glb ~stage =
   let sname = stage_name stage in
   (* 3a: two derived Dim_eqs (quotient = 1, two difference variables). *)
-  Row.reset_transient ();
   let v = Row.get_row_var () and a = Row.get_var () and b = Row.get_var () in
   let _, env =
     Row.solve_inequalities ~stage:Stage1
@@ -330,7 +321,6 @@ let check_num_elems_with_glb ~stage =
     [| Some 1; Some 1 |] ~f:[%equal: int option];
   p_empty (sname ^ " num_elems+glb two Dim_eqs: no residual") ~over:[ a; b ] pending;
   (* 3b: derived single-var closed-row Rows_constr (quotient = 2) solved immediately. *)
-  Row.reset_transient ();
   let v2 = Row.get_row_var () and x = Row.get_var () in
   let _, env2 =
     Row.solve_inequalities ~stage:Stage1
@@ -361,7 +351,6 @@ let check_num_elems_with_glb ~stage =
     ([%equal: int option] (Row.get_dim_val env2 x) (Some 2));
   p_empty (sname ^ " num_elems+glb derived 1-var Rows_constr: no residual") ~over:[ x ] pending2;
   (* 3c: derived two-var closed-row Rows_constr (quotient = 2) defers cleanly without spinning. *)
-  Row.reset_transient ();
   let v3 = Row.get_row_var () and y = Row.get_var () and z = Row.get_var () in
   let _, env3 =
     Row.solve_inequalities ~stage:Stage1
