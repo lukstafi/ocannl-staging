@@ -2819,7 +2819,38 @@ let rekey_scope_ids ~(base_ids : Low_level.scope_id list) ~(tile : Tn.t) (llc : 
       in
       go llc
 
-let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : Low_level.optimized =
+(* One copy of [Privatize]'s [over] loop judged: what {!privatize_rewrite} builds that copy's tile
+   and transfers from. *)
+type privatize_copy = {
+  pc_loop : floop;
+  pc_idcs : Indexing.axis_index array;  (** The index vector of the target's accesses. *)
+  pc_decomp : ((int * Indexing.symbol) list * (int * Indexing.symbol) list * int) array;
+      (** Per target axis: tile part (terms over inner loops), outer part, offset. *)
+  pc_tile_axes : (int * int) array;
+  pc_scalar_acc : bool;
+  pc_tile_dims : int array;
+  pc_extents : int Map.M(Indexing.Symbol).t;  (** The extent of each tile-part loop. *)
+  pc_tgt_dims : int array;
+  pc_transfer_conds : Low_level.scalar_arg list;  (** The guards the transfers carry. *)
+  pc_dropped_conds : Low_level.scalar_arg list;  (** The masks left on the update alone. *)
+  pc_wide : bool;
+  pc_tile_prec : Ops.prec;
+  pc_widened_scopes : Low_level.scope_id list;
+  pc_needs_touched_flag : bool;
+}
+
+(* [Privatize]'s judgment: the program with a forwarded zero initializer removed, and one judged
+   copy per [For_loop] over [over], in the order {!rewrite_loop} visits them. *)
+type privatize_plan = {
+  pp_program : Low_level.t;
+  pp_zero_seeded : bool;  (** The tile opens from zero: its initializer was removed. *)
+  pp_copies : privatize_copy list;
+}
+
+(* Every refusal of [Privatize], and nothing minted: the callback runs once per copy of [over] an
+   earlier op left, so judging all of them before any is rewritten is what keeps a refusing copy
+   from following a copy's mint (gh-ocannl-2663). *)
+let privatize_plan ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : privatize_plan =
   let entry = app.entry in
   let open Low_level in
   let acc_prec = exact_widening ~what:"Schedule.Privatize: acc_prec" target acc_prec in
@@ -2899,440 +2930,525 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
       (List.filteri stmts ~f:(fun pos _ -> not (Option.equal Int.equal zero_pos (Some pos))))
   in
   let program = llc in
-  rewrite_loop ~what:"Schedule.Privatize" ~sym:over llc ~f:(fun fc ->
-      if not (equal_axis_type fc.axis Serial) then
-        refuse "Schedule.Privatize: the accumulation loop must be Serial";
-      (* Accesses of [target] within the loop's subtree, with their loop stacks and enclosing [If]
-         guard chains relative to it. Guards matter (PR #91 review): the remap keeps a guard on the
-         update itself, but a thread-identifying guard (e.g. [w == 0] lane restriction) means only
-         some threads' private accumulators receive updates — the init-load and store-back must then
-         run under the {e same} predicate, or stale lanes clobber the result. *)
-      let accesses = ref [] in
-      let write_sites = ref [] in
-      let rec scan stack conds () llc =
-        match llc with
-        | For_loop { index; from_; to_; body; axis } ->
-            scan ({ index; from_; to_; body = Noop; axis } :: stack) conds () body
-        | If { cond = (c, _) as cond; body } ->
-            scan_scalar stack conds () c;
-            scan stack (cond :: conds) () body
-        | _ ->
-            (match classify_statement llc with
-            | Cooperative_write _ -> refuse "Schedule.Privatize: apply Privatize before Tensorize"
-            | Zero_write tn ->
-                if Tn.equal tn target then
-                  refuse "Schedule.Privatize: Zero_out of the target inside the accumulation loop"
-            | Scan ->
-                refuse "Schedule.Privatize: a Scan_loop inside the privatized loop is unsupported"
-            | Dynamic_write tn ->
-                if Tn.equal tn target then
-                  refuse "Schedule.Privatize: dynamically indexed target writes are unsupported"
-            | Indexed_write (tn, _) when Tn.equal tn target -> (
-                match llc with
-                | Set { idcs; _ } ->
-                    (* A hardware-typed loop the cell does not mention, between [over] and the
-                       update, is a cross-thread reduction level: each thread would fold only its
-                       own lanes' contributions into its private accumulator, and whether a backend
-                       serializes the level instead (cc's [Workgroup_reduce]) is a codegen fact this
-                       backend-independent transform cannot see (round 5). *)
-                    List.iter stack ~f:(fun (fl : floop) ->
-                        match fl.axis with
-                        | (Grid | Workgroup | Workgroup_reduce)
-                          when not
-                                 (Array.exists idcs
-                                    ~f:(Indexing.axis_index_mentions_symbol fl.index)) ->
-                            refuse
-                              ("Schedule.Privatize: the hardware-typed reduction loop "
-                             ^ Indexing.symbol_ident fl.index
-                             ^ " inside the privatized loop would split the accumulation across \
-                                threads")
-                        | _ -> ());
-                    write_sites := (llc, stack) :: !write_sites;
-                    accesses := (idcs, stack, conds) :: !accesses
-                | Set_from_vec _ ->
-                    refuse "Schedule.Privatize: vector writes to the target are unsupported"
-                | _ ->
-                    refuse
-                      "Schedule.Privatize: unsupported target write inside the accumulation loop")
-            | Indexed_write _ | Benign | Structural | Local_write | Local_decl | Guard | Sync_effect
-            | Opaque_effect ->
-                ());
-            fold_stmt_children ~stmt:(scan stack conds) ~scalar:(scan_scalar stack conds) ~init:()
-              llc
-      and scan_scalar stack conds () (llsc : scalar_t) =
-        (match direct_read llsc with
-        | Some (tn, idcs, Read_site.Static _) when Tn.equal tn target ->
-            accesses := (idcs, stack, conds) :: !accesses
-        | Some (tn, _, Read_site.Gather _) when Tn.equal tn target ->
-            refuse "Schedule.Privatize: dynamically indexed target accesses are unsupported"
-        | Some _ | None -> ());
-        fold_scalar_children ~stmt:(scan stack conds) ~scalar:(scan_scalar stack conds) ~init:()
-          llsc
-      in
-      scan [] [] () fc.body;
-      let idcs0 =
-        match !accesses with
-        | [] ->
-            refuse
-              ("Schedule.Privatize: no accesses of " ^ Tn.debug_name target
-             ^ " under the accumulation loop")
-        | (idcs, _, _) :: _ -> idcs
-      in
-      if List.is_empty !write_sites then
-        refuse ("Schedule.Privatize: " ^ Tn.debug_name target ^ " is not written (no accumulation)");
-      List.iter !accesses ~f:(fun (idcs, _, _) ->
-          if not (Array.equal Indexing.equal_axis_index idcs idcs0) then
-            refuse ~check:privatize_index_vectors_check (privatize_index_vectors_refusal target));
-      (* Per axis, the extent its component ranges over — a component flattened over a [Sub_axis]
-         run (gh-ocannl-1165) addresses the run's whole extent product — for the transfers' edge
-         guards and the output-mask bound below. *)
-      let tgt_dims = Affine.axis_extents ~dims:node_dims idcs0 in
-      (* Guard chains must agree across accesses; each condition is then classified for what it may
-         do to the accumulator's lifecycle (PR #91 review; gh-ocannl-730). Three admissible kinds:
-
-         - {e Invariant}: free of memory reads and of symbols bound by [over] or any loop inside its
-         subtree. A thread-identifying guard (a [lane == 0] restriction) is of this kind, and it
-         means only some threads update their private accumulator — so the init-load and the
-         store-back must run under the {e same} predicate, or stale lanes clobber the result. - {e
-         Iteration mask}: hardware-free (every symbol it mentions is bound by a [Serial] or
-         [Unrolled] loop, or by no loop at all — a launch-uniform binding), mentioning at least one
-         symbol bound inside. It selects which iterations of one thread's own accumulation fire; it
-         cannot select threads. It stays on the update alone: a tile slot it never updates is
-         init-loaded from [target] and stored back unchanged, and every slot belongs to the one
-         thread that transfers it. A reduction-axis pad mask (gh-ocannl-485) is of this kind. - {e
-         Output mask}: literally [target]'s own index on some axis, compared against a bound no
-         larger than that axis's dimension — the shape a row/column pad mask takes once the block
-         and register [Split]s have substituted their hardware symbols into it. The transfers
-         already carry the per-axis edge guard [src_idcs.(a) < tgt_dims.(a)] over that same
-         expression, so they transfer every slot the mask updates and no update is lost; a slot the
-         mask skips round-trips through the accumulator unchanged. It too stays on the update alone.
-
-         Anything else — a data-dependent guard, or one mixing a hardware symbol into a comparison
-         that is not [target]'s own index — is rejected: it can restrict which threads accumulate
-         while leaving the transfers to write back an accumulator that never received the update. *)
-      let conds0 = match !accesses with (_, _, conds) :: _ -> conds | [] -> [] in
-      List.iter !accesses ~f:(fun (_, _, conds) ->
-          if not (List.equal equal_scalar_arg conds conds0) then
-            refuse
-              ("Schedule.Privatize: accesses of " ^ Tn.debug_name target
-             ^ " sit under differing If guards"));
-      let bound_inside =
-        let rec go acc llc =
-          match llc with
-          | Tile_mma _ -> acc
-          | _ ->
-              let init =
-                match llc with
-                | For_loop { index; _ } | Scan_loop { index; _ } -> index :: acc
-                | _ -> acc
-              in
-              fold_stmt_children ~stmt:go ~scalar:go_scalar ~init llc
-        and go_scalar acc (llsc : scalar_t) =
-          fold_scalar_children ~stmt:go ~scalar:go_scalar ~init:acc llsc
-        in
-        go [ over ] fc.body
-      in
-      let sym_free s = not (List.mem bound_inside s ~equal:Indexing.equal_symbol) in
-      (* The symbols a condition mentions, or [None] when it reads memory (or a [Concat] index,
-         whose components this classification does not decompose). *)
-      let idx_syms = function
-        | Indexing.Fixed_idx _ | Indexing.Sub_axis -> Some []
-        | Indexing.Iterator s -> Some [ s ]
-        | Indexing.Affine { symbols; _ } -> Some (List.map symbols ~f:snd)
-        | Indexing.Concat _ -> None
-      in
-      let union a b = match (a, b) with Some x, Some y -> Some (x @ y) | _ -> None in
-      let rec cond_syms (llsc : scalar_t) =
-        match llsc with
-        | Constant _ | Constant_bits _ -> Some []
-        | Embed_index idx -> idx_syms idx
-        | Ternop (_, (a, _), (b, _), (c, _)) ->
-            union (cond_syms a) (union (cond_syms b) (cond_syms c))
-        | Binop (_, (a, _), (b, _)) -> union (cond_syms a) (cond_syms b)
-        | Unop (_, (a, _)) -> cond_syms a
-        | Get _ | Get_local _ | Get_dynamic _ | Get_merge_buffer _ | Local_scope _ -> None
-      in
-      let hardware_free syms =
-        List.for_all syms ~f:(fun s ->
-            match Map.find loop_axes s with
-            | None | Some Serial | Some Unrolled -> true
-            | Some (Grid | Workgroup | Workgroup_reduce | Vectorized) -> false)
-      in
-      let output_mask (c : scalar_t) =
-        match range_guard_view c with
-        | Some (e, n) ->
-            Array.existsi idcs0 ~f:(fun a idx ->
-                Indexing.equal_axis_index idx e && Float.(n <= of_int tgt_dims.(a)))
-        | None -> false
-      in
-      (* Only the invariant conditions gate the transfers; the masks stay on the update, and
-         [dropped_conds] records them so we can decide whether untouched cells need a per-cell
-         touched guard on store-back when the tile widens (gh-ocannl-2546). *)
-      let transfer_conds, dropped_conds =
-        List.partition_tf conds0 ~f:(fun (c, _) ->
-            match cond_syms c with
-            | Some syms when List.for_all syms ~f:sym_free -> true
-            | Some syms when hardware_free syms || output_mask c -> false
-            | _ ->
-                refuse
-                  ("Schedule.Privatize: accesses of " ^ Tn.debug_name target
-                 ^ " sit under an If guard that is neither invariant across the accumulation nor a \
-                    mask on one thread's own iterations (it reads memory, or restricts threads); \
-                    cannot gate the init/store-back with it"))
-      in
-      (* Loops bound inside the subtree, by index symbol (union over access paths). *)
-      let inner_loop s =
-        List.find_map !accesses ~f:(fun (_, stack, _) ->
-            List.find stack ~f:(fun fl -> Indexing.equal_symbol fl.index s))
-      in
-      (* Per axis: tile part (terms over inner loops) and outer part. The [over] symbol itself must
-         not occur — the accumulator is carried across that loop. A flattened ([Sub_axis]) axis
-         carries no symbol of its own, so it has neither part and is no tile axis: the component
-         after it holds the flattened coordinate, the transfers address the target through
-         {!Indexing.rename_symbols}, which keeps the [Sub_axis], and their guards bound that
-         component by the run's extent product ({!Affine.axis_extents}). *)
-      let decomp =
-        Array.map idcs0 ~f:(fun idx ->
-            match Indexing.terms_of_index idx with
-            | Indexing.Concatenated -> refuse "Schedule.Privatize: Concat indices are unsupported"
-            | Indexing.Flattened -> ([], [], 0)
-            | Indexing.Terms (terms, offset) ->
-                if List.exists terms ~f:(fun (_, s) -> Indexing.equal_symbol s over) then
-                  refuse
-                    ("Schedule.Privatize: the target's indices mention the accumulation loop "
-                   ^ Indexing.symbol_ident over ^ " — nothing to carry the accumulator across");
-                let tile_part, outer_part =
-                  List.partition_tf terms ~f:(fun (_, s) -> Option.is_some (inner_loop s))
-                in
-                List.iter tile_part ~f:(fun (c, s) ->
-                    if c <= 0 then
-                      refuse "Schedule.Privatize: nonpositive coefficient on an inner index";
-                    let fl = Option.value_exn (inner_loop s) in
-                    if (not (equal_axis_type fl.axis Serial)) || fl.from_ <> 0 then
-                      refuse
-                        ("Schedule.Privatize: inner index loop " ^ Indexing.symbol_ident s
-                       ^ " must be Serial starting at 0 (a workgroup-indexed private tile would \
-                          store back other threads' elements)"));
-                (tile_part, outer_part, offset))
-      in
-      let extent s =
-        let fl = Option.value_exn (inner_loop s) in
-        fl.to_ - fl.from_ + 1
-      in
-      let tile_axes =
-        Array.filter_mapi decomp ~f:(fun a (tp, _, _) ->
-            if List.is_empty tp then None
-            else Some (a, List.fold tp ~init:1 ~f:(fun acc (c, s) -> acc + (c * (extent s - 1)))))
-      in
-      let scalar_acc = Array.is_empty tile_axes in
-      let tile_dims = if scalar_acc then [| 1 |] else Array.map tile_axes ~f:snd in
-      (* Which width the tile takes (gh-ocannl-1116, gh-ocannl-1151). A STORAGE-precision tile is
-         rendered by code generation exactly as [target] would be — the same per-nest decision, the
-         same declines — so it narrows wherever the unprivatized schedule does. The residency is for
-         the case a reordering schedule breaks: a reduction the serial rendering holds wide, laid
-         out so that the tile's cell varies under inner loops where no peel reaches it. Whether the
-         serial rendering holds it wide is code generation's own decision
-         ([Low_level.decide_accum_width]), asked of [entry] — the program the schedule was applied
-         to, not the nest earlier ops of this schedule left — at every level code generation asks it
-         ([Low_level.serial_accum_widths]): every accumulating write of [target] there must widen.
-         Which hardware levels a backend renders serially is code generation's knowledge, so the
-         question is asked vouching for none and for every one, and refused where the answers
-         differ. The update as it now stands in [over]'s subtree must itself be a base the decision
-         widens ([accum_base_widens]); a scope-form one names the scope to re-key below. Before
-         gh-ocannl-1151 this rebuilt the peel's input from the privatized subtree (scratch
-         statements classified away, mentioned loops dropped), and eight review rounds found it
-         disagreeing with codegen one shape at a time. *)
-      let storage = Lazy.force target.Tn.storage_prec in
-      let updates = List.map !write_sites ~f:fst in
-      let update_bases =
-        List.map updates ~f:(fun st ->
-            match peel_accum_nest ~loop_ranges:Affine.Loop_ranges.empty ~free_of:[] st with
-            | Some (_, idcs, base, _, _) when accum_base_widens ~tn:target ~idcs base -> Some base
-            | _ -> None)
-      in
-      let wide =
-        (not (Ops.equal_prec acc_prec storage))
-        &&
-        match (updates, update_bases) with
-        | [ update ], [ Some _ ] -> (
-            (* ONE update: two sibling accumulations inside [over] narrow between each other in the
-               serial rendering, which a tile wide across [over] would erase. *)
-            let judge serialized = serial_accum_widths ~serialized ~tn:target entry in
-            let bound = judge (fun _ _ -> false) in
-            let serialized =
-              judge (fun _ -> function
-                | Workgroup | Workgroup_reduce -> true
-                | Serial | Unrolled | Vectorized | Grid -> false)
-            in
-            let equal_sa a b =
-              Option.equal Indexing.equal_symbol a.sa_level b.sa_level
-              && Bool.equal a.sa_widens b.sa_widens
-            in
-            if not (List.equal equal_sa bound serialized) then
-              refuse
-                ("Schedule.Privatize: whether the serial rendering widens " ^ Tn.debug_name target
-               ^ "'s accumulation depends on whether the backend renders a hardware-typed level \
-                  serially, which the transform cannot know");
-            (* An untouched write still has its entry identity after a sibling Privatize removes an
-               accumulation to the same target. Otherwise use position when the counts agree:
-               schedule ops rewrite a statement's loops in place. When neither identifies the entry
-               write (e.g. materialization copied it), require every entry write to widen. *)
-            let unique_position writes =
-              match
-                List.filter_mapi writes ~f:(fun k st -> Option.some_if (phys_equal st update) k)
-              with
-              | [ k ] -> Some k
-              | _ -> None
-            in
-            let identified =
-              match unique_position (accumulating_writes ~tn:target entry) with
-              | Some _ as k -> k
-              | None -> (
-                  let current = accumulating_writes ~tn:target program in
-                  match unique_position current with
-                  | Some _ as k when List.length current = List.length bound -> k
-                  | _ -> None)
-            in
-            (* The tile narrows once per execution of [over], which matches the serial rendering
-               only where one execution of [over] covers exactly the level localizing the write:
-               [over] is that loop of [entry], the outer half of a [Split] of it (a [Split_reduce]'s
-               block loop), or the loop a [Coalesce] merged from it as the outer of the pair. The
-               inner half of a split (a [Split_reduce]'s in-block loop), or a segment of a
-               [Partition], narrows once per execution of that part, where the serial rendering
-               narrows once per execution of the whole loop, so its tile stays at storage. A loop
-               another op minted carries no record and is judged by the decision alone. *)
-            let localizes_over =
-              match loop_origin app over with
-              | Some (Covers level) ->
-                  fun sa -> Option.equal Indexing.equal_symbol sa.sa_level (Some level)
-              | Some Part -> fun _ -> false
-              | None -> fun _ -> true
-            in
-            let widens sa = sa.sa_widens && localizes_over sa in
-            match identified with
-            | Some k -> widens (List.nth_exn bound k)
-            | None ->
-                (* A rewritten write after sibling removal can no longer be assigned by position. A
-                   conflicting entry decision cannot safely select a narrow tile. *)
-                let all_widen = List.for_all bound ~f:widens in
-                if (not all_widen) && List.exists bound ~f:widens then
-                  refuse "Schedule.Privatize: the entry write's accumulator width is ambiguous";
-                (not (List.is_empty bound)) && all_widen)
-        | _ -> false
-      in
-      let widened_scopes =
-        if wide then
-          List.filter_map update_bases ~f:(function Some (`Scope (id, _)) -> Some id | _ -> None)
-        else []
-      in
-      let tile_prec = if wide then acc_prec else storage in
-      (* gh-ocannl-2546: codegen flags a guarded accumulator scope ([Low_level.guarded_accum_scope],
-         gh-ocannl-2500) per cell. When a wide tile absorbs a pre-existing guarded [Schedule_minted]
-         [Local_scope] (from materializing [Unroll]/[Partition] before [Privatize]), the scope can
-         skip every [Set_local] inside its body while [scope_purity] forbids writing a per-cell
-         touched flag inside a pure scope body. Refuse typed before minting any tile. A
-         storage-precision tile ([wide = false]) keeps plain same-precision transfers and delegates
-         the scope's conditional write-back to codegen. *)
-      if wide then
-        List.iter !write_sites ~f:(fun (st, _) ->
-            match st with
-            | Set { tn; idcs; llsc; _ }
-              when Tn.equal tn target
-                   && Option.is_some (Low_level.guarded_accum_scope ~tn ~idcs llsc) ->
-                refuse ~check:"privatize_guarded_scope"
-                  ("Schedule.Privatize: guarded Schedule_minted Local_scope update of "
-                 ^ Tn.debug_name target
-                 ^ " cannot track per-cell writes inside a pure scope body; apply Privatize before \
-                    materializing Unroll/Partition")
-            | _ -> ());
-      (* gh-ocannl-2546, gh-ocannl-2573: when [dropped_conds] is non-empty, [transfer] hoists [0 <=
-         src_idcs.(a) && src_idcs.(a) < tgt_dims.(a)] outside the dropped update guards. Require
-         every hoisted coordinate's affine arithmetic and bound to stay representable at
-         [Ops.index_prec ()] throughout the transfer's active domain
-         ({!Low_level.axis_index_total}), so the bounds check itself cannot overflow on an iteration
-         the original guard skipped. *)
-      (if not (List.is_empty dropped_conds) then
-         let sym_interval s =
-           match inner_loop s with
-           | Some fl -> Low_level.interval_of_loop_range ~from_:fl.from_ ~to_:fl.to_
-           | None -> (
-               match Map.find outer_loop_bounds s with
-               | Some iv -> iv
-               | None -> (
-                   match Map.find static_bounds s with Some iv -> iv | None -> Interval.top))
+  let copies = ref [] in
+  ignore
+    (rewrite_loop ~what:"Schedule.Privatize" ~sym:over llc ~f:(fun fc ->
+         if not (equal_axis_type fc.axis Serial) then
+           refuse "Schedule.Privatize: the accumulation loop must be Serial";
+         (* Accesses of [target] within the loop's subtree, with their loop stacks and enclosing
+            [If] guard chains relative to it. Guards matter (PR #91 review): the remap keeps a guard
+            on the update itself, but a thread-identifying guard (e.g. [w == 0] lane restriction)
+            means only some threads' private accumulators receive updates — the init-load and
+            store-back must then run under the {e same} predicate, or stale lanes clobber the
+            result. *)
+         let accesses = ref [] in
+         let write_sites = ref [] in
+         let rec scan stack conds () llc =
+           match llc with
+           | For_loop { index; from_; to_; body; axis } ->
+               scan ({ index; from_; to_; body = Noop; axis } :: stack) conds () body
+           | If { cond = (c, _) as cond; body } ->
+               scan_scalar stack conds () c;
+               scan stack (cond :: conds) () body
+           | _ ->
+               (match classify_statement llc with
+               | Cooperative_write _ ->
+                   refuse "Schedule.Privatize: apply Privatize before Tensorize"
+               | Zero_write tn ->
+                   if Tn.equal tn target then
+                     refuse
+                       "Schedule.Privatize: Zero_out of the target inside the accumulation loop"
+               | Scan ->
+                   refuse
+                     "Schedule.Privatize: a Scan_loop inside the privatized loop is unsupported"
+               | Dynamic_write tn ->
+                   if Tn.equal tn target then
+                     refuse "Schedule.Privatize: dynamically indexed target writes are unsupported"
+               | Indexed_write (tn, _) when Tn.equal tn target -> (
+                   match llc with
+                   | Set { idcs; _ } ->
+                       (* A hardware-typed loop the cell does not mention, between [over] and the
+                          update, is a cross-thread reduction level: each thread would fold only its
+                          own lanes' contributions into its private accumulator, and whether a
+                          backend serializes the level instead (cc's [Workgroup_reduce]) is a
+                          codegen fact this backend-independent transform cannot see (round 5). *)
+                       List.iter stack ~f:(fun (fl : floop) ->
+                           match fl.axis with
+                           | (Grid | Workgroup | Workgroup_reduce)
+                             when not
+                                    (Array.exists idcs
+                                       ~f:(Indexing.axis_index_mentions_symbol fl.index)) ->
+                               refuse
+                                 ("Schedule.Privatize: the hardware-typed reduction loop "
+                                ^ Indexing.symbol_ident fl.index
+                                ^ " inside the privatized loop would split the accumulation across \
+                                   threads")
+                           | _ -> ());
+                       write_sites := (llc, stack) :: !write_sites;
+                       accesses := (idcs, stack, conds) :: !accesses
+                   | Set_from_vec _ ->
+                       refuse "Schedule.Privatize: vector writes to the target are unsupported"
+                   | _ ->
+                       refuse
+                         "Schedule.Privatize: unsupported target write inside the accumulation loop"
+                   )
+               | Indexed_write _ | Benign | Structural | Local_write | Local_decl | Guard
+               | Sync_effect | Opaque_effect ->
+                   ());
+               fold_stmt_children ~stmt:(scan stack conds) ~scalar:(scan_scalar stack conds)
+                 ~init:() llc
+         and scan_scalar stack conds () (llsc : scalar_t) =
+           (match direct_read llsc with
+           | Some (tn, idcs, Read_site.Static _) when Tn.equal tn target ->
+               accesses := (idcs, stack, conds) :: !accesses
+           | Some (tn, _, Read_site.Gather _) when Tn.equal tn target ->
+               refuse "Schedule.Privatize: dynamically indexed target accesses are unsupported"
+           | Some _ | None -> ());
+           fold_scalar_children ~stmt:(scan stack conds) ~scalar:(scan_scalar stack conds) ~init:()
+             llsc
          in
-         Array.iteri idcs0 ~f:(fun a idx ->
-             match idx with
-             | Indexing.Sub_axis -> ()
+         scan [] [] () fc.body;
+         let idcs0 =
+           match !accesses with
+           | [] ->
+               refuse
+                 ("Schedule.Privatize: no accesses of " ^ Tn.debug_name target
+                ^ " under the accumulation loop")
+           | (idcs, _, _) :: _ -> idcs
+         in
+         if List.is_empty !write_sites then
+           refuse
+             ("Schedule.Privatize: " ^ Tn.debug_name target ^ " is not written (no accumulation)");
+         List.iter !accesses ~f:(fun (idcs, _, _) ->
+             if not (Array.equal Indexing.equal_axis_index idcs idcs0) then
+               refuse ~check:privatize_index_vectors_check (privatize_index_vectors_refusal target));
+         (* Per axis, the extent its component ranges over — a component flattened over a [Sub_axis]
+            run (gh-ocannl-1165) addresses the run's whole extent product — for the transfers' edge
+            guards and the output-mask bound below. *)
+         let tgt_dims = Affine.axis_extents ~dims:node_dims idcs0 in
+         (* Guard chains must agree across accesses; each condition is then classified for what it
+            may do to the accumulator's lifecycle (PR #91 review; gh-ocannl-730). Three admissible
+            kinds:
+
+            - {e Invariant}: free of memory reads and of symbols bound by [over] or any loop inside
+            its subtree. A thread-identifying guard (a [lane == 0] restriction) is of this kind, and
+            it means only some threads update their private accumulator — so the init-load and the
+            store-back must run under the {e same} predicate, or stale lanes clobber the result. -
+            {e Iteration mask}: hardware-free (every symbol it mentions is bound by a [Serial] or
+            [Unrolled] loop, or by no loop at all — a launch-uniform binding), mentioning at least
+            one symbol bound inside. It selects which iterations of one thread's own accumulation
+            fire; it cannot select threads. It stays on the update alone: a tile slot it never
+            updates is init-loaded from [target] and stored back unchanged, and every slot belongs
+            to the one thread that transfers it. A reduction-axis pad mask (gh-ocannl-485) is of
+            this kind. - {e Output mask}: literally [target]'s own index on some axis, compared
+            against a bound no larger than that axis's dimension — the shape a row/column pad mask
+            takes once the block and register [Split]s have substituted their hardware symbols into
+            it. The transfers already carry the per-axis edge guard [src_idcs.(a) < tgt_dims.(a)]
+            over that same expression, so they transfer every slot the mask updates and no update is
+            lost; a slot the mask skips round-trips through the accumulator unchanged. It too stays
+            on the update alone.
+
+            Anything else — a data-dependent guard, or one mixing a hardware symbol into a
+            comparison that is not [target]'s own index — is rejected: it can restrict which threads
+            accumulate while leaving the transfers to write back an accumulator that never received
+            the update. *)
+         let conds0 = match !accesses with (_, _, conds) :: _ -> conds | [] -> [] in
+         List.iter !accesses ~f:(fun (_, _, conds) ->
+             if not (List.equal equal_scalar_arg conds conds0) then
+               refuse
+                 ("Schedule.Privatize: accesses of " ^ Tn.debug_name target
+                ^ " sit under differing If guards"));
+         let bound_inside =
+           let rec go acc llc =
+             match llc with
+             | Tile_mma _ -> acc
              | _ ->
-                 if
-                   not
-                     (Low_level.axis_index_total ~prec:iprec ~sym_interval idx
-                     && Low_level.interval_safe_at iprec (Interval.of_int tgt_dims.(a)))
-                 then
-                   refuse ~check:"privatize_transfer_index_overflow"
-                     ("Schedule.Privatize: target index on axis " ^ Int.to_string a ^ " of "
+                 let init =
+                   match llc with
+                   | For_loop { index; _ } | Scan_loop { index; _ } -> index :: acc
+                   | _ -> acc
+                 in
+                 fold_stmt_children ~stmt:go ~scalar:go_scalar ~init llc
+           and go_scalar acc (llsc : scalar_t) =
+             fold_scalar_children ~stmt:go ~scalar:go_scalar ~init:acc llsc
+           in
+           go [ over ] fc.body
+         in
+         let sym_free s = not (List.mem bound_inside s ~equal:Indexing.equal_symbol) in
+         (* The symbols a condition mentions, or [None] when it reads memory (or a [Concat] index,
+            whose components this classification does not decompose). *)
+         let idx_syms = function
+           | Indexing.Fixed_idx _ | Indexing.Sub_axis -> Some []
+           | Indexing.Iterator s -> Some [ s ]
+           | Indexing.Affine { symbols; _ } -> Some (List.map symbols ~f:snd)
+           | Indexing.Concat _ -> None
+         in
+         let union a b = match (a, b) with Some x, Some y -> Some (x @ y) | _ -> None in
+         let rec cond_syms (llsc : scalar_t) =
+           match llsc with
+           | Constant _ | Constant_bits _ -> Some []
+           | Embed_index idx -> idx_syms idx
+           | Ternop (_, (a, _), (b, _), (c, _)) ->
+               union (cond_syms a) (union (cond_syms b) (cond_syms c))
+           | Binop (_, (a, _), (b, _)) -> union (cond_syms a) (cond_syms b)
+           | Unop (_, (a, _)) -> cond_syms a
+           | Get _ | Get_local _ | Get_dynamic _ | Get_merge_buffer _ | Local_scope _ -> None
+         in
+         let hardware_free syms =
+           List.for_all syms ~f:(fun s ->
+               match Map.find loop_axes s with
+               | None | Some Serial | Some Unrolled -> true
+               | Some (Grid | Workgroup | Workgroup_reduce | Vectorized) -> false)
+         in
+         let output_mask (c : scalar_t) =
+           match range_guard_view c with
+           | Some (e, n) ->
+               Array.existsi idcs0 ~f:(fun a idx ->
+                   Indexing.equal_axis_index idx e && Float.(n <= of_int tgt_dims.(a)))
+           | None -> false
+         in
+         (* Only the invariant conditions gate the transfers; the masks stay on the update, and
+            [dropped_conds] records them so we can decide whether untouched cells need a per-cell
+            touched guard on store-back when the tile widens (gh-ocannl-2546). *)
+         let transfer_conds, dropped_conds =
+           List.partition_tf conds0 ~f:(fun (c, _) ->
+               match cond_syms c with
+               | Some syms when List.for_all syms ~f:sym_free -> true
+               | Some syms when hardware_free syms || output_mask c -> false
+               | _ ->
+                   refuse
+                     ("Schedule.Privatize: accesses of " ^ Tn.debug_name target
+                    ^ " sit under an If guard that is neither invariant across the accumulation \
+                       nor a mask on one thread's own iterations (it reads memory, or restricts \
+                       threads); cannot gate the init/store-back with it"))
+         in
+         (* Loops bound inside the subtree, by index symbol (union over access paths). *)
+         let inner_loop s =
+           List.find_map !accesses ~f:(fun (_, stack, _) ->
+               List.find stack ~f:(fun fl -> Indexing.equal_symbol fl.index s))
+         in
+         (* Per axis: tile part (terms over inner loops) and outer part. The [over] symbol itself
+            must not occur — the accumulator is carried across that loop. A flattened ([Sub_axis])
+            axis carries no symbol of its own, so it has neither part and is no tile axis: the
+            component after it holds the flattened coordinate, the transfers address the target
+            through {!Indexing.rename_symbols}, which keeps the [Sub_axis], and their guards bound
+            that component by the run's extent product ({!Affine.axis_extents}). *)
+         let decomp =
+           Array.map idcs0 ~f:(fun idx ->
+               match Indexing.terms_of_index idx with
+               | Indexing.Concatenated ->
+                   refuse "Schedule.Privatize: Concat indices are unsupported"
+               | Indexing.Flattened -> ([], [], 0)
+               | Indexing.Terms (terms, offset) ->
+                   if List.exists terms ~f:(fun (_, s) -> Indexing.equal_symbol s over) then
+                     refuse
+                       ("Schedule.Privatize: the target's indices mention the accumulation loop "
+                      ^ Indexing.symbol_ident over ^ " — nothing to carry the accumulator across");
+                   let tile_part, outer_part =
+                     List.partition_tf terms ~f:(fun (_, s) -> Option.is_some (inner_loop s))
+                   in
+                   List.iter tile_part ~f:(fun (c, s) ->
+                       if c <= 0 then
+                         refuse "Schedule.Privatize: nonpositive coefficient on an inner index";
+                       let fl = Option.value_exn (inner_loop s) in
+                       if (not (equal_axis_type fl.axis Serial)) || fl.from_ <> 0 then
+                         refuse
+                           ("Schedule.Privatize: inner index loop " ^ Indexing.symbol_ident s
+                          ^ " must be Serial starting at 0 (a workgroup-indexed private tile would \
+                             store back other threads' elements)"));
+                   (tile_part, outer_part, offset))
+         in
+         let extent s =
+           let fl = Option.value_exn (inner_loop s) in
+           fl.to_ - fl.from_ + 1
+         in
+         let tile_axes =
+           Array.filter_mapi decomp ~f:(fun a (tp, _, _) ->
+               if List.is_empty tp then None
+               else Some (a, List.fold tp ~init:1 ~f:(fun acc (c, s) -> acc + (c * (extent s - 1)))))
+         in
+         let scalar_acc = Array.is_empty tile_axes in
+         let tile_dims = if scalar_acc then [| 1 |] else Array.map tile_axes ~f:snd in
+         (* Which width the tile takes (gh-ocannl-1116, gh-ocannl-1151). A STORAGE-precision tile is
+            rendered by code generation exactly as [target] would be — the same per-nest decision,
+            the same declines — so it narrows wherever the unprivatized schedule does. The residency
+            is for the case a reordering schedule breaks: a reduction the serial rendering holds
+            wide, laid out so that the tile's cell varies under inner loops where no peel reaches
+            it. Whether the serial rendering holds it wide is code generation's own decision
+            ([Low_level.decide_accum_width]), asked of [entry] — the program the schedule was
+            applied to, not the nest earlier ops of this schedule left — at every level code
+            generation asks it ([Low_level.serial_accum_widths]): every accumulating write of
+            [target] there must widen. Which hardware levels a backend renders serially is code
+            generation's knowledge, so the question is asked vouching for none and for every one,
+            and refused where the answers differ. The update as it now stands in [over]'s subtree
+            must itself be a base the decision widens ([accum_base_widens]); a scope-form one names
+            the scope to re-key below. Before gh-ocannl-1151 this rebuilt the peel's input from the
+            privatized subtree (scratch statements classified away, mentioned loops dropped), and
+            eight review rounds found it disagreeing with codegen one shape at a time. *)
+         let storage = Lazy.force target.Tn.storage_prec in
+         let updates = List.map !write_sites ~f:fst in
+         let update_bases =
+           List.map updates ~f:(fun st ->
+               match peel_accum_nest ~loop_ranges:Affine.Loop_ranges.empty ~free_of:[] st with
+               | Some (_, idcs, base, _, _) when accum_base_widens ~tn:target ~idcs base ->
+                   Some base
+               | _ -> None)
+         in
+         let wide =
+           (not (Ops.equal_prec acc_prec storage))
+           &&
+           match (updates, update_bases) with
+           | [ update ], [ Some _ ] -> (
+               (* ONE update: two sibling accumulations inside [over] narrow between each other in
+                  the serial rendering, which a tile wide across [over] would erase. *)
+               let judge serialized = serial_accum_widths ~serialized ~tn:target entry in
+               let bound = judge (fun _ _ -> false) in
+               let serialized =
+                 judge (fun _ -> function
+                   | Workgroup | Workgroup_reduce -> true
+                   | Serial | Unrolled | Vectorized | Grid -> false)
+               in
+               let equal_sa a b =
+                 Option.equal Indexing.equal_symbol a.sa_level b.sa_level
+                 && Bool.equal a.sa_widens b.sa_widens
+               in
+               if not (List.equal equal_sa bound serialized) then
+                 refuse
+                   ("Schedule.Privatize: whether the serial rendering widens "
+                  ^ Tn.debug_name target
+                  ^ "'s accumulation depends on whether the backend renders a hardware-typed level \
+                     serially, which the transform cannot know");
+               (* An untouched write still has its entry identity after a sibling Privatize removes
+                  an accumulation to the same target. Otherwise use position when the counts agree:
+                  schedule ops rewrite a statement's loops in place. When neither identifies the
+                  entry write (e.g. materialization copied it), require every entry write to
+                  widen. *)
+               let unique_position writes =
+                 match
+                   List.filter_mapi writes ~f:(fun k st -> Option.some_if (phys_equal st update) k)
+                 with
+                 | [ k ] -> Some k
+                 | _ -> None
+               in
+               let identified =
+                 match unique_position (accumulating_writes ~tn:target entry) with
+                 | Some _ as k -> k
+                 | None -> (
+                     let current = accumulating_writes ~tn:target program in
+                     match unique_position current with
+                     | Some _ as k when List.length current = List.length bound -> k
+                     | _ -> None)
+               in
+               (* The tile narrows once per execution of [over], which matches the serial rendering
+                  only where one execution of [over] covers exactly the level localizing the write:
+                  [over] is that loop of [entry], the outer half of a [Split] of it (a
+                  [Split_reduce]'s block loop), or the loop a [Coalesce] merged from it as the outer
+                  of the pair. The inner half of a split (a [Split_reduce]'s in-block loop), or a
+                  segment of a [Partition], narrows once per execution of that part, where the
+                  serial rendering narrows once per execution of the whole loop, so its tile stays
+                  at storage. A loop another op minted carries no record and is judged by the
+                  decision alone. *)
+               let localizes_over =
+                 match loop_origin app over with
+                 | Some (Covers level) ->
+                     fun sa -> Option.equal Indexing.equal_symbol sa.sa_level (Some level)
+                 | Some Part -> fun _ -> false
+                 | None -> fun _ -> true
+               in
+               let widens sa = sa.sa_widens && localizes_over sa in
+               match identified with
+               | Some k -> widens (List.nth_exn bound k)
+               | None ->
+                   (* A rewritten write after sibling removal can no longer be assigned by position.
+                      A conflicting entry decision cannot safely select a narrow tile. *)
+                   let all_widen = List.for_all bound ~f:widens in
+                   if (not all_widen) && List.exists bound ~f:widens then
+                     refuse "Schedule.Privatize: the entry write's accumulator width is ambiguous";
+                   (not (List.is_empty bound)) && all_widen)
+           | _ -> false
+         in
+         let widened_scopes =
+           if wide then
+             List.filter_map update_bases ~f:(function
+               | Some (`Scope (id, _)) -> Some id
+               | _ -> None)
+           else []
+         in
+         let tile_prec = if wide then acc_prec else storage in
+         (* gh-ocannl-2546: codegen flags a guarded accumulator scope
+            ([Low_level.guarded_accum_scope], gh-ocannl-2500) per cell. When a wide tile absorbs a
+            pre-existing guarded [Schedule_minted] [Local_scope] (from materializing
+            [Unroll]/[Partition] before [Privatize]), the scope can skip every [Set_local] inside
+            its body while [scope_purity] forbids writing a per-cell touched flag inside a pure
+            scope body. Refuse typed before minting any tile. A storage-precision tile ([wide =
+            false]) keeps plain same-precision transfers and delegates the scope's conditional
+            write-back to codegen. *)
+         if wide then
+           List.iter !write_sites ~f:(fun (st, _) ->
+               match st with
+               | Set { tn; idcs; llsc; _ }
+                 when Tn.equal tn target
+                      && Option.is_some (Low_level.guarded_accum_scope ~tn ~idcs llsc) ->
+                   refuse ~check:"privatize_guarded_scope"
+                     ("Schedule.Privatize: guarded Schedule_minted Local_scope update of "
                     ^ Tn.debug_name target
-                    ^ " cannot be proved overflow-free at index precision outside its dropped \
-                       update guards; cannot hoist guarded transfer")));
-      (* gh-ocannl-2546: whether every in-bounds cell transferred by [transfer] is guaranteed to
-         receive at least one update inside [over]. Only needed when [wide = true]: a storage-width
-         tile ([wide = false]) transfers via plain same-precision [Get] copies (no
-         widening/narrowing round-trip) and must keep a single-statement body so codegen's
-         [peel_accum_nest] still localizes scalar tiles with [C_syntax.guarded_accum_scope].
-         Fail-closed on guard evaluation precision: only exact signed integer index precisions
-         ([Int32]/[Int64]) are evaluated, and output masks match [transfer]'s edge guards only at
-         [iprec]. *)
-      let needs_touched_flag =
-        wide
-        && not
-             (if Option.is_some zero_pos then true
-              else if fc.to_ < fc.from_ then false
-              else
-                let tile_syms =
-                  Array.fold tile_axes
-                    ~init:(Set.empty (module Indexing.Symbol))
-                    ~f:(fun acc (a, _) ->
-                      let tp, _, _ = decomp.(a) in
-                      List.fold tp ~init:acc ~f:(fun acc (_, s) -> Set.add acc s))
-                in
-                let exact_output_mask (c, cprec) =
-                  Ops.equal_prec cprec iprec
-                  &&
-                  match range_guard_view c with
-                  | Some (e, n) ->
-                      Array.exists tile_axes ~f:(fun (a, _) ->
-                          Indexing.equal_axis_index idcs0.(a) e
-                          && Float.equal n (Float.of_int tgt_dims.(a)))
-                  | None -> false
-                in
-                let remaining_conds =
-                  List.filter dropped_conds ~f:(fun cond -> not (exact_output_mask cond))
-                in
-                let write_site_guaranteed (_, stack) =
-                  List.for_all stack ~f:(fun fl -> fl.to_ >= fl.from_)
-                  && Set.for_all tile_syms ~f:(fun s ->
-                      List.exists stack ~f:(fun fl -> Indexing.equal_symbol fl.index s))
-                  &&
-                  let red_env =
-                    (over, Int64.of_int fc.from_)
-                    :: List.filter_map stack ~f:(fun fl ->
-                        if Set.mem tile_syms fl.index then None
-                        else Some (fl.index, Int64.of_int fl.from_))
-                  in
-                  List.for_all remaining_conds ~f:(fun (c, cprec) ->
-                      Option.equal Bool.equal
-                        (Low_level.eval_index_condition ~prec:cprec ~env:red_env c)
-                        (Some true))
-                in
-                List.exists !write_sites ~f:write_site_guaranteed)
+                    ^ " cannot track per-cell writes inside a pure scope body; apply Privatize \
+                       before materializing Unroll/Partition")
+               | _ -> ());
+         (* gh-ocannl-2546, gh-ocannl-2573: when [dropped_conds] is non-empty, [transfer] hoists [0
+            <= src_idcs.(a) && src_idcs.(a) < tgt_dims.(a)] outside the dropped update guards.
+            Require every hoisted coordinate's affine arithmetic and bound to stay representable at
+            [Ops.index_prec ()] throughout the transfer's active domain
+            ({!Low_level.axis_index_total}), so the bounds check itself cannot overflow on an
+            iteration the original guard skipped. *)
+         (if not (List.is_empty dropped_conds) then
+            let sym_interval s =
+              match inner_loop s with
+              | Some fl -> Low_level.interval_of_loop_range ~from_:fl.from_ ~to_:fl.to_
+              | None -> (
+                  match Map.find outer_loop_bounds s with
+                  | Some iv -> iv
+                  | None -> (
+                      match Map.find static_bounds s with Some iv -> iv | None -> Interval.top))
+            in
+            Array.iteri idcs0 ~f:(fun a idx ->
+                match idx with
+                | Indexing.Sub_axis -> ()
+                | _ ->
+                    if
+                      not
+                        (Low_level.axis_index_total ~prec:iprec ~sym_interval idx
+                        && Low_level.interval_safe_at iprec (Interval.of_int tgt_dims.(a)))
+                    then
+                      refuse ~check:"privatize_transfer_index_overflow"
+                        ("Schedule.Privatize: target index on axis " ^ Int.to_string a ^ " of "
+                       ^ Tn.debug_name target
+                       ^ " cannot be proved overflow-free at index precision outside its dropped \
+                          update guards; cannot hoist guarded transfer")));
+         (* gh-ocannl-2546: whether every in-bounds cell transferred by [transfer] is guaranteed to
+            receive at least one update inside [over]. Only needed when [wide = true]: a
+            storage-width tile ([wide = false]) transfers via plain same-precision [Get] copies (no
+            widening/narrowing round-trip) and must keep a single-statement body so codegen's
+            [peel_accum_nest] still localizes scalar tiles with [C_syntax.guarded_accum_scope].
+            Fail-closed on guard evaluation precision: only exact signed integer index precisions
+            ([Int32]/[Int64]) are evaluated, and output masks match [transfer]'s edge guards only at
+            [iprec]. *)
+         let needs_touched_flag =
+           wide
+           && not
+                (if Option.is_some zero_pos then true
+                 else if fc.to_ < fc.from_ then false
+                 else
+                   let tile_syms =
+                     Array.fold tile_axes
+                       ~init:(Set.empty (module Indexing.Symbol))
+                       ~f:(fun acc (a, _) ->
+                         let tp, _, _ = decomp.(a) in
+                         List.fold tp ~init:acc ~f:(fun acc (_, s) -> Set.add acc s))
+                   in
+                   let exact_output_mask (c, cprec) =
+                     Ops.equal_prec cprec iprec
+                     &&
+                     match range_guard_view c with
+                     | Some (e, n) ->
+                         Array.exists tile_axes ~f:(fun (a, _) ->
+                             Indexing.equal_axis_index idcs0.(a) e
+                             && Float.equal n (Float.of_int tgt_dims.(a)))
+                     | None -> false
+                   in
+                   let remaining_conds =
+                     List.filter dropped_conds ~f:(fun cond -> not (exact_output_mask cond))
+                   in
+                   let write_site_guaranteed (_, stack) =
+                     List.for_all stack ~f:(fun fl -> fl.to_ >= fl.from_)
+                     && Set.for_all tile_syms ~f:(fun s ->
+                         List.exists stack ~f:(fun fl -> Indexing.equal_symbol fl.index s))
+                     &&
+                     let red_env =
+                       (over, Int64.of_int fc.from_)
+                       :: List.filter_map stack ~f:(fun fl ->
+                           if Set.mem tile_syms fl.index then None
+                           else Some (fl.index, Int64.of_int fl.from_))
+                     in
+                     List.for_all remaining_conds ~f:(fun (c, cprec) ->
+                         Option.equal Bool.equal
+                           (Low_level.eval_index_condition ~prec:cprec ~env:red_env c)
+                           (Some true))
+                   in
+                   List.exists !write_sites ~f:write_site_guaranteed)
+         in
+         let extents =
+           Array.fold decomp
+             ~init:(Map.empty (module Indexing.Symbol))
+             ~f:(fun m (tp, _, _) ->
+               List.fold tp ~init:m ~f:(fun m (_, s) -> Map.set m ~key:s ~data:(extent s)))
+         in
+         copies :=
+           {
+             pc_loop = fc;
+             pc_idcs = idcs0;
+             pc_decomp = decomp;
+             pc_tile_axes = tile_axes;
+             pc_scalar_acc = scalar_acc;
+             pc_tile_dims = tile_dims;
+             pc_extents = extents;
+             pc_tgt_dims = tgt_dims;
+             pc_transfer_conds = transfer_conds;
+             pc_dropped_conds = dropped_conds;
+             pc_wide = wide;
+             pc_tile_prec = tile_prec;
+             pc_widened_scopes = widened_scopes;
+             pc_needs_touched_flag = needs_touched_flag;
+           }
+           :: !copies;
+         for_loop fc)
+      : Low_level.t);
+  { pp_program = program; pp_zero_seeded = Option.is_some zero_pos; pp_copies = List.rev !copies }
+
+(* [Privatize]'s rewrite: per copy of [over], in the plan's order, mint the tile (and its touched
+   flags) and wrap the copy in its init-load and store-back. Refuses nothing: {!privatize_plan}
+   judged every copy. *)
+let privatize_rewrite ~app ~target ~over ~(acc_site : Tn.provenance) ~(touched_site : Tn.provenance)
+    (opt : Low_level.optimized) (plan : privatize_plan) : Low_level.optimized =
+  let open Low_level in
+  let iprec = Ops.index_prec () in
+  let pending = ref plan.pp_copies in
+  rewrite_loop ~what:"Schedule.Privatize" ~sym:over plan.pp_program ~f:(fun fc ->
+      let pc =
+        match !pending with
+        | pc :: rest when phys_equal pc.pc_loop.body fc.body ->
+            pending := rest;
+            pc
+        | _ ->
+            (* invariant: the plan walked this program with this walk, judging the copies in
+               visiting order. *)
+            invalid_arg "Schedule.privatize_rewrite: the copies differ from the planned ones"
       in
+      let {
+        pc_idcs = idcs0;
+        pc_decomp = decomp;
+        pc_tile_axes = tile_axes;
+        pc_scalar_acc = scalar_acc;
+        pc_tile_dims = tile_dims;
+        pc_extents = extents;
+        pc_tgt_dims = tgt_dims;
+        pc_transfer_conds = transfer_conds;
+        pc_dropped_conds = dropped_conds;
+        pc_wide = wide;
+        pc_tile_prec = tile_prec;
+        pc_widened_scopes = widened_scopes;
+        pc_needs_touched_flag = needs_touched_flag;
+        pc_loop = _;
+      } =
+        pc
+      in
+      let extent s = Map.find_exn extents s in
       let tile =
         new_tile
           (if wide then Tn.Default tile_prec else Tn.Specified tile_prec)
           ~label:"acc" ~owner:target tile_dims
       in
-      place_local_tile opt tile (Site "176:tensorize-acc-tile");
+      place_local_tile opt tile acc_site;
       if wide then app.wide_tiles := (target, tile) :: !(app.wide_tiles);
       app.privatized := (target, tile) :: !(app.privatized);
       let touched =
@@ -3341,7 +3457,7 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
           let flag =
             new_tile (Tn.Specified Ops.byte) ~label:"acc_touched" ~owner:target tile_dims
           in
-          place_local_tile opt flag (Site "2546:privatize-acc-touched");
+          place_local_tile opt flag touched_site;
           Some flag
       in
       let tile_read_idcs =
@@ -3379,7 +3495,7 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
                 {
                   tn = tile;
                   idcs = t_idcs;
-                  llsc = (if Option.is_some zero_pos then Constant 0. else Get (target, src_idcs));
+                  llsc = (if plan.pp_zero_seeded then Constant 0. else Get (target, src_idcs));
                   debug = "";
                 }
             in
@@ -3456,6 +3572,11 @@ let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : L
           transfer ~into_tile:true; for_loop { fc with body = remapped }; transfer ~into_tile:false;
         ])
   |> fun llc -> { opt with llc }
+
+let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : Low_level.optimized =
+  privatize_plan ~app ~target ~over ~acc_prec opt
+  |> privatize_rewrite ~app ~target ~over ~acc_site:(Site "176:tensorize-acc-tile")
+       ~touched_site:(Site "2546:privatize-acc-touched") opt
 
 (** {2 [Split_reduce]: deterministic two-pass split reduction (gh-ocannl-484)}
 

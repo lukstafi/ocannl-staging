@@ -99,6 +99,7 @@ Site -- arrayjit/lib/schedule.ml, apply_fuse_epilogue:
   486:epilogue-workgroup-shared
 Site -- arrayjit/lib/schedule.ml, apply_privatize:
   176:tensorize-acc-tile
+  2546:privatize-acc-touched
 Site -- arrayjit/lib/schedule.ml, apply_stage:
   175:stage-shared-tile
   176:stage-packed-tile
@@ -116,8 +117,6 @@ Site -- arrayjit/lib/schedule.ml, rewrite:
   2443:scatter-mask
 Site -- arrayjit/lib/schedule.ml, scratch:
   1736:mma-pad-scratch
-Site -- arrayjit/lib/schedule.ml, touched:
-  2546:privatize-acc-touched
 Site -- arrayjit/lib/tnode.ml, tn:
   49:ndarray-backed
 Site -- arrayjit/lib/winograd.ml, provenance:
