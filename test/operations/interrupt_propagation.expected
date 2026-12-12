@@ -1,0 +1,20 @@
+flip margin, malformed: uninterrupted, the call takes its expected branch: true
+flip margin, malformed: a Break at each of its sampled allocations escapes the call: true
+rate override, malformed: uninterrupted, the call takes its expected branch: true
+rate override, malformed: a Break at each of its sampled allocations escapes the call: true
+cache capacity, malformed: uninterrupted, the call takes its expected branch: true
+cache capacity, malformed: a Break at each of its sampled allocations escapes the call: true
+executable lookup, missing file: uninterrupted, the call takes its expected branch: true
+executable lookup, missing file: a Break at each of its sampled allocations escapes the call: true
+executable lookup, non-executable file: uninterrupted, the call takes its expected branch: true
+executable lookup, non-executable file: a Break at each of its sampled allocations escapes the call: true
+staging sweep, missing directory: uninterrupted, the call takes its expected branch: true
+staging sweep, missing directory: a Break at each of its sampled allocations escapes the call: true
+the staging-name fixture is one the sweep owns: true
+staging sweep, entry it cannot stat: uninterrupted, the call takes its expected branch: true
+staging sweep, entry it cannot stat: a Break at each of its sampled allocations escapes the call: true
+staging sweep, stale entry it cannot remove: uninterrupted, the call takes its expected branch: true
+staging sweep, stale entry it cannot remove: a Break at each of its sampled allocations escapes the call: true
+cc temporaries, cleaned up through a refused removal: uninterrupted, the call takes its expected branch: true
+cc temporaries, cleaned up through a refused removal: a Break at each of its sampled allocations escapes the call: true
+cc temporaries, cleaned up through a refused removal: every interrupted run left neither file behind: true

@@ -2750,9 +2750,10 @@ let parse_rate ~key ~what raw =
   | "" -> `Advisory
   | "none" -> `Off
   | _ -> (
-      match Float.of_string raw with
-      | f when Float.is_finite f && Float.(f > 0.) -> `Value f
-      | _ | (exception _) ->
+      (* An option, not a handler, as in [flip_profit_margin_of_string]. *)
+      match Stdlib.float_of_string_opt raw with
+      | Some f when Float.is_finite f && Float.(f > 0.) -> `Value f
+      | Some _ | None ->
           raise
           @@ Utils.User_error
                (Printf.sprintf "Autotune: ocannl_%s should be a positive %s, or none; found: %s" key
@@ -2764,21 +2765,24 @@ let parse_rate ~key ~what raw =
    uncharged) beats the advisory [cache_bandwidth]. Like those fields, [Untimed] readings: only the
    untimed choosers below call [ranking_capacity] / [ranking_cache_bandwidth], and nothing [tune]
    reaches does ([test/operations/limits_field_classes]). *)
+let cache_capacity_of_string raw =
+  let raw = String.strip raw in
+  match String.lowercase raw with
+  | "" -> `Advisory
+  | "none" -> `Off
+  | _ -> (
+      match Stdlib.float_of_string_opt raw with
+      | Some f when Float.is_finite f && Float.(f >= 0.) && Float.(f < of_int Int.max_value) ->
+          `Value (Int.of_float f)
+      | Some _ | None ->
+          raise
+          @@ Utils.User_error
+               ("Autotune: ocannl_model_cache_capacity should be a non-negative byte count, or \
+                 none; found: " ^ raw))
+
 let cache_capacity_override =
   lazy
-    (let raw = String.strip (Utils.get_global_arg ~arg_name:"model_cache_capacity" ~default:"") in
-     match String.lowercase raw with
-     | "" -> `Advisory
-     | "none" -> `Off
-     | _ -> (
-         match Float.of_string raw with
-         | f when Float.is_finite f && Float.(f >= 0.) && Float.(f < of_int Int.max_value) ->
-             `Value (Int.of_float f)
-         | _ | (exception _) ->
-             raise
-             @@ Utils.User_error
-                  ("Autotune: ocannl_model_cache_capacity should be a non-negative byte count, or \
-                    none; found: " ^ raw)))
+    (cache_capacity_of_string (Utils.get_global_arg ~arg_name:"model_cache_capacity" ~default:""))
 
 let cache_bandwidth_override =
   lazy
@@ -4787,10 +4791,11 @@ let flip_profit_margin_of_string raw =
            worse than a search's best the best tensorized candidate may be and still be worth a \
            flip-budget slot); found: " ^ raw)
   in
-  match Float.of_string raw with
-  | m when Float.(is_finite m && m >= 1.) -> m
-  | _ -> bad ()
-  | exception _ -> bad ()
+  (* An option, not a handler: a handler around the parse would also turn an interrupt into this
+     refusal (gh-ocannl-2793). *)
+  match Stdlib.float_of_string_opt raw with
+  | Some m when Float.(is_finite m && m >= 1.) -> m
+  | Some _ | None -> bad ()
 
 let flip_profit_margin () =
   flip_profit_margin_of_string
@@ -12415,6 +12420,13 @@ module Make (D : Driver) = struct
                        logf "untuned-default control: %s" (Exn.to_string exn);
                        D.poison_lineage cctx ~routine_name:(D.routine_name croutine) exn;
                        Stdlib.Printexc.raise_with_backtrace exn backtrace
+                   | exception exn when process_fatal_exn exn ->
+                       (* An interrupt is not the diagnostic's failure: it propagates
+                          (gh-ocannl-2793), releasing the compiled control on the way, as the
+                          completed path below does. *)
+                       let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+                       release_quietly ~what:"the untuned-default control" cctx;
+                       Stdlib.Printexc.raise_with_backtrace exn backtrace
                    | exception exn ->
                        logf "untuned-default control run failed: %s" (Exn.to_string exn));
                    (* A diagnostic's artifacts are dead the moment it has printed its number
@@ -12425,7 +12437,7 @@ module Make (D : Driver) = struct
                       so a backend still reporting that failure must not be allowed to turn a
                       completed search with a valid winner into a fatal one. *)
                    release_quietly ~what:"the untuned-default control" cctx
-               | exception exn ->
+               | exception exn when not (process_fatal_exn exn) ->
                    logf "untuned-default control compile failed: %s" (Exn.to_string exn));
             let completed_report =
               {

@@ -810,4 +810,43 @@ let () =
         && !third_destroy_hits = 0
         && destroyed_after_third = destroyed0 + 2
         && ac_after_third.AC.pools_freed = ac_after_exec_fail.AC.pools_freed
-        && mods_unloaded_delta >= mods_loaded_delta))
+        && mods_unloaded_delta >= mods_loaded_delta));
+  (* gh-ocannl-2793: a failed capture's teardown ends and destroys the capture, absorbing only the
+     driver's own error; a Ctrl-C during the teardown propagates. A [Break] there leaves the
+     device's stream capturing, and every later run in this process then fails before it reaches the
+     teardown, so only the first point is swept here: the points are counted in a clean,
+     uninterrupted run first, which must reach the injected failure, and the first one's [Break]
+     must escape. Last, so that no later claim meets the stream left capturing. *)
+  in_leg ~leg:gpu_graph_leg
+    "gpu graph capture: a Break at the first sampled allocation of a failed capture's teardown \
+     escapes" (fun label ->
+      let runs = ref 0 and reached = ref false in
+      let within =
+        List.exists ~f:(fun frame ->
+            String.is_substring frame ~substring:"Graph.end_capture"
+            || String.is_substring frame ~substring:"Graph.destroy")
+      in
+      let fail_capture () =
+        Int.incr runs;
+        reached := false;
+        let ctx, routine =
+          make_graph_routine ~name:(Printf.sprintf "grfi_gc_interrupt_%d" !runs) seg_comp
+        in
+        FI.with_callback
+          (fun seen ->
+            if FI.equal_point seen FI.Graph_capture_end then (
+              reached := true;
+              failwith "gh2793 injected graph capture failure"))
+          ~f:(fun () -> ignore (Context.run ctx routine : Context.t))
+      in
+      let points, counted = Interrupt_sweep.count ~within fail_capture in
+      let counted_reached = !reached in
+      let result = Interrupt_sweep.run ~within ~points:(min points 1) fail_capture in
+      Interrupt_sweep.report "graph capture teardown" result;
+      Stdio.eprintf "graph capture teardown: %d points counted (not part of the golden)\n%!" points;
+      p label
+        (counted_reached
+        && (match counted with
+          | Error (Failure m) -> String.is_substring m ~substring:"gh2793 injected"
+          | Ok () | Error _ -> false)
+        && Interrupt_sweep.escapes result))

@@ -123,7 +123,9 @@ module Slab = struct
       ->
         (* gh-ocannl-1326: typed here, where the refused size is known, so that every allocation
            site reports one backend-independent shape ([Schedule_outcome.protect] classifies it). *)
-        let free = try Some (fst (H.Device.get_free_and_total_mem ())) with _ -> None in
+        let free =
+          try Some (fst (H.Device.get_free_and_total_mem ())) with H.Hip_error _ -> None
+        in
         raise
           (Schedule_outcome.Device_memory_exhausted
              {
@@ -347,7 +349,10 @@ let host_capabilities () =
       try
         let major, minor = Hiprtc.version () in
         Printf.sprintf "%d.%d" major minor
-      with _ -> "unavailable" );
+      with
+      (* [Failure]: hipjit's loader refuses a hiprtc library that does not export the symbol. *)
+      | Hiprtc.Hiprtc_error _ | Hiprtc.Library_not_found _ | Failure _ ->
+        "unavailable" );
   ]
   (* A patched module can keep its release version while its source checksum changes. *)
   @ List.filter_map
@@ -433,16 +438,17 @@ end = struct
      initialization at module init: the "HIP Library Path" banner then goes to the runner's own
      stdout instead of the first [%expect] block (no ppx_expect capture is active yet, so the banner
      cannot corrupt or pollute test output). Failures are swallowed — an unusable driver/GPU
-     surfaces at [get_device], where [Context.auto]'s fallback can catch it. This driver entry runs
-     before [Backends.With_device_init_deadline] wraps the module; [ensure_initialized]'s own
-     deadline bounds it (gh-ocannl-1281): a wedged driver would otherwise hang every inline-test
-     runner in [H.init] with no bound. *)
+     surfaces at [get_device], where [Context.auto]'s fallback can catch it — but not an interrupt
+     or the other process-fatal failures: those are not a driver's answer (gh-ocannl-2793). This
+     driver entry runs before [Backends.With_device_init_deadline] wraps the module;
+     [ensure_initialized]'s own deadline bounds it (gh-ocannl-1281): a wedged driver would otherwise
+     hang every inline-test runner in [H.init] with no bound. *)
   let () =
     if
       am_running_inline_tests
       && String.equal "hip"
            (String.lowercase (Utils.get_global_arg ~arg_name:"backend" ~default:""))
-    then try ensure_initialized () with _ -> ()
+    then try ensure_initialized () with exn when not (Schedule_outcome.is_process_fatal exn) -> ()
 
   let num_devices () =
     ensure_initialized ();
@@ -728,7 +734,7 @@ end = struct
       | address -> (from_voidp uint32_t host_address, address, release)
       | exception exn ->
           let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-          (try release () with _ -> ());
+          (try release () with Unavailable _ -> ());
           Stdlib.Printexc.raise_with_backtrace exn backtrace
   end
 
@@ -1898,7 +1904,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
       try launch ()
       with exn when is_out_of_memory exn ->
         let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-        let free, total = try H.Device.get_free_and_total_mem () with _ -> (-1, -1) in
+        let free, total = try H.Device.get_free_and_total_mem () with H.Hip_error _ -> (-1, -1) in
         let give_up = List.is_empty pauses in
         Stdio.eprintf
           "hip: %s %s was refused device memory (HIP_ERROR_OUT_OF_MEMORY): %s, with %d of %d B \
@@ -2161,7 +2167,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
             H.Graph.end_capture device.runner
           with exn ->
             (* Terminate the capture before propagating, else the stream stays in capture mode. *)
-            (try H.Graph.destroy (H.Graph.end_capture device.runner) with _ -> ());
+            (try H.Graph.destroy (H.Graph.end_capture device.runner) with H.Hip_error _ -> ());
             raise exn
         in
         (* Instantiation gets the launches' back-off too: on CUDA it is where a graph's kernels

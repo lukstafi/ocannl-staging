@@ -1,0 +1,7 @@
+a compiler starting: uninterrupted, the compile succeeds: true
+a compiler starting: a Break at each of its sampled allocations escapes the compile: true
+a compiler starting: every interrupted compile reaped its compilers and left no file, the process the standard library had not yet handed back aside: true
+a compiler being reaped: uninterrupted, the compile succeeds: true
+a compiler being reaped: a Break at each of its sampled allocations escapes the compile: true
+a compiler being reaped: every interrupted compile reaped its compilers and left no file, the process the standard library had not yet handed back aside: true
+the compiles were split into several translation units: true

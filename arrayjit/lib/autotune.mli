@@ -729,6 +729,17 @@ val ranking_config_refusal : unit -> string option
     their own arguments, so a malformed ranking setting on their command line is an argument
     refusal, not a crash. *)
 
+val parse_rate : key:string -> what:string -> string -> [ `Advisory | `Off | `Value of float ]
+(** A ranking-score rate override's grammar ([model_cache_bandwidth], [model_issue_rate], ...):
+    empty defers to the backend's advisory figure, [none] switches the term off, anything else must
+    be a positive finite rate or raises {!Utils.User_error} naming [ocannl_<key>]. Exposed for
+    tests. *)
+
+val cache_capacity_of_string : string -> [ `Advisory | `Off | `Value of int ]
+(** Config [model_cache_capacity]'s grammar, read by {!ranking_capacity}: empty defers to the
+    backend's advisory capacity, [none] turns it off, anything else must be a non-negative byte
+    count below [Int.max_value] or raises {!Utils.User_error}. Exposed for tests. *)
+
 val ranking_capacity : limits:Ir.Backend_intf.hardware_limits -> int option * int option
 (** The cache capacity (bytes) and device residency (threads) the ranking score
     ({!Ir.Cost_model.ranking_seconds_of}, gh-ocannl-1253) uses: config [model_cache_capacity]
