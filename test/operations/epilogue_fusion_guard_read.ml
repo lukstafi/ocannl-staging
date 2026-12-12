@@ -70,9 +70,10 @@ let () =
       pf_all2 "shared=%b: unfused guard and tail match the materialized run" shared
         (run ~name opt read) want ~f:Float.equal)
 
-(* The sole-consumer check's predicate is [Low_level.code_mentions_tn]: pin the two mentions it must
-   see that a hand-rolled walk can miss — the #2621 read in a guard's condition only, and a
-   merge-buffer read, which [code_touches_tn] deliberately does not count. *)
+(* The sole-consumer check's predicate is [Low_level.code_mentions_tn ~merge_buffer:true]: pin the
+   two mentions it must see that a hand-rolled walk can miss — the #2621 read in a guard's condition
+   only, and a merge-buffer read — and that [~merge_buffer] is the only difference between the
+   pair's two settings: [false] does not count that merge-buffer read, statement or scalar. *)
 let () =
   let acc = node "mention_acc" and other = node "mention_other" in
   let g = sym () in
@@ -82,8 +83,18 @@ let () =
          (cmp_at Ops.single Ops.Cmplt (c 20.) (get acc [| iter g |]))
          (set other [| iter g |] (c 1.)))
   in
-  let merge_read = loop_n g 2 (set other [| iter g |] (LL.Get_merge_buffer (acc, [| iter g |]))) in
-  p "code_mentions_tn sees a read in a guard's condition only" (LL.code_mentions_tn acc guard_only);
-  p "code_mentions_tn counts a merge-buffer read" (LL.code_mentions_tn acc merge_read);
-  p "code_touches_tn does not count that merge-buffer read"
-    (not (LL.code_touches_tn acc merge_read))
+  let merge_leaf = LL.Get_merge_buffer (acc, [| iter g |]) in
+  let merge_read = loop_n g 2 (set other [| iter g |] merge_leaf) in
+  let merge_scalar = add (c 1.) merge_leaf in
+  p "code_mentions_tn ~merge_buffer:true sees a read in a guard's condition only"
+    (LL.code_mentions_tn ~merge_buffer:true acc guard_only);
+  p "code_mentions_tn ~merge_buffer:false sees that read too"
+    (LL.code_mentions_tn ~merge_buffer:false acc guard_only);
+  p "code_mentions_tn ~merge_buffer:true counts a merge-buffer read"
+    (LL.code_mentions_tn ~merge_buffer:true acc merge_read);
+  p "code_mentions_tn ~merge_buffer:false does not count that merge-buffer read"
+    (not (LL.code_mentions_tn ~merge_buffer:false acc merge_read));
+  p "scalar_mentions_tn ~merge_buffer:true counts a merge-buffer read"
+    (LL.scalar_mentions_tn ~merge_buffer:true acc merge_scalar);
+  p "scalar_mentions_tn ~merge_buffer:false does not count it"
+    (not (LL.scalar_mentions_tn ~merge_buffer:false acc merge_scalar))

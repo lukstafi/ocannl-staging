@@ -626,7 +626,7 @@ let default_bf16_block () =
   let accum_target (opt : LL.optimized) =
     let rec go (llc : LL.t) =
       match llc with
-      | LL.Set { tn; llsc; _ } when LL.scalar_touches_tn tn llsc -> Some tn
+      | LL.Set { tn; llsc; _ } when LL.scalar_mentions_tn ~merge_buffer:false tn llsc -> Some tn
       | LL.Set { llsc = LL.Local_scope _; tn; _ } -> Some tn
       | LL.For_loop { body; _ } | LL.If { body; _ } -> go body
       | LL.Seq (a, b) -> Option.first_some (go a) (go b)
@@ -1735,7 +1735,8 @@ let () =
     let precs = ref [] in
     Ll_test.walk llc ~on_stmt:(function
       | LL.Set { tn; llsc; _ }
-        when String.equal tn.Tn.namespace "tile" && LL.scalar_touches_tn tn llsc ->
+        when String.equal tn.Tn.namespace "tile"
+             && LL.scalar_mentions_tn ~merge_buffer:false tn llsc ->
           precs := Lazy.force tn.Tn.storage_prec :: !precs
       | _ -> ());
     List.dedup_and_sort !precs ~compare:Ir.Ops.compare_prec

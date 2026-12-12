@@ -115,7 +115,8 @@ let concat_case ~label ~segments ~operands ~make =
       let stores ~reads =
         Ll_test.count_stmt scatter_llc ~f:(function
           | LL.Set { tn; llsc; _ } ->
-              Ir.Tnode.equal tn g && Bool.equal reads (LL.scalar_touches_tn g llsc)
+              Ir.Tnode.equal tn g
+              && Bool.equal reads (LL.scalar_mentions_tn ~merge_buffer:false g llsc)
           | _ -> false)
       in
       pf "%s: the scatter accumulates into operand %d's gradient once per segment naming it" label k

@@ -98,7 +98,8 @@ let () =
   p "the two scheduled kernels share the device accumulator"
     (match segments with
     | [ zero; fused ] ->
-        LL.code_touches_tn prod zero.llc && LL.code_touches_tn prod fused.llc
+        LL.code_mentions_tn ~merge_buffer:false prod zero.llc
+        && LL.code_mentions_tn ~merge_buffer:false prod fused.llc
         && (match Tn.Placements.get fused.optimize_ctx.placements prod with
           | Some (Tn.On_device, _) -> true
           | _ -> false)

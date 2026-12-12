@@ -3467,19 +3467,21 @@ let replay_facts ?placements ~self code =
   let facts = collect_replay_facts ~scope_retracts ~self code in
   { facts with replay_merge_reads = facts.replay_merge_reads || computation_reads_merge ~self code }
 
-(* gh-466: conservative "mentions [tn]" scan over a scalar, descending into [Local_scope] bodies and
-   [Get_dynamic] index values. [merge]: whether a merge-buffer read counts, which is not a read of
-   [tn]'s own cells. *)
-let rec scalar_mentions ~merge (tn : Tn.t) (llsc : scalar_t) : bool =
+(* gh-466, gh-ocannl-2827: the one owner of "does this code read or write [tn]", descending into
+   [Local_scope] bodies and [Get_dynamic] index values. [merge_buffer]: whether a merge-buffer read
+   counts, which names [tn] but reads a separate staging buffer, not [tn]'s own cells. *)
+let rec scalar_mentions_tn ~merge_buffer (tn : Tn.t) (llsc : scalar_t) : bool =
   match llsc with
   | Get (g, _) -> Tn.equal g tn
-  | Get_merge_buffer (g, _) -> merge && Tn.equal g tn
+  | Get_merge_buffer (g, _) -> merge_buffer && Tn.equal g tn
   | Get_dynamic { tn = g; _ } when Tn.equal g tn -> true
   | _ ->
-      exists_scalar_children ~stmt:(proc_mentions ~merge tn) ~scalar:(scalar_mentions ~merge tn)
+      exists_scalar_children
+        ~stmt:(code_mentions_tn ~merge_buffer tn)
+        ~scalar:(scalar_mentions_tn ~merge_buffer tn)
         llsc
 
-and proc_mentions ~merge (tn : Tn.t) (llc : t) : bool =
+and code_mentions_tn ~merge_buffer (tn : Tn.t) (llc : t) : bool =
   match llc with
   | Zero_out g -> Tn.equal g tn
   | (Set { tn = g; _ } | Set_dynamic { tn = g; _ } | Set_from_vec { tn = g; _ }) when Tn.equal g tn
@@ -3489,10 +3491,10 @@ and proc_mentions ~merge (tn : Tn.t) (llc : t) : bool =
     when Tn.equal d_tn tn || Tn.equal a_tn tn || Tn.equal b_tn tn ->
       true
   | _ ->
-      exists_stmt_children ~stmt:(proc_mentions ~merge tn) ~scalar:(scalar_mentions ~merge tn) llc
-
-let scalar_mentions_tn tn llsc = scalar_mentions ~merge:true tn llsc
-let code_mentions_tn tn llc = proc_mentions ~merge:true tn llc
+      exists_stmt_children
+        ~stmt:(code_mentions_tn ~merge_buffer tn)
+        ~scalar:(scalar_mentions_tn ~merge_buffer tn)
+        llc
 
 (* The instantiation half of [inline_computation] (gh-ocannl-1011): [computations] (a
    stored-template list, newest first) replayed at [call_args] as the body of the scope [id], or the
@@ -3652,7 +3654,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
      there is at that vector, so a read names the cell of the store it stands in. *)
   let self_accesses def =
     (* Not a merge-buffer read: the replay keeps that one, and it holds no previous cell. *)
-    let reads_cell = scalar_mentions ~merge:false self in
+    let reads_cell = scalar_mentions_tn ~merge_buffer:false self in
     List.rev
       (fold_statement_positions ~init:[] def ~statement:(fun _ acc stmt ->
            match stmt with
@@ -9864,7 +9866,7 @@ let one_hot_range_exact_in (prec : Ops.prec) ~from_ ~to_ =
 
 (* Whether a scalar reads the scope local [id], descending into nested scope bodies — certifies that
    an update's contribution or unwrapped selector index is free of the local it updates (the
-   scope-local counterpart of {!scalar_touches_tn}). *)
+   scope-local counterpart of {!scalar_mentions_tn} [~merge_buffer:false]). *)
 let rec scalar_reads_scope ~id (s : scalar_t) =
   match s with
   | Get_local id' -> Scope_id.equal id id'
@@ -10139,16 +10141,10 @@ let strip_zero_init_for_local (id : scope_id) (body : t) : t option =
   | For_loop _ -> Some body
   | _ -> None
 
-(* gh-ocannl-639, audit LL-17: whether a scalar (resp. a statement body) reads or writes [tn]'s own
-   storage anywhere (excluding [Get_merge_buffer], which reads a separate transfer staging buffer)
-   -- delegates to [scalar_mentions ~merge:false] / [proc_mentions ~merge:false]. *)
-let scalar_touches_tn tn llsc = scalar_mentions ~merge:false tn llsc
-let code_touches_tn tn llc = proc_mentions ~merge:false tn llc
-
-(* gh-ocannl-1473, audit LL-17: the nodes {!code_touches_tn} reports, each once, in the order the
-   code first touches them (a write before the reads of its own right-hand side). Delegates to
-   {!iter_buffer_accesses} so buffer-access order has one owner across kernel parameters, liveness
-   and layout planning. *)
+(* gh-ocannl-1473, audit LL-17: the nodes {!code_mentions_tn} [~merge_buffer:false] reports, each
+   once, in the order the code first touches them (a write before the reads of its own right-hand
+   side). Delegates to {!iter_buffer_accesses} so buffer-access order has one owner across kernel
+   parameters, liveness and layout planning. *)
 let touched_tns_in_order (llc : t) : Tn.t list =
   let seen = Hash_set.create (module Tn) in
   let acc = ref [] in
@@ -10178,7 +10174,7 @@ let accum_parts ~(is_acc : scalar_t -> bool) ~(op_ok : Ops.binop -> bool)
 
 let accum_update_parts ~tn ~idcs (llsc : scalar_t) : (Ops.binop * scalar_t) option =
   accum_parts ~is_acc:(is_get_cell ~tn ~idcs) ~op_ok:is_reduce_binop
-    ~contrib_ok:(Fn.non (scalar_touches_tn tn))
+    ~contrib_ok:(Fn.non (scalar_mentions_tn ~merge_buffer:false tn))
     llsc
 
 (* gh-ocannl-1116: whether an update of [tn[idcs]] is one whose accumulator code generation holds at
@@ -10324,7 +10320,7 @@ let scope_accum_updates ~tn ~idcs ~id sbody =
   | Set_local (id', Get (tn', idcs')) :: (_ :: _ as rest)
     when Scope_id.equal id id'
          && same_cell (tn, idcs) (tn', idcs')
-         && (not (List.exists rest ~f:(code_touches_tn tn)))
+         && (not (List.exists rest ~f:(code_mentions_tn ~merge_buffer:false tn)))
          && Option.is_some (scope_updates_reduce_op ~id (unflat_lines rest)) ->
       Some rest
   | _ -> None
@@ -10854,7 +10850,8 @@ let accum_decision_widens = function
 let is_accumulating_write ~tn (llc : t) =
   match llc with
   | Set { tn = tn'; _ } -> Tn.equal tn tn' && has_accumulating_cell llc
-  | Set_dynamic { tn = tn'; llsc; _ } -> Tn.equal tn tn' && scalar_touches_tn tn llsc
+  | Set_dynamic { tn = tn'; llsc; _ } ->
+      Tn.equal tn tn' && scalar_mentions_tn ~merge_buffer:false tn llsc
   | _ -> false
 
 let accumulating_writes ~tn (llc : t) : t list =
@@ -11953,8 +11950,8 @@ let try_rewrite_transposed_loop ~ienv (llc : t) : t option =
                      change what it observes. *)
                   if from_ <> 0 || to_ <> class_count - 1 then None
                   else if scalar_mentions_symbol k (fst grad_arg) then None
-                  else if scalar_mentions_tn tn (fst grad_arg) then None
-                  else if scalar_mentions_tn tn (fst index_expr) then None
+                  else if scalar_mentions_tn ~merge_buffer:true tn (fst grad_arg) then None
+                  else if scalar_mentions_tn ~merge_buffer:true tn (fst index_expr) then None
                   else
                     (* Neutralize the now-dead loop symbol at the dynamic axis. *)
                     let idcs = Array.copy idcs in
@@ -13823,7 +13820,7 @@ let sink_narrow_reduction_loops (llc : t) : t =
       match s with
       | Get (g, i) -> (not (Tn.equal g d)) || Array.equal Indexing.equal_axis_index i di
       | Get_dynamic { tn = g; _ } when Tn.equal g d -> false
-      | Local_scope { body; _ } -> not (proc_mentions ~merge:false d body)
+      | Local_scope { body; _ } -> not (code_mentions_tn ~merge_buffer:false d body)
       | _ -> not (exists_scalar_children ~stmt:(Fn.const false) ~scalar:(Fn.non go) s)
     in
     go
@@ -14330,7 +14327,9 @@ let widen_narrow_scatters ~(accum_prec : Ops.prec -> Ops.prec) ?(static_indices 
             when Tn.equal tn d_tn || Tn.equal tn a_tn || Tn.equal tn b_tn ->
               true
           | _ ->
-              exists_stmt_children ~stmt:(touches_other ~site tn) ~scalar:(scalar_touches_tn tn) c
+              exists_stmt_children ~stmt:(touches_other ~site tn)
+                ~scalar:(scalar_mentions_tn ~merge_buffer:false tn)
+                c
       in
       let rec replace_site ~site ~replacement (c : t) =
         if phys_equal c site then replacement
@@ -14378,7 +14377,8 @@ let widen_narrow_scatters ~(accum_prec : Ops.prec -> Ops.prec) ?(static_indices 
                             | _ -> false)))
             in
             if not has_multi_hit_loop then raise Decline;
-            if mentions_rng_conversion llsc || scalar_touches_tn tn iv then raise Decline;
+            if mentions_rng_conversion llsc || scalar_mentions_tn ~merge_buffer:false tn iv then
+              raise Decline;
             let is_self = function
               | Get_dynamic { tn = g; idcs = gi; dyn_axis = ga; dyn_value = gv, gprec } ->
                   Tn.equal g tn && ga = dyn_axis
@@ -14388,12 +14388,16 @@ let widen_narrow_scatters ~(accum_prec : Ops.prec -> Ops.prec) ?(static_indices 
             in
             let retarget_llsc =
               match llsc with
-              | Binop (Ops.Add, (a, _), (b, _)) when is_self a && not (scalar_touches_tn tn b) ->
+              | Binop (Ops.Add, (a, _), (b, _))
+                when is_self a && not (scalar_mentions_tn ~merge_buffer:false tn b) ->
                   fun get_acc -> Binop (Ops.Add, get_acc, (b, acc_prec))
-              | Binop (Ops.Add, (a, _), (b, _)) when is_self b && not (scalar_touches_tn tn a) ->
+              | Binop (Ops.Add, (a, _), (b, _))
+                when is_self b && not (scalar_mentions_tn ~merge_buffer:false tn a) ->
                   fun get_acc -> Binop (Ops.Add, (a, acc_prec), get_acc)
               | Ternop (Ops.FMA, (a, pa), (b, pb), (c, _))
-                when is_self c && (not (scalar_touches_tn tn a)) && not (scalar_touches_tn tn b) ->
+                when is_self c
+                     && (not (scalar_mentions_tn ~merge_buffer:false tn a))
+                     && not (scalar_mentions_tn ~merge_buffer:false tn b) ->
                   fun get_acc -> Ternop (Ops.FMA, (a, pa), (b, pb), get_acc)
               | _ -> raise Decline
             in
@@ -15180,7 +15184,7 @@ let scan_loop_violation (plc : Tn.Placements.t) (root : t) : string option =
                   buffer");
             (* The node names and types the state; a tensor access to it anywhere in the routine
                would ask placement to give it a buffer, against the virtual declaration. *)
-            if code_touches_tn prev.tn root then
+            if code_mentions_tn ~merge_buffer:false prev.tn root then
               reject
                 ("the state node " ^ Tn.debug_name prev.tn
                ^ " is accessed as a tensor buffer in the routine; it only names carried state");
@@ -15401,9 +15405,10 @@ let validate_no_slice_aliases ?(site = "Low_level.validate_no_slice_aliases") (l
    does not prescribe NaN sign/payload bits — while excluding signed-integer [-INT_MIN] UB and
    unsigned promotions); - [Tn.equal tn tn'] and [Array.equal Indexing.equal_axis_index idcs idcs']
    (left-operand self-accumulation [acc = acc - b]; right-operand [b - acc] is an alternating
-   recurrence and is left alone); - [not (scalar_touches_tn tn b)] ([b] does not read [tn]); - at
-   least one enclosing live [For_loop] ([to_ >= from_]) binds a symbol not mentioned in [idcs] (so
-   pointwise updates such as SGD [p =- lr * delta] and 0-D scalar updates stay [Sub]).
+   recurrence and is left alone); - [not (scalar_mentions_tn ~merge_buffer:false tn b)] ([b] does
+   not read [tn]); - at least one enclosing live [For_loop] ([to_ >= from_]) binds a symbol not
+   mentioned in [idcs] (so pointwise updates such as SGD [p =- lr * delta] and 0-D scalar updates
+   stay [Sub]).
 
    Deliberately excluded: integer precisions, non-reduction/pointwise [Sub], right-hand [b - acc],
    self-referencing [b], [Set_local] inside pre-existing [Local_scope] (preserving the non-reduction
@@ -15431,7 +15436,7 @@ let canonicalize_sub_accumulations (llc : t) : t =
         if
           Ops.is_float p_tn
           && same_cell (tn, idcs) (tn', idcs')
-          && (not (scalar_touches_tn tn b))
+          && (not (scalar_mentions_tn ~merge_buffer:false tn b))
           && List.exists enclosing_for ~f:(fun s ->
               not (Array.exists idcs ~f:(axis_index_mentions_symbol s)))
         then

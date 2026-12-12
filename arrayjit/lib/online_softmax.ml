@@ -1101,7 +1101,7 @@ let find_backward r (nz : normalizer) : backward option =
   let filled_before_read =
     List.for_all links ~f:(fun (pos, _, _, rhs, _, _) ->
         List.for_all substituted ~f:(fun tn ->
-            (not (LL.scalar_mentions_tn tn rhs))
+            (not (LL.scalar_mentions_tn ~merge_buffer:true tn rhs))
             || Option.exists (constant_of tn) ~f:(fun (_, fill) -> fill < pos)))
   in
   let contract =

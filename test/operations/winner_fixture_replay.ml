@@ -200,7 +200,8 @@ let () =
   p "gh-2347 extracted fixture replays to two kernels sharing the on-device accumulator"
     (match replayed with
     | Ok [ zero; fused ] ->
-        LL.code_touches_tn prod zero.llc && LL.code_touches_tn prod fused.llc
+        LL.code_mentions_tn ~merge_buffer:false prod zero.llc
+        && LL.code_mentions_tn ~merge_buffer:false prod fused.llc
         && (match Tn.Placements.get fused.optimize_ctx.placements prod with
           | Some (Tn.On_device, _) -> true
           | _ -> false)

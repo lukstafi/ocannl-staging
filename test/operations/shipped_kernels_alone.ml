@@ -61,10 +61,10 @@ let () =
       match result with Ok _ | Error (H.Untimed _) -> true | Error (H.Declined _) -> false)
 
 (* The parameter rule's one blind spot, kept open on purpose: a [Staged_compilation] callback's
-   accesses are invisible to [Low_level.code_touches_tn], so a kernel holding one keeps every stored
-   entry. Here the record's store is built by a raw twin that writes the node, and the shipped body
-   is only a staged statement writing it, so dropping the untouched entry would emit a reference to
-   an undeclared pointer. *)
+   accesses are invisible to [Low_level.code_mentions_tn ~merge_buffer:false], so a kernel holding
+   one keeps every stored entry. Here the record's store is built by a raw twin that writes the
+   node, and the shipped body is only a staged statement writing it, so dropping the untouched entry
+   would emit a reference to an undeclared pointer. *)
 let () =
   let tn = (Ll_test.node_factory ~first_id:9950 ~dims:[| 1 |] ()) "sk_staged" in
   Ll_test.materialize tn;

@@ -785,22 +785,26 @@ val has_accumulation : t -> bool
     by codegen fallbacks that must not assert iteration independence (e.g. vectorization pragmas)
     over an accumulating body (gh-ocannl-468). *)
 
-val scalar_touches_tn : Tnode.t -> scalar_t -> bool
-(** Whether the scalar reads the node anywhere (gh-ocannl-639) — certifies that an accumulation's
-    contribution is free of the accumulator's node, which licenses holding the accumulator out of
-    memory across the reduction. *)
+val scalar_mentions_tn : merge_buffer:bool -> Tnode.t -> scalar_t -> bool
+(** Whether the scalar reads the node anywhere, descending into scope bodies and dynamic index
+    values (gh-ocannl-639, gh-466). [merge_buffer] decides whether a [Get_merge_buffer] read of the
+    node counts: it names the node but reads a separate staging buffer, not the node's own cells.
+    With [~merge_buffer:false] it certifies that an accumulation's contribution is free of the
+    accumulator's storage, which licenses holding the accumulator out of memory across the
+    reduction; a caller that must refuse anything naming the node passes [true] (gh-ocannl-2827). *)
 
-val code_touches_tn : Tnode.t -> t -> bool
-(** The statement-body counterpart of {!scalar_touches_tn}: any read or write of the node. Blind to
-    a [Staged_compilation] callback's accesses: pair it with {!has_staged_compilation} wherever a
-    "no" has to mean "never accessed". *)
+val code_mentions_tn : merge_buffer:bool -> Tnode.t -> t -> bool
+(** The statement-body counterpart of {!scalar_mentions_tn}: any read or write of the node, a
+    [Tile_mma]'s [d], [a] and [b] included, with the same [merge_buffer] choice. Blind to a
+    [Staged_compilation] callback's accesses: pair it with {!has_staged_compilation} wherever a "no"
+    has to mean "never accessed". *)
 
 val touched_tns_in_order : t -> Tnode.t list
-(** The nodes {!code_touches_tn} reports, each once, in the order the code first touches them
-    (gh-ocannl-1473). A function of the code alone, independent of node uids and of any hash-table
-    traversal, so two fresh builds of one program list corresponding nodes at the same positions --
-    the order kernel parameters and local declarations are emitted in. Equally blind to
-    [Staged_compilation]. *)
+(** The nodes {!code_mentions_tn} [~merge_buffer:false] reports, each once, in the order the code
+    first touches them (gh-ocannl-1473). A function of the code alone, independent of node uids and
+    of any hash-table traversal, so two fresh builds of one program list corresponding nodes at the
+    same positions -- the order kernel parameters and local declarations are emitted in. Equally
+    blind to [Staged_compilation]. *)
 
 val has_staged_compilation : t -> bool
 (** Whether the code holds a [Staged_compilation] anywhere, scalar positions included: a callback
@@ -821,8 +825,9 @@ val subst_accum_read :
 
 val scalar_reads_scope : id:scope_id -> scalar_t -> bool
 (** Whether the scalar reads the scope local [id], descending into nested scope bodies — the
-    scope-local counterpart of {!scalar_touches_tn}. Distinguishes a scope-opening init (a
-    [Set_local] whose value is free of the local) from a self-referential update. *)
+    scope-local counterpart of {!scalar_mentions_tn} [~merge_buffer:false]. Distinguishes a
+    scope-opening init (a [Set_local] whose value is free of the local) from a self-referential
+    update. *)
 
 val accum_local_update_op : id:scope_id -> scalar_t -> Ops.binop option
 (** The reduction operator of a scope-local update in either spelling: the plain
@@ -2576,14 +2581,6 @@ val rewrite_one_hot_reductions : ?static_indices:Indexing.static_symbol list -> 
 
     Unmatched or unsupported reductions are left unchanged. Called internally by [optimize] between
     [simplify_llc] and [eliminate_common_subexpressions]; exposed for testing. *)
-
-val scalar_mentions_tn : Tnode.t -> scalar_t -> bool
-(** Whether a scalar reads the node, descending into scope bodies and dynamic index values. *)
-
-val code_mentions_tn : Tnode.t -> t -> bool
-(** The statement-body counterpart of {!scalar_mentions_tn}: like {!code_touches_tn}, also counting
-    a [Get_merge_buffer] read of the node, which names the node but reads a separate staging buffer.
-    Equally blind to a [Staged_compilation] callback's accesses. *)
 
 val eliminate_common_subexpressions : t -> t
 (** Eliminates common subexpressions within each statement's scalar expression tree. Replaces

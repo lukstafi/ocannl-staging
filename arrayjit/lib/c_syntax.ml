@@ -3907,7 +3907,8 @@ module C_syntax (B : C_syntax_config) = struct
              a collapse must not make one: [out = Scope { out + x }] narrows every iteration, and
              collapsed it would localize and narrow once. [accum_update_parts] is the one
              classification reading operand positions, which a collapse moves; a read's own
-             predicates ([scalar_reads_scope], [scalar_touches_tn]) descend into scopes. *)
+             predicates ([scalar_reads_scope], [scalar_mentions_tn ~merge_buffer:false]) descend
+             into scopes. *)
           let updates v = Option.is_some (Low_level.accum_update_parts ~tn ~idcs v) in
           let collapsed = stored ~store_prec llsc in
           if

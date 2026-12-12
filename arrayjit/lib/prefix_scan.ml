@@ -432,7 +432,7 @@ let accumulation (n : nest) =
       | LL.Binop (Ops.Min, (rhs, _), (LL.Get (tn, idcs), _))
         when Tn.equal tn n.tn
              && [%equal: Idx.axis_index array] idcs n.idcs
-             && not (LL.scalar_mentions_tn n.tn rhs) ->
+             && not (LL.scalar_mentions_tn ~merge_buffer:true n.tn rhs) ->
           Some (Ops.Min, rhs)
       | _ -> None)
 
@@ -645,7 +645,7 @@ let find_site rt pos (n : nest) : site option =
     | _ -> None
   in
   let* s, first = operand rt ~y ~pos rhs in
-  let* () = Option.some_if (not (LL.scalar_mentions_tn y s)) () in
+  let* () = Option.some_if (not (LL.scalar_mentions_tn ~merge_buffer:true y s)) () in
   List.find_map n.loops ~f:(fun q ->
       if (not (is_output q.index)) || q.from_ <> r.from_ || q.to_ <> r.to_ then None
       else
@@ -815,7 +815,7 @@ let find_gate rt pos (n : nest) : gate option =
             ()
         in
         let* () = Option.some_if (not (index_mentions q.index u)) () in
-        let* () = Option.some_if (not (LL.scalar_mentions_tn t u)) () in
+        let* () = Option.some_if (not (LL.scalar_mentions_tn ~merge_buffer:true t u)) () in
         (* [C[o, i] = (Y[o] = P[i, o])], defined once ahead of the accumulation. *)
         let* c_pos, c_nest = definition rt c_tn in
         let* () = Option.some_if (c_pos < g_pos && covers_whole c_nest) () in
@@ -924,7 +924,7 @@ let find_gate rt pos (n : nest) : gate option =
                 s
             in
             let* v = at_fwd_p fwd.payload in
-            let* () = Option.some_if (not (LL.scalar_mentions_tn t v)) () in
+            let* () = Option.some_if (not (LL.scalar_mentions_tn ~merge_buffer:true t v)) () in
             (* [C] compares the STORED [P]; the scan compares [v] itself, which a backend may
                compute wider than [P] stores (the CPU's wide compute of a narrow precision). Only a
                plain read of a node stored at [P]'s precision is the same value either way. *)

@@ -32,7 +32,7 @@ let tiles (llc : LL.t) =
     | LL.Set { tn; llsc; _ }
       when String.equal tn.Tn.namespace "tile"
            && (not (List.mem tn.Tn.label "partials" ~equal:String.equal))
-           && LL.scalar_touches_tn tn llsc
+           && LL.scalar_mentions_tn ~merge_buffer:false tn llsc
            && not (List.mem !acc tn ~equal:Tn.equal) ->
         acc := tn :: !acc
     | _ -> ());

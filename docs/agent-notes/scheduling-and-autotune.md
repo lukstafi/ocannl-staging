@@ -2800,10 +2800,11 @@ files.
   leg substitutes a look-alike of the fragment throughout the scheduled program
   (`Ll_test.substitute_optimized`) and pins the refusal, with the enrolled control fusing.
 - **A guard can consume the accumulator** (gh-ocannl-2621). `Fuse_epilogue` checks later
-  statements with `Low_level.code_mentions_tn` (gh-ocannl-2771), which also counts merge-buffer
-  reads. `epilogue_fusion_guard_read` puts the only later read in an `If` condition and pins the
-  refusal for both values of `shared`, with executed controls against a materialized reference,
-  and pins the helper itself on that guard-only read and on a merge-buffer read.
+  statements with `Low_level.code_mentions_tn ~merge_buffer:true` (gh-ocannl-2771), which also
+  counts merge-buffer reads. `epilogue_fusion_guard_read` puts the only later read in an `If`
+  condition and pins the refusal for both values of `shared`, with executed controls against a
+  materialized reference, and pins the helper itself on that guard-only read and on a merge-buffer
+  read.
 - **A walker's `If` arm reads the condition too** (gh-ocannl-2721). The child folds
   (`Low_level.fold_stmt_children`, `exists_stmt_children`) visit an `If`'s condition before its
   body, and a `Get_dynamic`'s `dyn_value`; an `If { body; _ }` arm skips the condition. Skips like

@@ -4943,7 +4943,7 @@ let placement_floor_withheld candidates =
    and target readings, its recompute cost and whether the cost is modeled. No identity -- never a
    twin -- where the rendering cannot be the flip's whole local reading: an incomplete rendering (an
    opaque construct, a free symbol); a source holding an opaque construct anywhere (a
-   [Staged_compilation] touches no node [code_touches_tn] can see, so the filter would drop it); a
+   [Staged_compilation] touches no node [code_mentions_tn] can see, so the filter would drop it); a
    flipped node no statement here assigns; and a rendered node with a computation an earlier routine
    of the lineage stored ([inherited]), whose replayed prefix the source does not show; and a
    statement-level local read that no statement defines ([close]).
@@ -5018,7 +5018,7 @@ let flip_twin_identity ~static_indices ~lineage ~inherited ~enablement ~disablem
   in
   fun ~node_tag:caller_tag ~chain (fc : LL.flip_candidate) (fa : LL.flip_alternative) ->
     let tn = fc.LL.fc_tn in
-    let hood = close (List.filter stmts ~f:(LL.code_touches_tn tn)) in
+    let hood = close (List.filter stmts ~f:(LL.code_mentions_tn ~merge_buffer:false tn)) in
     let produced_here =
       Option.exists (Hashtbl.find base.LL.traced_store tn) ~f:(fun ta -> ta.LL.has_assignment)
     in

@@ -278,8 +278,9 @@ let maybe_elide_zeros ~(facts : backend_facts) (segments : Low_level.optimized l
                   if Low_level.has_staged_compilation llc then seg.Low_level.traced_store
                   else
                     Hashtbl.filteri seg.Low_level.traced_store ~f:(fun ~key ~data:_ ->
-                        Low_level.code_touches_tn key llc
-                        || not (Low_level.code_touches_tn key seg.Low_level.llc))
+                        Low_level.code_mentions_tn ~merge_buffer:false key llc
+                        || not
+                             (Low_level.code_mentions_tn ~merge_buffer:false key seg.Low_level.llc))
                 in
                 { seg with Low_level.llc; traced_store }))
     in
