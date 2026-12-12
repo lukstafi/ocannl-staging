@@ -286,3 +286,13 @@ let%op number_guard_case_param () x =
 let%op number_guard_free_param () x =
   let n = [%oc 3] in
   ({ w = !..(match Some 2 with Some m when n > 0 -> m | _ -> 1) } * x) + !..n
+
+(* gh-ocannl-2802: the result's label is fixed at [()], so a [~binding_label] after it is refused
+   rather than read as an ordinary parameter. *)
+let%op binding_label_after_unit () ~binding_label x = relu x
+
+(* gh-ocannl-2802: the result's label reads the [~binding_label] once the parameters up to its
+   capture are bound, so a later one rebinding its name is refused; one after [()] is not read
+   there. *)
+let%op binding_label_rebound ~binding_label ?(binding_label = [ "late" ]) () x = relu x
+let%op binding_label_rebound_no_unit ~binding_label ?(binding_label = [ "late" ]) x = relu x

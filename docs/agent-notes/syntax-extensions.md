@@ -131,6 +131,11 @@ files.
   source, before a body binder or a parameter after `()` can shadow `label`. The result uses the
   same tensor-evidence exclusion as the no-unit arm; an explicitly ignored `~label:_` adds nothing.
   `test/ppx/test_label_param.ml` runs and pins these cases.
+  A `~binding_label` parameter (gh-ocannl-2802) replaces the binding's name in the result list
+  (`binding_label_param`, both arms, under `is_label_list`'s tensor-evidence exclusion; with
+  `()` it is captured at the unit stage like `label`, without `()` on the body's entry; after
+  `()`, or rebound by a later parameter before its capture, it is refused). It reaches only the RESULT: a `let x = ...` inside the body labels
+  its right-hand side `x`, so the binding's name (or its stand-in) is on the tail tensor alone.
 - Refusals that name the fix (gh-ocannl-1987, `test/ppx/test_param_errors.ml`, expansion only):
   `translate` threads `late`, the names bound after the lift point (every parameter of a
   no-unit toplevel function, and of any function below the toplevel one; and, gh-ocannl-2058,

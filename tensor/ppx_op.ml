@@ -1181,39 +1181,116 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
             Some [%expr Some [%e pat2expr pat]]
         | _ :: rest -> find_label_param rest
       in
-      match find_unit [] args with
-      | Some (before_unit, unit_param, after_unit) ->
+      (* A [~binding_label] parameter stands for the binding's name in the result's label: a private
+         core shared by several [%op] functions labels its result as the calling function would
+         (gh-ocannl-2802). Inline declarations never take the binding's name, so they are
+         unaffected. *)
+      (* A tensor named [binding_label], by the evidence [is_label_list] reads, stays a tensor. *)
+      let binding_label_param ?shadowed params =
+        List.find_mapi params ~f:(fun i -> function
+          | { pparam_desc = Pparam_val (Labelled "binding_label", None, pat); _ }
+            when is_label_list ?shadowed pat -> (
+              let loc = pat.ppat_loc in
+              match pat.ppat_desc with
+              | Ppat_var { txt; _ } -> Some (i, txt, [%expr ([%e pat2expr pat] : string list)])
+              | Ppat_constraint (({ ppat_desc = Ppat_var { txt; _ }; _ } as var), _) ->
+                  Some (i, txt, [%expr ([%e pat2expr var] : string list)])
+              | _ -> None)
+          | _ -> None)
+      in
+      (* The label is read once the parameters up to its capture point are bound, so a later one of
+         them rebinding its name would silently supply the label instead: refused. *)
+      let rebinding_refusal params ~upto (i, name, _) =
+        if
+          List.mem
+            (params_idents (List.sub params ~pos:(i + 1) ~len:(upto - i - 1)))
+            name ~equal:String.equal
+        then
+          Some
+            ( no_vbs,
+              Ast_builder.Default.pexp_extension ~loc
+              @@ Location.error_extensionf ~loc
+                   "ppx_ocannl %%op: a parameter after ~binding_label rebinds %s, which the \
+                    result's label reads; rename one of them"
+                   name )
+        else None
+      in
+      (* A name absent from the source, for a value captured before the body can shadow it. The
+         source is walked only when a capture asks for a name. *)
+      let fresh_name =
+        let used =
+          lazy
+            (let used = Hash_set.create (module String) in
+             let visitor =
+               object
+                 inherit Ast_traverse.iter as super
+
+                 method! longident_loc lid =
+                   (match lid.txt with Lident name -> Hash_set.add used name | _ -> ());
+                   super#longident_loc lid
+
+                 method! pattern p =
+                   (match p.ppat_desc with
+                   | Ppat_var { txt; _ } | Ppat_alias (_, { txt; _ }) -> Hash_set.add used txt
+                   | _ -> ());
+                   super#pattern p
+               end
+             in
+             visitor#expression expr;
+             used)
+        in
+        let rec fresh name =
+          if Hash_set.mem (Lazy.force used) name then fresh (name ^ "_") else name
+        in
+        fresh
+      in
+      let refusal =
+        match find_unit [] args with
+        | Some (before_unit, _, after_unit) -> (
+            match
+              Option.bind
+                (binding_label_param ~shadowed:(params_idents after_unit) before_unit)
+                ~f:(rebinding_refusal before_unit ~upto:(List.length before_unit))
+            with
+            | Some _ as refusal -> refusal
+            | None when Option.is_some (binding_label_param after_unit) ->
+                Some
+                  ( no_vbs,
+                    Ast_builder.Default.pexp_extension ~loc
+                    @@ Location.error_extensionf ~loc
+                         "ppx_ocannl %%op: a ~binding_label parameter must come before the unit \
+                          parameter (), where the result's label is fixed" )
+            | None -> None)
+        | None ->
+            Option.bind (binding_label_param args)
+              ~f:(rebinding_refusal args ~upto:(List.length args))
+      in
+      match (refusal, find_unit [] args) with
+      | Some refusal, _ -> refusal
+      | None, Some (before_unit, unit_param, after_unit) ->
           (* With a unit parameter, always bind the collected inline definitions. Captures directly
              in this body are bound here too, since the unit function is their innermost function;
              those under the parameters after the unit are already bound per call. *)
           let opt_label = find_label_param before_unit in
-          (* Capture the application label at [()], before a body binder (or a parameter after [()])
-             can shadow it. Tensor-valued and ignored [label] parameters are not sources. *)
+          let binding_label =
+            Option.map
+              ~f:(fun (_, _, e) -> e)
+              (binding_label_param ~shadowed:(params_idents after_unit) before_unit)
+          in
+          (* Capture the application label (and a [~binding_label]) at [()], before a body binder
+             (or a parameter after [()]) can shadow it. Tensor-valued and ignored [label] parameters
+             are not sources. *)
           let result_vbs, label =
             match
-              List.find_map before_unit ~f:(result_label_param ~shadowed:(params_idents after_unit))
+              ( List.find_map before_unit
+                  ~f:(result_label_param ~shadowed:(params_idents after_unit)),
+                binding_label )
             with
-            | None -> ([], label)
-            | Some application_label ->
-                let used = Hash_set.create (module String) in
-                let visitor =
-                  object
-                    inherit Ast_traverse.iter as super
-
-                    method! longident_loc lid =
-                      (match lid.txt with Lident name -> Hash_set.add used name | _ -> ());
-                      super#longident_loc lid
-
-                    method! pattern p =
-                      (match p.ppat_desc with
-                      | Ppat_var { txt; _ } | Ppat_alias (_, { txt; _ }) -> Hash_set.add used txt
-                      | _ -> ());
-                      super#pattern p
-                  end
-                in
-                visitor#expression expr;
-                let rec fresh name = if Hash_set.mem used name then fresh (name ^ "_") else name in
-                let name = fresh "__ocannl_result_label" in
+            | None, None -> ([], label)
+            | application_label, _ ->
+                let application_label = Option.value application_label ~default:[%expr []] in
+                let label = Option.first_some binding_label label in
+                let name = fresh_name "__ocannl_result_label" in
                 let binding_label = Option.value label ~default:[%expr []] in
                 let value = [%expr [%e binding_label] @ [%e application_label]] in
                 let vb = Ast_helper.Vb.mk ~loc (Ast_builder.Default.pvar ~loc name) value in
@@ -1246,7 +1323,7 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
                 Pexp_function (before_unit @ [ unit_param ], constr, Pfunction_body inner_body);
               pexp_attributes = drop_attr_named no_scheme_attr expr.pexp_attributes;
             } )
-      | None -> (
+      | None, None -> (
           (* No unit parameter, everything is "after_unit": each tensor parameter is a label source.
              An optional one is not (gh-ocannl-1787): [?x] is an option in the body, never a tensor,
              and a defaulted one is configuration ([?(stride = 2)]). A labelled one is by the
@@ -1255,8 +1332,17 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
              ("not a record type"), with nothing naming the missing [()]. *)
           let late = List.map (params_idents args) ~f:(fun n -> (n, No_unit)) @ late in
           let loop = translate ~dsl_name ~is_toplevel:false ~opt_label ~late in
+          (* The result's label is read where the result is built, inside the body, so a
+             [~binding_label] is captured under a fresh name on entry, before a body binder can
+             shadow it. *)
+          let binding_label_capture =
+            Option.map (binding_label_param args) ~f:(fun (_, _, value) ->
+                let name = fresh_name "__ocannl_binding_label" in
+                ( Ast_helper.Vb.mk ~loc (Ast_builder.Default.pvar ~loc name) value,
+                  Ast_builder.Default.evar ~loc name ))
+          in
           let labels =
-            Option.to_list label
+            Option.to_list (Option.first_some (Option.map binding_label_capture ~f:snd) label)
             @ List.filter_map args ~f:(fun arg ->
                 match result_label_param arg with
                 | Some _ as label -> label
@@ -1319,6 +1405,16 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
                       (vbs, { c with pc_rhs }))
                 in
                 (List.concat vbs, Pfunction_cases (cases, loc, attrs))
+          in
+          let body =
+            match (binding_label_capture, body) with
+            | None, _ -> body
+            | Some (vb, _), Pfunction_body body ->
+                Pfunction_body (Ast_helper.Exp.let_ ~loc Nonrecursive [ vb ] body)
+            | Some (vb, _), (Pfunction_cases _ as cases) ->
+                Pfunction_body
+                  (Ast_helper.Exp.let_ ~loc Nonrecursive [ vb ]
+                     (Ast_builder.Default.pexp_function ~loc [] None cases))
           in
           let fn = { expr with pexp_desc = Pexp_function (args, constr, body) } in
           match unlabelled_non_tensor args orig_body with

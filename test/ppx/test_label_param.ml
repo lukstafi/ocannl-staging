@@ -118,3 +118,69 @@ let () =
   let x = TDSL.range 3 in
   ignore (constrained_no_scheme () x);
   p "type-constrained opt-out: the body runs once" (!constrained_calls = 1)
+
+(* gh-ocannl-2802: a [~binding_label] parameter stands for the binding's name in the result's label,
+   so a private core shared by several [%op] functions labels each caller's result as that caller
+   would. Inline declarations never take the binding's name, so the core's keep their labels. *)
+let%op core_plain ~binding_label () x = relu x [@@ocannl.no_scheme]
+let%op core_layer ~(binding_label : string list) ~label () x = { core_w } * x [@@ocannl.no_scheme]
+
+let%op core_shadow ~binding_label () x =
+  let binding_label = x + 1.0 in
+  binding_label + x
+[@@ocannl.no_scheme]
+
+let%op core_late ~binding_label ~label x = x + 1.0 [@@ocannl.no_scheme]
+
+let%op caller_one () =
+  let core = core_plain ~binding_label:[ "caller_one" ] () in
+  fun x -> core x
+
+let%op caller_two ~label () =
+  let core = core_layer ~binding_label:[ "caller_two" ] ~label () in
+  fun x -> core x
+
+let () =
+  let x = TDSL.range ~label:[ "x" ] 3 in
+  let lx = label x in
+  claim "binding_label: one caller" (caller_one () x) [ "relu"; "caller_one" ];
+  claim "binding_label: given directly"
+    (core_plain ~binding_label:[ "direct" ] () x)
+    [ "relu"; "direct" ];
+  let y = caller_two ~label:[ "L" ] () x in
+  claim "binding_label: another caller, with its label" y [ "*"; "caller_two"; "L" ];
+  claim_declared "binding_label: the core's inline declaration" y "core_w" ~has:true "L";
+  claim_declared "binding_label: the core's inline declaration" y "core_w" ~has:false "caller_two";
+  claim "binding_label: shadowed in the body" (core_shadow ~binding_label:[ "S" ] () x) [ "+"; "S" ];
+  claim "binding_label: without ()"
+    (core_late ~binding_label:[ "B" ] ~label:[ "L" ] x)
+    ([ "+"; "B"; "L" ] @ lx)
+
+let%op core_late_shadow ~binding_label x =
+  let binding_label = x + 1.0 in
+  binding_label + x
+[@@ocannl.no_scheme]
+
+let%op core_late_cases ~binding_label = function x -> relu x [@@ocannl.no_scheme]
+
+let () =
+  let x = TDSL.range ~label:[ "x" ] 3 in
+  claim "binding_label: without (), over function cases"
+    (core_late_cases ~binding_label:[ "C" ] x)
+    [ "relu"; "C" ];
+  claim "binding_label: without (), shadowed in the body"
+    (core_late_shadow ~binding_label:[ "S" ] x)
+    ([ "+"; "S" ] @ label x)
+
+(* gh-ocannl-2802: a tensor named [binding_label] stays a tensor, as one named [label] does. *)
+let%op tensor_binding_label ~(binding_label : Tensor.t) x = binding_label + x
+let%op tensor_binding_label_late () ~(binding_label : Tensor.t) x = binding_label + x
+
+let () =
+  let x = TDSL.range ~label:[ "x" ] 3 in
+  claim "a tensor named binding_label: without ()"
+    (tensor_binding_label ~binding_label:x x)
+    ([ "+"; "tensor_binding_label" ] @ label x @ label x);
+  claim "a tensor named binding_label: after ()"
+    (tensor_binding_label_late () ~binding_label:x x)
+    [ "+"; "tensor_binding_label_late" ]

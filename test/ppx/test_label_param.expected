@@ -53,3 +53,25 @@ without (): the inline declaration: it does not carry L: true
 type-constrained application: [relu; constrained_relu; 0...2; constrained_input]
 type-constrained application: the label is as stated: true
 type-constrained opt-out: the body runs once: true
+binding_label: one caller: [relu; caller_one]
+binding_label: one caller: the label is as stated: true
+binding_label: given directly: [relu; direct]
+binding_label: given directly: the label is as stated: true
+binding_label: another caller, with its label: [*; caller_two; L]
+binding_label: another caller, with its label: the label is as stated: true
+binding_label: the core's inline declaration: [*.; core_w; L]
+binding_label: the core's inline declaration: it carries L: true
+binding_label: the core's inline declaration: [*.; core_w; L]
+binding_label: the core's inline declaration: it does not carry caller_two: true
+binding_label: shadowed in the body: [+; S]
+binding_label: shadowed in the body: the label is as stated: true
+binding_label: without (): [+; B; L; 0...2; x]
+binding_label: without (): the label is as stated: true
+binding_label: without (), over function cases: [relu; C]
+binding_label: without (), over function cases: the label is as stated: true
+binding_label: without (), shadowed in the body: [+; S; 0...2; x]
+binding_label: without (), shadowed in the body: the label is as stated: true
+a tensor named binding_label: without (): [+; tensor_binding_label; 0...2; x; 0...2; x]
+a tensor named binding_label: without (): the label is as stated: true
+a tensor named binding_label: after (): [+; tensor_binding_label_late]
+a tensor named binding_label: after (): the label is as stated: true
