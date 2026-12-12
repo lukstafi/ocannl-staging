@@ -17,23 +17,41 @@
 # mode change or replacement by a symlink, and a source that no longer parses are not
 # comment-only. Leg 4 narrows the diff with a pathspec and defaults HEAD to the checked-out
 # commit. Leg 5 refuses what is no verdict, exit 2: an empty diff and the usage errors. Leg 6
-# calls the engine itself with arguments it refuses, exit 2. Every leg checks the planted
-# repository is left as it was and the subject's scratch directory removed.
+# calls the engine itself with arguments it refuses, exit 2. Leg 7 holds the line directive: one
+# naming another file is CODE, one moving the lines is DIRECTIVE, both exit 1. Leg 8 plants a
+# file whose name holds a newline followed by a class name: escaped, it is one UNCHECKED row and
+# counts as nothing else. Every leg checks the planted repository is left as it was and the
+# subject's scratch directory removed.
 #
-# It needs git and the OCaml toplevel with compiler-libs; without them every leg is a counted skip.
+# It needs git and dune, and the engine (ppxlib and the repository's test_scan library) built in
+# this checkout; without them every leg is a counted skip.
+# affected-reads: tools/comment_only_check.ml test/support/scan_attempt.ml
 
 set -u
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 subject="$script_dir/comment-only-check.sh"
-engine="$script_dir/comment_only_check.ml"
 . "$script_dir/../scripts/harness-support.sh"
 harness_args "$@"
 harness_scratch test-comment-only-check
 # A CI step does not carry setup-ocaml's switch on its PATH: load it as the other toolchain
 # harnesses do, leaving a host with no opam to the counted skips below.
-command -v ocaml >/dev/null 2>&1 || . "$script_dir/opam-env.sh" 2>/dev/null
-harness_require git ocaml
+command -v dune >/dev/null 2>&1 || . "$script_dir/opam-env.sh" 2>/dev/null
+harness_require git dune
+# The engine the subject builds, built here first: a host that cannot build it (no project
+# dependencies, as on CI's toolchain job) skips every leg, and a dune holding the lock is no verdict.
+root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+engine_dir=${DUNE_BUILD_DIR:-_build}
+case $engine_dir in /*) ;; *) engine_dir=$root/$engine_dir ;; esac
+engine=$engine_dir/default/tools/comment_only_check.exe
+if ! dune build --root "$root" tools/comment_only_check.exe >"$TMP/engine-build" 2>&1; then
+  if grep -qE 'Another Dune instance is currently running|instance has locked the (_build|build) directory|Build requests require a watch-mode server' "$TMP/engine-build"; then
+    harness_abandon_run "another dune holds the build directory's lock, so the engine could not be built: run this again when that dune is done"
+  fi
+  skip "every leg: the engine needs ppxlib and the repository's test_scan library built" \
+    "$(grep -m1 -E '^Error' "$TMP/engine-build" || head -n 1 "$TMP/engine-build")"
+  finish
+fi
 
 # The fixture's own git: no ambient configuration, identity or repository selection.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
@@ -102,6 +120,14 @@ from_comments dune_comment 'a dune comment' src/dune '; a dune comment' '; ocann
 { git -C "$R" checkout -q comments && rm "$R/notes.md" && ln -s src/a.ml "$R/notes.md" &&
   commit md_link 'Markdown replaced by a symlink'; } || fixture_ok=0
 from_comments unparsed 'a source that does not parse' src/a.ml 'let apply f' 'let apply f (' || fixture_ok=0
+{ git -C "$R" checkout -q comments && printf '# 1 "a.ml"\nlet source = __FILE__\n' >"$R/src/d.ml" &&
+  commit dir_a 'a source under a line directive'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_a && printf '# 1 "b.ml"\nlet source = __FILE__\n' >"$R/src/d.ml" &&
+  commit dir_b 'the directive names another file'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_a && printf '# 5 "a.ml"\nlet source = __FILE__\n' >"$R/src/d.ml" &&
+  commit dir_c 'the directive moves the lines'; } || fixture_ok=0
+{ git -C "$R" checkout -q comments && printf 'x\n' >"$R/notes
+PROSE" && commit newline_path 'a file whose name holds a newline'; } || fixture_ok=0
 git -C "$R" checkout -q comments || fixture_ok=0
 snapshot() {
   git -C "$R" rev-parse HEAD
@@ -175,7 +201,7 @@ leg2() {
   has "the first difference is located on both sides" "$out" \
     'CODE      src/a.ml  (first difference: base line 2, head line 2)'
   has "the verdict says NOT comment-only" "$err" \
-    "comment-only-check: NOT comment-only: 1 file(s) between $(short comments) and $(short renamed): 0 SAME, 0 MOVED, 0 PROSE; 1 CODE, 0 ADDED, 0 DELETED, 0 MODE, 0 UNPARSED, 0 UNCHECKED"
+    "comment-only-check: NOT comment-only: 1 file(s) between $(short comments) and $(short renamed): 0 SAME, 0 MOVED, 0 PROSE; 1 CODE, 0 DIRECTIVE, 0 ADDED, 0 DELETED, 0 MODE, 0 UNPARSED, 0 UNCHECKED"
   untouched
 }
 harness_leg_run '2: negative controls: a code edit hidden among comment syntax exits 1 as CODE' leg2
@@ -242,16 +268,42 @@ harness_leg_run '5: an empty diff and usage errors exit 2' leg5
 leg6() {
   printf 'let x = 1\n' >"$TMP/x.ml"
   rc=0
-  ocaml -noinit -I +compiler-libs ocamlcommon.cma "$engine" a.ml "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
+  "$engine" a.ml "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
   expect_rc "the engine given an incomplete triple" 2 \
-    "comment_only_check: usage: comment_only_check.ml (PATH BASE-FILE HEAD-FILE)..."
+    "comment_only_check: usage: comment_only_check.exe (PATH BASE-FILE HEAD-FILE)..."
   rc=0
-  ocaml -noinit -I +compiler-libs ocamlcommon.cma "$engine" a.sh "$TMP/x.ml" "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
+  "$engine" a.sh "$TMP/x.ml" "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
   expect_rc "the engine given a path outside .ml and .mli" 2 "comment_only_check: not an .ml or .mli path: a.sh"
   rc=0
-  ocaml -noinit -I +compiler-libs ocamlcommon.cma "$engine" a.ml "$TMP/x.ml" "$TMP/none.ml" >"$out" 2>"$err" || rc=$?
+  "$engine" a.ml "$TMP/x.ml" "$TMP/none.ml" >"$out" 2>"$err" || rc=$?
   expect_rc "the engine given a file it cannot read" 2 "comment_only_check: $TMP/none.ml"
+  rc=0
+  "$engine" "$(printf 'a\tb.ml')" "$TMP/x.ml" "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
+  expect_rc "the engine given a PATH holding a tab" 2 'comment_only_check: a PATH holds a tab or a newline: a\tb.ml'
 }
 harness_leg_run '6: the engine refuses arguments it cannot classify, exit 2' leg6
+
+leg7() {
+  fixture || return
+  run dir_a dir_b
+  expect_rc "a line directive naming another file" 1
+  has "is CODE" "$out" 'CODE      src/d.ml  (first difference: base line 1, head line 1)'
+  run dir_a dir_c
+  expect_rc "a line directive moving the lines" 1
+  has "is DIRECTIVE, not MOVED" "$out" 'DIRECTIVE src/d.ml'
+  untouched
+}
+harness_leg_run '7: an edited line directive is no comment edit, exit 1' leg7
+
+leg8() {
+  fixture || return
+  run comments newline_path
+  expect_rc "a file whose name holds a newline and a class name" 1
+  has "is one UNCHECKED row, its newline escaped" "$out" 'UNCHECKED notes\nPROSE'
+  has "and counts as nothing else" "$err" \
+    "comment-only-check: NOT comment-only: 1 file(s) between $(short comments) and $(short newline_path): 0 SAME, 0 MOVED, 0 PROSE; 0 CODE, 0 DIRECTIVE, 0 ADDED, 0 DELETED, 0 MODE, 0 UNPARSED, 1 UNCHECKED"
+  untouched
+}
+harness_leg_run '8: a path holding a newline is escaped, one row, one count' leg8
 
 finish
