@@ -2713,6 +2713,8 @@ let apply_stage ~source ~tile_loops ~shared ~cooperative ~hoisted ~swizzle ~pad_
     (gh-ocannl-1116). *)
 
 let privatize_index_vectors_check = "privatize_index_vectors"
+let privatize_guarded_scope_check = "privatize_guarded_scope"
+let privatize_transfer_index_overflow_check = "privatize_transfer_index_overflow"
 
 let is_privatize_index_vectors_refusal = function
   | Schedule_outcome.Illegal_schedule_key check -> String.equal check privatize_index_vectors_check
@@ -3289,7 +3291,7 @@ let privatize_plan ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : pr
                | Set { tn; idcs; llsc; _ }
                  when Tn.equal tn target
                       && Option.is_some (Low_level.guarded_accum_scope ~tn ~idcs llsc) ->
-                   refuse ~check:"privatize_guarded_scope"
+                   refuse ~check:privatize_guarded_scope_check
                      ("Schedule.Privatize: guarded Schedule_minted Local_scope update of "
                     ^ Tn.debug_name target
                     ^ " cannot track per-cell writes inside a pure scope body; apply Privatize \
@@ -3320,7 +3322,7 @@ let privatize_plan ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : pr
                         (Low_level.axis_index_total ~prec:iprec ~sym_interval idx
                         && Low_level.interval_safe_at iprec (Interval.of_int tgt_dims.(a)))
                     then
-                      refuse ~check:"privatize_transfer_index_overflow"
+                      refuse ~check:privatize_transfer_index_overflow_check
                         ("Schedule.Privatize: target index on axis " ^ Int.to_string a ^ " of "
                        ^ Tn.debug_name target
                        ^ " cannot be proved overflow-free at index precision outside its dropped \
