@@ -3602,6 +3602,252 @@ exception Split_reduce_inner_cell of Indexing.symbol list
     {!apply_opt_op} converts it to the typed {!refuse} every other refusal raises, so this
     constructor never escapes to schedule application. *)
 
+(* The accesses of [target] under a [Split_reduce] loop, latest first: the static writes as [(idcs,
+   value)], the dynamic ones as [(idcs, dyn_axis, dyn_value, value)], then the static and dynamic
+   reads. *)
+type split_reduce_accesses = {
+  sr_writes : (Indexing.axis_index array * Low_level.scalar_t) list;
+  sr_dyn_writes : (Indexing.axis_index array * int * Low_level.scalar_t * Low_level.scalar_t) list;
+  sr_reads : Indexing.axis_index array list;
+  sr_dyn_reads : (Indexing.axis_index array * int) list;
+}
+
+(* Refuses a statement under the reduction loop that the op cannot carry. *)
+let split_reduce_accesses ~target (body : Low_level.t) : split_reduce_accesses =
+  let open Low_level in
+  let writes = ref [] and dyn_writes = ref [] in
+  let reads = ref [] and dyn_reads = ref [] in
+  let rec scan () llc =
+    (match classify_statement llc with
+    | Opaque_effect ->
+        refuse "Schedule.Split_reduce: opaque Staged_compilation under the reduction loop"
+    | Cooperative_write _ -> refuse "Schedule.Split_reduce: apply Split_reduce before Tensorize"
+    | Zero_write tn ->
+        if Tn.equal tn target then
+          refuse "Schedule.Split_reduce: Zero_out of the target inside the reduction loop"
+    | Scan -> refuse "Schedule.Split_reduce: a Scan_loop under the reduction loop is unsupported"
+    | Indexed_write (tn, _) when Tn.equal tn target -> (
+        match llc with
+        | Set { idcs; llsc; _ } -> writes := (idcs, llsc) :: !writes
+        | Set_from_vec _ ->
+            refuse "Schedule.Split_reduce: vector writes to the target are unsupported"
+        | _ ->
+            refuse
+              "Schedule.Split_reduce: unsupported write to the target inside the reduction loop")
+    | Dynamic_write tn when Tn.equal tn target -> (
+        match llc with
+        | Set_dynamic { idcs; dyn_axis; dyn_value = v, _; llsc; _ } ->
+            dyn_writes := (idcs, dyn_axis, v, llsc) :: !dyn_writes
+        | _ ->
+            refuse
+              "Schedule.Split_reduce: unsupported dynamic write to the target inside the reduction \
+               loop")
+    | Indexed_write _ | Dynamic_write _ | Benign | Structural | Local_write | Local_decl | Guard
+    | Sync_effect ->
+        ());
+    fold_stmt_children ~stmt:scan ~scalar:scan_scalar ~init:() llc
+  and scan_scalar () (llsc : scalar_t) =
+    (match direct_read llsc with
+    | Some (tn, idcs, Read_site.Static _) when Tn.equal tn target -> reads := idcs :: !reads
+    | Some (tn, idcs, Read_site.Gather { dyn_axis; _ }) when Tn.equal tn target ->
+        dyn_reads := (idcs, dyn_axis) :: !dyn_reads
+    | Some _ | None -> ());
+    fold_scalar_children ~stmt:scan ~scalar:scan_scalar ~init:() llsc
+  in
+  scan () body;
+  { sr_writes = !writes; sr_dyn_writes = !dyn_writes; sr_reads = !reads; sr_dyn_reads = !dyn_reads }
+
+(* What one [Split_reduce] form leaves {!apply_split_reduce} to place: the block loop's per-block
+   initializer, the reduction body remapped onto the partials, the combine statement that follows
+   the statement, and the scratch zeroing that precedes it. *)
+type split_reduce_form = {
+  sr_init : Low_level.t option;
+  sr_body : Low_level.t;
+  sr_combine : Low_level.t;
+  sr_zero : Low_level.t option;
+}
+
+(* The static form: [target[idcs] := target[idcs] ⊕ e]. *)
+let split_reduce_static (opt : Low_level.optimized) ~target ~prec ~axis ~block_index
+    ~combine_indices ~enclosing ~guarded_path ~mint_partials ~build_combine ~accesses ~idcs ~llsc
+    ~subst (body : Low_level.t) : split_reduce_form =
+  let open Low_level in
+  let block_it = Indexing.Iterator block_index in
+  if not (List.is_empty accesses.sr_dyn_reads) then
+    refuse ("Schedule.Split_reduce: mixed static write and dynamic reads of " ^ Tn.debug_name target);
+  if guarded_path then
+    refuse
+      "Schedule.Split_reduce: the reduction loop sits under an If guard (v1 supports unguarded \
+       static accumulations)";
+  let acc_is = function
+    | Get (g, gi) -> Tn.equal g target && [%equal: Indexing.axis_index array] gi idcs
+    | _ -> false
+  in
+  let op =
+    match llsc with
+    | Binop (op, (t, _), _) when acc_is t -> op
+    | Binop (op, _, (t, _)) when acc_is t -> op
+    | Ternop (Ops.FMA, _, _, (t, _)) when acc_is t -> Ops.Add
+    | _ ->
+        refuse
+          ("Schedule.Split_reduce: the write of " ^ Tn.debug_name target
+         ^ " is not a read-modify-write accumulation")
+  in
+  let identity =
+    match op with
+    | Ops.Add | Ops.Max | Ops.Min | Ops.Mul -> Low_level.neutral_scalar prec op
+    | _ ->
+        refuse
+          ("Schedule.Split_reduce: unsupported accumulation operator "
+          ^ Sexp.to_string (Ops.sexp_of_binop op))
+  in
+  (match accesses.sr_reads with
+  | [ ridcs ] when [%equal: Indexing.axis_index array] ridcs idcs -> ()
+  | _ ->
+      refuse
+        ("Schedule.Split_reduce: v1 requires the only read of " ^ Tn.debug_name target
+       ^ " under the reduction loop to be the accumulation's own running total"));
+  (* Injectivity discipline: every enclosing loop pins exactly one component of the accumulation
+     cell, each component mentions at most one symbol, and only enclosing symbols occur — distinct
+     enclosing iterations then hit distinct partial cells (the per-block init runs once per cell)
+     and the combine nest re-iterates exactly the written cells. *)
+  let enclosing_syms = List.map enclosing ~f:(fun fl -> fl.index) in
+  (* A flattened ([Sub_axis]) component mentions no symbol, so no enclosing loop pins it: the
+     component after it holds the flattened coordinate and is pinned like any other, and the combine
+     nest's cell keeps the [Sub_axis] through {!Indexing.rename_symbols}, re-iterating that
+     coordinate over its own loop's range. *)
+  let comp_terms =
+    Array.map idcs ~f:(fun idx ->
+        match Indexing.terms_of_index idx with
+        | Indexing.Concatenated -> refuse "Schedule.Split_reduce: Concat indices are unsupported"
+        | Indexing.Flattened -> ([], 0)
+        | Indexing.Terms (terms, off) -> (terms, off))
+  in
+  let all_syms = Array.to_list comp_terms |> List.concat_map ~f:(fun (t, _) -> List.map t ~f:snd) in
+  if List.exists all_syms ~f:(Indexing.equal_symbol axis) then
+    refuse
+      ("Schedule.Split_reduce: the accumulation cell mentions the reduction loop "
+     ^ Indexing.symbol_ident axis ^ " — not a reduction over it");
+  (* The cause gh-ocannl-537 composes around: symbols bound INSIDE the reduction loop (OCANNL lowers
+     conv gradients with the accumulated channel loop innermost). Raised structurally with the whole
+     offending set, so seeding can ask for it by {!split_reduce_hoist} instead of parsing the
+     message; [apply_opt_op] converts it to the typed refusal every other caller expects. *)
+  (match
+     List.dedup_and_sort ~compare:Indexing.compare_symbol
+       (List.filter all_syms ~f:(fun s ->
+            not (List.mem enclosing_syms s ~equal:Indexing.equal_symbol)))
+   with
+  | [] -> ()
+  | inner -> raise (Split_reduce_inner_cell inner));
+  List.iter enclosing_syms ~f:(fun s ->
+      match List.count all_syms ~f:(Indexing.equal_symbol s) with
+      | 1 -> ()
+      | 0 ->
+          refuse
+            ("Schedule.Split_reduce: enclosing loop " ^ Indexing.symbol_ident s
+           ^ " does not index the accumulation cell — Swap it inside " ^ Indexing.symbol_ident axis
+           ^ " (or split-reduce it) first")
+      | _ ->
+          refuse
+            ("Schedule.Split_reduce: enclosing loop " ^ Indexing.symbol_ident s
+           ^ " indexes the accumulation cell more than once"));
+  Array.iter comp_terms ~f:(fun (terms, _) ->
+      if List.length terms > 1 then
+        refuse
+          "Schedule.Split_reduce: v1 requires each component of the accumulation cell to mention \
+           at most one symbol");
+  let partials = mint_partials () in
+  ignore (get_node opt.traced_store partials : traced_array);
+  let p_idcs = Array.append [| block_it |] idcs in
+  let body =
+    remap_reads ~writes:true ~source:target ~from_idcs:idcs ~tile:partials ~tile_idcs:p_idcs
+      (subst body)
+  in
+  let init = Set { tn = partials; idcs = p_idcs; llsc = identity; debug = "" } in
+  let range_of s = List.find_exn enclosing ~f:(fun fl -> Indexing.equal_symbol fl.index s) in
+  (* Each cell symbol with the combine index of the one component it pins, in component order (the
+     combine nest's loop order). *)
+  let to_combine =
+    Array.to_list comp_terms
+    |> List.concat_mapi ~f:(fun a (terms, _) ->
+        List.map terms ~f:(fun (_, s) -> (s, List.nth_exn combine_indices a)))
+  in
+  let c_idcs =
+    Array.map idcs
+      ~f:(Indexing.rename_symbols ~f:(List.Assoc.find_exn to_combine ~equal:Indexing.equal_symbol))
+  in
+  let loops =
+    List.map to_combine ~f:(fun (s, ci) ->
+        let fl = range_of s in
+        (ci, fl.from_, fl.to_))
+  in
+  {
+    sr_init = Some init;
+    sr_body = body;
+    sr_combine = build_combine ~partials ~op ~c_idcs ~loops;
+    sr_zero = None;
+  }
+
+(* The dynamic (scatter) form, gh-466: [target[.., e, ..] += g] with [e] data-dependent (possibly
+   under guards — a guarded pad iteration merely leaves its partials at 0). *)
+let split_reduce_dynamic (opt : Low_level.optimized) ~target ~tgt_dims ~block_index ~combine_indices
+    ~mint_partials ~build_combine ~accesses ~idcs ~dyn_axis ~dv_scalar ~llsc ~subst
+    (body : Low_level.t) : split_reduce_form =
+  let open Low_level in
+  let block_it = Indexing.Iterator block_index in
+  if not (List.is_empty accesses.sr_reads) then
+    refuse ("Schedule.Split_reduce: mixed dynamic write and static reads of " ^ Tn.debug_name target);
+  let acc_is = function
+    | Get_dynamic { tn = g; idcs = gi; dyn_axis = ga; dyn_value = gv, _ } ->
+        Tn.equal g target && ga = dyn_axis
+        && [%equal: Indexing.axis_index array] gi idcs
+        && equal_scalar_t gv dv_scalar
+    | _ -> false
+  in
+  (match llsc with
+  | Binop (Ops.Add, (t, _), _) when acc_is t -> ()
+  | Binop (Ops.Add, _, (t, _)) when acc_is t -> ()
+  | _ ->
+      refuse
+        ("Schedule.Split_reduce: the dynamic write of " ^ Tn.debug_name target
+       ^ " is not an add-accumulation of its own row (the gh-466 scatter form)"));
+  (match accesses.sr_dyn_reads with
+  | [ (ridcs, ra) ] when ra = dyn_axis && [%equal: Indexing.axis_index array] ridcs idcs -> ()
+  | _ ->
+      refuse
+        ("Schedule.Split_reduce: v1 requires the only read of " ^ Tn.debug_name target
+       ^ " under the reduction loop to be the scatter's own row"));
+  let partials = mint_partials () in
+  let traced = get_node opt.traced_store partials in
+  traced.zeroed_out <- true;
+  (* A dynamic access of [target] moves to its block's row of [partials]. *)
+  let to_partials idcs dyn_axis = (partials, Array.append [| block_it |] idcs, dyn_axis + 1) in
+  let rec redirect llc =
+    match llc with
+    | Tile_mma _ -> llc
+    | Set_dynamic ({ tn; idcs; dyn_axis; _ } as sd) when Tn.equal tn target ->
+        let tn, idcs, dyn_axis = to_partials idcs dyn_axis in
+        map_stmt_children ~stmt:redirect ~scalar:redirect_scalar
+          (Set_dynamic { sd with tn; idcs; dyn_axis })
+    | _ -> map_stmt_children ~stmt:redirect ~scalar:redirect_scalar llc
+  and redirect_scalar (llsc : scalar_t) : scalar_t =
+    match llsc with
+    | Get_dynamic ({ tn; idcs; dyn_axis; _ } as gd) when Tn.equal tn target ->
+        let tn, idcs, dyn_axis = to_partials idcs dyn_axis in
+        map_scalar_children ~stmt:redirect ~scalar:redirect_scalar
+          (Get_dynamic { gd with tn; idcs; dyn_axis })
+    | _ -> map_scalar_children ~stmt:redirect ~scalar:redirect_scalar llsc
+  in
+  let body = redirect (subst body) in
+  let c_idcs = Array.of_list_map combine_indices ~f:(fun s -> Indexing.Iterator s) in
+  let loops = List.mapi combine_indices ~f:(fun a s -> (s, 0, tgt_dims.(a) - 1)) in
+  {
+    sr_init = None;
+    sr_body = body;
+    sr_combine = build_combine ~partials ~op:Ops.Add ~c_idcs ~loops;
+    sr_zero = Some (Zero_out partials);
+  }
+
 let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~combine_indices
     (opt : Low_level.optimized) : Low_level.optimized =
   let open Low_level in
@@ -3661,7 +3907,6 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
   let enclosing, guarded_path =
     match enclosing_path [] false stmt with Some r -> r | None -> assert false
   in
-  let block_it = Indexing.Iterator block_index in
   let mint_partials () =
     let partials =
       new_tile (Tn.Specified prec) ~label:"partials" ~owner:target
@@ -3692,8 +3937,9 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
     List.fold_right loops ~init:set ~f:(fun (s, lo, hi) body ->
         For_loop { index = s; from_ = lo; to_ = hi; body; axis = Serial })
   in
-  let combine_stmt = ref Noop in
-  let zero_stmt = ref None in
+  (* One form per copy of the loop an earlier materializing op left. The copies share their form,
+     and the last copy's combine and zeroing are the ones placed. *)
+  let form = ref None in
   let rewritten =
     rewrite_loop ~what:"Schedule.Split_reduce" ~sym:axis stmt ~f:(fun fc ->
         if not (equal_axis_type fc.axis Serial) then
@@ -3704,49 +3950,7 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
            ^ " must start at 0 (lowering guarantees this)");
         let n = fc.to_ + 1 in
         (* Scan the subtree for the accumulation of [target]. *)
-        let writes = ref [] and dyn_writes = ref [] in
-        let reads = ref [] and dyn_reads = ref [] in
-        let rec scan () llc =
-          (match classify_statement llc with
-          | Opaque_effect ->
-              refuse "Schedule.Split_reduce: opaque Staged_compilation under the reduction loop"
-          | Cooperative_write _ ->
-              refuse "Schedule.Split_reduce: apply Split_reduce before Tensorize"
-          | Zero_write tn ->
-              if Tn.equal tn target then
-                refuse "Schedule.Split_reduce: Zero_out of the target inside the reduction loop"
-          | Scan ->
-              refuse "Schedule.Split_reduce: a Scan_loop under the reduction loop is unsupported"
-          | Indexed_write (tn, _) when Tn.equal tn target -> (
-              match llc with
-              | Set { idcs; llsc; _ } -> writes := (idcs, llsc) :: !writes
-              | Set_from_vec _ ->
-                  refuse "Schedule.Split_reduce: vector writes to the target are unsupported"
-              | _ ->
-                  refuse
-                    "Schedule.Split_reduce: unsupported write to the target inside the reduction \
-                     loop")
-          | Dynamic_write tn when Tn.equal tn target -> (
-              match llc with
-              | Set_dynamic { idcs; dyn_axis; dyn_value = v, _; llsc; _ } ->
-                  dyn_writes := (idcs, dyn_axis, v, llsc) :: !dyn_writes
-              | _ ->
-                  refuse
-                    "Schedule.Split_reduce: unsupported dynamic write to the target inside the \
-                     reduction loop")
-          | Indexed_write _ | Dynamic_write _ | Benign | Structural | Local_write | Local_decl
-          | Guard | Sync_effect ->
-              ());
-          fold_stmt_children ~stmt:scan ~scalar:scan_scalar ~init:() llc
-        and scan_scalar () (llsc : scalar_t) =
-          (match direct_read llsc with
-          | Some (tn, idcs, Read_site.Static _) when Tn.equal tn target -> reads := idcs :: !reads
-          | Some (tn, idcs, Read_site.Gather { dyn_axis; _ }) when Tn.equal tn target ->
-              dyn_reads := (idcs, dyn_axis) :: !dyn_reads
-          | Some _ | None -> ());
-          fold_scalar_children ~stmt:scan ~scalar:scan_scalar ~init:() llsc
-        in
-        scan () fc.body;
+        let accesses = split_reduce_accesses ~target fc.body in
         let chunk = (n + num_blocks - 1) / num_blocks in
         let subst body =
           map_code
@@ -3779,201 +3983,34 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
               axis = Serial;
             }
         in
-        match (!writes, !dyn_writes) with
-        | [], [] ->
-            refuse
-              ("Schedule.Split_reduce: " ^ Tn.debug_name target
-             ^ " is not written under the reduction loop")
-        | [ (idcs, llsc) ], [] ->
-            (* The static form: [target[idcs] := target[idcs] ⊕ e]. *)
-            if not (List.is_empty !dyn_reads) then
+        let f =
+          match (accesses.sr_writes, accesses.sr_dyn_writes) with
+          | [], [] ->
               refuse
-                ("Schedule.Split_reduce: mixed static write and dynamic reads of "
-               ^ Tn.debug_name target);
-            if guarded_path then
+                ("Schedule.Split_reduce: " ^ Tn.debug_name target
+               ^ " is not written under the reduction loop")
+          | [ (idcs, llsc) ], [] ->
+              split_reduce_static opt ~target ~prec ~axis ~block_index ~combine_indices ~enclosing
+                ~guarded_path ~mint_partials ~build_combine ~accesses ~idcs ~llsc ~subst fc.body
+          | [], [ (idcs, dyn_axis, dv_scalar, llsc) ] ->
+              split_reduce_dynamic opt ~target ~tgt_dims ~block_index ~combine_indices
+                ~mint_partials ~build_combine ~accesses ~idcs ~dyn_axis ~dv_scalar ~llsc ~subst
+                fc.body
+          | _ ->
               refuse
-                "Schedule.Split_reduce: the reduction loop sits under an If guard (v1 supports \
-                 unguarded static accumulations)";
-            let acc_is = function
-              | Get (g, gi) -> Tn.equal g target && [%equal: Indexing.axis_index array] gi idcs
-              | _ -> false
-            in
-            let op =
-              match llsc with
-              | Binop (op, (t, _), _) when acc_is t -> op
-              | Binop (op, _, (t, _)) when acc_is t -> op
-              | Ternop (Ops.FMA, _, _, (t, _)) when acc_is t -> Ops.Add
-              | _ ->
-                  refuse
-                    ("Schedule.Split_reduce: the write of " ^ Tn.debug_name target
-                   ^ " is not a read-modify-write accumulation")
-            in
-            let identity =
-              match op with
-              | Ops.Add | Ops.Max | Ops.Min | Ops.Mul -> Low_level.neutral_scalar prec op
-              | _ ->
-                  refuse
-                    ("Schedule.Split_reduce: unsupported accumulation operator "
-                    ^ Sexp.to_string (Ops.sexp_of_binop op))
-            in
-            (match !reads with
-            | [ ridcs ] when [%equal: Indexing.axis_index array] ridcs idcs -> ()
-            | _ ->
-                refuse
-                  ("Schedule.Split_reduce: v1 requires the only read of " ^ Tn.debug_name target
-                 ^ " under the reduction loop to be the accumulation's own running total"));
-            (* Injectivity discipline: every enclosing loop pins exactly one component of the
-               accumulation cell, each component mentions at most one symbol, and only enclosing
-               symbols occur — distinct enclosing iterations then hit distinct partial cells (the
-               per-block init runs once per cell) and the combine nest re-iterates exactly the
-               written cells. *)
-            let enclosing_syms = List.map enclosing ~f:(fun fl -> fl.index) in
-            (* A flattened ([Sub_axis]) component mentions no symbol, so no enclosing loop pins it:
-               the component after it holds the flattened coordinate and is pinned like any other,
-               and the combine nest's cell keeps the [Sub_axis] through {!Indexing.rename_symbols},
-               re-iterating that coordinate over its own loop's range. *)
-            let comp_terms =
-              Array.map idcs ~f:(fun idx ->
-                  match Indexing.terms_of_index idx with
-                  | Indexing.Concatenated ->
-                      refuse "Schedule.Split_reduce: Concat indices are unsupported"
-                  | Indexing.Flattened -> ([], 0)
-                  | Indexing.Terms (terms, off) -> (terms, off))
-            in
-            let all_syms =
-              Array.to_list comp_terms |> List.concat_map ~f:(fun (t, _) -> List.map t ~f:snd)
-            in
-            if List.exists all_syms ~f:(Indexing.equal_symbol axis) then
-              refuse
-                ("Schedule.Split_reduce: the accumulation cell mentions the reduction loop "
-               ^ Indexing.symbol_ident axis ^ " — not a reduction over it");
-            (* The cause gh-ocannl-537 composes around: symbols bound INSIDE the reduction loop
-               (OCANNL lowers conv gradients with the accumulated channel loop innermost). Raised
-               structurally with the whole offending set, so seeding can ask for it by
-               {!split_reduce_hoist} instead of parsing the message; [apply_opt_op] converts it to
-               the typed refusal every other caller expects. *)
-            (match
-               List.dedup_and_sort ~compare:Indexing.compare_symbol
-                 (List.filter all_syms ~f:(fun s ->
-                      not (List.mem enclosing_syms s ~equal:Indexing.equal_symbol)))
-             with
-            | [] -> ()
-            | inner -> raise (Split_reduce_inner_cell inner));
-            List.iter enclosing_syms ~f:(fun s ->
-                match List.count all_syms ~f:(Indexing.equal_symbol s) with
-                | 1 -> ()
-                | 0 ->
-                    refuse
-                      ("Schedule.Split_reduce: enclosing loop " ^ Indexing.symbol_ident s
-                     ^ " does not index the accumulation cell — Swap it inside "
-                     ^ Indexing.symbol_ident axis ^ " (or split-reduce it) first")
-                | _ ->
-                    refuse
-                      ("Schedule.Split_reduce: enclosing loop " ^ Indexing.symbol_ident s
-                     ^ " indexes the accumulation cell more than once"));
-            Array.iter comp_terms ~f:(fun (terms, _) ->
-                if List.length terms > 1 then
-                  refuse
-                    "Schedule.Split_reduce: v1 requires each component of the accumulation cell to \
-                     mention at most one symbol");
-            let partials = mint_partials () in
-            ignore (get_node opt.traced_store partials : traced_array);
-            let p_idcs = Array.append [| block_it |] idcs in
-            let body =
-              remap_reads ~writes:true ~source:target ~from_idcs:idcs ~tile:partials
-                ~tile_idcs:p_idcs (subst fc.body)
-            in
-            let init = Set { tn = partials; idcs = p_idcs; llsc = identity; debug = "" } in
-            let range_of s =
-              List.find_exn enclosing ~f:(fun fl -> Indexing.equal_symbol fl.index s)
-            in
-            (* Each cell symbol with the combine index of the one component it pins, in component
-               order (the combine nest's loop order). *)
-            let to_combine =
-              Array.to_list comp_terms
-              |> List.concat_mapi ~f:(fun a (terms, _) ->
-                  List.map terms ~f:(fun (_, s) -> (s, List.nth_exn combine_indices a)))
-            in
-            let c_idcs =
-              Array.map idcs
-                ~f:
-                  (Indexing.rename_symbols
-                     ~f:(List.Assoc.find_exn to_combine ~equal:Indexing.equal_symbol))
-            in
-            let loops =
-              List.map to_combine ~f:(fun (s, ci) ->
-                  let fl = range_of s in
-                  (ci, fl.from_, fl.to_))
-            in
-            combine_stmt := build_combine ~partials ~op ~c_idcs ~loops;
-            pass1 ~init:(Some init) (guard body)
-        | [], [ (idcs, dyn_axis, dv_scalar, llsc) ] ->
-            (* The dynamic (scatter) form, gh-466: [target[.., e, ..] += g] with [e] data-dependent
-               (possibly under guards — a guarded pad iteration merely leaves its partials at 0). *)
-            if not (List.is_empty !reads) then
-              refuse
-                ("Schedule.Split_reduce: mixed dynamic write and static reads of "
-               ^ Tn.debug_name target);
-            let acc_is = function
-              | Get_dynamic { tn = g; idcs = gi; dyn_axis = ga; dyn_value = gv, _ } ->
-                  Tn.equal g target && ga = dyn_axis
-                  && [%equal: Indexing.axis_index array] gi idcs
-                  && equal_scalar_t gv dv_scalar
-              | _ -> false
-            in
-            (match llsc with
-            | Binop (Ops.Add, (t, _), _) when acc_is t -> ()
-            | Binop (Ops.Add, _, (t, _)) when acc_is t -> ()
-            | _ ->
-                refuse
-                  ("Schedule.Split_reduce: the dynamic write of " ^ Tn.debug_name target
-                 ^ " is not an add-accumulation of its own row (the gh-466 scatter form)"));
-            (match !dyn_reads with
-            | [ (ridcs, ra) ] when ra = dyn_axis && [%equal: Indexing.axis_index array] ridcs idcs
-              ->
-                ()
-            | _ ->
-                refuse
-                  ("Schedule.Split_reduce: v1 requires the only read of " ^ Tn.debug_name target
-                 ^ " under the reduction loop to be the scatter's own row"));
-            let partials = mint_partials () in
-            let traced = get_node opt.traced_store partials in
-            traced.zeroed_out <- true;
-            (* A dynamic access of [target] moves to its block's row of [partials]. *)
-            let to_partials idcs dyn_axis =
-              (partials, Array.append [| block_it |] idcs, dyn_axis + 1)
-            in
-            let rec redirect llc =
-              match llc with
-              | Tile_mma _ -> llc
-              | Set_dynamic ({ tn; idcs; dyn_axis; _ } as sd) when Tn.equal tn target ->
-                  let tn, idcs, dyn_axis = to_partials idcs dyn_axis in
-                  map_stmt_children ~stmt:redirect ~scalar:redirect_scalar
-                    (Set_dynamic { sd with tn; idcs; dyn_axis })
-              | _ -> map_stmt_children ~stmt:redirect ~scalar:redirect_scalar llc
-            and redirect_scalar (llsc : scalar_t) : scalar_t =
-              match llsc with
-              | Get_dynamic ({ tn; idcs; dyn_axis; _ } as gd) when Tn.equal tn target ->
-                  let tn, idcs, dyn_axis = to_partials idcs dyn_axis in
-                  map_scalar_children ~stmt:redirect ~scalar:redirect_scalar
-                    (Get_dynamic { gd with tn; idcs; dyn_axis })
-              | _ -> map_scalar_children ~stmt:redirect ~scalar:redirect_scalar llsc
-            in
-            let body = redirect (subst fc.body) in
-            zero_stmt := Some (Zero_out partials);
-            let c_idcs = Array.of_list_map combine_indices ~f:(fun s -> Indexing.Iterator s) in
-            let loops = List.mapi combine_indices ~f:(fun a s -> (s, 0, tgt_dims.(a) - 1)) in
-            combine_stmt := build_combine ~partials ~op:Ops.Add ~c_idcs ~loops;
-            pass1 ~init:None (guard body)
-        | _ ->
-            refuse
-              ("Schedule.Split_reduce: multiple writes of " ^ Tn.debug_name target
-             ^ " under the reduction loop (v1 supports a single accumulation)"))
+                ("Schedule.Split_reduce: multiple writes of " ^ Tn.debug_name target
+               ^ " under the reduction loop (v1 supports a single accumulation)")
+        in
+        form := Some f;
+        pass1 ~init:f.sr_init (guard f.sr_body))
+  in
+  let combine, zero =
+    match !form with Some f -> (f.sr_combine, f.sr_zero) | None -> (Noop, None)
   in
   let new_stmts =
     List.concat_map stmts ~f:(fun s ->
         if phys_equal s stmt then
-          (match !zero_stmt with Some z -> [ z ] | None -> []) @ [ rewritten; !combine_stmt ]
+          (match zero with Some z -> [ z ] | None -> []) @ [ rewritten; combine ]
         else [ s ])
   in
   { opt with llc = unflat_lines new_stmts }
