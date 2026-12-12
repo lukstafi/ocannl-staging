@@ -51,7 +51,8 @@ val accessed_global_args : String.t Hash_set.t
     edit -- happens while no other domain reads configuration. *)
 
 val known_config_keys : (String.t, String.comparator_witness) Set.t
-(** Every recognized configuration key; a source naming any other key is warned about. *)
+(** Every registered configuration key, each in one group of {!config_key_classification}; a source
+    naming any other key is warned about. *)
 
 (** The named components of a schedule-cache key, declared in the order [Ir.Schedule_cache]
     concatenates them. *)
@@ -98,7 +99,9 @@ type config_key_class =
           reporting, allocation layout, launch mechanics. Nothing a kernel does depends on it. *)
 
 val config_key_classification : (config_key_class * string * string list) list
-(** The class of every known key, as [(class, reason, keys)] groups. *)
+(** The registry of configuration keys as [(class, reason, keys)] groups, in its order. The
+    registry's groups are typed by their class: a key is registered only into a class, and a
+    [Search_shaping] key only with its default. *)
 
 val classify_config_key : string -> (config_key_class * string) option
 (** The class and reason recorded for a key, or [None] when it is unclassified. *)
@@ -129,7 +132,9 @@ val canonical_config_value : config_value_kind -> String.t -> String.t Option.t
 (** The value's canonical spelling under the kind, or [None] when it does not parse as one. *)
 
 val config_key_defaults : (string * (config_value_kind * string)) list
-(** The built-in default and value kind of each key whose resolved value an identity renders. *)
+(** The built-in default and value kind of every key registered with one: every [Search_shaping]
+    key, whose resolved value {!config_class_fingerprint} renders, and any other key whose reads go
+    through its kind's typed getter. *)
 
 val registered_config_default : string -> (config_value_kind * string) option
 (** The key's {!config_key_defaults} row, if it has one. *)

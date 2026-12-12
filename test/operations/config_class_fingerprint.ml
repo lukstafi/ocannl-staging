@@ -8,10 +8,10 @@
    -- moved the identity and cost a warm flip chain its records. [flip_abandonment] shows that end
    to end; this pins the semantics key by key, without a search:
 
-   - every [Search_shaping] key has a registered default its kind parses, and the registry names no
-   other key; - each key stated at its default in another spelling leaves the identity alone, and
-   each stated off it renders, canonically spelled; - a default the device resolves ([auto] lane
-   modes, the block-size clamp) is compared as resolved
+   - every registered default is text its kind parses (that every [Search_shaping] key has one is
+   the registry's type); - each key stated at its default in another spelling leaves the identity
+   alone, and each stated off it renders, canonically spelled; - a default the device resolves
+   ([auto] lane modes, the block-size clamp) is compared as resolved
    ([Ir.Schedule.resolve_search_shaping_value]), on synthetic limits on either side of the
    economics; - a key the process does not read renders nothing, whatever it is set to
    (gh-ocannl-1331); - under a commandline-picked profile (the second invocation in the dune rule),
@@ -187,14 +187,11 @@ let without_profile () =
   let registered =
     List.map search_keys ~f:(fun key -> (key, Utils.registered_config_default key))
   in
-  p_all ~min:20
-    "every Search_shaping key has a registered default, spelled so its own kind parses it"
-    registered ~f:(fun (_, entry) ->
-      match entry with
-      | Some (kind, default) -> Option.is_some (Utils.canonical_config_value kind default)
-      | None -> false);
-  p_all ~min:20 "the registry names no key outside the Search_shaping class"
-    Utils.config_key_defaults ~f:(fun (key, _) -> List.mem search_keys key ~equal:String.equal);
+  (* That every [Search_shaping] key has a default is the registry's type; that the default is text
+     its own kind parses is not. *)
+  p_all ~min:20 "every registered default is spelled so its own kind parses it"
+    Utils.config_key_defaults ~f:(fun (_, (kind, default)) ->
+      Option.is_some (Utils.canonical_config_value kind default));
   let defaults =
     List.filter_map registered ~f:(fun (key, entry) ->
         Option.map entry ~f:(fun (kind, default) -> (key, kind, default)))
