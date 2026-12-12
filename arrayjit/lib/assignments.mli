@@ -274,8 +274,10 @@ val mark_aliases : t -> aliases_marked
 (** The alias-marking stage of lowering (gh-ocannl-293): for each [Fetch] of a [Slice] that
     {!slice_alias_eligible} admits, marks the fetched node as an alias of the sliced parent
     ([Tn.set_alias_of]) and declares the parent's [On_device] intent. Both marks are global on the
-    nodes, not scoped to a lineage, and idempotent across re-lowerings. Eligibility forces the
-    nodes' shapes, so shape inference must be complete. *)
+    nodes, not scoped to a lineage, and idempotent across re-lowerings: a view node is the target of
+    exactly one [Slice] fetch, so every marking of it writes the same parent and batch index, the
+    mapping {!lower_marked} reads back from the node. Eligibility forces the nodes' shapes, so shape
+    inference must be complete. *)
 
 val lower_marked : ?static_indices:Indexing.static_symbol list -> aliases_marked -> Low_level.t
 (** The lowering stage after {!mark_aliases}: an access to a node marked as an alias reads or writes
