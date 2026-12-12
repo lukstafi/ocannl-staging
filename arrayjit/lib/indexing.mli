@@ -191,17 +191,49 @@ val subst_symbol : symbol -> by:axis_index -> axis_index -> axis_index
     unchanged, so a caller to whom a [Concat] mentioning [sym] is an error matches it first. Raises
     [Invalid_argument] when [idx] mentions [sym] and [by] has no affine decomposition. *)
 
+(** Overflow-checked integer arithmetic: the one kit for index, range and launch arithmetic. *)
+module Checked : sig
+  module type S = sig
+    type t
+
+    val in_range : ?lo:t -> ?hi:t -> t -> t option
+    (** [Some v] when [lo <= v <= hi] (default: the type's whole range). *)
+
+    val add : ?lo:t -> ?hi:t -> t -> t -> t option
+    (** The exact sum, [Some] only when both operands and the result lie in [[lo, hi]]: a tightened
+        bound is a magnitude policy over every value the computation touches, not only its result.
+        [sub], [neg] and [mul] likewise. *)
+
+    val sub : ?lo:t -> ?hi:t -> t -> t -> t option
+    val neg : ?lo:t -> ?hi:t -> t -> t option
+    val mul : ?lo:t -> ?hi:t -> t -> t -> t option
+
+    val sum : ?lo:t -> ?hi:t -> t list -> t option
+    (** A left fold of {!add} from zero. *)
+
+    val product : ?lo:t -> ?hi:t -> t list -> t option
+    (** A left fold of {!mul} from one. *)
+  end
+
+  module Make (I : Int.S) : S with type t = I.t
+  module Int : S with type t = int
+  module Int64 : S with type t = int64
+end
+
+type affine_range =
+  | Bounded of (int * int)  (** The inclusive range, every intermediate value representable. *)
+  | Unbounded  (** Some symbol's range is unknown, and no overflow was detected. *)
+  | Overflow
+      (** A product, a sum or the offset left [[lo, hi]]. Never evidence: a wrapped fold can return
+          an inverted or wrongly ordered range that reads as a proof. *)
+
 val affine_range :
-  ?add:(int -> int -> int) ->
-  ?mul:(int -> int -> int) ->
-  range:('s -> (int * int) option) ->
-  (int * 's) list * int ->
-  (int * int) option
+  ?lo:int -> ?hi:int -> range:('s -> (int * int) option) -> (int * 's) list * int -> affine_range
 (** The inclusive integer range of [Σ c * s + offset] when each [s] ranges over the inclusive
-    [range s]; [None] when some symbol's range is unknown. [add] and [mul] (default the unchecked
-    [( + )] and [( * )]) let a caller check the arithmetic for overflow by raising. Polymorphic in
-    the symbol type so a caller may range over its own variables or over pre-resolved ranges
-    ([~range:Option.some]). *)
+    [range s], computed with {!Checked.Int} under the bounds [lo]/[hi] (default: the whole [int]
+    range). [Overflow] outranks [Unbounded] whatever the term order. Polymorphic in the symbol type
+    so a caller may range over its own variables or over pre-resolved ranges ([~range:Option.some]).
+*)
 
 val statics_set : static_symbol list -> Set.M(Symbol).t
 (** The symbols of [statics]. *)

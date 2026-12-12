@@ -96,3 +96,10 @@ control: vec4 [1;0] (s<1) vs vec4 [s;0] (s<2)                query true         
 control: vec4 [s;0] (s<2) vs vec4 [1;0] (s<1)                query true         oracle true
 control: [1;e] (s<1) vs [s;e] (s<2)                          query true         oracle true
 control: [s;e] (s<2) vs [1;e] (s<1)                          query true         oracle true
+
+=== wrapped range folds (gh-ocannl-2800) ===
+within_box: [s+1], s in [0, max_int], does not prove a 2-cell axis: true
+control: within_box proves [s+1], s in [0, 0], inside a 2-cell axis: true
+[c*s], s in [0, 2], vs cell [c]                              query Cross_thread
+pair_conflict: [c*s], s in [0, 2], vs cell [c] is not proved disjoint: true
+control: pair_conflict proves [c*s], s in [0, 0], disjoint from cell [c]: true

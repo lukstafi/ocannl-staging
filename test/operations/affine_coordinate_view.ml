@@ -766,3 +766,38 @@ let () =
     ~right:rows ();
   touch ~control:true ~name:"control: [s;e] (s<2) vs [1;e] (s<1)" ~dims:[| 3; 4 |] ~left:rows
     ~right:row1 ()
+
+(* gh-ocannl-2800: a range fold whose arithmetic wraps returns an interval that reads as proof. No
+   cell enumeration can reach these magnitudes, so each wrapped case states its witness — a value of
+   the symbol, in range, that refutes the proof — and an in-range control keeps the query from
+   passing by declining everything. *)
+let () =
+  Stdio.printf "\n=== wrapped range folds (gh-ocannl-2800) ===\n";
+  let s = sym () in
+  (* [s + 1] for [s] in [0, max_int]: the unchecked fold returns the inverted [(1, min_int)], both
+     of whose comparisons pass. Witness: [s = 1] addresses cell 2 of a 2-cell axis. *)
+  p "within_box: [s+1], s in [0, max_int], does not prove a 2-cell axis"
+    (not
+       (Q.within_box ~dims:[| 2 |]
+          ~range:(find_range [ (s, (0, Int.max_value)) ])
+          [| aff [ (1, s) ] 1 |]));
+  p "control: within_box proves [s+1], s in [0, 0], inside a 2-cell axis"
+    (Q.within_box ~dims:[| 2 |] ~range:(find_range [ (s, (0, 0)) ]) [| aff [ (1, s) ] 1 |]);
+  (* [c * s] for [s] in [0, 2] against the cell [c], [c = max_int - 1]: the unchecked fold orders
+     the wrapped products into [(-4, 0)], which misses [c], and the pair reads as disjoint. Witness:
+     [s = 1] addresses cell [c] on both sides. *)
+  let c = Int.max_value - 1 and dims = [| Int.max_value |] in
+  let verdict ~hi =
+    Q.pair_conflict ~dims
+      ~range:(find_range [ (s, (0, hi)) ])
+      ~dup_left:(fun _ -> false)
+      ~dup_right:(fun _ -> false)
+      ~pairs:[]
+      (plain [| aff [ (c, s) ] 0 |])
+      (plain [| fx c |])
+  in
+  Stdio.printf "%-60s query %s\n" "[c*s], s in [0, 2], vs cell [c]" (show_verdict (verdict ~hi:2));
+  p "pair_conflict: [c*s], s in [0, 2], vs cell [c] is not proved disjoint"
+    (match verdict ~hi:2 with Aff.Disjoint -> false | _ -> true);
+  p "control: pair_conflict proves [c*s], s in [0, 0], disjoint from cell [c]"
+    (match verdict ~hi:0 with Aff.Disjoint -> true | _ -> false)

@@ -7041,7 +7041,10 @@ let nest_chain ~plc ~lanes ~preamble_reductions ~shared_locals ~select_chain ~ma
   let chain =
     List.filter_map (path_loops ~lanes ~preamble_reductions n.n_loops) ~f:(function
       | For_loop fc as stmt when fc.from_ = 0 && qualifies fc.index ->
-          Some { cl_index = fc.index; cl_extent = fc.to_ + 1; cl_stmt = stmt }
+          (* A loop whose extent [to_ + 1] is not representable declines like a non-qualifying one:
+             no [chain_loop] holds a wrapped extent. *)
+          Option.map (Indexing.Checked.Int.add fc.to_ 1) ~f:(fun cl_extent ->
+              { cl_index = fc.index; cl_extent; cl_stmt = stmt })
       | _ -> None)
     |> select_chain
     |> fun l -> List.take l max_chain
@@ -7474,12 +7477,15 @@ let crosscheck_scratch_containment (opt : Low_level.optimized) (chains : chain_l
             ~procedural_safe:(fun () -> true)
             ~query_safe ~witness:!witness))
 
-(* Parallel iterations a chain covers. *)
-let chain_size chain = List.fold chain ~init:1 ~f:(fun sz l -> sz * l.cl_extent)
+(* Parallel iterations a chain covers; [None] when the product is not representable. *)
+let chain_size chain = Indexing.Checked.Int.product (List.map chain ~f:(fun l -> l.cl_extent))
 
 (* Threshold helper: skip kernels whose largest parallelizable nest is too small to pay for a launch
-   (GPU; the CPU preset gates per dispatch on work instead, gh-ocannl-1458). *)
-let max_parallel_size chains = List.fold chains ~init:0 ~f:(fun m chain -> max m (chain_size chain))
+   (GPU; the CPU preset gates per dispatch on work instead, gh-ocannl-1458). A chain too large to
+   count clears any threshold. *)
+let max_parallel_size chains =
+  List.fold chains ~init:0 ~f:(fun m chain ->
+      max m (Option.value ~default:Int.max_value (chain_size chain)))
 
 (* The default annotators' cross-nest analysis, exposed as data instead of as a preset schedule
    (gh-ocannl-521). A sketch pipeline that annotates one nest by construction needs the SAME facts
@@ -7608,11 +7614,6 @@ let launch_geometry_excess ~(limits : Backend_intf.hardware_limits) (geom : laun
             }
       | _ -> None)
 
-let checked_mul a b =
-  if a = 0 || b = 0 then Some 0 else if a > Int.max_value / b then None else Some (a * b)
-
-let checked_product = List.fold ~init:(Some 1) ~f:(fun acc n -> Option.bind acc ~f:(checked_mul n))
-
 (* One launch slot's size across nests: the maximum of the [k]-th innermost entry of each extent
    list, 1 where none has one. *)
 let slot_max (extents : int list list) k =
@@ -7633,7 +7634,7 @@ let launch_geometry_of_nests (nests : (int list * int list) list) : launch_geome
   let slot_max sel k = slot_max (List.map nests ~f:sel) k in
   let grid_slots = List.fold nests ~init:0 ~f:(fun m (grid, _) -> max m (List.length grid)) in
   Option.map
-    (checked_product (List.map (List.range 2 grid_slots) ~f:(slot_max fst)))
+    (Indexing.Checked.Int.product (List.map (List.range 2 grid_slots) ~f:(slot_max fst)))
     ~f:(fun fold ->
       {
         lg_grid_y = Some (slot_max fst 1);
@@ -7731,7 +7732,8 @@ let plan_ops p =
 
 (* The allocated threads of a plan's launch for this nest alone: groups times workgroup size. *)
 let plan_threads p =
-  Option.value ~default:Int.max_value (checked_product (plan_grid_extents p @ plan_block_extents p))
+  Option.value ~default:Int.max_value
+    (Indexing.Checked.Int.product (plan_grid_extents p @ plan_block_extents p))
 
 (* One nest's plan over its proved [chain] ((symbol, extent), outermost first, non-empty).
    [max_block] caps the workgroup's loop count; [force_split] splits a lane that fits the block size
@@ -7835,9 +7837,9 @@ let two_loop_ops ~block_size : (Indexing.symbol * int) list -> optop list = func
 (* The useful work a nest's mapping exposes: [(groups, active)] — [Grid] groups launched, and
    iterations executed by distinct threads (padding threads of a split tail are not work). *)
 let plan_work p =
-  ( Option.value ~default:Int.max_value (checked_product (plan_grid_extents p)),
-    Option.value ~default:Int.max_value (checked_product (List.map (p.lp_grid @ p.lp_block) ~f:snd))
-  )
+  ( Option.value ~default:Int.max_value (Indexing.Checked.Int.product (plan_grid_extents p)),
+    Option.value ~default:Int.max_value
+      (Indexing.Checked.Int.product (List.map (p.lp_grid @ p.lp_block) ~f:snd)) )
 
 (* The same pair for the presets' two-loop mapping ({!two_loop_geometry}) of a chain: a lone loop's
    split tail pads lanes that are not work, and a longer second loop's outer [Serial] part does not
@@ -7893,9 +7895,9 @@ let plan_chains ~block_size ~fill ~limits (chains : (Indexing.symbol * int) list
     in
     let* () = Option.some_if (Option.is_none (launch_geometry_excess ~limits geometry)) () in
     let grid_slots, block_slots = slot_maxima plans in
-    let* block_threads = checked_product block_slots in
-    let* grid_groups = checked_product grid_slots in
-    let* launched = checked_mul grid_groups block_threads in
+    let* block_threads = Indexing.Checked.Int.product block_slots in
+    let* grid_groups = Indexing.Checked.Int.product grid_slots in
+    let* launched = Indexing.Checked.Int.mul grid_groups block_threads in
     let largest = List.fold plans ~init:0 ~f:(fun m p -> max m (plan_threads p)) in
     Option.some_if (block_threads <= block_size && launched / 2 <= largest) plans
   in
@@ -8365,7 +8367,6 @@ let cpu_fork_join_loops (opt : Low_level.optimized) : Low_level.t list =
               nest_chain ~plc ~lanes:false ~preamble_reductions:false ~shared_locals:true
                 ~select_chain:Fn.id ~max_chain:1 n
             with
-            (* The inclusive bound, not [cl_extent]: [to_ + 1] wraps at [max_int]. *)
             | [ { cl_stmt = For_loop fc as loop; _ } ], _ when fc.to_ >= 1 -> (
                 match nest_hazards ~plc n [ fc.index ] with
                 | exception Bail -> None
@@ -8883,7 +8884,12 @@ let aligned_merge ?max_chain ?(uniform_shapes = false) (opt : Low_level.optimize
       let no_loss =
         match
           List.for_all2 merged (seg.g_chains @ u.f_chains) ~f:(fun m s ->
-              chain_size m >= chain_size s)
+              (* An uncountable merged chain is at least any countable one; an uncountable separate
+                 chain proves no bound. *)
+              match (chain_size m, chain_size s) with
+              | Some m, Some s -> m >= s
+              | None, Some _ -> true
+              | _, None -> false)
         with
         | List.Or_unequal_lengths.Ok ok -> ok
         | Unequal_lengths -> false
@@ -8966,7 +8972,7 @@ let segment_optimized (full : Low_level.optimized) (llc : Low_level.t) : Low_lev
 let mapping_of_loops extents (sched : schedule) : int * int =
   let open Low_level in
   let hw = function Grid | Workgroup | Workgroup_reduce -> true | _ -> false in
-  let times a n = Option.value ~default:Int.max_value (checked_mul a n) in
+  let times a n = Option.value ~default:Int.max_value (Indexing.Checked.Int.mul a n) in
   let own ty =
     List.filter_map sched ~f:(function
       | Retype { axis; ty = ty' } when equal_axis_type ty ty' -> Hashtbl.find extents axis

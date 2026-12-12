@@ -3801,6 +3801,10 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
           | _ -> Continue acc)
     in
     let symbol_range s = Map.find def_loop_ranges s |> Option.value ~default:(0, 1) in
+    (* [hi < from_ + width] with the end checked: a wrapped end would admit any [hi]. *)
+    let loop_contains ~from_ ~width hi =
+      match Indexing.Checked.Int.add from_ width with Some end_ -> hi < end_ | None -> false
+    in
     (* gh-133 Stage A/B: build the substitution environment and guards in several passes, so a
        producer index vector that repeats a non-static symbol (diagonal [i;i] / partially-diagonal
        [i;j;i]) does not crash on duplicate keys, and so multi-symbol affine positions (Stage B) can
@@ -3880,8 +3884,8 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
         match (canon idx, Map.find def_loop_ranges s) with
         | Some (terms, offset), Some (from_, width) -> (
             match Indexing.affine_range ~range:call_range (terms, offset) with
-            | Some (lo, hi) -> from_ <= lo && hi < from_ + width
-            | None -> false)
+            | Bounded (lo, hi) -> from_ <= lo && loop_contains ~from_ ~width hi
+            | Unbounded | Overflow -> false)
         | _ -> false
       in
       set_computation_count > 1 || ((has_zero_init || coverage_exempt) && not (within_loop ()))
@@ -3933,7 +3937,8 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
             let within_producer_bounds () =
               List.for_all pterms ~f:(fun (c, ps) ->
                   match (call_range (call_symbol c), Map.find def_loop_ranges ps) with
-                  | Some (lo, hi), Some (from_, width) -> from_ <= lo && hi < from_ + width
+                  | Some (lo, hi), Some (from_, width) ->
+                      from_ <= lo && loop_contains ~from_ ~width hi
                   | _ -> false)
             in
             if
@@ -6472,55 +6477,40 @@ let axis_index_total ~prec ~sym_interval = function
   | Sub_axis | Concat _ -> false
 
 (* The concrete-value twin of {!axis_index_total}: the checked signed 64-bit arithmetic below
-   evaluates in the same order, with the parity [eval_axis_index]'s interface states, so a transform
-   proving a guard true on one iteration ([Schedule.Privatize]'s touched-flag elision) and the
-   totality check that lets it hoist a bounds test outside that guard cannot drift apart. *)
+   ({!Indexing.Checked.Int64}) evaluates in the same order, with the parity [eval_axis_index]'s
+   interface states, so a transform proving a guard true on one iteration ([Schedule.Privatize]'s
+   touched-flag elision) and the totality check that lets it hoist a bounds test outside that guard
+   cannot drift apart. *)
 let signed_index_bounds = function
   | Ops.Int32_prec _ -> Some (Int64.of_int32 Int32.min_value, Int64.of_int32 Int32.max_value)
   | Ops.Int64_prec _ -> Some (Int64.min_value, Int64.max_value)
   | _ -> None
 
-let check_range64 ~lo ~hi v = if Int64.(v >= lo && v <= hi) then Some v else None
-
-let add64 ~lo ~hi a b =
-  let r = Int64.(a + b) in
-  if Int64.((b > 0L && r < a) || (b < 0L && r > a)) then None else check_range64 ~lo ~hi r
-
-let neg64 ~lo ~hi a = if Int64.(a = min_value) then None else check_range64 ~lo ~hi (Int64.neg a)
-
-let sub64 ~lo ~hi a b =
-  Option.bind (neg64 ~lo:Int64.min_value ~hi:Int64.max_value b) ~f:(add64 ~lo ~hi a)
-
-let mul64 ~lo ~hi a b =
-  if Int64.(a = 0L || b = 0L) then Some 0L
-  else if Int64.((a = -1L && b = min_value) || (b = -1L && a = min_value)) then None
-  else
-    let r = Int64.(a * b) in
-    if Int64.(r / a = b) then check_range64 ~lo ~hi r else None
+module C64 = Indexing.Checked.Int64
 
 let int64_of_float ~lo ~hi x =
   if
     Float.is_finite x
     && Float.equal x (Float.round_towards_zero x)
     && Float.(x >= -0x1p53 && x <= 0x1p53)
-  then check_range64 ~lo ~hi (Int64.of_float x)
+  then C64.in_range ~lo ~hi (Int64.of_float x)
   else None
 
 let eval_axis_index ~prec ~env idx =
   Option.bind (signed_index_bounds prec) ~f:(fun (lo, hi) ->
       let value s = List.Assoc.find env ~equal:Indexing.equal_symbol s in
       match idx with
-      | Indexing.Fixed_idx n -> check_range64 ~lo ~hi (Int64.of_int n)
-      | Indexing.Iterator s -> Option.bind (value s) ~f:(check_range64 ~lo ~hi)
+      | Indexing.Fixed_idx n -> C64.in_range ~lo ~hi (Int64.of_int n)
+      | Indexing.Iterator s -> Option.bind (value s) ~f:(C64.in_range ~lo ~hi)
       | Indexing.Affine { symbols; offset } ->
           let term (c, s) =
             Option.bind (value s) ~f:(fun v ->
-                Option.bind (check_range64 ~lo ~hi v) ~f:(fun v ->
+                Option.bind (C64.in_range ~lo ~hi v) ~f:(fun v ->
                     if c = 1 then Some v
                     else
                       Option.bind
-                        (check_range64 ~lo ~hi (Int64.of_int c))
-                        ~f:(fun c -> mul64 ~lo ~hi c v)))
+                        (C64.in_range ~lo ~hi (Int64.of_int c))
+                        ~f:(fun c -> C64.mul ~lo ~hi c v)))
           in
           let sum =
             match symbols with
@@ -6531,7 +6521,7 @@ let eval_axis_index ~prec ~env idx =
                     match Option.both acc (term item) with
                     | None -> Stop None
                     | Some (a, b) -> (
-                        match add64 ~lo ~hi a b with
+                        match C64.add ~lo ~hi a b with
                         | Some s -> Continue (Some s)
                         | None -> Stop None))
                   ~finish:Fn.id
@@ -6541,11 +6531,11 @@ let eval_axis_index ~prec ~env idx =
               else
                 let off64 = Int64.of_int offset in
                 let off_ok =
-                  if offset > 0 then check_range64 ~lo ~hi off64
-                  else Option.bind (neg64 ~lo ~hi off64) ~f:(fun _ -> check_range64 ~lo ~hi off64)
+                  if offset > 0 then C64.in_range ~lo ~hi off64
+                  else Option.map (C64.neg ~lo ~hi off64) ~f:(fun _ -> off64)
                 in
                 Option.bind off_ok ~f:(fun off ->
-                    match symbols with [] -> Some off | _ -> add64 ~lo ~hi sum off))
+                    match symbols with [] -> Some off | _ -> C64.add ~lo ~hi sum off))
       | Indexing.Sub_axis | Indexing.Concat _ -> None)
 
 let eval_index_condition ~prec ~env (cond : scalar_t) =
@@ -6555,15 +6545,15 @@ let eval_index_condition ~prec ~env (cond : scalar_t) =
         match llsc with
         | Constant x -> int64_of_float ~lo ~hi x
         | Embed_index idx ->
-            Option.bind (eval_axis_index ~prec:ip ~env idx) ~f:(check_range64 ~lo ~hi)
+            Option.bind (eval_axis_index ~prec:ip ~env idx) ~f:(C64.in_range ~lo ~hi)
         | Unop (Ops.Identity, (a, _)) -> int_value a
-        | Unop (Ops.Neg, (a, _)) -> Option.bind (int_value a) ~f:(neg64 ~lo ~hi)
-        | Binop (Ops.Add, (a, _), (b, _)) -> binop add64 a b
-        | Binop (Ops.Sub, (a, _), (b, _)) -> binop sub64 a b
-        | Binop (Ops.Mul, (a, _), (b, _)) -> binop mul64 a b
+        | Unop (Ops.Neg, (a, _)) -> Option.bind (int_value a) ~f:(C64.neg ~lo ~hi)
+        | Binop (Ops.Add, (a, _), (b, _)) -> binop (C64.add ~lo ~hi) a b
+        | Binop (Ops.Sub, (a, _), (b, _)) -> binop (C64.sub ~lo ~hi) a b
+        | Binop (Ops.Mul, (a, _), (b, _)) -> binop (C64.mul ~lo ~hi) a b
         | _ -> None
       and binop op a b =
-        Option.bind (Option.both (int_value a) (int_value b)) ~f:(fun (x, y) -> op ~lo ~hi x y)
+        Option.bind (Option.both (int_value a) (int_value b)) ~f:(fun (x, y) -> op x y)
       in
       let compare cmp a b =
         Option.map (Option.both (int_value a) (int_value b)) ~f:(fun (x, y) -> cmp x y)

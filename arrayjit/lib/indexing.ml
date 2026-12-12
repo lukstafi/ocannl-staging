@@ -404,15 +404,89 @@ let subst_symbol sym ~by (idx : axis_index) : axis_index =
       | Some idx -> idx
       | None -> invalid_arg "Indexing.subst_symbol: the image has no affine decomposition")
 
-let affine_range ?(add = ( + )) ?(mul = ( * )) ~range (terms, offset) =
+module Checked = struct
+  module type S = sig
+    type t
+
+    val in_range : ?lo:t -> ?hi:t -> t -> t option
+    val add : ?lo:t -> ?hi:t -> t -> t -> t option
+    val sub : ?lo:t -> ?hi:t -> t -> t -> t option
+    val neg : ?lo:t -> ?hi:t -> t -> t option
+    val mul : ?lo:t -> ?hi:t -> t -> t -> t option
+    val sum : ?lo:t -> ?hi:t -> t list -> t option
+    val product : ?lo:t -> ?hi:t -> t list -> t option
+  end
+
+  module Make (I : Int.S) : S with type t = I.t = struct
+    type t = I.t
+
+    let in_range ?(lo = I.min_value) ?(hi = I.max_value) v =
+      if I.(v >= lo && v <= hi) then Some v else None
+
+    (* Operands outside the bounds refuse even when the exact result would fit: a tightened bound is
+       a magnitude policy over every value the computation touches. *)
+    let both ?lo ?hi a b =
+      Option.is_some (in_range ?lo ?hi a) && Option.is_some (in_range ?lo ?hi b)
+
+    let add ?lo ?hi a b =
+      if not (both ?lo ?hi a b) then None
+      else
+        let r = I.(a + b) in
+        if I.((b > zero && r < a) || (b < zero && r > a)) then None else in_range ?lo ?hi r
+
+    let sub ?lo ?hi a b =
+      if not (both ?lo ?hi a b) then None
+      else
+        let r = I.(a - b) in
+        if I.((b > zero && r > a) || (b < zero && r < a)) then None else in_range ?lo ?hi r
+
+    let neg ?lo ?hi a =
+      if Option.is_none (in_range ?lo ?hi a) || I.(a = min_value) then None
+      else in_range ?lo ?hi (I.neg a)
+
+    let mul ?lo ?hi a b =
+      if not (both ?lo ?hi a b) then None
+      else if I.(a = zero || b = zero) then in_range ?lo ?hi I.zero
+      else if I.((a = minus_one && b = min_value) || (b = minus_one && a = min_value)) then None
+      else
+        let r = I.(a * b) in
+        if I.(r / a = b) then in_range ?lo ?hi r else None
+
+    let fold ~f ~init ?lo ?hi l =
+      List.fold l ~init:(in_range ?lo ?hi init) ~f:(fun acc x -> Option.bind acc ~f:(f ?lo ?hi x))
+
+    let sum ?lo ?hi l = fold ~f:add ~init:I.zero ?lo ?hi l
+    let product ?lo ?hi l = fold ~f:mul ~init:I.one ?lo ?hi l
+  end
+
+  module Int = Make (Int)
+  module Int64 = Make (Int64)
+end
+
+type affine_range = Bounded of (int * int) | Unbounded | Overflow
+
+let affine_range ?lo ?hi ~range (terms, offset) =
+  let open Checked.Int in
+  (* Every term is visited even past an unknown range: a detected overflow outranks [Unbounded], so
+     term order cannot turn a known overflow into the answer that drops guards. *)
   List.fold terms
-    ~init:(Some (offset, offset))
+    ~init:(match in_range ?lo ?hi offset with Some o -> Bounded (o, o) | None -> Overflow)
     ~f:(fun acc (c, s) ->
-      match (acc, range s) with
-      | Some (lo, hi), Some (slo, shi) ->
-          let a = mul c slo and b = mul c shi in
-          Some (add lo (min a b), add hi (max a b))
-      | _ -> None)
+      match acc with
+      | Overflow -> Overflow
+      | Bounded _ | Unbounded -> (
+          match range s with
+          | None -> ( match acc with Bounded _ -> Unbounded | _ -> acc)
+          | Some (slo, shi) -> (
+              match (mul ?lo ?hi c slo, mul ?lo ?hi c shi) with
+              | Some a, Some b -> (
+                  match acc with
+                  | Bounded (lo', hi') -> (
+                      match (add ?lo ?hi lo' (min a b), add ?lo ?hi hi' (max a b)) with
+                      | Some l, Some h -> Bounded (l, h)
+                      | _ -> Overflow)
+                  | _ -> acc)
+              | _ -> Overflow)))
 
 let statics_set (statics : static_symbol list) : Set.M(Symbol).t =
   Set.of_list (module Symbol) (List.map statics ~f:(fun s -> s.static_symbol))
