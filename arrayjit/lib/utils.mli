@@ -251,7 +251,9 @@ val stated_config : String.t -> String.t option
 val with_stated_config : (String.t * String.t) List.t -> (unit -> 'a) -> 'a
 (** [with_stated_config settings f] states each [(key, data)] of [settings] (as {!state_config}) for
     the duration of [f], then restores each key's prior statement, or its absence, even when [f]
-    raises. Statements are the process's, not a domain's: state and scope them from one domain. *)
+    raises. Statements are the process's, not a domain's: any domain may state, withdraw or scope a
+    key while others read configuration (gh-ocannl-2817), but a scope's restoration is seen by every
+    domain, so two domains scoping the same key at once restore each other's statements. *)
 
 val config_file_path : string
 (** The path of the config file read, or [""] when none was. *)
