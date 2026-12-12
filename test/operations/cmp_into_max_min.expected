@@ -16,3 +16,9 @@ bfloat16: a <= b is virtual: true
 bfloat16: c <= a is virtual: true
 bfloat16: max (a < b) (a < c) is [1; 1; 0; 0]: true
 bfloat16: min (a <= b) (c <= a) is [1; 0; 0; 1]: true
+double: a < b is virtual: true
+double: a < c is virtual: true
+double: a <= b is virtual: true
+double: c <= a is virtual: true
+double: max (a < b) (a < c) is [1; 1; 0; 0]: true
+double: min (a <= b) (c <= a) is [1; 0; 0; 1]: true
