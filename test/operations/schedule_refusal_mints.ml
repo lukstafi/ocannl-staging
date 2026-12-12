@@ -8,13 +8,15 @@
    [Stage] right after it carries the id following the one minted right before it (tile ids come
    from one process-wide counter, so a refused op that minted would leave a gap).
 
-   - The rotor: a cooperative, pipelined [Stage] whose anchor is a [Grid] loop. - Slot coverage: a
-   shared [Stage] whose anchor does not enclose an active [Workgroup] loop. - Both at once: the
-   slot-coverage refusal, the earlier of the two, still wins; without the second slot the rotor
-   refusal shows. - [Privatize] over two copies of its loop: the rewrite visits the right copy
-   first, so with a valid right copy and a left copy that does not access the target, the left
-   copy's refusal used to come after the right copy's mint. Schedule ops are what duplicate a
-   binder; the fixture splices the copies in after optimize ([Ll_test.optimize_scoped]), as
+   The cases. The rotor: a cooperative, pipelined [Stage] whose anchor is a [Grid] loop. Slot
+   coverage: a shared [Stage] whose anchor does not enclose an active [Workgroup] loop. Both at
+   once: the slot-coverage refusal, the earlier of the two, still wins; without the second slot the
+   rotor refusal shows. The splice walk: the staged read sits in an [If] condition's scope, which
+   the access walk reads and the splice's rewriting walk does not enter, so that walk finds no loop
+   to splice at. [Privatize] over two copies of its loop: the rewrite visits the right copy first,
+   so with a valid right copy and a left copy that does not access the target, the left copy's
+   refusal used to come after the right copy's mint. Schedule ops are what duplicate a binder; the
+   fixture splices the copies in after optimize ([Ll_test.optimize_scoped]), as
    [schedule_op_scope_purity] does. With both copies valid, each gets its own tile, the right copy's
    minted first. *)
 
@@ -140,6 +142,39 @@ let () =
   in
   refuses_cleanly ~what:"slot coverage"
     ~prefix:"Schedule.Stage: workgroup slot(s) 0 are active in this kernel" opt (stage x [ t ])
+
+(* The splice walk's own refusal: [if (scope { local = 0; for t: local += a[t] } > 2.5) flag = 1;
+   for r: out[r] = a[r]] (the [scw_inventory] fixture of [schedule_condition_walkers]). The staged
+   read [a[t]] sits in the condition's scope, which the access walk reads; a shared, unanchored
+   [Stage] over [t] wraps the statement holding its outermost tile loop, and that walk does not
+   enter conditions, so it finds no loop over [t]. *)
+let () =
+  let a = node ~dims:[| 2 |] "g9_splice_a" and out = node ~dims:[| 2 |] "g9_splice_out" in
+  let flag = node ~dims:[| 1 |] "g9_splice_flag" and tmp = node ~dims:[| 1 |] "g9_splice_scope" in
+  List.iter [ a; out ] ~f:materialize;
+  List.iter [ tmp; flag ] ~f:virtualize;
+  let r = sym () and t = sym () in
+  let id = LL.get_scope tmp in
+  let sum =
+    scope_of id
+      (seq
+         (LL.Set_local (id, c 0.))
+         (loop_n t 2 (LL.Set_local (id, add (LL.Get_local id) (get a [| iter t |])))))
+  in
+  let program cond =
+    seq
+      (if_
+         (cmp_at Ir.Ops.single Ir.Ops.Cmplt (c 2.5) cond)
+         (LL.Set_local (LL.get_scope flag, c 1.)))
+      (loop_n r 2 (set out [| iter r |] (get a [| iter r |])))
+  in
+  let opt =
+    optimize_scoped ~name:"g9_splice"
+      ~raw:(program (add (get a [| fixed 0 |]) (get a [| fixed 1 |])))
+      (program sum)
+  in
+  refuses_cleanly ~what:"splice walk" ~prefix:"Schedule.Stage: no For_loop with index" opt
+    (stage a [ t ])
 
 (* Two copies of [for k { ... }]; the right copy accumulates [acc], the left one [acc] too when
    [both], else another node. *)

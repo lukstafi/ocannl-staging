@@ -10,6 +10,10 @@ slot coverage: refused with the expected refusal: true
 slot coverage: the placements table is unchanged: true
 slot coverage: the traced store is unchanged: true
 slot coverage: no tile id was consumed: true
+splice walk: refused with the expected refusal: true
+splice walk: the placements table is unchanged: true
+splice walk: the traced store is unchanged: true
+splice walk: no tile id was consumed: true
 privatize, refusing left copy: refused with the expected refusal: true
 privatize, refusing left copy: the placements table is unchanged: true
 privatize, refusing left copy: the traced store is unchanged: true
