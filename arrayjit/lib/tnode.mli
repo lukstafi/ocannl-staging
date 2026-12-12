@@ -306,7 +306,9 @@ val size_in_bytes_peek : t -> int
     node rather than whether some code path happened to force the lazy (gh-ocannl-1369). A query
     meant to leave the node as it found it — a schedule-time estimate one backend alone runs, such
     as [Schedule.thread_private_bytes] or [Schedule.workgroup_memory_bytes] — reads this too, so no
-    observer of the lazy's state can tell which backend ran. *)
+    observer of the lazy's state can tell which backend ran. So do the backends' device-to-device
+    transfers (gh-ocannl-2791): a transfer then forces no per-node suspension, which a domain
+    forcing it while another domain still is would see raise [Lazy.Undefined]. *)
 
 val dims_without_padding : t -> int array
 val get_padding : t -> (Ops.axis_padding array * float) option

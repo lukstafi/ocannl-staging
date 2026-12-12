@@ -4202,30 +4202,46 @@ let macos_platform_uuid registry =
 
 (* Registry IDs are machine-scoped. macOS hardware UUID separates hosts with identical device names;
    the OS build adds observed metadata for the bundled Metal/dispatch runtime. *)
+let query_macos_timing_environment () =
+  let query path args =
+    try
+      let ch = Unix.open_process_args_in path args in
+      let status = ref None in
+      let output =
+        Exn.protect
+          ~f:(fun () -> Stdio.In_channel.input_all ch)
+          ~finally:(fun () -> status := Some (Unix.close_process_in ch))
+      in
+      match !status with
+      | Some (Unix.WEXITED 0) when not (String.is_empty (String.strip output)) ->
+          Some (String.strip output)
+      | _ -> None
+    with Unix.Unix_error _ | Stdlib.Sys_error _ -> None
+  in
+  if not (Stdlib.Sys.file_exists "/usr/sbin/ioreg") then None
+  else
+    Option.bind
+      (query "/usr/sbin/ioreg" [| "ioreg"; "-rd1"; "-c"; "IOPlatformExpertDevice" |])
+      ~f:(fun registry ->
+        Option.map (macos_platform_uuid registry) ~f:(fun host ->
+            (host, query "/usr/bin/sw_vers" [| "sw_vers"; "-buildVersion" |])))
+
+(* gh-ocannl-2791: a memo under a lock, not a [lazy]. The cc and Metal timing identities ask for it
+   on whichever domain links or times, and a domain forcing a suspension another domain is still
+   forcing (the [ioreg] query takes tens of milliseconds) raises [Lazy.Undefined]. *)
 let macos_timing_environment =
-  lazy
-    (let query path args =
-       try
-         let ch = Unix.open_process_args_in path args in
-         let status = ref None in
-         let output =
-           Exn.protect
-             ~f:(fun () -> Stdio.In_channel.input_all ch)
-             ~finally:(fun () -> status := Some (Unix.close_process_in ch))
-         in
-         match !status with
-         | Some (Unix.WEXITED 0) when not (String.is_empty (String.strip output)) ->
-             Some (String.strip output)
-         | _ -> None
-       with Unix.Unix_error _ | Stdlib.Sys_error _ -> None
-     in
-     if not (Stdlib.Sys.file_exists "/usr/sbin/ioreg") then None
-     else
-       Option.bind
-         (query "/usr/sbin/ioreg" [| "ioreg"; "-rd1"; "-c"; "IOPlatformExpertDevice" |])
-         ~f:(fun registry ->
-           Option.map (macos_platform_uuid registry) ~f:(fun host ->
-               (host, query "/usr/bin/sw_vers" [| "sw_vers"; "-buildVersion" |]))))
+  let lock = Stdlib.Mutex.create () and memo = Atomic.make None in
+  fun () ->
+    match Atomic.get memo with
+    | Some environment -> environment
+    | None ->
+        Stdlib.Mutex.protect lock (fun () ->
+            match Atomic.get memo with
+            | Some environment -> environment
+            | None ->
+                let environment = query_macos_timing_environment () in
+                Atomic.set memo (Some environment);
+                environment)
 
 (* The first line of procfs/sysfs version files identifies the driver or module. *)
 let capability_file path =

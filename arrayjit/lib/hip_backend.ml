@@ -997,7 +997,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
   let device_to_device tn ~into_merge_buffer ~dst_loc ~dst ~src_loc ~src =
     let dev = dst.device in
     let same_device = dev.ordinal = src.device.ordinal in
-    let size_in_bytes = Lazy.force tn.Tn.size_in_bytes in
+    let size_in_bytes = Tn.size_in_bytes_peek tn in
     let src_base = Slab.resolve_pool src.device src_loc in
     let src_offset = src_loc.offset in
     let memcpy ~dst_base ~dst_offset =

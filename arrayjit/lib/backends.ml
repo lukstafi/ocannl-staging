@@ -1167,7 +1167,7 @@ struct
 
   let device_to_device tn ~into_merge_buffer ~dst_loc ~dst ~src_loc ~src =
     let s = dst.device in
-    let size_in_bytes = Lazy.force tn.Tnode.size_in_bytes in
+    let size_in_bytes = Tnode.size_in_bytes_peek tn in
     let src_ptr = resolve_pool src.device src_loc in
     let work =
       (* TODO: log the operation if [Utils.settings.with_log_level > 1]. *)
