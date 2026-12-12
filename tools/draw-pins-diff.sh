@@ -83,6 +83,11 @@ done
 eval "$(credential_env_scrub_text)" || die "cannot remove credential variables:$credential_env_left"
 # Both builds go to the throwaway worktree's own `_build`, where the pins are run from.
 unset DUNE_BUILD_DIR
+# A hook's GIT_DIR/GIT_WORK_TREE override every `git -C` below: the head's checkout would move the
+# caller's checkout instead of the throwaway tree, which would build the base twice and report SAME.
+git_local_vars=$(git rev-parse --local-env-vars 2>/dev/null) || die "cannot list git's repository-local variables"
+# shellcheck disable=SC2086 # a list of variable names, split on purpose
+unset $git_local_vars
 repo=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || die "not a git repository: $repo"
 base=$(git -C "$repo" rev-parse --verify --quiet "${base_rev}^{commit}") || die "--base does not resolve to a commit: $base_rev"
 if [ -z "$head_rev" ]; then

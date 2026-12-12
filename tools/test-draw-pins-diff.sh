@@ -17,7 +17,8 @@
 # pinned) and `broken` (a pin no longer compiles). Leg 1: identical pins exit 0 although the wall
 # time differs, and a mutant without the normalization reports the sweep instead. Leg 2 is the
 # negative control the tool exists for: the seeded difference is reported, exit 1, naming that pin
-# alone. Legs 3 and 4: a listing line and an exit status are differences too. Leg 5: the backend
+# alone, also under a hook's GIT_DIR and GIT_WORK_TREE naming the caller's checkout (a mutant that
+# keeps them misses it or moves that checkout). Legs 3 and 4: a listing line and an exit status are differences too. Leg 5: the backend
 # is pinned and the ambient settings removed on both sides, and a mutant that does not pin is
 # refused by the reader check. Leg 6 refuses what is no verdict, exit 2. Leg 7: a dirty checkout
 # is refused unless --head names the commit. Leg 8 is the usage errors. Leg 9: a relative --out
@@ -113,7 +114,7 @@ variant failing "$ops/row_glb_reach_executed" .ml 's/(match Sys.getenv_opt "OCAN
 variant noconfig "$ops/dune" '' '/copy_files/d' 'no ocannl_config beside the pins' || fixture_ok=0
 variant liar "$cfg/ocannl_read_config" .ml 's/(match Sys.getenv_opt "OCANNL_BACKEND" with Some b -> b | None -> "unset")/"cuda"/' \
   'the reader resolves cuda' || fixture_ok=0
-variant broken "$ops/dropout_mask_varies" .ml '$a let = broken' 'a pin no longer compiles' || fixture_ok=0
+variant broken "$ops/dropout_mask_varies" .ml '$s/.*/let = broken/' 'a pin no longer compiles' || fixture_ok=0
 git -C "$R" checkout -q base || fixture_ok=0
 # Each variant is the one change it names: a sed that matched nothing leaves the tag on base's tree.
 for t in same constant known failing noconfig liar broken; do
@@ -136,6 +137,11 @@ run_with() { # SUBJECT ARG...: status in $rc, stdout in $out, stderr in $err
   TMPDIR="$TMP/subject-tmp" harness_dune_colour "$s" -C "$R" "$@" >"$out" 2>"$err" || rc=$?
 }
 run() { run_with "$subject" "$@"; }
+run_hooked() { # SUBJECT: base against constant, under a hook's view of the planted checkout
+  rc=0
+  (cd "$R" && GIT_DIR=$R/.git GIT_WORK_TREE=$R TMPDIR="$TMP/subject-tmp" \
+    "$1" -C "$R" --base base --head constant) >"$out" 2>"$err" || rc=$?
+}
 expect_rc() { # LABEL WANT [STDERR-REASON]; exit 2 always needs its reason
   if [ "$rc" = "$2" ] &&
     { [ "$2" != 2 ] || { [ -n "${3:-}" ] && grep -qF -- "$3" "$err"; }; }; then
@@ -226,6 +232,27 @@ leg2() {
   has "the sweep is SAME" "$err" 'draw-pins-diff: SAME     shape_program_sweep (exit 0)'
   has "the verdict counts it" "$err" \
     "draw-pins-diff: 1 of 3 pins differ between $(short base) and $(short constant) (backend cc)"
+  untouched
+  # A hook's environment names the caller's checkout: the subject must neither move it nor build
+  # the base twice (which would read SAME).
+  run_hooked "$subject"
+  expect_rc "the seeded difference under a hook's GIT_DIR and GIT_WORK_TREE" 1
+  has "still names the dropout pin" "$err" 'draw-pins-diff: DIFFERS  dropout_mask_varies (exit 0 at base, 0 at head)'
+  untouched
+  local m caller_at
+  m=$(mutated hooked 'unset $git_local_vars' ':') ||
+    { harness_abandon "cannot write the mutant that keeps git's repository-local variables"; return; }
+  run_hooked "$m"
+  caller_at=$(git -C "$R" rev-parse HEAD)
+  if [ "$rc" != 1 ] || [ "$caller_at" != "$(git -C "$R" rev-parse base)" ]; then
+    report 0 "the mutant that keeps them misses the difference or moves the caller's checkout"
+  else report 1 "the mutant that keeps them misses the difference or moves the caller's checkout" \
+    "exit $rc, caller at $caller_at; stderr: $(tail -n 6 "$err" | tr '\n' '|')"
+  fi
+  # Whatever the mutant did to the planted checkout, put it back for the legs after this one.
+  git -C "$R" checkout -q -f base ||
+    { harness_abandon "cannot restore the planted checkout after the mutant"; return; }
+  git -C "$R" worktree prune
   untouched
 }
 harness_leg_run '2: the seeded difference (a draw count falling to 1) is reported, exit 1, naming that pin alone' leg2
