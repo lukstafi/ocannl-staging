@@ -3830,8 +3830,13 @@ files.
   it unbounded, reads that back, compiles and reads files. comgr's compilation cache (default from
   ROCm 7.2) hides the dependency list unless `AMD_COMGR_CACHE=0`; the backend never sets it, and
   the header fields are then absent. With `HIP_PATH` set, hiprtc reads the installed headers ahead
-  of an `-I` tree (its dependency list names them), so a test redirecting the SDK goes through
-  `LOCALAPPDATA/hip_path_link`. cc under the OpenMP grid keys on the runtime the loader bound: a
+  of an `-I` tree (its dependency list names them; gh-ocannl-2806). comgr puts `-isystem
+  ${ROCM_PATH:-its own ROCm root}/include -isystem ${HIP_PATH:-<that root>/hip}/include` ahead of
+  every caller option. clang drops a caller `-I` naming a directory already among the system ones,
+  so the `HIP_PATH` tree's `-I` is a no-op and that tree comes after `/usr/include` on the distro
+  stack. Setting `ROCM_PATH` to the same tree is the remedy; the backend leaves the environment
+  alone. A test redirecting the SDK therefore goes through `LOCALAPPDATA/hip_path_link`, and one
+  redirecting rocWMMA goes through `ROCWMMA_PATH`. Each is a directory outside comgr's two. cc under the OpenMP grid keys on the runtime the loader bound: a
   library built like a kernel asks `dladdr` (Windows: `GetModuleHandleEx` on a `dllimport`
   declaration) which image owns each OpenMP entry point it imports -- `GOMP_parallel` and
   `__kmpc_fork_call` (weak), the thread queries, `omp_get_max_threads` -- since one image can

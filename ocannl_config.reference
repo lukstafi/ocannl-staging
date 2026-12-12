@@ -1675,6 +1675,13 @@
 # rejects is a fatal configuration error (gh-ocannl-2503): when a trivial probe kernel fails with
 # the extra options and compiles without them, compilation raises a `Utils.User_error` naming
 # `hip_extra_compile_options` and carrying the probe's and the original compile's output.
+# An appended `-I` cannot move a header tree that hiprtc already searches as a system directory
+# (gh-ocannl-2806). comgr puts `-isystem ${ROCM_PATH:-its own ROCm root}/include` and `-isystem
+# ${HIP_PATH:-<that root>/hip}/include` ahead of every option, and clang drops an `-I` naming
+# either. So with `HIP_PATH` naming an SDK, hiprtc reads the ROCm root's headers first
+# (`/usr/include` on the distro stack), ahead of that SDK's, whatever `-I` naming the SDK the
+# backend or this key passes; an `-I` naming a separate tree is still searched first. Set
+# `ROCM_PATH` to the same tree to make the SDK's headers win; for rocWMMA alone, `ROCWMMA_PATH`.
 #hip_extra_compile_options=
 
 # Floating-point contraction policy for the Metal backend (gh-ocannl-2406): `auto` (default) or

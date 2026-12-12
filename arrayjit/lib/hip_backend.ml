@@ -181,11 +181,25 @@ end
    login shell: without it a bare non-login environment -- tools/machine-verify.sh's hermetic leg --
    found no rocWMMA headers either, since [rocwmma_include_dir] searches this tree, and every WMMA
    test silently ran the scalar fallback while staying green (gh-ocannl-1070). It comes last so an
-   explicit [HIP_PATH] or a vendor /opt/rocm install still wins over distro headers. Lifted out of
-   [Impl] for the same reason [Cuda_backend.cuda_include_options] was: it is a policy every hiprtc
-   caller has to agree with, and tools/fp8_soak.ml is one -- a soak that guessed its own include
-   path would report the HIP arm ready and then fail to compile its kernel wherever the SDK does not
-   sit where the guess looked (Codex P2 on PR #463, for the CUDA side of the same program). *)
+   explicit [HIP_PATH] or a vendor /opt/rocm install is the tree this module probes and names.
+   Lifted out of [Impl] for the same reason [Cuda_backend.cuda_include_options] was: it is a policy
+   every hiprtc caller has to agree with, and tools/fp8_soak.ml is one -- a soak that guessed its
+   own include path would report the HIP arm ready and then fail to compile its kernel wherever the
+   SDK does not sit where the guess looked (Codex P2 on PR #463, for the CUDA side of the same
+   program).
+
+   Naming a tree with [-I] does not make hiprtc read it first (gh-ocannl-2806). comgr puts [-isystem
+   R/include -isystem H/include] ahead of every caller option. R is [ROCM_PATH], or comgr's own ROCm
+   root when that is unset ([/usr] on the distro ROCm 7.1 stack). H is [HIP_PATH], or [R/hip]. clang
+   drops a caller [-I] that names a directory already among the system ones, so with [HIP_PATH] set,
+   this [-I] is a no-op and the [HIP_PATH] tree is searched after [R/include]. A planted [#error] in
+   its [rocwmma.hpp] did not fire, and [/usr/include]'s copy was compiled. No caller option can move
+   a directory comgr already lists ahead of [R/include]. Its environment can: [ROCM_PATH] set to the
+   [HIP_PATH] tree makes both system directories that tree. That is the user's remedy, and the
+   backend does not apply it itself, because it leaves the environment as it found it. A tree
+   outside R and H, such as a [ROCWMMA_PATH] clone, keeps its [-I] and is read first. hiprtc's
+   dependency list names what it read, so the timing identity ([observed_headers]) stays truthful
+   either way. *)
 (* gh-ocannl-1026: a once-computed value any domain may ask for first. Two domains forcing one OCaml
    [lazy] at once raise [Lazy.Undefined], and a timing-identity lookup, a compile and a capability
    query can each be the first to ask for an include directory. *)
