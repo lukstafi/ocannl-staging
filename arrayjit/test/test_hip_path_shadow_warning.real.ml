@@ -1,15 +1,18 @@
-(* gh-ocannl-2806: with HIP_PATH naming an SDK tree and ROCM_PATH unset or empty, comgr searches its
-   own ROCm root's include directory ahead of HIP_PATH's, so hiprtc compiles another tree's headers
-   than the one HIP_PATH names, and the backend says so once on stderr. The tree is a COPY of the
-   SDK's [hip/] headers, so the file hiprtc reads differs from the tree's by path and by realpath.
-   Each case re-runs this executable as a fresh child, since comgr reads ROCM_PATH once per process
-   and the backend checks once per process. *)
+(* gh-ocannl-2806: with HIP_PATH naming a tree and ROCM_PATH unset or empty, comgr searches its own
+   ROCm root's include directory ahead of HIP_PATH's, so hiprtc reads another tree's headers than
+   HIP_PATH names, and the backend says so once on stderr. The shadowed tree is the issue's original
+   shape: its [include/hip] links to the SDK's headers, so only a tree's position in the search
+   order, not a header's realpath, tells the two apart. Each case re-runs this executable as a fresh
+   child, since comgr reads ROCM_PATH once per process and the backend checks once per process.
+
+   The SDK-root control assumes the SDK [hip_include_options] finds is comgr's own root, as on a
+   distro or a vendor-only ROCm install; on a box mixing the two the warning there is truthful. *)
 
 open Base
 
 let backend_name = String.lowercase (Utils.get_global_arg ~arg_name:"backend" ~default:"")
 
-let child () =
+let child_compiles () =
   List.iter [ "hip_path_shadow_a"; "hip_path_shadow_b" ] ~f:(fun name ->
       let (_ : Hiprtc.compile_to_code_result) =
         Hip_backend.Impl.hip_to_code ~name
@@ -17,6 +20,12 @@ let child () =
       in
       ());
   Stdio.printf "compiled\n%!"
+
+let child_timing_identity () =
+  let ctx = Context.hip () in
+  match Context.timing_identity ctx with
+  | Some _ -> Stdio.printf "compiled\n%!"
+  | None -> Stdio.printf "no timing identity\n%!"
 
 let rec copy_tree ~src ~dst =
   if Stdlib.Sys.is_directory src then (
@@ -26,22 +35,27 @@ let rec copy_tree ~src ~dst =
   else Stdio.Out_channel.write_all dst ~data:(Stdio.In_channel.read_all src)
 
 let rec remove_tree path =
-  if Stdlib.Sys.is_directory path then (
-    Array.iter (Stdlib.Sys.readdir path) ~f:(fun entry ->
-        remove_tree (Stdlib.Filename.concat path entry));
-    Stdlib.Sys.rmdir path)
-  else Stdlib.Sys.remove path
+  match Unix.lstat path with
+  | { Unix.st_kind = Unix.S_DIR; _ } ->
+      Array.iter (Stdlib.Sys.readdir path) ~f:(fun entry ->
+          remove_tree (Stdlib.Filename.concat path entry));
+      Stdlib.Sys.rmdir path
+  | _ -> Stdlib.Sys.remove path
 
-(* The SDK root whose [include/] holds a copy of the HIP SDK's [hip/] headers. *)
-let tree =
+let sdk_include_dir =
+  List.find_map (Hip_backend.hip_include_options ()) ~f:(String.chop_prefix ~prefix:"-I")
+
+(* [linked/include/hip] links to the SDK's headers (the shadowed tree), [copied/include/hip] copies
+   them (the explicit override's separate tree), [cache/] is a fresh comgr cache directory. *)
+let scratch =
   lazy
-    (Option.map
-       (List.find_map (Hip_backend.hip_include_options ()) ~f:(String.chop_prefix ~prefix:"-I"))
-       ~f:(fun include_dir ->
+    (Option.map sdk_include_dir ~f:(fun include_dir ->
          let root = Stdlib.Filename.temp_dir "ocannl-hip-path-shadow-" "" in
          Stdlib.at_exit (fun () -> remove_tree root);
-         Stdlib.Sys.mkdir (root ^ "/include") 0o755;
-         copy_tree ~src:(include_dir ^ "/hip") ~dst:(root ^ "/include/hip");
+         List.iter [ "/linked"; "/linked/include"; "/copied"; "/copied/include"; "/cache" ]
+           ~f:(fun d -> Stdlib.Sys.mkdir (root ^ d) 0o755);
+         Unix.symlink (include_dir ^ "/hip") (root ^ "/linked/include/hip");
+         copy_tree ~src:(include_dir ^ "/hip") ~dst:(root ^ "/copied/include/hip");
          root))
 
 let read_lines path =
@@ -49,60 +63,102 @@ let read_lines path =
     ~f:(fun () -> Stdio.In_channel.read_lines path)
     ~finally:(fun () -> Stdlib.Sys.remove path)
 
-let run_child ~mode ~extra_env =
+(* comgr's compilation cache is off unless a case turns it on: the cases are about the search order,
+   and the cache-enabled case is about the cache. *)
+let run_child ~label ~mode ~extra_env =
   let exe = Stdlib.Sys.executable_name in
   let out = Stdlib.Filename.temp_file "ocannl-hip-path-shadow-" ".out" in
   let err = Stdlib.Filename.temp_file "ocannl-hip-path-shadow-" ".err" in
   let open_w path = Unix.openfile path [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
   let fd_out = open_w out and fd_err = open_w err in
-  (* comgr's compilation cache (default from ROCm 7.2) hides the dependency list the backend's check
-     reads, and the check then stays silent, so the children turn it off. *)
+  let replaced = [ "HIP_PATH="; "ROCM_PATH="; "AMD_COMGR_CACHE="; "AMD_COMGR_CACHE_DIR=" ] in
   let inherited =
     Array.filter (Unix.environment ()) ~f:(fun binding ->
-        not
-          (List.exists [ "HIP_PATH="; "ROCM_PATH="; "AMD_COMGR_CACHE=" ] ~f:(fun prefix ->
-               String.is_prefix binding ~prefix)))
+        not (List.exists replaced ~f:(fun prefix -> String.is_prefix binding ~prefix)))
   in
-  let env = Array.append (Array.of_list ("AMD_COMGR_CACHE=0" :: extra_env)) inherited in
-  let pid = Unix.create_process_env exe [| exe; "child" |] env Unix.stdin fd_out fd_err in
+  let env = Array.append (Array.of_list extra_env) inherited in
+  let pid = Unix.create_process_env exe [| exe; "child"; mode |] env Unix.stdin fd_out fd_err in
   Unix.close fd_out;
   Unix.close fd_err;
   let _, status = Unix.waitpid [] pid in
   let out = read_lines out and err = read_lines err in
-  List.iter (out @ err) ~f:(Stdio.eprintf "child[%s]: %s (not part of the golden)\n%!" mode);
+  List.iter (out @ err) ~f:(Stdio.eprintf "child[%s]: %s (not part of the golden)\n%!" label);
   let compiled =
     (match status with Unix.WEXITED 0 -> true | _ -> false)
     && List.mem out "compiled" ~equal:String.equal
   in
-  let warnings = List.filter err ~f:(String.is_prefix ~prefix:Hip_backend.hip_path_shadowed_tag) in
-  (compiled, warnings)
+  (compiled, List.filter err ~f:(String.is_prefix ~prefix:Hip_backend.hip_path_shadowed_tag))
 
-let has_sdk_tree () = Option.is_some (Lazy.force tree)
+let has_sdk_tree () = Option.is_some (Lazy.force scratch)
+let root () = Option.value_exn (Lazy.force scratch)
+let sdk_root () = Stdlib.Filename.dirname (Option.value_exn sdk_include_dir)
+let cache_off = "AMD_COMGR_CACHE=0"
 
-let warns_once ~rocm_path =
-  let root = Option.value_exn (Lazy.force tree) in
-  let mode, extra_env =
-    match rocm_path with
-    | `Unset -> ("rocm-path-unset", [ "HIP_PATH=" ^ root ])
-    | `Empty -> ("rocm-path-empty", [ "HIP_PATH=" ^ root; "ROCM_PATH=" ])
-  in
-  let compiled, warnings = run_child ~mode ~extra_env in
+(* Exactly one warning, and it names the linked tree as the one searched behind another. *)
+let one_warning_naming_the_tree (compiled, warnings) =
   compiled
   &&
   match warnings with
-  | [ warning ] -> String.is_substring warning ~substring:(root ^ "/include/hip/hip_fp16.h")
+  | [ warning ] ->
+      String.is_substring warning ~substring:(Printf.sprintf "ahead of %s/linked/include" (root ()))
   | _ -> false
 
-let silent () =
-  let root = Option.value_exn (Lazy.force tree) in
+let warns_once case =
+  let linked = "HIP_PATH=" ^ root () ^ "/linked" in
+  match case with
+  | `Compiles_rocm_path_unset ->
+      one_warning_naming_the_tree
+        (run_child ~label:"unset" ~mode:"compiles" ~extra_env:[ cache_off; linked ])
+  | `Compiles_rocm_path_empty ->
+      one_warning_naming_the_tree
+        (run_child ~label:"empty" ~mode:"compiles" ~extra_env:[ cache_off; linked; "ROCM_PATH=" ])
+  | `Timing_identity_only ->
+      one_warning_naming_the_tree
+        (run_child ~label:"identity" ~mode:"identity" ~extra_env:[ cache_off; linked ])
+  | `Cache_enabled ->
+      let cached label =
+        run_child ~label ~mode:"compiles"
+          ~extra_env:[ "AMD_COMGR_CACHE=1"; "AMD_COMGR_CACHE_DIR=" ^ root () ^ "/cache"; linked ]
+      in
+      (* A cache that hides the dependency list turns the warning conditional: either variant names
+         HIP_PATH. *)
+      let one_warning (compiled, warnings) =
+        compiled
+        &&
+        match warnings with
+        | [ warning ] -> String.is_substring warning ~substring:linked
+        | _ -> false
+      in
+      let first = cached "cache-first" in
+      let populated = not (Array.is_empty (Stdlib.Sys.readdir (root () ^ "/cache"))) in
+      let second = cached "cache-second" in
+      one_warning first && populated && one_warning second
+
+let silent case =
   let compiled, warnings =
-    run_child ~mode:"rocm-path-set" ~extra_env:[ "HIP_PATH=" ^ root; "ROCM_PATH=" ^ root ]
+    match case with
+    | `Rocm_path_names_the_tree ->
+        let tree = root () ^ "/linked" in
+        run_child ~label:"rocm-path-set" ~mode:"compiles"
+          ~extra_env:[ cache_off; "HIP_PATH=" ^ tree; "ROCM_PATH=" ^ tree ]
+    | `Hip_path_is_the_sdk_root ->
+        run_child ~label:"sdk-root" ~mode:"compiles"
+          ~extra_env:[ cache_off; "HIP_PATH=" ^ sdk_root () ]
+    | `Explicit_include_override ->
+        run_child ~label:"override" ~mode:"compiles"
+          ~extra_env:
+            [
+              cache_off;
+              "HIP_PATH=" ^ sdk_root ();
+              "OCANNL_HIP_EXTRA_COMPILE_OPTIONS=-I" ^ root () ^ "/copied/include";
+            ]
   in
   compiled && List.is_empty warnings
 
 let () =
   match List.tl_exn (Array.to_list Stdlib.Sys.argv) with
-  | [ "child" ] -> child ()
+  | [ "child"; "compiles" ] -> child_compiles ()
+  | [ "child"; "identity" ] -> child_timing_identity ()
   | _ ->
       Stdio.eprintf "backend: %s (not part of the golden)\n%!" backend_name;
       let leg = Verdict.leg ~when_:(String.equal backend_name "hip") ~on:backend_name () in

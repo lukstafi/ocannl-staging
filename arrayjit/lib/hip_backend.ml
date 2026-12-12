@@ -215,10 +215,6 @@ let synchronized_once compute =
             value := Some v;
             v)
 
-(* The header whose presence marks an SDK include tree, and which [warn_if_hip_path_shadowed] asks
-   hiprtc to resolve. *)
-let sdk_marker_header = "hip/hip_fp16.h"
-
 let hip_sdk_include_dir =
   synchronized_once (fun () ->
       let candidates =
@@ -227,53 +223,100 @@ let hip_sdk_include_dir =
         @ [ "/opt/rocm"; "/usr" ]
       in
       List.find_map candidates ~f:(fun p ->
-          if Stdlib.Sys.file_exists (p ^ "/include/" ^ sdk_marker_header) then
+          if Stdlib.Sys.file_exists (p ^ "/include/hip/hip_fp16.h") then
             Some (String.map ~f:(fun c -> if Char.(c = '\\') then '/' else c) (p ^ "/include"))
           else None))
 
 let hip_include_options () = match hip_sdk_include_dir () with Some d -> [ "-I" ^ d ] | None -> []
 
 (* gh-ocannl-2806: comgr's search order (above) silently compiles another tree's headers when
-   [HIP_PATH] names an SDK and [ROCM_PATH] does not. Whether the two trees differ is asked of hiprtc
-   itself -- which file it resolves [sdk_marker_header] to under the compile's own options -- since
-   comgr's own ROCm root is not knowable from here. A probe that cannot tell (a failed compile, or
-   comgr's compilation cache hiding the dependency list) stays silent. One check per process. *)
-let hip_path_shadowed_tag = "hip: HIP_PATH's headers are not the ones hiprtc reads:"
+   [HIP_PATH] names an SDK while [ROCM_PATH] is unset or empty and comgr's own ROCm root is another
+   tree. That root is not knowable from here, so the check asks hiprtc which search directory a
+   compile with the caller's own options finds [hip/hip_fp16.h] through: the dependency list names a
+   header by the directory clang found it in, not by its realpath, so a [HIP_PATH] tree whose
+   [include/hip] links to the root's headers still tells apart. [HIP_PATH]'s include directory is
+   shadowed when that directory is another one the caller did not name with [-I] -- comgr's
+   [R/include]; a caller's own [-I] coming first is the caller's choice. Directories are compared by
+   realpath. When the dependency list is unavailable (the probe compile failed, or comgr's
+   compilation cache hides it), the warning states the precedence conditionally instead. The
+   once-flag is claimed only when the environment qualifies, so a process whose first compiles ran
+   under another environment is still checked. *)
+let hip_path_shadowed_tag = "hip: HIP_PATH's include directory may not be the one hiprtc reads:"
 
-let hip_path_shadowing ~options =
+let hip_path_environment () =
   let nonempty name = match Sys.getenv name with Some "" | None -> None | Some v -> Some v in
-  let real path = try Some (Unix.realpath path) with Unix.Unix_error _ -> None in
   match (nonempty "HIP_PATH", nonempty "ROCM_PATH") with
-  | Some hip_path, None ->
-      let expected = hip_path ^ "/include/" ^ sdk_marker_header in
-      Option.bind (real expected) ~f:(fun expected_real ->
-          match
-            Hiprtc.compile_to_code_with_includes
-              ~hip_src:("#include <" ^ sdk_marker_header ^ ">\n")
-              ~name:"ocannl_hip_path_probe.hip" ~options ~with_debug:false
-          with
-          | exception (Hiprtc.Hiprtc_error _ | Hiprtc.Library_not_found _) -> None
-          | code ->
-              Option.bind (Hiprtc.included_files code) ~f:(fun files ->
-                  List.find files ~f:(String.is_suffix ~suffix:("/" ^ sdk_marker_header)))
-              |> Option.bind ~f:(fun read ->
-                  match real read with
-                  | Some read_real when String.equal read_real expected_real -> None
-                  | _ -> Some (hip_path, expected, read)))
+  | Some hip_path, None -> Some hip_path
   | _ -> None
+
+let caller_include_dirs options =
+  let rec go = function
+    | "-I" :: dir :: rest -> dir :: go rest
+    | opt :: rest -> (
+        match String.chop_prefix opt ~prefix:"-I" with
+        | Some dir -> dir :: go rest
+        | None -> go rest)
+    | [] -> []
+  in
+  go options
+
+let hip_path_shadowing ~hip_path ~options =
+  let real path = try Some (Unix.realpath path) with Unix.Unix_error _ -> None in
+  let marker = "/hip/hip_fp16.h" in
+  let hip_include = hip_path ^ "/include" in
+  match real (hip_include ^ marker) with
+  | None -> `Not_shadowed
+  | Some _ -> (
+      let found_in =
+        match
+          Hiprtc.compile_to_code_with_includes
+            ~hip_src:("#include <" ^ String.drop_prefix marker 1 ^ ">\n")
+            ~name:"ocannl_hip_path_probe.hip" ~options ~with_debug:false
+        with
+        | code -> (
+            match Hiprtc.included_files code with
+            | None -> Error "its dependency list is unavailable"
+            | Some files -> (
+                match List.find_map files ~f:(String.chop_suffix ~suffix:marker) with
+                | Some dir -> Ok dir
+                | None -> Error "its dependency list names no hip/hip_fp16.h"))
+        | exception (Hiprtc.Hiprtc_error _ | Hiprtc.Library_not_found _) ->
+            Error "the probe compile failed"
+      in
+      match found_in with
+      | Error reason -> `Unobserved reason
+      | Ok dir ->
+          let named = List.filter_map (caller_include_dirs options) ~f:real in
+          let same a b = Option.equal String.equal (real a) (real b) in
+          if same dir hip_include then `Not_shadowed
+          else if Option.exists (real dir) ~f:(List.mem named ~equal:String.equal) then
+            `Not_shadowed
+          else `Shadowed (hip_include, dir))
 
 let hip_path_checked = Atomic.make false
 
 let warn_if_hip_path_shadowed ~options =
-  if Atomic.compare_and_set hip_path_checked false true then
-    Option.iter (hip_path_shadowing ~options) ~f:(fun (hip_path, expected, read) ->
-        Stdio.eprintf
-          "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty, and hiprtc read %s, not %s. \
-           comgr puts its own ROCm root's include directory ahead of HIP_PATH's as a system \
-           include, and clang drops the -I naming HIP_PATH's tree. Set ROCM_PATH to the same tree \
-           as HIP_PATH (gh-ocannl-2806).\n\
-           %!"
-          hip_path_shadowed_tag hip_path read expected)
+  match hip_path_environment () with
+  | Some hip_path when Atomic.compare_and_set hip_path_checked false true -> (
+      let remedy = "Set ROCM_PATH to the same tree as HIP_PATH (gh-ocannl-2806)." in
+      match hip_path_shadowing ~hip_path ~options with
+      | `Not_shadowed -> ()
+      | `Shadowed (hip_include, ahead) ->
+          Stdio.eprintf
+            "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty, and hiprtc searches %s ahead \
+             of %s: comgr puts its own ROCm root's include directory ahead of HIP_PATH's as system \
+             includes, and clang drops an -I naming HIP_PATH's tree. %s\n\
+             %!"
+            hip_path_shadowed_tag hip_path ahead hip_include remedy
+      | `Unobserved reason ->
+          Stdio.eprintf
+            "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty. comgr searches its own ROCm \
+             root's include directory ahead of HIP_PATH's, and clang drops an -I naming HIP_PATH's \
+             tree; hiprtc could not say which directory it finds hip/hip_fp16.h in (%s), so \
+             whether that root is another tree is unknown. If it is: %s\n\
+             %!"
+            hip_path_shadowed_tag hip_path reason remedy)
+  | _ -> ()
 
 (* The two guarded narrowing helpers HIP emits in place of a bare cast (gh-ocannl-647), as SOURCE
    TEXT, so a caller sweeping them sweeps the shipped definitions rather than a transcription of
@@ -1532,6 +1575,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
           in
           let hip_src = with_conditional_includes hip_src in
           let read_by arch =
+            warn_if_hip_path_shadowed ~options:(("--offload-arch=" ^ arch) :: options);
             match
               Hiprtc.compile_to_code_with_includes ~hip_src ~name:"ocannl_header_probe.hip"
                 ~options:(("--offload-arch=" ^ arch) :: options)

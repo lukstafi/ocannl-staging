@@ -1,3 +1,7 @@
-with HIP_PATH naming a copied SDK tree and ROCM_PATH unset, two HIP compiles print the shadowing warning exactly once, naming that tree's header: true
-with HIP_PATH naming a copied SDK tree and ROCM_PATH empty, two HIP compiles print the shadowing warning exactly once, naming that tree's header: true
-with ROCM_PATH naming the same tree as HIP_PATH, two HIP compiles succeed and print no shadowing warning: true
+with HIP_PATH naming a tree whose include/hip links to the SDK's and ROCM_PATH unset, two HIP compiles warn exactly once that comgr's root is searched ahead of that tree: true
+with HIP_PATH naming that tree and ROCM_PATH empty, two HIP compiles warn exactly once: true
+with HIP_PATH naming that tree and ROCM_PATH unset, a process that only completes a HIP timing identity warns exactly once: true
+with comgr's compilation cache on, a first process that populates it and a second each warn exactly once: true
+with ROCM_PATH naming the same tree as HIP_PATH, two HIP compiles succeed and warn nothing: true
+with HIP_PATH naming the SDK root comgr itself uses and ROCM_PATH unset, two HIP compiles warn nothing: true
+with HIP_PATH naming the SDK root and hip_extra_compile_options naming a separate tree with -I, two HIP compiles warn nothing: true

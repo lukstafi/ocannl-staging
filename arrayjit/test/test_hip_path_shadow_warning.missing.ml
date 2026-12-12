@@ -6,6 +6,4 @@ let unreachable _ = failwith "hip_path_shadow_warning: the hipjit-unavailable le
 let () =
   Hip_path_shadow_warning_claims.run
     ~leg:(Verdict.leg ~aggregation:`Environment ~when_:false ~on:"hipjit unavailable" ())
-    ~has_sdk_tree:unreachable
-    ~warns_once:(fun ~rocm_path:_ -> unreachable ())
-    ~silent:unreachable
+    ~has_sdk_tree:unreachable ~warns_once:unreachable ~silent:unreachable

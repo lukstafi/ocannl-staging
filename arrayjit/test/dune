@@ -276,6 +276,7 @@
    from
    (hipjit.hiprtc
     arrayjit.hip_backend
+    arrayjit.context
     ->
     test_hip_path_shadow_warning.real.ml)
    (-> test_hip_path_shadow_warning.missing.ml))))

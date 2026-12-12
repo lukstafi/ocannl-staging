@@ -101,7 +101,8 @@
   arrayjit.utils
   arrayjit.verdict
   hipjit_stub
-  hip_backend_stub_check))
+  hip_backend_stub_check
+  arrayjit.context))
 
 ; arrayjit/test: test_metal_alloc
 
