@@ -24,9 +24,9 @@ declare v700_src;
 === Scenario A: legitimate hoist (to_doc_cstyle, after) ===
 
 declare v700_src;
-  for i12 = 0 to 3 { v700_src := (v700_src + src[i12]); }
-  out1[0] := v700_src;
-  out2[0] := v700_src;
+  for i12 = 0 to 3 { v700_src := (v700_src + src[i12]); /* precision unsettled */ }
+  out1[0] := v700_src; /* precision unsettled */
+  out2[0] := v700_src; /* precision unsettled */
 
 === Scenario A: legitimate hoist (c_syntax pp_ll, after) ===
 float v700_src = (float)(0);

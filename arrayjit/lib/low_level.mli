@@ -2683,16 +2683,19 @@ val get_ident_within_code :
 
 val to_doc_cstyle :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
-(** Adheres more to the C syntax, outputs implicit type casts. Pure, like {!to_doc}. *)
+(** Adheres more to the C syntax, outputs implicit type casts. Pure, like {!to_doc}: a statement
+    whose node's precision is unsettled is shown at single precision and marked
+    [/* precision unsettled */]. *)
 
 val to_doc :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
 (** Adheres to the %cd syntax. Pure: printing writes no [debug] field (the text a routine log prints
     above each store is {!optimize}'s annotation), registers no code name (nodes are spelled as
-    {!get_ident_within_code} spells them, without its registration), and calls no
-    [Staged_compilation] callback, printing [/* staged compilation */] in its place. The [.ll] dumps
-    {!optimize} writes show the same text, except that there a callback's output is printed and the
-    minted names are registered. *)
+    {!get_ident_within_code} spells them, without its registration), calls no [Staged_compilation]
+    callback, printing [/* staged compilation */] in its place, and settles no precision: under
+    [output_prec_in_ll_files] an unsettled node prints [<unsettled>]. The [.ll] dumps {!optimize}
+    writes show the same text, except that there a callback's output is printed, the minted names
+    are registered and the printed precisions are forced. *)
 
 val fragment_transfer :
   into_fragment:bool ->

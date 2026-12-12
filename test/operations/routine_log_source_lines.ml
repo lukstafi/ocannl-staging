@@ -67,6 +67,27 @@ let () =
   p_none "printing a program registers a code name for neither twin" [ twin_in; twin_out ]
     ~f:(fun tn -> Option.is_some tn.Tn.code_name);
   p "printing a program calls no staged callback" (!printed_calls = 0);
+  (* Forcing a node's storage precision settles it, after which [Tn.update_prec] refuses a change. A
+     printer leaves a fresh node's precision open: [to_doc] reads it only under
+     [output_prec_in_ll_files], [to_doc_cstyle] for every store's C syntax. *)
+  let open_after_printing ~id ~label print =
+    let tn =
+      Tn.create (Tn.Default Ir.Ops.single) ~id ~label:[ label ]
+        ~unpadded_dims:(lazy [| n |])
+        ~padding:(lazy None)
+        ()
+    in
+    print (Ll_test.loop_n i n (Ll_test.set_at tn at value));
+    Result.is_ok (Result.try_with (fun () -> Tn.update_prec tn Ir.Ops.half))
+  in
+  p "printing a program in %cd syntax leaves its nodes' precision open"
+    (open_after_printing ~id:2660101 ~label:"rlsl_open_cd" (fun llc ->
+         Utils.with_stated_config
+           [ ("output_prec_in_ll_files", "true") ]
+           (fun () -> ignore (render (LL.to_doc () llc) : string))));
+  p "printing a program in C syntax leaves its nodes' precision open"
+    (open_after_printing ~id:2660102 ~label:"rlsl_open_c" (fun llc ->
+         ignore (render (LL.to_doc_cstyle () llc) : string)));
   (* The emitted text of a [Staged_compilation] is its callback's output, called by the renderer;
      annotating the stores must not call it an extra time. *)
   let optimized_calls, optimized_staged = counting_staged () in
