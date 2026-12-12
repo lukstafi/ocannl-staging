@@ -151,43 +151,57 @@ let strict_failure_classification =
    fatal arm is [must_propagate]. gh-ocannl-2821: a tagged body's failure travels as [Raised_at],
    which [protect] unwraps only at the top level, so inside a wrapper it would hide its payload: the
    predicates see through it too. *)
-let rec find_through_wrappers find exn =
-  match find exn with
+(* [find] is handed the phase of the nearest [Raised_at] enclosing the exception it is shown, if
+   any: where a wrapped failure was raised, for the fatal record (gh-ocannl-2821). *)
+let rec find_through_wrappers ?raised_phase find exn =
+  match find raised_phase exn with
   | Some _ as found -> found
   | None -> (
       match exn with
       | Exn.Finally (e, e') ->
-          Option.first_some (find_through_wrappers find e) (find_through_wrappers find e')
-      | Stdlib.Fun.Finally_raised e | Raised_at (_, e, _) -> find_through_wrappers find e
+          Option.first_some
+            (find_through_wrappers ?raised_phase find e)
+            (find_through_wrappers ?raised_phase find e')
+      | Stdlib.Fun.Finally_raised e -> find_through_wrappers ?raised_phase find e
+      | Raised_at (phase, e, _) -> find_through_wrappers ~raised_phase:phase find e
       | _ -> None)
 
 let through_finally_wrappers is_member exn =
-  Option.is_some (find_through_wrappers (fun e -> Option.some_if (is_member e) ()) exn)
+  Option.is_some (find_through_wrappers (fun _ e -> Option.some_if (is_member e) ()) exn)
 
-let is_oom_or_interrupt =
-  through_finally_wrappers (function Out_of_memory | Stdlib.Sys.Break -> true | _ -> false)
-
+let is_unwrapped_oom_or_interrupt = function Out_of_memory | Stdlib.Sys.Break -> true | _ -> false
 let is_unwrapped_assert_or_stack = function Assert_failure _ | Stack_overflow -> true | _ -> false
-let is_assert_or_stack = through_finally_wrappers is_unwrapped_assert_or_stack
 
-let is_link_floor_violation =
-  through_finally_wrappers (function Link_floor_violation _ -> true | _ -> false)
+let is_unwrapped_process_fatal exn =
+  is_unwrapped_oom_or_interrupt exn || is_unwrapped_assert_or_stack exn
+  || match exn with Link_floor_violation _ -> true | _ -> false
 
-let is_invalid_config =
-  through_finally_wrappers (function Utils.Invalid_config_value _ -> true | _ -> false)
+let is_unwrapped_must_propagate exn =
+  is_unwrapped_process_fatal exn
+  || match exn with Utils.Invalid_config_value _ -> true | _ -> false
 
-let is_process_fatal exn =
-  is_oom_or_interrupt exn || is_assert_or_stack exn || is_link_floor_violation exn
-
-let must_propagate exn = is_process_fatal exn || is_invalid_config exn
+let is_process_fatal = through_finally_wrappers is_unwrapped_process_fatal
+let must_propagate = through_finally_wrappers is_unwrapped_must_propagate
 
 (* [protect] makes a bare uncontainable [Cause_at] fatal; one beside a cleanup failure is fatal too
-   (gh-ocannl-2821), or the generic path would contain it as [Unclassified]. Returned so the fatal
-   record keeps the cause and the phase it was raised at, as the bare one's does. *)
+   (gh-ocannl-2821), or the generic path would contain it as [Unclassified]. *)
 let wrapped_uncontainable_cause =
-  find_through_wrappers (function
+  find_through_wrappers (fun _ -> function
     | Cause_at (phase, cause) when uncontainable phase cause -> Some (phase, cause)
     | _ -> None)
+
+(* What a fatal record reports for a wrapped failure, as it would for the evidence arriving bare: an
+   uncontainable cause with its own phase, else the phase of the [Raised_at] around a payload that
+   must propagate. [None] leaves the boundary's phase and no cause. *)
+let fatal_evidence exn =
+  match wrapped_uncontainable_cause exn with
+  | Some (phase, cause) -> Some (phase, Some cause)
+  | None ->
+      find_through_wrappers
+        (fun raised_phase e ->
+          if is_unwrapped_must_propagate e then Option.map raised_phase ~f:(fun p -> (p, None))
+          else None)
+        exn
 
 let is_compile_side = function
   | Lowering | Transform | Hardware_limits | Backend_codegen | Backend_compile | Backend_link ->
@@ -213,7 +227,11 @@ let unclassified phase exn =
   }
 
 let classify_raw ~strict ~classify_backend ~provenance ~phase ~candidate exn backtrace =
-  let fatal () = Fatal { exn; backtrace; phase; candidate; cause = None } in
+  (* The wrapper stays the exception, so a cleanup's failure is not lost. *)
+  let fatal () =
+    let phase, cause = Option.value (fatal_evidence exn) ~default:(phase, None) in
+    Fatal { exn; backtrace; phase; candidate; cause }
+  in
   (* The cache-replay exception covers the replay's own assertion only, contained so the stale entry
      is evicted: a wrapped one was raised with a cleanup failure, which a stale entry does not
      explain, so it is fatal under every provenance. *)
@@ -226,13 +244,11 @@ let classify_raw ~strict ~classify_backend ~provenance ~phase ~candidate exn bac
      compile-side branch below would -- the search runs on, crowning candidates that never read the
      key, as though the setting had been honored. *)
   | _ when must_propagate exn && not bare_replay_assert_or_stack -> fatal ()
-  | _ when Option.is_some (wrapped_uncontainable_cause exn) ->
-      let cause_phase, cause = Option.value_exn (wrapped_uncontainable_cause exn) in
-      (* The wrapper stays the exception, so the cleanup's failure is not lost. *)
-      Fatal { exn; backtrace; phase = cause_phase; candidate; cause = Some cause }
-  (* The two typed arms match a bare exception only (gh-ocannl-2821). Inside [Exn.Finally] or
-     [Fun.Finally_raised] the typed cause explains one failure and leaves the cleanup's unexplained,
-     so the wrapper takes the generic path below, [Fatal] wherever an unrecognized failure is (a
+  | _ when Option.is_some (wrapped_uncontainable_cause exn) -> fatal ()
+  (* The two typed arms match a bare exception only (gh-ocannl-2821). Inside [Exn.Finally] the typed
+     cause explains one of two failures and leaves the other unexplained; [Fun.Finally_raised]
+     exposes only the cleanup's exception, so whether the body also failed is unknown. Either way
+     the wrapper takes the generic path below, [Fatal] wherever an unrecognized failure is (a
      launch-side or strict phase), as the wrapped cache-replay assertion does. *)
   (* gh-ocannl-1326: typed at the allocator, so no backend classifier is consulted (HIP has none),
      and an allocation the device refused precedes any dispatch whatever the phase. *)

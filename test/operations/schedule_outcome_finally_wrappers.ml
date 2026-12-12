@@ -195,6 +195,19 @@ let () =
        (through_protect (fun () ->
             Exn.protect ~f:(tagged Outcome.Launch Stdlib.Sys.Break) ~finally:(fun () ->
                 raise ordinary_cleanup))));
+  (* The record names the phase the payload was tagged at, not the boundary's [Transform]: it is
+     what a [Search_died] report says the search died in. *)
+  p "protect at Transform: Exn.Finally (Raised_at (Launch, Sys.Break), ordinary) records Launch"
+    (match
+       Outcome.protect ~strict:false
+         ~classify_backend:(fun _ _ -> None)
+         ~provenance:Outcome.Candidate ~phase:Transform
+         (fun () ->
+           Exn.protect ~f:(tagged Outcome.Launch Stdlib.Sys.Break) ~finally:(fun () ->
+               raise ordinary_cleanup))
+     with
+    | Error (Outcome.Fatal { phase = Launch; cause = None; exn = Exn.Finally _; _ }) -> true
+    | _ -> false);
   p "protect: Fun.Finally_raised (Raised_at Invalid_config_value) is fatal"
     (is_fatal
        (through_protect (fun () ->
@@ -251,16 +264,35 @@ let () =
     | Error (Outcome.Fatal { phase = Backend_link; cause = Some cause; exn = Exn.Finally _; _ }) ->
         Outcome.equal_cause cause uncontainable_cause
     | _ -> false);
+  (* Both fatal at once: a tagged [Backend_compile] body whose link-side rejection meets a cleanup
+     raising [Out_of_memory] (a census's recording cleanup around a cc load). The record keeps the
+     uncontainable cause and its phase, not the tag's phase with no cause. *)
+  p
+    "protect: Raised_at (Backend_compile, Exn.Finally (uncontainable Cause_at, Out_of_memory)) \
+     records the cause"
+    (match
+       Outcome.protect ~strict:false
+         ~classify_backend:(fun _ _ -> None)
+         ~provenance:Outcome.Candidate ~phase:Transform
+         (fun () ->
+           Outcome.tag Outcome.Backend_compile (fun () ->
+               Exn.protect
+                 ~f:(fun () -> raise (Outcome.Cause_at (Backend_link, uncontainable_cause)))
+                 ~finally:(fun () -> raise Out_of_memory)))
+     with
+    | Error (Outcome.Fatal { phase = Backend_link; cause = Some cause; exn = Exn.Finally _; _ }) ->
+        Outcome.equal_cause cause uncontainable_cause
+    | _ -> false);
   p "protect control: Exn.Finally (containable Cause_at, ordinary) is contained"
     (String.equal "contained" (at_link (wrapped containable_cause)))
 
 (* gh-ocannl-2821, the typed declines: [Device_memory_exhausted] and [Wait_bound_expired] are
-   classified by their own arms, before the backend's classifier, only when they arrive bare. A
-   wrapper is two failures, and the typed cause explains one of them: the cleanup failure beside it
-   is unexplained, so a wrapped typed decline takes the generic path, as a wrapped cache-replay
-   assertion does above. Where an ordinary failure would be fatal -- at [Launch], with no backend
-   classifier, and in a strict compile-side phase -- so is the wrapper; the bare exception is the
-   control showing the typed arm applies. *)
+   classified by their own arms, before the backend's classifier, only when they arrive bare.
+   [Exn.Finally] is two failures, and the typed cause explains one of them; [Fun.Finally_raised]
+   exposes only the cleanup's exception, so whether the body also failed is unknown. A wrapped typed
+   decline takes the generic path, as a wrapped cache-replay assertion does above. Where an ordinary
+   failure would be fatal -- at [Launch], with no backend classifier, and in a strict compile-side
+   phase -- so is the wrapper; the bare exception is the control showing the typed arm applies. *)
 let () =
   let exhausted =
     Outcome.Device_memory_exhausted

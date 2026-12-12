@@ -198,10 +198,11 @@ exception
     compile's delta, a transfer's destination — reports it in one backend-independent shape.
     {!protect} classifies it as a contained {!Resource_exceeded} [Device_memory] decline with
     [No_device_writes], whatever the backend's own classifier says (an allocation precedes any
-    dispatch) -- when it arrives bare: inside [Base.Exn.Finally] or [Stdlib.Fun.Finally_raised] the
-    cleanup's failure is unexplained, and the wrapper is classified as any other exception
-    (gh-ocannl-2821); {!Autotune.tune} refuses a whole search when its baseline compile, one
-    candidate's footprint, meets it. *)
+    dispatch) -- when it arrives bare. Inside [Base.Exn.Finally] it explains one of two failures;
+    [Stdlib.Fun.Finally_raised] exposes only the cleanup's exception, so whether the body also
+    failed is unknown. Either wrapper is classified as any other exception (gh-ocannl-2821);
+    {!Autotune.tune} refuses a whole search when its baseline compile, one candidate's footprint,
+    meets it. *)
 
 val wait_bound_stage : string
 (** The stage of a {!Wait_bound_expired} rejection (gh-ocannl-2134). *)
