@@ -1412,6 +1412,18 @@ files.
   application's tile record, so a bare `op_legality` of one op does not see it (`Op_unknown`: the
   tile is `Local` scratch, which `loops_independent` cannot prove illegal); `schedule_legality`
   does. Compile gates stay as backstops. `privatize_recheck`.
+- **The oracle's race proof and the C pragma fallback share one effect gate** (gh-ocannl-2822):
+  `Schedule.loop_verdict` reads both halves of `Low_level.affine_relations` and downgrades a proof
+  over the access rows to `Op_unknown` when the loop holds `Staged_compilation` (accesses not
+  enumerated) or writes a scope local bound outside it (a value carried across iterations; a local
+  the body binds is fresh per iteration). A hardware op beside staged code anywhere in the routine
+  is `Op_unknown` too (the cross-nest table cannot see the callback). Barriers and `Tile_mma` stay
+  `loop_iterations_independent`'s own refusals: they hide no memory traffic, they are constructs a
+  SIMD pragma cannot hold. Before the move only the pragma saw these effects, so `op_legality`
+  answered `Op_legal` for a `Workgroup` retype of a loop accumulating into an outer
+  `Declare_local`. A rendered hardware binding of such a loop is still accepted downstream
+  (`apply` does not consult the oracle): gh-ocannl-1463. `cpu_vectorized` pins the verdicts on
+  fixtures whose carried values it executes.
 - Autotune fault injection keyed by ATTEMPT INDEX (`Autotune.on_candidate_attempt`) is
   backend-dependent and silently vacuous: how many attempts precede an arm's first *timed* candidate
   varies. On Metal a small matmul's materialize-all arm has a baseline binding no hardware dimension
