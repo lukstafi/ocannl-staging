@@ -20,6 +20,12 @@ independent twin matches the materialized serial loop: true
 independent twin keeps the pragma fallback where the backend has one: true
 independent twin is proven independent: true
 staged code leaves the twin's independence unproven: true
+Workgroup retype of the independent twin is proven legal: true
+staged code in the loop leaves its Workgroup retype unproven: true
+staged code beside the loop leaves its Grid retype unproven: true
+staged code beside the loop keeps its Vectorized retype proven: true
+staged code keeps a proven same-cell collision illegal: true
+staged code keeps the pragma query's same-cell collision illegal: true
 serial loop carries the outer local into the next iteration: true
 serial loop leaves the outer local at its last write: true
 outer scope local: y matches the materialized serial loop: true
@@ -27,3 +33,6 @@ outer scope local: its final value matches the materialized serial loop: true
 outer scope local renders with no independence pragma: true
 inner scope local: y matches the materialized serial loop: true
 inner scope local keeps the pragma fallback where the backend has one: true
+outer scope local leaves a Workgroup retype unproven: true
+inner scope local keeps a Workgroup retype proven: true
+inner scope local: the Workgroup retype matches the materialized serial loop: true

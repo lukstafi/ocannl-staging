@@ -305,24 +305,67 @@ let () =
     (Bool.equal on_cpu (not (pragma_free "independent_vec")));
   (* The proof is only as wide as the access rows: an opaque callback's loads and stores are not
      among them, so staged code beside the twin's statements must leave independence unproven. *)
-  let verdict ~staged =
-    let i = sym () in
+  let twin_stmts i =
     let at_i = iter i in
-    let stmts =
-      seq
-        (set_at y at_i (add (get w [| aff [ (2, i) ] 0 |]) (tick i)))
-        (set_at x at_i (mul (c 10.) (tick i)))
-    in
-    let body =
-      if staged then seq stmts (LL.Staged_compilation (fun () -> PPrint.empty)) else stmts
-    in
+    seq
+      (set_at y at_i (add (get w [| aff [ (2, i) ] 0 |]) (tick i)))
+      (set_at x at_i (mul (c 10.) (tick i)))
+  in
+  let staged = LL.Staged_compilation (fun () -> PPrint.empty) in
+  let verdict ~staged:with_staged =
+    let i = sym () in
+    let stmts = twin_stmts i in
+    let body = if with_staged then seq stmts staged else stmts in
     Sched.loop_iterations_independent ~plc:(Ir.Tnode.Placements.create ())
       (loop_n ~axis:LL.Vectorized i n body)
   in
   p "independent twin is proven independent"
     (Sched.equal_op_verdict Sched.Op_legal (verdict ~staged:false));
   p "staged code leaves the twin's independence unproven"
-    (match verdict ~staged:true with Sched.Op_unknown _ -> true | _ -> false)
+    (match verdict ~staged:true with Sched.Op_unknown _ -> true | _ -> false);
+  (* gh-ocannl-2822: the schedule oracle's retypes ask the same proof. A hardware retype also runs
+     the loop beside its sibling statements, so staged code outside the loop leaves a [Grid] retype
+     unproven while a [Vectorized] one, which keeps program order between statements, stays proven;
+     and staged code never weakens a proven collision (a fixed-cell write) to unknown. *)
+  let fixture ~name scoped =
+    let i = sym () in
+    (optimize_scoped ~materialized:[ x; y; w ] ~name ~raw:(loop_n i n (twin_stmts i)) (scoped i), i)
+  in
+  let oracle ~name ~ty scoped =
+    let optimized, i = fixture ~name scoped in
+    Sched.op_legality optimized (Sched.Retype { axis = i; ty })
+  in
+  let is_unknown = function Sched.Op_unknown _ -> true | _ -> false in
+  p "Workgroup retype of the independent twin is proven legal"
+    (Sched.equal_op_verdict Sched.Op_legal
+       (oracle ~name:"oracle_plain" ~ty:LL.Workgroup (fun i -> loop_n i n (twin_stmts i))));
+  p "staged code in the loop leaves its Workgroup retype unproven"
+    (is_unknown
+       (oracle ~name:"oracle_staged_in" ~ty:LL.Workgroup (fun i ->
+            loop_n i n (seq (twin_stmts i) staged))));
+  p "staged code beside the loop leaves its Grid retype unproven"
+    (is_unknown
+       (oracle ~name:"oracle_staged_beside" ~ty:LL.Grid (fun i ->
+            seq (loop_n i n (twin_stmts i)) staged)));
+  p "staged code beside the loop keeps its Vectorized retype proven"
+    (Sched.equal_op_verdict Sched.Op_legal
+       (oracle ~name:"oracle_staged_beside_vec" ~ty:LL.Vectorized (fun i ->
+            seq (loop_n i n (twin_stmts i)) staged)));
+  (* The pragma query reads the same fixture: its own refusals (a barrier, a tile MMA) come first,
+     staged code does not mask the collision there either. *)
+  let collision, ci =
+    fixture ~name:"oracle_staged_collision" (fun i ->
+        loop_n i n (seq (set_at y (fixed 0) (tick i)) staged))
+  in
+  let is_illegal = function
+    | Sched.Op_illegal _ -> true
+    | Sched.Op_legal | Sched.Op_unknown _ -> false
+  in
+  p "staged code keeps a proven same-cell collision illegal"
+    (is_illegal (Sched.op_legality collision (Sched.Retype { axis = ci; ty = LL.Workgroup })));
+  p "staged code keeps the pragma query's same-cell collision illegal"
+    (is_illegal
+       (Sched.loop_iterations_independent ~plc:collision.LL.optimize_ctx.placements collision.LL.llc))
 
 (* A scope local bound outside the loop carries a value from each iteration into the next: [y[i] =
    s; s = i + 1] stores 100 (the value before the loop) and then [i] at every later [i], and [s]
@@ -339,7 +382,7 @@ let () =
   let local_tn = node ~dims:[| 1 |] "outer_local_s" in
   List.iter [ y; out ] ~f:materialize;
   virtualize local_tn;
-  let run ~name ~outer axis =
+  let build ?(tail = true) ~name ~outer axis =
     let i = sym () in
     let at_i = iter i in
     let raw = seq (loop_n i n (set_at y at_i (tick i))) (set_at out (fixed 0) (c 0.)) in
@@ -353,14 +396,23 @@ let () =
                 (loop_n ~axis i n (seq (set_at y at_i (LL.Get_local s)) (LL.Set_local (s, tick i))))
                 (set_at out (fixed 0) (LL.Get_local s))))
       else
-        seq
-          (loop_n ~axis i n
-             (seq (declare_local s)
-                (seq (LL.Set_local (s, tick i)) (set_at y at_i (LL.Get_local s)))))
-          (set_at out (fixed 0) (c 0.))
+        let loop =
+          loop_n ~axis i n
+            (seq (declare_local s)
+               (seq (LL.Set_local (s, tick i)) (set_at y at_i (LL.Get_local s))))
+        in
+        if tail then seq loop (set_at out (fixed 0) (c 0.)) else loop
     in
-    let optimized = optimize_scoped ~materialized:[ y; out ] ~name ~raw scoped in
+    (optimize_scoped ~materialized:[ y; out ] ~name ~raw scoped, i)
+  in
+  let run ~name ~outer axis =
+    let optimized, _ = build ~name ~outer axis in
     execute ~name optimized ~seed:[ (y, blank n); (out, blank 1) ] ~read:[ y; out ]
+  in
+  (* gh-ocannl-2822: what the oracle says of a [Workgroup] retype of the serial loop. *)
+  let workgroup_retype ~name ~outer =
+    let optimized, i = build ~name ~outer LL.Serial in
+    Sched.op_legality optimized (Sched.Retype { axis = i; ty = LL.Workgroup })
   in
   let pragma_free name =
     not (String.is_substring (Generated.main_logic (Generated.read name)) ~substring:"#pragma")
@@ -383,4 +435,23 @@ let () =
   p_close "inner scope local: y matches the materialized serial loop" (List.hd_exn twin)
     (List.hd_exn twin_serial) ~tol:(fun _ -> 0.);
   p "inner scope local keeps the pragma fallback where the backend has one"
-    (Bool.equal on_cpu (not (pragma_free "inner_local_vec")))
+    (Bool.equal on_cpu (not (pragma_free "inner_local_vec")));
+  p "outer scope local leaves a Workgroup retype unproven"
+    (match workgroup_retype ~name:"outer_local_oracle" ~outer:true with
+    | Sched.Op_unknown _ -> true
+    | Sched.Op_legal | Sched.Op_illegal _ -> false);
+  (* The retype the oracle proves is the one applied and executed: one iteration per hardware lane
+     where the backend has lanes. Without the trailing [out] store, which no hardware dimension
+     would cover. *)
+  let inner_serial, inner_i = build ~tail:false ~name:"inner_local_wg" ~outer:false LL.Serial in
+  let retype = Sched.Retype { axis = inner_i; ty = LL.Workgroup } in
+  p "inner scope local keeps a Workgroup retype proven"
+    (Sched.equal_op_verdict Sched.Op_legal (Sched.op_legality inner_serial retype));
+  let workgroup =
+    execute ~name:"inner_local_wg"
+      (Sched.apply [ retype ] inner_serial)
+      ~seed:[ (y, blank n); (out, blank 1) ]
+      ~read:[ y ]
+  in
+  p_close "inner scope local: the Workgroup retype matches the materialized serial loop"
+    (List.hd_exn workgroup) (List.hd_exn twin_serial) ~tol:(fun _ -> 0.)
