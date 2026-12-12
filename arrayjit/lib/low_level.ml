@@ -7139,6 +7139,7 @@ let narrowing_read ~scope_prec (llsc : scalar_t) =
    annotation would also set the precision the arithmetic computes at. *)
 let rounds_stored_value = function
   | Get _ | Get_dynamic _ | Get_merge_buffer _ | Get_local _ | Local_scope _ | Constant _
+  | Constant_bits _
   | Unop (Round_prec, _) ->
       true
   | _ -> false
@@ -15460,45 +15461,57 @@ let canonicalize_sub_accumulations (llc : t) : t =
   in
   go ~enclosing_for:[] llc
 
-(* gh-ocannl-2811: a narrow node's store that selects with [Where] reads its selected values as the
-   store rounds them. Rounding commutes with selection, so a narrowing read in an arm -- one
-   {!narrows_into} the node's precision, through projections and nested [Where]s, never under an
-   operator -- is a narrowing read of the node (gh-ocannl-1866), and gets its [Round_prec] here, in
-   the producer's own code, before any placement or reader sees it. The materialized store then
-   rounds once where it would have rounded the arm too, and a virtual node holds the rounded value
-   wherever it is inlined, whichever arms a reader's replay elides and whatever a later write of the
-   same node observes. Before, a virtual node held the unrounded value wherever the backend computes
-   the format wider, and a materialized store rounded an arm wider than the compute precision twice
-   (f64 through f32). An integer literal ([Constant_bits]) the format cannot hold becomes its
-   rounded [Constant]; a [Constant] is rounded at lowering (gh-ocannl-2046). An arm computing
-   anything, [Max] or [Relu] included, is gh-ocannl-1965's: a virtual node keeps it at the compute
-   precision. A store whose value is not a selection is a cast, or arithmetic, and keeps its own
-   rules. *)
+(* gh-ocannl-2811: a narrow node's store whose value only selects -- a [Where] tree, through
+   projections, whose leaves are each a read or a literal -- and selects at least one value that
+   narrows into the node (a read {!narrows_into} its precision, or an integer literal it may not
+   hold) rounds whichever value it selects, in either placement. Rounding commutes with selection,
+   so the store's own rounding is a rounding of each read and integer leaf, and it is written here,
+   in the producer's code, before any placement or reader sees it: every placement, every reader
+   (whichever arms its replay elides) and every later write of the node then observes the stored
+   value. A leaf of the node's own precision is rounded too, since it may read a virtual node whose
+   arithmetic computes wider (gh-ocannl-2809 inlines it under the rounding). Each leaf converts
+   directly, as a narrowing read does: a materialized store of an f64 or integer leaf used to
+   convert through the compute precision first, rounding twice; an integer literal ([Constant_bits])
+   keeps its int64 conversion, the backend's exact codec, and a [Constant] is rounded at lowering
+   (gh-ocannl-2046). A [Where] with an arm computing anything, a [Max] or a [Relu] included, is
+   arithmetic: gh-ocannl-1965's, untouched. *)
 let round_selected_reads (llc : t) : t =
-  let rec arm ~prec ((v, _) as a : scalar_arg) : scalar_arg =
+  let selection ~prec v =
+    (* [Some narrowing] over a [Where] tree of reads and literals, [None] for anything computed. A
+       literal condition selects one arm only: the other is never a value of the node. *)
+    let rec leaves v =
+      match strip_projections v with
+      | Ternop (Where, (Constant c, _), (a, _), (b, _)) -> leaves (if Float.(c <> 0.) then a else b)
+      | Ternop (Where, _, (a, _), (b, _)) -> Option.map2 (leaves a) (leaves b) ~f:( || )
+      | Constant _ -> Some false
+      | Constant_bits b ->
+          let x = Int64.to_float b in
+          let exact = Float.(abs x <= ldexp 1. 53) && Float.equal (Ops.round_to_prec prec x) x in
+          Some (not exact)
+      | v -> Option.map (stored_read_prec v) ~f:(fun from -> narrows_into ~from ~to_:prec)
+    in
+    match strip_projections v with
+    | Ternop (Where, _, _, _) -> Option.value (leaves v) ~default:false
+    | _ -> false
+  in
+  let rec round_leaves ~prec ((v, ann) as a : scalar_arg) : scalar_arg =
     match v with
-    | Ternop (Where, c, x, y) -> (Ternop (Where, c, arm ~prec x, arm ~prec y), prec)
-    | Unop (Identity, x) -> (Unop (Identity, arm ~prec x), prec)
-    | Binop (Arg1, x, y) -> (Binop (Arg1, arm ~prec x, y), prec)
-    | Binop (Arg2, x, y) -> (Binop (Arg2, x, arm ~prec y), prec)
-    | Constant_bits b ->
-        let x = Int64.to_float b in
-        let rounded = Ops.round_to_prec prec x in
-        if Int64.equal (Int64.of_float_unchecked x) b && Float.equal rounded x then a
-        else (Constant rounded, prec)
-    | _ -> (
-        match stored_read_prec v with
-        | Some from when narrows_into ~from ~to_:prec -> (Unop (Round_prec, (v, prec)), prec)
-        | _ -> a)
+    | Ternop (Where, c, x, y) -> (Ternop (Where, c, round_leaves ~prec x, round_leaves ~prec y), ann)
+    | Unop (Identity, x) -> (Unop (Identity, round_leaves ~prec x), ann)
+    | Binop (Arg1, x, y) -> (Binop (Arg1, round_leaves ~prec x, y), ann)
+    | Binop (Arg2, x, y) -> (Binop (Arg2, x, round_leaves ~prec y), ann)
+    | Unop (Round_prec, (_, t)) when Ops.equal_prec t prec -> a
+    | Constant_bits _ -> (Unop (Round_prec, (v, prec)), prec)
+    | _ when Option.is_some (stored_read_prec v) -> (Unop (Round_prec, (v, prec)), prec)
+    (* A [Constant], or an arm a literal condition never takes. *)
+    | _ -> a
   in
   let rec stmt (c : t) : t =
     match c with
-    | Set ({ tn; llsc; _ } as set) when Ops.is_narrow_float (Lazy.force tn.Tn.storage_prec) -> (
-        match strip_projections llsc with
-        | Ternop (Where, _, _, _) ->
-            let prec = Lazy.force tn.Tn.storage_prec in
-            Set { set with llsc = fst (arm ~prec (llsc, prec)) }
-        | _ -> c)
+    | Set ({ tn; llsc; _ } as set) when Ops.is_narrow_float (Lazy.force tn.Tn.storage_prec) ->
+        let prec = Lazy.force tn.Tn.storage_prec in
+        if selection ~prec llsc then Set { set with llsc = fst (round_leaves ~prec (llsc, prec)) }
+        else c
     | Seq (a, b) -> Seq (stmt a, stmt b)
     | For_loop ({ body; _ } as l) -> For_loop { l with body = stmt body }
     | If ({ body; _ } as g) -> If { g with body = stmt body }

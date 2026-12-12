@@ -34,14 +34,18 @@
    structurally too).
 
    - leg 8 (gh-ocannl-2811), a node with no rounded read that SELECTS among f32 reads, [u = where(m,
-   v, y)]: the producer's store reads each narrowing arm rounded, so the inlined node holds what the
-   store does. Executed against materialized twins: a selection whose arithmetic arm a literal
-   condition never takes; a producer scattered at [2 oh + wh] and read linearly (its replay writes a
-   zero first, then the selection under a range guard); an integer literal f16 cannot hold; two
+   v, y)]: the producer's store rounds each read and integer leaf of a selection that narrows, so
+   the inlined node holds what the store does. Executed against materialized twins: a selection
+   whose arithmetic arm a literal condition never takes; a producer scattered at [2 oh + wh] and
+   read linearly (its replay writes a zero first, then the selection under a range guard); two
    readers of one cell, the full range and a fixed index whose replay elides an arm; a second write
-   whose condition reads the first; and an f64 arm a fixed-index reader folds to (on a backend
-   computing f64). Pinned structurally: each narrowing arm is rounded, an arithmetic arm is not
-   (gh-ocannl-1965), nor a read that does not narrow. *)
+   whose condition reads the first; an f64 leaf a fixed-index reader folds to (on a backend
+   computing f64); and integer leaves converted once: an int64 literal above a bf16 midpoint that
+   f64 cannot see, one f16 holds as its cutoff 16384, and an int32 load above a bf16 midpoint that
+   f32 lands on. A selection with a reachable arithmetic arm is arithmetic, gh-ocannl-1965's:
+   executed, it holds the selected read as the backend computes the format. Pinned structurally:
+   both f32 reads are rounded, nothing in a selection with an arithmetic arm, nor reads that do not
+   narrow. *)
 
 (* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
    constant that feeds no sum *)
@@ -357,8 +361,8 @@ let () =
       | _ -> false)
   in
   p "rrp_selection: both f32 arms are read rounded" (roundings ~first_id:10240 ~arm:f32_reads = 2);
-  p "rrp_selection: an arithmetic arm is not rounded (gh-ocannl-1965), the read beside it is"
-    (roundings ~first_id:10250 ~arm:(fun ~v ~y ~w:_ -> (Ll_test.add_own v v, y)) = 1);
+  p "rrp_selection: a selection with an arithmetic arm is arithmetic (gh-ocannl-1965), not rounded"
+    (roundings ~first_id:10250 ~arm:(fun ~v ~y ~w:_ -> (Ll_test.add_own v v, y)) = 0);
   p "rrp_selection: a selection of reads that do not narrow is not rounded"
     (roundings ~first_id:10260 ~arm:(fun ~v:_ ~y:_ ~w -> (w, Ll_test.c 0.)) = 0)
 
@@ -509,4 +513,95 @@ let () =
     ~want:
       (Array.init n ~f:(fun i ->
            if i < 4 || i = n - 1 then 3. *. (1. +. Float.ldexp 1. (-10)) else 0.))
-    ()
+    ();
+  (* [u_bf16 = where(m, 2^62 + 2^54 + 1, z)]: one above a bf16 midpoint, which f64 cannot hold, so
+     only the int64 conversion rounds it up. *)
+  let big = Int64.(shift_left 1L 62 + shift_left 1L 54 + 1L) in
+  let big_rounded = Float.(ldexp 1. 62 + ldexp 1. 55) in
+  check ~label:"rrp_selection_int64_midpoint" ~first_id:10420
+    ~build:(fun ~node ->
+      let m = node "bm" and z = node ~prec:Ops.bfloat16 "bz" in
+      let u = node ~prec:Ops.bfloat16 "bu" and out = node "bout" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.set_at u (Ll_test.iter k)
+                (Ll_test.where_own (at m k) (LL.Constant_bits big) (at z k))))
+          (Ll_test.loop_n i n (times_three ~u ~out i))
+      in
+      (u, [ (m, Array.create ~len:n 1.); (z, Array.create ~len:n 0.) ], out, llc))
+    ~want:(Array.create ~len:n (3. *. big_rounded))
+    ~wrong:(Array.create ~len:n (3. *. Float.ldexp 1. 62))
+    ();
+  (* [u = where(m, 16385, z)]: f16 holds it as 16384, the default constant cutoff, which a rounded
+     [Constant] would be refused at. *)
+  check ~label:"rrp_selection_integer_cutoff" ~first_id:10440
+    ~build:(fun ~node ->
+      let m = node "cm2" and z = node ~prec:half "cz2" in
+      let u = node ~prec:half "cu2" and out = node "cout2" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.set_at u (Ll_test.iter k)
+                (Ll_test.where_own (at m k) (LL.Constant_bits 16385L) (at z k))))
+          (Ll_test.loop_n i n (times_three ~u ~out i))
+      in
+      (u, [ (m, Array.create ~len:n 1.); (z, Array.create ~len:n 0.) ], out, llc))
+    ~want:(Array.create ~len:n (3. *. 16384.))
+    ~wrong:(Array.create ~len:n (3. *. 16385.))
+    ();
+  (* [u_bf16 = where(m, i, 0)], [i] int32 holding [2^24 + 2^16 + 1]: one above a bf16 midpoint.
+     Through f32 it lands on that midpoint and rounds to even, [2^24]; converted once it rounds
+     up. *)
+  let i32 = Float.(ldexp 1. 24 + ldexp 1. 16 + 1.) in
+  check ~label:"rrp_selection_int32_midpoint" ~first_id:10460
+    ~build:(fun ~node ->
+      let m = node "jm" and j = node ~prec:Ops.int32 "ji" in
+      let u = node ~prec:Ops.bfloat16 "ju" and out = node "jout" in
+      let k = Ll_test.sym () and i = Ll_test.sym () in
+      let llc =
+        Ll_test.seq
+          (Ll_test.loop_n k n
+             (Ll_test.set_at u (Ll_test.iter k)
+                (Ll_test.where_own (at m k) (at j k) (Ll_test.c 0.))))
+          (Ll_test.loop_n i n (times_three ~u ~out i))
+      in
+      (u, [ (m, Array.create ~len:n 1.); (j, Array.create ~len:n i32) ], out, llc))
+    ~want:(Array.create ~len:n (3. *. Float.(ldexp 1. 24 + ldexp 1. 17)))
+    ~wrong:(Array.create ~len:n (3. *. Float.ldexp 1. 24))
+    ();
+  (* [u = where(m, v + v, y)], the mask selecting [y]: a selection with a reachable arithmetic arm
+     is arithmetic (gh-ocannl-1965), so the virtual node holds [y] as the backend computes f16 --
+     [y] itself where that is wider, rounded where it is not. *)
+  let wider =
+    not (Ops.equal_prec ((Context.codegen_capabilities (Context.auto ())).compute_prec half) half)
+  in
+  let u, inputs, out, llc =
+    let node = node_maker ~first_id:10480 in
+    let m = node "am" and v = node "av" and y = node "ay" in
+    let u = node ~prec:half "au" and out = node "aout" in
+    let k = Ll_test.sym () and i = Ll_test.sym () in
+    let llc =
+      Ll_test.seq
+        (Ll_test.loop_n k n
+           (Ll_test.set_at u (Ll_test.iter k)
+              (Ll_test.where_own (at m k) (Ll_test.add_own (at v k) (at v k)) (at y k))))
+        (Ll_test.loop_n i n (times_three ~u ~out i))
+    in
+    (u, [ (m, Array.create ~len:n 0.); (v, v_seed); (y, v_seed) ], out, llc)
+  in
+  Ll_test.virtualize u;
+  let _, got =
+    with_pinned_virtualize_settings (fun () ->
+        Ll_test.optimize_and_execute ~materialized:(out :: List.map inputs ~f:fst)
+          ~name:"rrp_selection_arithmetic" llc
+          ~seed:(inputs @ [ (out, Ll_test.blank n) ])
+          ~read:[ out ])
+  in
+  p_all2
+    "rrp_selection_arithmetic: the virtual node holds the selected read as the backend computes f16"
+    (List.hd_exn got)
+    (Array.init n ~f:(fun i -> 3. *. if wider then v_seed.(i) else whole i))
+    ~f:Float.equal

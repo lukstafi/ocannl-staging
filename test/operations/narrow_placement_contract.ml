@@ -172,8 +172,8 @@ let reduction prec ~accum_wider =
     ~materialized:(if accum_wider then 1. +. u else 1.)
     ~virtual_:(if accum_wider then 1. +. (2. *. e) else 1.)
 
-(* gh-ocannl-2811: a [where] selecting a read that narrows does no arithmetic, so the selected value
-   is a narrowing read: rounding commutes with selection, and the store reads that arm rounded
+(* gh-ocannl-2811: a [where] selecting among reads, one of them narrowing, does no arithmetic, so it
+   is a narrowing read: rounding commutes with selection, and the store rounds each read it selects
    ([Low_level.round_selected_reads]). It rounds in either placement on every backend. *)
 let selection_of ~prec ~mask ~then_ ~else_ =
   let p = NTDSL.O.where mask then_ else_ in
@@ -243,15 +243,15 @@ let fractional_mask prec ~wider =
   pf "%s, read in an f32 slot: the virtual twin equals the materialized one" name
     Float.(virtual_ = materialized)
 
-(* Beside an arm of virtual arithmetic of the node's own precision, the f32 read still rounds when
-   selected. Selected, the virtual sum is virtual arithmetic: gh-ocannl-1965's, held unrounded where
-   the backend computes wider. *)
-let selection_over_virtual_arithmetic prec ~wider =
+(* An arm reading virtual arithmetic of the node's own precision is still a read. Whichever arm is
+   selected, the selection rounds: the f32 load's excess, and the virtual sum's, which the sum holds
+   unrounded where the backend computes wider (gh-ocannl-1965) until the selection rounds it. *)
+let selection_over_virtual_arithmetic prec =
   let name = Ops.prec_string prec in
   let e = excess prec in
   List.iter
-    [ ("the f32 arm", 1., 1.); ("the virtual arithmetic arm", 0., if wider then 1. +. e else 1.) ]
-    ~f:(fun (arm, m, virtual_) ->
+    [ ("the f32 arm", 1.); ("the virtual arithmetic arm", 0.) ]
+    ~f:(fun (arm, m) ->
       check
         (name ^ " selection of " ^ arm ^ " over virtual arithmetic, read in an f32 slot")
         ~node:(fun () ->
@@ -260,7 +260,7 @@ let selection_over_virtual_arithmetic prec ~wider =
           selection_of ~prec ~mask:(leaf ~prec:Ops.single "m" m)
             ~then_:(leaf ~prec:Ops.single "v" (1. +. e))
             ~else_:s)
-        ~read:read_in_f32_slot ~materialized:1. ~virtual_)
+        ~read:read_in_f32_slot ~materialized:1. ~virtual_:1.)
 
 (* An f64 arm above a tie of the narrow grid, but on it at f32: read rounded, it rounds once,
    directly, up -- not through the compute precision, where it would land on the tie and round to
@@ -293,7 +293,7 @@ let contract prec =
   selection prec;
   masked_sum prec;
   fractional_mask prec ~wider;
-  selection_over_virtual_arithmetic prec ~wider;
+  selection_over_virtual_arithmetic prec;
   f64_arm prec ~caps
 
 let () =
