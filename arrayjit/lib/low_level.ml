@@ -4176,13 +4176,20 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
              keeps every operand non-negative. uc=+1: [rest+lo <= rhs] & [rhs < rest+lo+width];
              uc=-1: [rhs+lo <= rest] & [rest < rhs+lo+width] -- one canonical shape per role, a
              direct [Cmple] lower bound and a strict [Cmplt] upper bound. *)
+          (* A guard bound the host integer cannot hold would be emitted wrapped, comparing against
+             a value the producer loop does not have; the node is not inlined instead. *)
+          let exact = function
+            | Some v -> v
+            | None -> raise @@ Non_virtual "166:guard-bound-overflow"
+          in
           let add_offset (idx : Indexing.axis_index) d : Indexing.axis_index =
             if d = 0 then idx
             else
               match idx with
               | Indexing.Iterator s -> Indexing.affine ~symbols:[ (1, s) ] ~offset:d
-              | Indexing.Affine { symbols; offset } -> Indexing.affine ~symbols ~offset:(offset + d)
-              | Indexing.Fixed_idx i -> Indexing.Fixed_idx (i + d)
+              | Indexing.Affine { symbols; offset } ->
+                  Indexing.affine ~symbols ~offset:(exact (Indexing.Checked.Int.add offset d))
+              | Indexing.Fixed_idx i -> Indexing.Fixed_idx (exact (Indexing.Checked.Int.add i d))
               | Indexing.Sub_axis | Indexing.Concat _ -> idx
           in
           let cmp op a b = Binop (op, (Embed_index a, index_prec), (Embed_index b, index_prec)) in
@@ -4190,10 +4197,10 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
           let range_conds =
             List.map range_guards ~f:(fun (uc, rest_axis, rhs_axis, (lo, width)) ->
                 let rest = subst env rest_axis and rhs = subst env rhs_axis in
+                let end_ = exact (Indexing.Checked.Int.add lo width) in
                 let lower, upper =
-                  if uc >= 0 then
-                    (le (add_offset rest lo) rhs, lt rhs (add_offset rest (lo + width)))
-                  else (le (add_offset rhs lo) rest, lt rest (add_offset rhs (lo + width)))
+                  if uc >= 0 then (le (add_offset rest lo) rhs, lt rhs (add_offset rest end_))
+                  else (le (add_offset rhs lo) rest, lt rest (add_offset rhs end_))
                 in
                 (* The scoped simplifier can make this pure 0/1 conjunction eager when the active
                    index domain proves every comparison intermediate total. Otherwise retain
@@ -6322,20 +6329,27 @@ let narrow_sym_env_le sym_env ~terms ~offset =
   | None -> sym_env
   | Some bounded ->
       List.fold bounded ~init:sym_env ~f:(fun env (k, s, (lo, hi)) ->
-          (* [rest] is minimized by taking each other term's extreme in the direction of its
-             sign. *)
-          let rest_lo =
-            List.fold bounded ~init:offset ~f:(fun acc (c, s', (lo', hi')) ->
-                if Indexing.equal_symbol s s' then acc
-                else acc + if c >= 0 then c * lo' else c * hi')
-          in
-          let bound = -rest_lo in
-          let lo, hi =
-            if k > 0 then (lo, min hi (fdiv_int bound k)) else (max lo (cdiv_int bound k), hi)
-          in
-          (* An empty range means the guard is unsatisfiable and the body dead; any environment is
-             sound there, so keep the incoming one rather than fabricating an empty interval. *)
-          if lo > hi then env else Map.set env ~key:s ~data:(Interval.of_int_range lo hi))
+          (* [rest]'s minimum is the lower end of its range; a range or bound the integer cannot
+             hold narrows nothing. *)
+          let rest = List.filter bounded ~f:(fun (_, s', _) -> not (Indexing.equal_symbol s s')) in
+          match
+            Indexing.affine_range
+              ~range:(fun b -> Some b)
+              (List.map rest ~f:(fun (c, _, b) -> (c, b)), offset)
+          with
+          | Unbounded | Overflow -> env
+          | Bounded (rest_lo, _) -> (
+              match Indexing.Checked.Int.neg rest_lo with
+              | None -> env
+              | Some bound ->
+                  let lo, hi =
+                    if k > 0 then (lo, min hi (fdiv_int bound k))
+                    else (max lo (cdiv_int bound k), hi)
+                  in
+                  (* An empty range means the guard is unsatisfiable and the body dead; any
+                     environment is sound there, so keep the incoming one rather than fabricating an
+                     empty interval. *)
+                  if lo > hi then env else Map.set env ~key:s ~data:(Interval.of_int_range lo hi)))
 
 (* The inliner's eager range conjunction is a product of two pure index comparisons, each 0/1 at
    signed integer precision. Do not interpret arbitrary numeric multiplication as logical
@@ -6369,19 +6383,9 @@ let ienv_narrow_from_cond ienv ~(cprec : Ops.prec) (cond : scalar_t) : ienv =
      declines the narrowing. (Both checks are conservative for a pure-constant side, which skips the
      index-precision step; declining is always sound.) *)
   let side_faithful sym_env (terms, offset) =
-    let range =
-      List.fold terms
-        ~init:(Some (offset, offset))
-        ~f:(fun acc (c, s) ->
-          match (acc, sym_int_bounds sym_env s) with
-          | Some (lo, hi), Some (slo, shi) ->
-              let a = c * slo and b = c * shi in
-              Some (lo + min a b, hi + max a b)
-          | _ -> None)
-    in
-    match range with
-    | None -> false
-    | Some (lo, hi) ->
+    match Indexing.affine_range ~range:(sym_int_bounds sym_env) (terms, offset) with
+    | Unbounded | Overflow -> false
+    | Bounded (lo, hi) ->
         let iv = Interval.of_int_range lo hi in
         let faithful prec = Interval.equal (Interval.at_prec prec iv) iv in
         faithful (Ops.index_prec ()) && faithful cprec
@@ -6390,9 +6394,26 @@ let ienv_narrow_from_cond ienv ~(cprec : Ops.prec) (cond : scalar_t) : ienv =
     (* On integers [a < b] is [a - b + 1 <= 0] and [a <= b] is [a - b <= 0]. *)
     match Option.both (affine_terms_of_scalar a) (affine_terms_of_scalar b) with
     | Some ((ta, oa), (tb, ob)) when side_faithful sym_env (ta, oa) && side_faithful sym_env (tb, ob)
-      ->
-        let terms = Indexing.coalesce_affine_terms (ta @ List.map tb ~f:(fun (c, s) -> (-c, s))) in
-        narrow_sym_env_le sym_env ~terms ~offset:(oa - ob + shift)
+      -> (
+        let (* The difference's coefficients and offset, checked: a wrapped one narrows by a
+               constraint the guard does not state. *)
+          module
+          C =
+          Indexing.Checked.Int
+        in
+        let negated =
+          Option.all (List.map tb ~f:(fun (c, s) -> Option.map (C.neg c) ~f:(fun c -> (c, s))))
+        in
+        let offset = Option.bind (C.sub oa ob) ~f:(C.add shift) in
+        match (negated, offset) with
+        | Some negated, Some offset
+          when List.for_all
+                 (List.sort_and_group (ta @ negated) ~compare:(fun (_, s1) (_, s2) ->
+                      Indexing.compare_symbol s1 s2))
+                 ~f:(fun group -> Option.is_some (C.sum (List.map group ~f:fst))) ->
+            (* Every symbol's coefficient sum fits, so the (modular) coalescing is exact. *)
+            narrow_sym_env_le sym_env ~terms:(Indexing.coalesce_affine_terms (ta @ negated)) ~offset
+        | _ -> sym_env)
     | _ -> sym_env
   in
   let rec narrow sym_env (sc : scalar_t) =

@@ -549,6 +549,29 @@ let iterator_sizes (p : projections) : int Map.M(Symbol).t =
     ~f:(fun acc comp ->
       List.fold comp ~init:acc ~f:(fun acc (d, iter) -> Map.set acc ~key:iter ~data:d))
 
+let mixed_radix_injective (digits : (int * int) list) =
+  let module C = Checked.Int in
+  (not (List.exists digits ~f:(fun (c, _) -> c = Int.min_value)))
+  &&
+  let sorted =
+    List.sort
+      (List.map digits ~f:(fun (c, w) -> (abs c, w)))
+      ~compare:(fun (c1, _) (c2, _) -> Int.compare c1 c2)
+  in
+  (* [acc] is the largest value the digits so far reach; a step it does not exceed — or a value the
+     integer cannot hold — proves nothing. *)
+  let rec check acc = function
+    | [] -> true
+    | (c, w) :: rest -> (
+        match C.add 1 acc with
+        | Some threshold when c >= threshold -> (
+            match Option.bind (Option.bind (C.sub w 1) ~f:(C.mul c)) ~f:(C.add acc) with
+            | Some acc -> check acc rest
+            | None -> false)
+        | _ -> false)
+  in
+  check 0 sorted
+
 (* gh-133 Stage B: injectivity of an affine LHS map over its non-static symbols.
 
    [symbol_range s] is the loop width of [s] (>= 1); a width of 1 marks a static / range-1 symbol,
@@ -595,15 +618,9 @@ let affine_injective ~symbol_range (project_lhs : axis_index array) : bool =
           coalesce_affine_terms symbols
           |> List.filter ~f:(fun (_, s) -> dyn s && not (Set.mem pinned s))
         in
-        let sorted =
-          List.sort residual ~compare:(fun (c1, _) (c2, _) -> Int.compare (abs c1) (abs c2))
-        in
-        let rec check acc = function
-          | [] -> true
-          | (c, s) :: rest ->
-              if abs c >= 1 + acc then check (acc + (abs c * (symbol_range s - 1))) rest else false
-        in
-        if check 0 sorted then Some (List.map sorted ~f:snd) else None
+        if mixed_radix_injective (List.map residual ~f:(fun (c, s) -> (c, symbol_range s))) then
+          Some (List.map residual ~f:snd)
+        else None
   in
   let rec fixpoint pinned =
     let pinned' =

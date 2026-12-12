@@ -262,6 +262,14 @@ val iterated : int -> bool
 val all_iterators : projections -> symbol list
 val iterator_sizes : projections -> int Map.M(Symbol).t
 val coalesce_affine_terms : (int * symbol) list -> (int * symbol) list
+
+val mixed_radix_injective : (int * int) list -> bool
+(** [mixed_radix_injective [(c_k, w_k); ...]]: [Σ c_k * x_k] is injective over [0 <= x_k < w_k] by
+    the mixed-radix criterion — each [abs c_k], in ascending order, exceeds the largest value
+    [Σ_{i<k} abs c_i * (w_i - 1)] the smaller digits reach. Sufficient, not necessary. Checked: a
+    threshold or span the integer cannot hold, or an [Int.min_value] coefficient, answers [false].
+    The one criterion {!affine_injective} and [Affine]'s pairwise forced equalities share. *)
+
 val affine_injective : symbol_range:(symbol -> int) -> axis_index array -> bool
 val prod_project_for : projections -> dims:int array -> axis_index array
 val reflect_projection : dims:int array -> projection:axis_index array -> axis_index

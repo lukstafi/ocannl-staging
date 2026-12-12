@@ -364,21 +364,19 @@ let forced_equalities (rg : ranges) = function
               else
                 match (var_range rg vl, var_range rg vr) with
                 | Some (llo, lhi), Some (rlo, rhi) ->
-                    let w = max lhi rhi - min llo rlo + 1 in
-                    Some (abs cl, w, (vl, vr))
+                    Option.map
+                      (Option.bind
+                         (Idx.Checked.Int.sub (max lhi rhi) (min llo rlo))
+                         ~f:(Idx.Checked.Int.add 1))
+                      ~f:(fun w -> (cl, w, (vl, vr)))
                 | _ -> None)
         in
         match Option.all paired with
         | None -> []
         | Some triples ->
-            let sorted =
-              List.sort triples ~compare:(fun (c1, _, _) (c2, _, _) -> Int.compare c1 c2)
-            in
-            let rec radix acc = function
-              | [] -> true
-              | (c, w, _) :: tl -> c >= 1 + acc && radix (acc + (c * (w - 1))) tl
-            in
-            if radix 0 sorted then List.map triples ~f:(fun (_, _, p) -> p) else [])
+            if Idx.mixed_radix_injective (List.map triples ~f:(fun (c, w, _) -> (c, w))) then
+              List.map triples ~f:(fun (_, _, p) -> p)
+            else [])
   | _, _ -> []
 
 let axis_index_to_string (idx : Idx.axis_index) =
@@ -832,23 +830,32 @@ let image_cardinality_ub ?(range = fun _ -> None) ?run ~(domain : (Idx.symbol * 
    of the actual set, sound on the left of ⊆). *)
 type ap = { ap_lo : int; ap_hi : int; ap_step : int } [@@deriving sexp_of]
 
-let floor_div a b = if a >= 0 then a / b else -((-a + b - 1) / b)
-let ceil_div a b = if a >= 0 then (a + b - 1) / b else -(-a / b)
+(* Rounded division by [b > 0] from the truncated quotient and remainder: no intermediate leaves the
+   integer ([(a + b - 1) / b] wraps for [a] near [max_int]). *)
+let floor_div a b =
+  let q = a / b in
+  if Int.rem a b < 0 then q - 1 else q
 
-(* Every progression's endpoints lie in [[-ap_bound, ap_bound]], so the difference of any two
-   endpoints — of one progression or of two ([ap_subset], [ap_covered_chunk], [k_max]) — is
-   representable without a check at each comparison. *)
-let ap_bound = Int.max_value / 2
+let ceil_div a b =
+  let q = a / b in
+  if Int.rem a b > 0 then q + 1 else q
+
+(* A progression's span [ap_hi - ap_lo] is representable: {!ap_of_form} and the vector-run extension
+   refuse one that is not, so [k_max] and a difference between two points of one progression need no
+   check. A difference between points of two progressions is checked where it is taken. *)
+let ap_spanned ap = Option.map (Idx.Checked.Int.sub ap.ap_hi ap.ap_lo) ~f:(fun _ -> ap)
 
 (* [terms]: [(coeff, (lo, hi))] with nonzero coeffs and nondegenerate ranges (width-1 symbols are
-   folded into the offset by the caller). [None] when the form is not proved dense under [exact], or
-   when a value of its range (or, under [exact], its density proof) leaves [[lo, hi]] (default
-   [±ap_bound], which a caller may only tighten). *)
-let ap_of_form ?(lo = -ap_bound) ?(hi = ap_bound) ~exact terms offset : ap option =
-  let lo = max lo (-ap_bound) and hi = min hi ap_bound in
+   folded into the offset by the caller). [None] when the form is not proved dense under [exact],
+   when a value of its range (or, under [exact], its density proof) leaves [[lo, hi]] (default: the
+   whole integer), or when its span is not representable ({!ap_spanned}). *)
+let ap_of_form ?lo ?hi ~exact terms offset : ap option =
   let module C = Idx.Checked.Int in
-  match Idx.affine_range ~lo ~hi ~range:Option.some (terms, offset) with
+  match Idx.affine_range ?lo ?hi ~range:Option.some (terms, offset) with
   | Unbounded | Overflow -> None
+  | Bounded (ap_lo, ap_hi) when Option.is_none (C.sub ap_hi ap_lo) -> None
+  (* [abs Int.min_value] is negative: no gcd step or magnitude order over it. *)
+  | Bounded _ when List.exists terms ~f:(fun (c, _) -> c = Int.min_value) -> None
   | Bounded (ap_lo, ap_hi) -> (
       match terms with
       | [] -> Some { ap_lo; ap_hi; ap_step = 0 }
@@ -858,22 +865,22 @@ let ap_of_form ?(lo = -ap_bound) ?(hi = ap_bound) ~exact terms offset : ap optio
           let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
           let dense =
             (* Sorted by ascending magnitude, each coefficient must not out-jump the span already
-               reachable plus one step: then every multiple of [g] in [lo, hi] is attained. The
-               bounded range above bounds every [c], so [abs c] is exact. *)
+               reachable plus one step: then every multiple of [g] in [lo, hi] is attained. No [c]
+               is [Int.min_value] (above), so [abs c] is exact. *)
             let widths =
               List.map terms ~f:(fun (c, (vlo, vhi)) ->
-                  Option.map (C.sub ~lo ~hi vhi vlo) ~f:(fun w -> (abs c, w)))
+                  Option.map (C.sub ?lo ?hi vhi vlo) ~f:(fun w -> (abs c, w)))
               |> Option.all
             in
             let rec go span = function
               | [] -> Some true
               | (c, w) :: tl -> (
-                  match C.add ~lo ~hi g span with
+                  match C.add ?lo ?hi g span with
                   | None -> None
                   | Some reach when c > reach -> Some false
                   | Some _ ->
                       Option.bind
-                        (Option.bind (C.mul ~lo ~hi c w) ~f:(C.add ~lo ~hi span))
+                        (Option.bind (C.mul ?lo ?hi c w) ~f:(C.add ?lo ?hi span))
                         ~f:(fun span -> go span tl))
             in
             Option.bind widths ~f:(fun ws ->
@@ -1258,16 +1265,23 @@ let ap_covered_chunk r w : (int * int) option =
       let k = k_of w.ap_lo in
       Some (k, k)
     else None
-  else if (r.ap_lo - w.ap_lo) % w.ap_step = 0 && r.ap_step % w.ap_step = 0 then
-    let k_lo =
-      if r.ap_step = 0 then if w.ap_lo <= r.ap_lo then 0 else 1
-      else max 0 (ceil_div (w.ap_lo - r.ap_lo) r.ap_step)
-    and k_hi =
-      if r.ap_step = 0 then if w.ap_hi >= r.ap_lo then 0 else -1
-      else min k_max (floor_div (w.ap_hi - r.ap_lo) r.ap_step)
-    in
-    if k_lo <= k_hi then Some (k_lo, k_hi) else None
-  else None
+  else
+    (* Points of two progressions: their differences are checked, and a difference that is not
+       representable proves nothing. *)
+    let ( let* ) x f = Option.bind x ~f in
+    let* offset = Idx.Checked.Int.sub r.ap_lo w.ap_lo in
+    if offset % w.ap_step = 0 && r.ap_step % w.ap_step = 0 then
+      let* to_lo = Idx.Checked.Int.sub w.ap_lo r.ap_lo in
+      let* to_hi = Idx.Checked.Int.sub w.ap_hi r.ap_lo in
+      let k_lo =
+        if r.ap_step = 0 then if w.ap_lo <= r.ap_lo then 0 else 1
+        else max 0 (ceil_div to_lo r.ap_step)
+      and k_hi =
+        if r.ap_step = 0 then if w.ap_hi >= r.ap_lo then 0 else -1
+        else min k_max (floor_div to_hi r.ap_step)
+      in
+      if k_lo <= k_hi then Some (k_lo, k_hi) else None
+    else None
 
 (** Whether the runs of a vectorized access ([a_vec_last]) are pairwise disjoint in the node's flat
     cell space — the access then touches exactly [base image * a_vec_len] distinct cells
@@ -1522,9 +1536,10 @@ let read_covered_before ?(thread = fun _ -> false) ?(static_range = fun _ -> Non
                              contiguous only when runs at least abut. *)
                           let len = w.a_vec_len in
                           let run_end last =
-                            Option.map
-                              (Idx.Checked.Int.add ~lo:(-ap_bound) ~hi:ap_bound last (len - 1))
-                              ~f:(fun ap_hi -> { ap_lo = w_ap.ap_lo; ap_hi; ap_step = 1 })
+                            Option.bind
+                              (Idx.Checked.Int.add last (len - 1))
+                              ~f:(fun ap_hi ->
+                                ap_spanned { ap_lo = w_ap.ap_lo; ap_hi; ap_step = 1 })
                           in
                           if w_ap.ap_step = 0 then run_end w_ap.ap_lo
                           else if w_ap.ap_step <= len then run_end w_ap.ap_hi

@@ -460,6 +460,11 @@ files.
   `test_one_hot_embedding_lookup` pin what that keeps). Marked `host_constant` ndarray literals
   instead refuse host writes even before compilation (gh-ocannl-2021). Rows: `fixed_component_*` and `declared_virtual_union` in
   `virtual_rejection_boundary.ml`.
+- **A range guard's bounds are emitted exactly or not at all** (gh-ocannl-2800). The unit-solve
+  guard compares against the producer loop's end `lo + width`, shifted by the read's offset; a sum
+  the host integer cannot hold would be emitted wrapped and reject the write the guard selects, so
+  `instantiate_computations` refuses it as `166:guard-bound-overflow` (a `User_error` on a declared
+  virtual node, like `157`). `checked_range_folds` pins both the end and the shifted form.
 - **Every guard on a node that skipped the coverage rule needs that proof** (gh-ocannl-1897).
   Equality guards (a repeated symbol `x[i; i]`, an unsolved affine `x[2s]` with its loop kept) and
   range guards (a unit solve, a binding that needs one) fall back on the same shared

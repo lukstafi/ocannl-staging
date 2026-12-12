@@ -70,3 +70,13 @@ to_ = max_int                                                declined
 to_ = max_int - 1                                            [4611686018427387903]
 to_ = max_int: no chain reports the loop (its extent is not representable): true
 control: to_ = max_int - 1: the loop chains at extent max_int: true
+
+=== inliner guard bounds ===
+crf_guard_end                                                166:guard-bound-overflow
+crf_guard_end: the node is not inlined under a wrapped guard bound: true
+crf_guard_shift                                              166:guard-bound-overflow
+crf_guard_shift: the node is not inlined under a wrapped guard bound: true
+
+=== guard narrowing ===
+If statements after optimization                             2
+guard narrowing keeps the inner guard [t < 1] under [c*s + t <= c*s]: true

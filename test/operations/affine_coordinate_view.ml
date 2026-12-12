@@ -801,3 +801,71 @@ let () =
     (match verdict ~hi:2 with Aff.Disjoint -> false | _ -> true);
   p "control: pair_conflict proves [c*s], s in [0, 0], disjoint from cell [c]"
     (match verdict ~hi:0 with Aff.Disjoint -> true | _ -> false)
+
+(* gh-ocannl-2800, continued: the arithmetic that turns a progression or a mixed-radix span into a
+   proof. Each wrapped case pairs with an in-range control that still proves. *)
+let () =
+  Stdio.printf "\n=== wrapped progressions and spans (gh-ocannl-2800) ===\n";
+  let b = Int.max_value / 2 and i = sym () and j = sym () and h = sym () in
+  let dims = [| Int.max_value |] in
+  (* The read [b*i] visits {0, b}; the write [2b - 1 + j] visits {2b - 1, 2b}: disjoint. Rounding
+     [(2b - 1) / b] up by [(a + b - 1) / b] wraps, which clamped the read's covered chunk to both of
+     its points. *)
+  covered ~control:true ~name:"write [2b-1+j] leaves read [b*i], b = max_int/2" ~dims
+    ~read:(plain [| aff [ (b, i) ] 0 |], [ (i, (0, 1)) ])
+    ~writes:[ (plain [| aff [ (1, j) ] ((2 * b) - 1) |], [ (j, (0, 1)) ]) ]
+    ();
+  (* An ordinary 2-cell node written at [i - (b + 1)], [i] in [b + 1, b + 2]: every address and
+     intermediate fits, so coverage is proved — no bound on the loop's own values refuses it. *)
+  let shifted_write = [ (plain [| aff [ (1, i) ] (-(b + 1)) |], [ (i, (b + 1, b + 2)) ]) ] in
+  let read = (plain [| it h |], [ (h, (0, 1)) ]) in
+  covered ~name:"write [i-(b+1)], i in [b+1, b+2], covers read [h] (2)" ~dims:[| 2 |] ~read
+    ~writes:shifted_write ();
+  p "read_covered_before proves the write [i-(b+1)], i in [b+1, b+2], covers a 2-cell read"
+    (match
+       Aff.read_covered_before ~dims:[| 2 |]
+         ~read:(access ~write:false ~loops:(snd read) ~path:1 (fst read))
+         ~writes:(List.map shifted_write ~f:(fun (w, loops) -> access ~loops ~path:0 w))
+         ()
+     with
+    | `Covered -> true
+    | `Unknown _ -> false);
+  (* [c*x + 2c*y], [c = 2^60], [x] in [0, 4], [y] in [0, 1]: [(2, 0)] and [(0, 1)] meet at [2c]. The
+     unchecked mixed-radix span [c * 4] wraps negative, so [2c] passed as the next digit. *)
+  let c = 1 lsl 60 in
+  let collide = [| aff [ (c, i); (2 * c, j) ] 0 |] in
+  let width s = if Idx.equal_symbol s i then 5 else if Idx.equal_symbol s j then 2 else 1 in
+  p "affine_injective: [c*x + 2c*y], c = 2^60, x < 5, y < 2, is not proved injective"
+    (not (Idx.affine_injective ~symbol_range:width collide));
+  p "control: affine_injective proves [x + 5y], x < 5, y < 2"
+    (Idx.affine_injective ~symbol_range:width [| aff [ (1, i); (5, j) ] 0 |]);
+  (* Two equal digits [max_int] over widths 2: the first span fits, but its threshold [1 + max_int]
+     does not, and [(1, 0)] and [(0, 1)] meet. *)
+  p "mixed_radix_injective: digits (max_int, 2), (max_int, 2) are not proved injective"
+    (not (Idx.mixed_radix_injective [ (Int.max_value, 2); (Int.max_value, 2) ]));
+  p "control: mixed_radix_injective proves digits (1, 4), (4, 3)"
+    (Idx.mixed_radix_injective [ (1, 4); (4, 3) ]);
+  (* The same collision between two threads ([x], [y] the thread identity): the forced equalities
+     must not pair [x] with [x] and [y] with [y]. *)
+  let verdict =
+    Q.pair_conflict ~dims
+      ~range:(find_range [ (i, (0, 4)); (j, (0, 1)) ])
+      ~dup_left:(fun _ -> true)
+      ~dup_right:(fun _ -> true)
+      ~pairs:[ (i, i); (j, j) ]
+      (plain collide) (plain collide)
+  in
+  Stdio.printf "%-60s query %s\n" "[c*x + 2c*y] vs itself, thread (x, y)" (show_verdict verdict);
+  p "pair_conflict: [c*x + 2c*y] vs itself across threads (x, y) is a cross-thread conflict"
+    (match verdict with Aff.Cross_thread _ -> true | Aff.Same_thread | Aff.Disjoint -> false);
+  let control =
+    Q.pair_conflict ~dims
+      ~range:(find_range [ (i, (0, 4)); (j, (0, 1)) ])
+      ~dup_left:(fun _ -> true)
+      ~dup_right:(fun _ -> true)
+      ~pairs:[ (i, i); (j, j) ]
+      (plain [| aff [ (1, i); (5, j) ] 0 |])
+      (plain [| aff [ (1, i); (5, j) ] 0 |])
+  in
+  p "control: pair_conflict reads [x + 5y] vs itself across threads (x, y) as same-thread"
+    (match control with Aff.Same_thread -> true | _ -> false)

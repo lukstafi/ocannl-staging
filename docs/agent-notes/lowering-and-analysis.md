@@ -748,8 +748,10 @@ files.
   (`Bounded`/`Unbounded`/`Overflow`, overflow outranking an unknown range): a wrapped fold returns an
   inverted or misordered interval that reads as proof, so every caller declines on `Overflow`
   (gh-ocannl-2800). Overflow-checked arithmetic has one kit, `Indexing.Checked` (`Int` and
-  `Int64`, optional inclusive bounds that also bound the operands); `Affine.ap_of_form` keeps
-  progression endpoints within `±max_int/2` so endpoint differences need no check. A pass
+  `Int64`, optional inclusive bounds that also bound the operands); `Affine.ap_of_form` refuses a
+  progression whose span is not representable, and a difference between two progressions is checked
+  where taken. The mixed-radix injectivity criterion is one checked predicate,
+  `Indexing.mixed_radix_injective`. A pass
   that needs one of these calls it and states only its own policy for a `Sub_axis` or a `Concat`
   in a match arm before the call (the inliner's `subst_step` drops a term bound to a `Sub_axis`).
   The concrete-value twin of `Low_level.axis_index_total` is `Low_level.eval_axis_index` beside it,

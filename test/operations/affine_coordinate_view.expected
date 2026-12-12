@@ -103,3 +103,15 @@ control: within_box proves [s+1], s in [0, 0], inside a 2-cell axis: true
 [c*s], s in [0, 2], vs cell [c]                              query Cross_thread
 pair_conflict: [c*s], s in [0, 2], vs cell [c] is not proved disjoint: true
 control: pair_conflict proves [c*s], s in [0, 0], disjoint from cell [c]: true
+
+=== wrapped progressions and spans (gh-ocannl-2800) ===
+write [2b-1+j] leaves read [b*i], b = max_int/2              query Unknown      oracle uncovered
+write [i-(b+1)], i in [b+1, b+2], covers read [h] (2)        query Covered      oracle covered
+read_covered_before proves the write [i-(b+1)], i in [b+1, b+2], covers a 2-cell read: true
+affine_injective: [c*x + 2c*y], c = 2^60, x < 5, y < 2, is not proved injective: true
+control: affine_injective proves [x + 5y], x < 5, y < 2: true
+mixed_radix_injective: digits (max_int, 2), (max_int, 2) are not proved injective: true
+control: mixed_radix_injective proves digits (1, 4), (4, 3): true
+[c*x + 2c*y] vs itself, thread (x, y)                        query Cross_thread
+pair_conflict: [c*x + 2c*y] vs itself across threads (x, y) is a cross-thread conflict: true
+control: pair_conflict reads [x + 5y] vs itself across threads (x, y) as same-thread: true
