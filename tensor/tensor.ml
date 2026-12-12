@@ -848,18 +848,18 @@ let update_operands_prec ts prec =
   Shape.check_untainted ();
   List.iter ts ~f:(check_not_discarded ~what:"operand");
   List.iter ts ~f:(fun t -> check_operand_prec t prec);
-  (* A write that changes a precision counts itself, through [Tn.prec_write_hook]. *)
+  (* A write that changes a precision counts itself, through the hook installed below. *)
   List.iter ts ~f:(fun t -> Tn.update_prec t.value prec)
 
 let update_operand_prec t prec = update_operands_prec [ t ] prec
 
 let () =
-  Tn.session_gate := Shape.check_untainted;
+  Tn.set_session_gate Shape.check_untainted;
   (* Every write that changes a node's delayed precision is a session mutation (gh-ocannl-1624):
      top-down links, operand precisions, and a precision set inside a user's construction alike. *)
-  Tn.prec_write_hook := Session.note_mutation;
+  Tn.set_prec_write_hook Session.note_mutation;
   (* Installed only once something is discarded, so a session that never rewinds pays nothing. *)
-  Tn.validity_check := None
+  Tn.set_validity_check None
 
 let lazy_to_dims shape = lazy (Shape.to_dims shape)
 
@@ -1165,7 +1165,7 @@ let%track7_sexp op ~(label : string list) ~shape_logic ?terminal_op ?(terminal_b
     (* A closed operand takes no new links (gh-ocannl-1301): its committed state must not depend on
        a consumer a rewind can discard. Layout readiness alone says nothing about precision
        (gh-ocannl-2026); the precision cell itself refuses changing a forced, non-Specified
-       precision and counts writes via prec_write_hook. *)
+       precision and counts writes through Tnode's precision hook. *)
     if not ti.shape.Shape.closed then Tn.update_infer_prec tn prec
   in
   (* A free bottom-up operand -- one nothing in its bottom-up dependencies states a precision for --
@@ -1990,13 +1990,13 @@ let with_saved_random_seed f =
 let random_seeds () = List.rev (Session.get random_seeds_created)
 
 let install_validity_check () =
-  Tn.validity_check :=
-    if Weak_discards.length (discarded_nodes ()) = 0 then None
-    else
-      Some
-        (fun tn ->
-          Option.iter (discarded_by tn) ~f:(fun provenance ->
-              raise @@ Session_error (discarded_message tn provenance, None)))
+  Tn.set_validity_check
+    (if Weak_discards.length (discarded_nodes ()) = 0 then None
+     else
+       Some
+         (fun tn ->
+           Option.iter (discarded_by tn) ~f:(fun provenance ->
+               raise @@ Session_error (discarded_message tn provenance, None))))
 
 (* The end of an id-neutral window, whose every node a rewind discarded: those nodes are reported
    under the window's provenance. *)
@@ -2668,7 +2668,7 @@ let%track5_sexp unsafe_reinitialize ?(namespace = Tn.default_namespace) () : uni
   param_value_prec := None;
   Session.set_at_boundary random_seed None;
   Session.set_at_boundary random_seeds_created [];
-  Tn.Registry.clear Tn.registry;
+  Tn.clear_registry ();
   (* The analysis cache retains recent routines' lowered code (gh-560): release the old session's
      nodes promptly. Stale entries could never alias fresh nodes anyway (uids are not reused). *)
   Ir.Low_level.clear_analysis_cache ();

@@ -310,8 +310,7 @@ let retained_handles () =
       ()
   in
   p "a node created after the rewind with a discarded id is not stale"
-    (Result.is_ok
-       (outcome (fun () -> Option.iter !Ir.Tnode.validity_check ~f:(fun check -> check low))));
+    (Result.is_ok (outcome (fun () -> Ir.Tnode.check_valid low)));
   let seed = Tensor.get_random_seed () in
   ignore (Shape.to_dims seed.Tensor.shape : int array);
   Tensor.set_random_seed ~seed:5 ();
@@ -520,7 +519,7 @@ let every_creation_path () =
   in
   let reason = "rw: discarding every creation path" in
   Tensor.rewind_to_last_closure ~reason ();
-  let check tn () = Option.iter !Ir.Tnode.validity_check ~f:(fun check -> check tn) in
+  let check tn () = Ir.Tnode.check_valid tn in
   let frontend =
     [
       ("a fetch-defined leaf", fetched.Tensor.value);

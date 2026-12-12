@@ -1019,8 +1019,8 @@ files.
   raises (`indexing_shape_writer` claims it in a Shape-free process; `capture_per_call` holds the
   refusal). Hand-built IR gives a symbol its role at birth (`make_static_symbol ~used_as`). A
   `Tnode`'s delayed precision is sealed in `Tnode.Prec_cell`: only `update_prec`/`update_infer_prec`
-  write it, and each changing write calls `Tnode.prec_write_hook`, which `Tensor` sets to
-  `Session.note_mutation` — callers no longer count precision writes themselves. Reads of committed
+  write it, and each changing write calls the hook `Tnode.set_prec_write_hook` installs, which
+  `Tensor` sets to `Session.note_mutation` — callers no longer count precision writes themselves. Reads of committed
   state
   (`to_dims`/`to_padding` of a closed shape, `get_projections` of a committed step) skip
   `finish_inference`: a failed closure of OTHER work would otherwise poison a closed tensor's lazies
@@ -1041,7 +1041,7 @@ files.
   reset or a scoped restore (`with_unchanged_roots`' `finally`, `with_saved_random_seed`, the root
   hiding around `op_asn`) writes through `Session.restore` or `Session.set_at_boundary`, counting
   nothing. Writes outside the cells that open work makes (a capture reference's binding, a node's
-  precision through `Tnode.prec_write_hook`, a refused rank edge) call `Session.note_mutation`.
+  precision through `Tnode.set_prec_write_hook`, a refused rank edge) call `Session.note_mutation`.
   What no type holds: state declared as a plain `ref` of these modules is neither counted nor
   captured, so new session state must be a cell; plain refs are what is NOT session state (fresh-id
   counters, a solver pass's transient flags and trial log, test switches, work counters, trace
