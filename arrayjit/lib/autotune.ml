@@ -12259,7 +12259,6 @@ module Make (D : Driver) = struct
                           (gh-ocannl-2793), releasing the compiled control on the way, as the
                           completed path below does. *)
                        let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-                       release_quietly ~what:"the untuned-default control" cctx;
                        Stdlib.Printexc.raise_with_backtrace exn backtrace
                    | exception exn ->
                        logf "untuned-default control run failed: %s" (Exn.to_string exn));
