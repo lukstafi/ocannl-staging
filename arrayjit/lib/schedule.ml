@@ -8279,85 +8279,86 @@ let fold_mma_schedule ~(limits : Backend_intf.hardware_limits) (opt : Low_level.
               (launch_geometry_of_dims (Low_level.launch_dims folded.Low_level.llc))))
         [ op ]
 
+(* The presets' proved two-loop schedule, the thread count of its launch (1 when it stays serial)
+   and its per-nest chains ([None] when it stays serial): the fallback of the lane plans below. *)
+let two_loop_plan ~block_size ~min_parallel (opt : Low_level.optimized) =
+  try
+    let selection_changed = ref false in
+    let select_chain chain =
+      let selected =
+        gpu_parallel_suffix ~block_size ~min_parallel ~extent:(fun l -> l.cl_extent) chain
+      in
+      (* The selector returns the original list or one of its tails. Preserve that fact so ordinary
+         rank-two/large-leading nests do not pay for the same affine proof twice. *)
+      if not (phys_equal selected chain) then selection_changed := true;
+      selected
+    in
+    let original = lazy (analyze_parallel_chains opt) in
+    let selected =
+      try analyze_parallel_chains ~select_chain opt
+      with Bail -> if !selection_changed then Lazy.force original else raise Bail
+    in
+    (* Alignment can remove the axis which made a suffix attractive. Compare the proved geometry,
+       not the proposal: retaining a short singleton can otherwise turn a parallel original into a
+       serial kernel, or reduce its group count even above the threshold. *)
+    let geometry chain = two_loop_geometry ~block_size (List.map (chain_loops chain) ~f:snd) in
+    let chains =
+      if not !selection_changed then selected
+      else
+        try
+          let original = Lazy.force original in
+          if
+            (max_parallel_size selected < min_parallel && max_parallel_size original >= min_parallel)
+            || List.exists2_exn selected original ~f:(fun selected original ->
+                let sg, sb = geometry selected and og, ob = geometry original in
+                sg < og || sg * sb < og * ob)
+          then original
+          else selected
+        with Bail -> selected
+    in
+    crosscheck_scratch_containment opt chains;
+    if max_parallel_size chains < min_parallel then ([], 1, None)
+    else
+      (* Emit per-nest ops. Every annotated nest contributes exactly one Grid and one Workgroup
+         loop, so hardware slots are uniform ([.x] of each kind) across nests and every materialized
+         write covers all active dimensions ([validate_parallel]'s requirement). *)
+      ( List.concat_map chains ~f:(fun chain -> two_loop_ops ~block_size (chain_loops chain)),
+        List.fold chains ~init:1 ~f:(fun m chain ->
+            let g, b = geometry chain in
+            max m (g * b)),
+        Some chains )
+  with Bail -> ([], 1, None)
+
+(* The lane plans over the uncapped proved chains (gh-ocannl-1133). The chains are proposed whole
+   BEFORE the ownership and alignment analysis, which proves exactly the tuples it returns; the
+   plans then map every loop of those, never a subset of a proved tuple. Declines to the two-loop
+   plan on a failed proof, no common topology, a launch over the device's caps, or no gain in useful
+   parallel work for some nest ({!lane_plans_gain}). *)
+let lane_plans ~block_size ~min_parallel ~fill ~limits ~two_loop_chains (opt : Low_level.optimized)
+    =
+  match analyze_parallel_chains ~max_chain:Int.max_value opt with
+  | exception Bail -> None
+  | chains ->
+      let* () = Option.some_if (max_parallel_size chains >= min_parallel) () in
+      let* plans = plan_chains ~block_size ~fill ~limits (List.map chains ~f:chain_loops) in
+      let gain =
+        match two_loop_chains with
+        | None -> true
+        | Some preset ->
+            lane_plans_gain ~block_size
+              ~preset:(List.map preset ~f:(fun c -> List.map (chain_loops c) ~f:snd))
+              plans
+      in
+      Option.some_if gain (chains, List.filter_opt plans)
+
 let default_gpu_presets ?block_size ?min_parallel ?workgroup_fill ?preamble_reduction
     ?all_reduce_simdgroups ?lanes ?(limits = Backend_intf.no_hardware_limits)
     (opt : Low_level.optimized) : schedule =
   let block_size, min_parallel = preset_sizes ~limits ?block_size ?min_parallel () in
   let fill = Option.value workgroup_fill ~default:(gpu_schedule_workgroup_fill ()) in
-  (* The presets' proved two-loop schedule, the thread count of its launch (1 when it stays serial)
-     and its per-nest chains ([None] when it stays serial): the fallback of the lane plans below. *)
-  let two_loop, two_loop_threads, two_loop_chains =
-    try
-      let selection_changed = ref false in
-      let select_chain chain =
-        let selected =
-          gpu_parallel_suffix ~block_size ~min_parallel ~extent:(fun l -> l.cl_extent) chain
-        in
-        (* The selector returns the original list or one of its tails. Preserve that fact so
-           ordinary rank-two/large-leading nests do not pay for the same affine proof twice. *)
-        if not (phys_equal selected chain) then selection_changed := true;
-        selected
-      in
-      let original = lazy (analyze_parallel_chains opt) in
-      let selected =
-        try analyze_parallel_chains ~select_chain opt
-        with Bail -> if !selection_changed then Lazy.force original else raise Bail
-      in
-      (* Alignment can remove the axis which made a suffix attractive. Compare the proved geometry,
-         not the proposal: retaining a short singleton can otherwise turn a parallel original into a
-         serial kernel, or reduce its group count even above the threshold. *)
-      let geometry chain = two_loop_geometry ~block_size (List.map (chain_loops chain) ~f:snd) in
-      let chains =
-        if not !selection_changed then selected
-        else
-          try
-            let original = Lazy.force original in
-            if
-              max_parallel_size selected < min_parallel
-              && max_parallel_size original >= min_parallel
-              || List.exists2_exn selected original ~f:(fun selected original ->
-                  let sg, sb = geometry selected and og, ob = geometry original in
-                  sg < og || sg * sb < og * ob)
-            then original
-            else selected
-          with Bail -> selected
-      in
-      crosscheck_scratch_containment opt chains;
-      if max_parallel_size chains < min_parallel then ([], 1, None)
-      else
-        (* Emit per-nest ops. Every annotated nest contributes exactly one Grid and one Workgroup
-           loop, so hardware slots are uniform ([.x] of each kind) across nests and every
-           materialized write covers all active dimensions ([validate_parallel]'s requirement). *)
-        ( List.concat_map chains ~f:(fun chain -> two_loop_ops ~block_size (chain_loops chain)),
-          List.fold chains ~init:1 ~f:(fun m chain ->
-              let g, b = geometry chain in
-              max m (g * b)),
-          Some chains )
-    with Bail -> ([], 1, None)
-  in
-  (* The lane plans over the uncapped proved chains (gh-ocannl-1133). The chains are proposed whole
-     BEFORE the ownership and alignment analysis, which proves exactly the tuples it returns; the
-     plans then map every loop of those, never a subset of a proved tuple. Declines to the two-loop
-     plan on a failed proof, no common topology, a launch over the device's caps, or no gain in
-     useful parallel work for some nest ({!lane_plans_gain}). *)
-  let lane_plans =
-    match analyze_parallel_chains ~max_chain:Int.max_value opt with
-    | exception Bail -> None
-    | chains ->
-        let* () = Option.some_if (max_parallel_size chains >= min_parallel) () in
-        let* plans = plan_chains ~block_size ~fill ~limits (List.map chains ~f:chain_loops) in
-        let gain =
-          match two_loop_chains with
-          | None -> true
-          | Some preset ->
-              lane_plans_gain ~block_size
-                ~preset:(List.map preset ~f:(fun c -> List.map (chain_loops c) ~f:snd))
-                plans
-        in
-        Option.some_if gain (chains, List.filter_opt plans)
-  in
+  let two_loop, two_loop_threads, two_loop_chains = two_loop_plan ~block_size ~min_parallel opt in
   let standard, standard_threads =
-    match lane_plans with
+    match lane_plans ~block_size ~min_parallel ~fill ~limits ~two_loop_chains opt with
     | None -> (two_loop, two_loop_threads)
     | Some (chains, plans) ->
         crosscheck_scratch_containment opt chains;
