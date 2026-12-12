@@ -1,0 +1,3 @@
+with HIP_PATH naming a copied SDK tree and ROCM_PATH unset, two HIP compiles print the shadowing warning exactly once, naming that tree's header: true
+with HIP_PATH naming a copied SDK tree and ROCM_PATH empty, two HIP compiles print the shadowing warning exactly once, naming that tree's header: true
+with ROCM_PATH naming the same tree as HIP_PATH, two HIP compiles succeed and print no shadowing warning: true

@@ -252,6 +252,34 @@
     test_hip_driver_init_deadline.real.ml)
    (-> test_hip_driver_init_deadline.missing.ml))))
 
+; gh-ocannl-2806: the HIP backend's one-time warning that hiprtc reads another tree's headers than
+; HIP_PATH's while ROCM_PATH is unset or empty. The test re-runs its own executable as the child it
+; observes, under each environment.
+
+(test
+ (name test_hip_path_shadow_warning)
+ (package arrayjit)
+ (modules test_hip_path_shadow_warning hip_path_shadow_warning_claims)
+ (deps
+  ocannl_config
+  ocannl_ambient
+  test_hip_path_shadow_warning.expected
+  (env_var OCANNL_BACKEND))
+ (libraries
+  base
+  stdio
+  unix
+  arrayjit.utils
+  arrayjit.verdict
+  (select
+   test_hip_path_shadow_warning.ml
+   from
+   (hipjit.hiprtc
+    arrayjit.hip_backend
+    ->
+    test_hip_path_shadow_warning.real.ml)
+   (-> test_hip_path_shadow_warning.missing.ml))))
+
 (test
  ; ocannl-backend: none -- tests a pure compiler-option helper and selects no runtime backend.
  (name test_cuda_compile_options)

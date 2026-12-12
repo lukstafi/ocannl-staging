@@ -1683,7 +1683,9 @@
 # with `HIP_PATH` naming an SDK, hiprtc reads R's headers first, ahead of that SDK's, whatever `-I`
 # naming the SDK the backend or this key passes; an `-I` naming a separate tree is still searched
 # first. Set `ROCM_PATH` to the same tree to make the SDK's headers win; for rocWMMA alone,
-# `ROCWMMA_PATH`.
+# `ROCWMMA_PATH`. The HIP backend checks for this once per process, before its first kernel compile:
+# with `HIP_PATH` set and `ROCM_PATH` unset or empty, it asks hiprtc which `hip/hip_fp16.h` it
+# reads, and prints a one-time warning on stderr when that is not `HIP_PATH`'s.
 #hip_extra_compile_options=
 
 # Floating-point contraction policy for the Metal backend (gh-ocannl-2406): `auto` (default) or

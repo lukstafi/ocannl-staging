@@ -20,6 +20,16 @@ val hip_include_options : unit -> string list
     half of that program learned in review what a divergent guess costs (a soak that probes "ready"
     and then fails to compile wherever the SDK is not where the guess looked). *)
 
+val hip_path_shadowed_tag : string
+(** The prefix of the one-time stderr warning {!warn_if_hip_path_shadowed} prints. *)
+
+val warn_if_hip_path_shadowed : options:string list -> unit
+(** At its first call in a process, when [HIP_PATH] is set and [ROCM_PATH] unset or empty, asks
+    hiprtc which file a compile with [options] reads for [<hip/hip_fp16.h>], and warns on stderr if
+    it is not [HIP_PATH]'s: comgr searches its own ROCm root's include directory first, ahead of
+    [HIP_PATH]'s, whatever [-I] names it (gh-ocannl-2806). The backend's compiles call it; another
+    hiprtc caller passes the options it compiles with. Later calls do nothing. *)
+
 val hip_probe_include_options : unit -> string list
 (** The HIP and rocWMMA include options used for the routine-name probe's full prelude. The harvest
     uses the same search order to resolve the installed SDK sources. *)

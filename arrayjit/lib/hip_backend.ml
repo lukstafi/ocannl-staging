@@ -215,6 +215,10 @@ let synchronized_once compute =
             value := Some v;
             v)
 
+(* The header whose presence marks an SDK include tree, and which [warn_if_hip_path_shadowed] asks
+   hiprtc to resolve. *)
+let sdk_marker_header = "hip/hip_fp16.h"
+
 let hip_sdk_include_dir =
   synchronized_once (fun () ->
       let candidates =
@@ -223,11 +227,53 @@ let hip_sdk_include_dir =
         @ [ "/opt/rocm"; "/usr" ]
       in
       List.find_map candidates ~f:(fun p ->
-          if Stdlib.Sys.file_exists (p ^ "/include/hip/hip_fp16.h") then
+          if Stdlib.Sys.file_exists (p ^ "/include/" ^ sdk_marker_header) then
             Some (String.map ~f:(fun c -> if Char.(c = '\\') then '/' else c) (p ^ "/include"))
           else None))
 
 let hip_include_options () = match hip_sdk_include_dir () with Some d -> [ "-I" ^ d ] | None -> []
+
+(* gh-ocannl-2806: comgr's search order (above) silently compiles another tree's headers when
+   [HIP_PATH] names an SDK and [ROCM_PATH] does not. Whether the two trees differ is asked of hiprtc
+   itself -- which file it resolves [sdk_marker_header] to under the compile's own options -- since
+   comgr's own ROCm root is not knowable from here. A probe that cannot tell (a failed compile, or
+   comgr's compilation cache hiding the dependency list) stays silent. One check per process. *)
+let hip_path_shadowed_tag = "hip: HIP_PATH's headers are not the ones hiprtc reads:"
+
+let hip_path_shadowing ~options =
+  let nonempty name = match Sys.getenv name with Some "" | None -> None | Some v -> Some v in
+  let real path = try Some (Unix.realpath path) with Unix.Unix_error _ -> None in
+  match (nonempty "HIP_PATH", nonempty "ROCM_PATH") with
+  | Some hip_path, None ->
+      let expected = hip_path ^ "/include/" ^ sdk_marker_header in
+      Option.bind (real expected) ~f:(fun expected_real ->
+          match
+            Hiprtc.compile_to_code_with_includes
+              ~hip_src:("#include <" ^ sdk_marker_header ^ ">\n")
+              ~name:"ocannl_hip_path_probe.hip" ~options ~with_debug:false
+          with
+          | exception (Hiprtc.Hiprtc_error _ | Hiprtc.Library_not_found _) -> None
+          | code ->
+              Option.bind (Hiprtc.included_files code) ~f:(fun files ->
+                  List.find files ~f:(String.is_suffix ~suffix:("/" ^ sdk_marker_header)))
+              |> Option.bind ~f:(fun read ->
+                  match real read with
+                  | Some read_real when String.equal read_real expected_real -> None
+                  | _ -> Some (hip_path, expected, read)))
+  | _ -> None
+
+let hip_path_checked = Atomic.make false
+
+let warn_if_hip_path_shadowed ~options =
+  if Atomic.compare_and_set hip_path_checked false true then
+    Option.iter (hip_path_shadowing ~options) ~f:(fun (hip_path, expected, read) ->
+        Stdio.eprintf
+          "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty, and hiprtc read %s, not %s. \
+           comgr puts its own ROCm root's include directory ahead of HIP_PATH's as a system \
+           include, and clang drops the -I naming HIP_PATH's tree. Set ROCM_PATH to the same tree \
+           as HIP_PATH (gh-ocannl-2806).\n\
+           %!"
+          hip_path_shadowed_tag hip_path read expected)
 
 (* The two guarded narrowing helpers HIP emits in place of a bare cast (gh-ocannl-647), as SOURCE
    TEXT, so a caller sweeping them sweeps the shipped definitions rather than a transcription of
@@ -535,6 +581,7 @@ end = struct
        [|| log_level > 0] disjunct it used to carry made the log's retention hostage to a verbosity
        knob that nothing here consults (gh-ocannl-595). *)
     let with_debug = Utils.settings.output_debug_files_in_build_directory in
+    warn_if_hip_path_shadowed ~options;
     let code =
       C_syntax.with_compiler_options ~compiler:"hiprtc" ~options
         ~enrich:(fun exn ~suffix ->
@@ -700,6 +747,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
 |}
     in
     let options = ("--offload-arch=" ^ arch) :: hip_include_options () in
+    warn_if_hip_path_shadowed ~options;
     let code =
       Hiprtc.compile_to_code ~hip_src ~name:"ocannl_timing_phase.hip" ~options ~with_debug:false
     in

@@ -80,6 +80,29 @@
   arrayjit.ir
   arrayjit.context))
 
+; arrayjit/test: test_hip_path_shadow_warning, with the claims module its executable carries.
+
+(copy_files#
+ (files ../../test/hip_path_shadow_warning_claims.ml))
+
+(rule
+ (action
+  (copy#
+   ../../test/test_hip_path_shadow_warning.real.ml
+   test_hip_path_shadow_warning.ml)))
+
+(library
+ (name test_hip_path_shadow_warning_arm)
+ (modules test_hip_path_shadow_warning hip_path_shadow_warning_claims)
+ (libraries
+  base
+  stdio
+  unix
+  arrayjit.utils
+  arrayjit.verdict
+  hipjit_stub
+  hip_backend_stub_check))
+
 ; arrayjit/test: test_metal_alloc
 
 (rule

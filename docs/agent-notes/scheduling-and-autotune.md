@@ -3836,9 +3836,11 @@ files.
   reads `ROCM_PATH` once, at the process's first compile. clang drops a caller `-I` naming a
   directory already among the system ones, so the `HIP_PATH` tree's `-I` is a no-op and that tree
   comes after `/usr/include` on the distro stack. Setting `ROCM_PATH` to the same tree before that
-  compile is the remedy; the backend leaves the environment alone. A test redirecting the SDK
-  therefore goes through `LOCALAPPDATA/hip_path_link`, and one redirecting rocWMMA goes through
-  `ROCWMMA_PATH`. Each is a directory outside comgr's two. cc under the OpenMP grid keys on the runtime the loader bound: a
+  compile is the remedy; the backend leaves the environment alone, but before its first kernel
+  compile in a process it warns once on stderr (`Hip_backend.warn_if_hip_path_shadowed`, pinned by
+  `arrayjit/test/test_hip_path_shadow_warning`) when hiprtc's `hip/hip_fp16.h` is not `HIP_PATH`'s.
+  A test redirecting the SDK therefore goes through `LOCALAPPDATA/hip_path_link`, and one
+  redirecting rocWMMA goes through `ROCWMMA_PATH`. Each is a directory outside comgr's two. cc under the OpenMP grid keys on the runtime the loader bound: a
   library built like a kernel asks `dladdr` (Windows: `GetModuleHandleEx` on a `dllimport`
   declaration) which image owns each OpenMP entry point it imports -- `GOMP_parallel` and
   `__kmpc_fork_call` (weak), the thread queries, `omp_get_max_threads` -- since one image can
