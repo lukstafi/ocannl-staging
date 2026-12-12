@@ -20,7 +20,8 @@
 # aliases, aliases of directories dune creates and aliases enabled only under a mode's settings
 # included). Every alias's exit status is compared on every row, so an alias one side does not
 # define, or a build killed on one side, is a STATUS; an alias the inventory lists at one revision
-# only is an INVENTORY difference. A build a signal ended (exit 128 or more) refuses the run.
+# only is an INVENTORY difference. A build that did not run to its end (exit 126 or more: not
+# executable, not found, a signal) refuses the run.
 # Equal statuses are no difference; an alias failing alike on both sides with no file contributes
 # no corpus (the boundary: why it failed is in its log, which is not read) and is named NO CORPUS
 # on stderr and counted in the verdict line, or, named by --targets, refuses the run. --logged repeats every alias in a second
@@ -84,7 +85,8 @@
 # Exit status: 0 the corpora are byte-identical, as above; 1 some file is RENUMBERED, DIFFERS, is
 # ADDED or REMOVED, some STATUS differs, or the inventories differ; 2 a usage error, an unresolvable revision, a failed
 # worktree, an inventory that cannot be read or lists no alias at either revision, a --targets
-# alias built at neither revision, a build a signal interrupted, a mode whose
+# alias built at neither revision (a nonzero exit and no file on both sides, whatever the two
+# statuses), a build that did not run to its end (exit 126 or more), a mode whose
 # corpus is empty on a side (a corpus that went blind is no verdict), or a step of the comparison
 # that failed (cmp, cksum, comm, sort, find included) or accounted for fewer files than were
 # harvested.
@@ -332,15 +334,16 @@ build head "$head"
 
 # Every alias of every mode has one status line per side, and every row's exit status is
 # compared, whatever it is: a difference is a STATUS. Nothing is read from a build's log, where an
-# action can print anything. A build a signal ended (exit 128 or more) on either side refuses the
-# run: it says nothing of what that alias would have emitted.
+# action can print anything. A build whose exit status the shell reserves for one that did not
+# run to its end -- 126 (not executable), 127 (not found), 128 or more (a signal) -- on either side
+# refuses the run: it says nothing of what that alias would have emitted.
 expected_rows=$((n_aliases * $(printf '%s\n' $modes | wc -l | tr -d ' ')))
 for role in base head; do
   rows=$(wc -l <"$out/$role.status" | tr -d ' ') || die "cannot read $out/$role.status"
   [ "$rows" = "$expected_rows" ] || die "$out/$role.status has $rows row(s), not $expected_rows"
-  awk '$3 >= 128 { print $1, $2, $3 }' "$out/$role.status" >"$tmp/$role.killed" || die "cannot read $out/$role.status"
+  awk '$3 >= 126 { print $1, $2, $3 }' "$out/$role.status" >"$tmp/$role.killed" || die "cannot read $out/$role.status"
   [ ! -s "$tmp/$role.killed" ] ||
-    die "$role: a build was interrupted (exit 128 or more, a signal): $(awk '{ printf "%s%s %s exit %s", (NR > 1 ? ", " : ""), $1, $2, $3 }' "$tmp/$role.killed")"
+    die "$role: a build did not run to its end (exit 126 or more: not executable, not found, a signal): $(awk '{ printf "%s%s %s exit %s", (NR > 1 ? ", " : ""), $1, $2, $3 }' "$tmp/$role.killed")"
 done
 statuses=0
 awk 'FNR == NR { b[$1 " " $2] = $3; next } { k = $1 " " $2; if (b[k] != $3) print k, b[k], $3 }' \
@@ -372,13 +375,20 @@ fi
 # alias this host disables, a test the change disabled here) lives in its log, which is not read.
 # Named by --targets, it refuses the run (misspelt, or not this host's); listed by the inventory,
 # each is named on stderr as NO CORPUS and counted in the verdict, never passed over in silence.
+# --targets: a nonzero exit and no file on both sides, whatever the two statuses.
+if [ -n "$targets" ]; then
+  awk 'FNR == NR { b[$1 " " $2] = $3 " " $4; next }
+    { k = $1 " " $2; split(b[k], o, " "); if (o[1] != 0 && o[2] == 0 && $3 != 0 && $4 == 0) print k }' \
+    "$out/base.status" "$out/head.status" >"$tmp/nowhere" || die "cannot compare the statuses"
+  [ ! -s "$tmp/nowhere" ] ||
+    die "built at neither revision (a nonzero exit and no file on both sides): $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }' "$tmp/nowhere")"
+fi
+# The inventory: the same nonzero status and no file on both sides (a differing status is a STATUS).
 awk 'FNR == NR { b[$1 " " $2] = $3 " " $4; next }
   { k = $1 " " $2; split(b[k], o, " "); if (o[1] != 0 && o[2] == 0 && $3 == o[1] && $4 == 0) print k, $3 }' \
   "$out/base.status" "$out/head.status" >"$tmp/nowhere" || die "cannot compare the statuses"
 nocorpus=0
 if [ -s "$tmp/nowhere" ]; then
-  [ -z "$targets" ] ||
-    die "built at neither revision (a nonzero exit and no file on both sides): $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }' "$tmp/nowhere")"
   while read -r mode alias st; do
     echo "$me: NO CORPUS  $mode $alias: exit $st on both sides, no file (its log, not read, says why)" >&2
     nocorpus=$((nocorpus + 1))

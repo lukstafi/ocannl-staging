@@ -4428,7 +4428,8 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   built as dune builds it, and nothing is read from a build log. An alias failing alike on both
   sides with no file contributes no corpus. It is named `NO CORPUS` and counted in the verdict,
   because why it failed is in its log, which is not read. Exit 2 covers an inventory a revision
-  cannot supply, a `--targets` alias built at neither revision, a build a signal interrupted, a
+  cannot supply, a `--targets` alias built at neither revision (a nonzero exit and no file on both
+  sides, whatever the two statuses), a build that did not run to its end (exit 126 or more), a
   requested mode whose corpus is empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
   paths), and `--out DIR` keeps both trees. The search is off because a timed
   search's winner moves the text from run to run; what only a search emits is outside the corpus.

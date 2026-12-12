@@ -438,16 +438,27 @@ leg10() {
   local stub="$TMP/stub-killed" head_sha
   head_sha=$(git -C "$R" rev-parse hostonly)
   mkdir -p "$stub"
-  printf '#!/bin/sh\ncase "$*" in *@emit/runtest-elsewhere*)\n  for a in "$@"; do case $prev in --root) root=$a ;; esac; prev=$a; done\n  [ "$(git -C "$root" rev-parse HEAD)" = "$KILL_AT" ] && exit 137 ;;\nesac\nexec "%s" "$@"\n' \
+  # STUB_ALIAS (default runtest-elsewhere) exits STUB_RC (default 137) at the commit KILL_AT.
+  printf '#!/bin/sh\ncase "$*" in *@emit/${STUB_ALIAS:-runtest-elsewhere}*)\n  for a in "$@"; do case $prev in --root) root=$a ;; esac; prev=$a; done\n  [ "$(git -C "$root" rev-parse HEAD)" = "$KILL_AT" ] && exit "${STUB_RC:-137}" ;;\nesac\nexec "%s" "$@"\n' \
     "$(command -v dune)" >"$stub/dune"
   chmod +x "$stub/dune"
   KILL_AT=$head_sha PATH="$stub:$PATH" run base hostonly
   expect_rc "the head's build of an alias killed" 2 \
-    "codegen-corpus-diff: head: a build was interrupted (exit 128 or more, a signal): plain @emit/runtest-elsewhere exit 137"
+    "codegen-corpus-diff: head: a build did not run to its end (exit 126 or more: not executable, not found, a signal): plain @emit/runtest-elsewhere exit 137"
   # Killed on both sides alike: still no verdict, never two failures agreeing.
   KILL_AT=$head_sha PATH="$stub:$PATH" run hostonly hostonly
   expect_rc "the same alias killed on both sides" 2 \
-    "codegen-corpus-diff: base: a build was interrupted (exit 128 or more, a signal): plain @emit/runtest-elsewhere exit 137"
+    "codegen-corpus-diff: base: a build did not run to its end (exit 126 or more: not executable, not found, a signal): plain @emit/runtest-elsewhere exit 137"
+  # --targets: a misspelt target beside an emitting sibling, its two failures unalike (1 at base,
+  # 2 at head): still built at neither revision, a refusal, never a difference.
+  printf '@emit/runtest-emit\n@emit/runtest-misspelt\n' >"$TMP/misspelt2"
+  STUB_ALIAS=runtest-misspelt STUB_RC=2 KILL_AT=$head_sha PATH="$stub:$PATH" run --targets "$TMP/misspelt2" base hostonly
+  expect_rc "a misspelt target failing 1 at base and 2 at head" 2 \
+    "codegen-corpus-diff: built at neither revision (a nonzero exit and no file on both sides): plain @emit/runtest-misspelt"
+  # The head's dune not found for it (127): no build ran, a refusal.
+  STUB_ALIAS=runtest-misspelt STUB_RC=127 KILL_AT=$head_sha PATH="$stub:$PATH" run --targets "$TMP/misspelt2" base hostonly
+  expect_rc "a target whose head build found no dune (127)" 2 \
+    "codegen-corpus-diff: head: a build did not run to its end (exit 126 or more: not executable, not found, a signal): plain @emit/runtest-misspelt exit 127"
   run hostonly dropped
   expect_rc "an alias the head's inventory drops, failing alike on both sides" 1
   has "is an INVENTORY difference" "$err" \
