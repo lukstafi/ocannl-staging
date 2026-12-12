@@ -2825,6 +2825,147 @@ let same_test (x : guard_lit) (y : guard_lit) =
 let has_definitions (defs : local_def list) =
   List.exists defs ~f:(fun (d : local_def) -> Option.is_some d.def)
 
+(* gh-ocannl-696: the two assignments a [Scan_loop] renders for one carried scalar besides the
+   body's own -- the init [prev = init] ahead of the loop and the rotation [prev = next] at the end
+   of every iteration. Every per-local census walks them as the [Set_local]s they render as (through
+   [pp_ll]'s [Set_local] arm), so a classification a census would give an explicit assignment is
+   given the implicit one too. *)
+let scan_implicit_set_locals (c : Low_level.carried) : Low_level.t list =
+  [ Set_local (c.prev, c.init); Set_local (c.prev, Get_local c.next) ]
+
+(* The per-unit facts about scope-local scalars that the renderer's precision choices read. Each is
+   a whole-unit fact: a [Declare_local] carries no value, so a local's declaration, assignments and
+   reads agree on a precision only when it is decided over every statement of the unit at once. The
+   sets keyed by the full [Scope_id] -- node and integer, the identity the rendered C name carries
+   -- pin a scope without pinning a hand-minted local over another node that shares its integer
+   (full ids since gh-ocannl-696). *)
+type scope_census = {
+  rng : Low_level.Scope_id.t Hash_set.t;
+      (* Scopes some [Set_local] of which consumes an RNG conversion: pinned to their node's storage
+         precision wholesale (gh-ocannl-517). A superset would only forgo an optimization, never
+         mis-render. Keyed per scope, not per tnode (Codex P2 round 2 on PR #396): virtualization
+         copies of an rng-consuming node each carry their own rng-mentioning [Set_local], so every
+         copy is marked on its own, while an UNRELATED scope over the same tnode -- a
+         schedule-minted accumulation into a node that elsewhere consumes rng -- keeps its
+         accumulator residency. *)
+  carried : Low_level.Scope_id.t Hash_set.t;
+      (* gh-ocannl-696: the [prev] and [next] ids of every [Scan_loop]'s carried state. Carried
+         state resides at its node's storage precision -- the contract says the node TYPES the
+         state, and a recurrence that rounds per step at fp16 is a different function from one kept
+         wide -- so it is pinned like [rng], ahead of the accumulator widening. The arithmetic
+         feeding an update still runs at compute precision; only the carried value is narrowed per
+         iteration. *)
+  narrowing : Low_level.Scope_id.t Hash_set.t;
+      (* gh-ocannl-1866: scopes every [Set_local] of which is a {!Low_level.narrowing_read} at the
+         node's storage precision: what [simplify_llc] did not turn into a {!Ops.Round_prec}
+         (gh-ocannl-1975), a dynamic, merge-buffer or local read among them. They take their node's
+         storage precision, like [rng] and [carried], so a virtual cast rounds where the local is
+         assigned, as the materialized node's store does; a scope that also updates itself is an
+         accumulator or a recurrence, and keeps its residency. *)
+  get_local_reads : Low_level.Scope_id.t Hash_set.t;
+      (* gh-ocannl-1887: every scope a [Get_local] reads anywhere in the unit. The scalar and
+         cross-statement CSE leave [Get_local] readers of a [Local_scope]'s local behind, and a
+         self-reading value is one too, so [collapse_exact_scopes] leaves all of these alone. *)
+  accum : int Hash_set.t;
+      (* Scope locals that are reduction ACCUMULATORS (gh-ocannl-663), keyed by the scope integer:
+         every [Set_local] to the scope is either an opening init (its value free of the local) or a
+         reduce-shaped update ([Low_level.accum_local_update_parts]'s grammar, the FMA form counting
+         as Add), all updates under ONE reduction operator -- a general recurrence or a
+         mixed-operator sequence keeps its per-iteration narrowing by the source's own semantics and
+         disqualifies the scope. Such locals take [accum_prec] instead of [compute_prec], so a
+         virtualized or schedule-minted accumulator (Unroll ~materialize / Partition) resides at the
+         same width as the widened serial fallback ([try_localize_serial_reduce], which registers
+         its codegen-minted scopes in the render context's copy) -- on the backends where the two
+         precisions coincide this set is inert. Classified per scope over the scope's own updates
+         wherever they sit, which covers [Local_scope] values and the [Declare_local]-lifted form of
+         [hoist_cross_statement_cse].
+
+         The residency must be observation-neutral, and it is only while no control flow reads the
+         local mid-reduction: a guard observing the accumulator (e.g. [If (local < c)] around [local
+         += x]) would execute a DIFFERENT set of iterations under a widened local, since the wide
+         value reaches sums the per-step-narrowed one rounds away. So any local read by an [If]
+         condition is disqualified (Codex P1 round 2 on PR #396) -- a stronger condition than the
+         hoisting license ([scope_updates_reduce_op] demands guard PURITY, because hoisting moves
+         the init and store across the guard; residency moves nothing, so a data-dependent guard
+         that does not read the local stays eligible). A nested [Local_scope] inside a condition is
+         not a read of ITS local at this level: the condition observes only that scope's
+         once-narrowed result, which is residency-neutral, and the walk classifies its interior. *)
+}
+
+(* One walk over the unit's procs fills every set of {!scope_census}. Its traversal policy is the
+   renderer's: a scan's implicit [Set_local]s ({!scan_implicit_set_locals}) are visited as the
+   assignments they render as, a [Tile_mma]'s scalar fallback is descended (it renders on decline
+   through the same scope precisions), and a [Local_scope]'s body is walked like any statement. No
+   set reads another, and every verdict is a set union or a conjunction over the scope's
+   occurrences, so the order of the visits is immaterial. *)
+let scope_census (procs : Low_level.t array) : scope_census =
+  let rng = Hash_set.create (module Low_level.Scope_id) in
+  let carried = Hash_set.create (module Low_level.Scope_id) in
+  let narrowing_verdicts = Hashtbl.create (module Low_level.Scope_id) in
+  let get_local_reads = Hash_set.create (module Low_level.Scope_id) in
+  let accum_verdicts = Hashtbl.create (module Int) in
+  let classify_accum (id : Low_level.scope_id) v =
+    (* [accum_local_update_op] rather than [accum_local_update_parts]: virtualization's guarded-read
+       updates — [Where (index-only cond, update, Get_local id)] — are reductions for residency
+       purposes (Codex P1 round 3 on PR #396); treating their self-read as a recurrence left a
+       virtualized reduction narrow while its materialized serial twin widened, a
+       placement-dependent width. *)
+    match Low_level.accum_local_update_op ~id v with
+    | Some op ->
+        Hashtbl.update accum_verdicts id.scope_id ~f:(function
+          | None -> `Accum op
+          | Some (`Accum op0) when Ops.equal_binop op0 op -> `Accum op
+          | Some _ -> `Bad)
+    | None ->
+        if Low_level.scalar_reads_scope ~id v then
+          Hashtbl.set accum_verdicts ~key:id.scope_id ~data:`Bad
+  in
+  let rec guarding_reads_sc () (llsc : Low_level.scalar_t) =
+    match llsc with
+    | Low_level.Get_local id -> Hashtbl.set accum_verdicts ~key:id.Low_level.scope_id ~data:`Bad
+    | Local_scope _ -> ()
+    | other ->
+        Low_level.fold_scalar_children
+          ~stmt:(fun () _ -> ())
+          ~scalar:guarding_reads_sc ~init:() other
+  in
+  let rec scan_sc () (llsc : Low_level.scalar_t) =
+    (match llsc with Get_local id -> Hash_set.add get_local_reads id | _ -> ());
+    Low_level.fold_scalar_children ~stmt:scan ~scalar:scan_sc ~init:() llsc
+  and scan () (llc : Low_level.t) =
+    match llc with
+    | Low_level.Scan_loop { carried = carried_state; body; _ } ->
+        (* A carried update reads [prev] and writes [next], so [classify_accum] sees no self-update;
+           the state's residency is decided by [carried], not by [accum]. *)
+        List.iter carried_state ~f:(fun c ->
+            Hash_set.add carried c.Low_level.prev;
+            Hash_set.add carried c.Low_level.next;
+            List.iter (scan_implicit_set_locals c) ~f:(scan ()));
+        scan () body
+    | If { cond = c, _; body } ->
+        guarding_reads_sc () c;
+        scan_sc () c;
+        scan () body
+    | Set_local (id, v) ->
+        if Low_level.mentions_rng_conversion v then Hash_set.add rng id;
+        let narrowing =
+          Low_level.narrowing_read ~scope_prec:(Lazy.force id.Low_level.tn.Tn.storage_prec) v
+        in
+        Hashtbl.update narrowing_verdicts id ~f:(function
+          | Some seen -> seen && narrowing
+          | None -> narrowing);
+        classify_accum id v;
+        scan_sc () v
+    | other -> Low_level.fold_stmt_children ~stmt:scan ~scalar:scan_sc ~init:() other
+  in
+  Array.iter procs ~f:(scan ());
+  let narrowing = Hash_set.create (module Low_level.Scope_id) in
+  Hashtbl.iteri narrowing_verdicts ~f:(fun ~key ~data -> if data then Hash_set.add narrowing key);
+  let accum = Hash_set.create (module Int) in
+  Hashtbl.iteri accum_verdicts ~f:(fun ~key ~data ->
+      match data with `Accum _ -> Hash_set.add accum key | `Bad -> ());
+  { rng; carried; narrowing; get_local_reads; accum }
+
 module C_syntax (B : C_syntax_config) = struct
   (* The backend's renderings must implement the operand-evaluation contract that
      [Low_level.affine_accesses] and both [Cost_model] walks read off {!Ops.binop_conditionality} /
@@ -3452,160 +3593,7 @@ module C_syntax (B : C_syntax_config) = struct
     let prec = Low_level.rendered_store_prec ~comp_prec ~store_prec llsc in
     (prec, B.convert_precision ~from:prec ~to_:store_prec)
 
-  (* gh-ocannl-696: the two assignments a [Scan_loop] renders for one carried scalar besides the
-     body's own -- the init [prev = init] ahead of the loop and the rotation [prev = next] at the
-     end of every iteration. Every per-local census below walks them as the [Set_local]s they render
-     as (through [pp_ll]'s [Set_local] arm), so a classification a census would give an explicit
-     assignment is given the implicit one too. *)
-  let scan_implicit_set_locals (c : Low_level.carried) : Low_level.t list =
-    [ Set_local (c.prev, c.init); Set_local (c.prev, Get_local c.next) ]
-
-  (* gh-ocannl-696: the carried ids of every [Scan_loop] in the procs. Carried state resides at its
-     node's storage precision -- the contract says the node TYPES the state, and a recurrence that
-     rounds per step at fp16 is a different function from one kept wide -- so [scope_prec_of] pins
-     these like the rng carve-out, ahead of the accumulator widening. The arithmetic feeding an
-     update still runs at compute precision; only the carried value is narrowed per iteration. Keyed
-     by the full scope id (node and integer), the identity the rendered C name carries, so a
-     hand-minted local over another node sharing the integer is not pinned by association. Populated
-     by the rng census below, which already visits every scan. *)
-  let carried_state_scope_ids : Low_level.Scope_id.t Hash_set.t =
-    Hash_set.create (module Low_level.Scope_id)
-
-  (* gh-ocannl-1866: scopes every [Set_local] of which is a {!Low_level.narrowing_read}, filled by
-     the [rng_scope_ids] walk below: what [simplify_llc] did not turn into a {!Ops.Round_prec}
-     (gh-ocannl-1975), a dynamic, merge-buffer or local read among them. They take their node's
-     storage precision, like the rng and carried-state pins, so a virtual cast rounds where the
-     local is assigned, as the materialized node's store does; a scope that also updates itself is
-     an accumulator or a recurrence, and keeps its residency. *)
-  let narrowing_cast_verdicts : (Low_level.Scope_id.t, bool) Hashtbl.t =
-    Hashtbl.create (module Low_level.Scope_id)
-
-  (* gh-ocannl-1887: every scope a [Get_local] reads anywhere in the unit, filled by the
-     [rng_scope_ids] walk below. The scalar and cross-statement CSE leave [Get_local] readers of a
-     [Local_scope]'s local behind, and a self-reading value is one too, so {!collapse_exact_scopes}
-     leaves all of these alone. *)
-  let get_local_read_ids : Low_level.Scope_id.t Hash_set.t =
-    Hash_set.create (module Low_level.Scope_id)
-
-  (* Scope-local scalars an RNG conversion writes. Their declaration, their assignments and their
-     reads all have to agree on a precision, and only a whole-proc scan sees all three (a
-     [Declare_local] carries no value), so the exclusion is resolved once here rather than per
-     statement. A superset would only forgo an optimization, never mis-render. Keyed per scope id --
-     the full [Scope_id], node and integer, the identity the rendered C name carries -- not per
-     tnode (Codex P2 round 2 on PR #396; full ids since gh-ocannl-696): virtualization copies of an
-     rng-consuming node each carry their own rng-mentioning [Set_local], so every copy is marked on
-     its own, while an UNRELATED scope over the same tnode — a schedule-minted accumulation into a
-     node that elsewhere consumes rng — keeps its accumulator residency instead of being pinned to
-     storage by the shared uid. A [Tile_mma]'s scalar fallback renders through the same
-     [scope_prec_of], so the scan descends into it. *)
-  let rng_scope_ids =
-    let acc = Hash_set.create (module Low_level.Scope_id) in
-    let rec scan_sc () (llsc : Low_level.scalar_t) =
-      (match llsc with Get_local id -> Hash_set.add get_local_read_ids id | _ -> ());
-      Low_level.fold_scalar_children ~stmt:scan ~scalar:scan_sc ~init:() llsc
-    and scan () (llc : Low_level.t) =
-      match llc with
-      | Low_level.Scan_loop { carried; body; _ } ->
-          (* gh-ocannl-696: the census sees exactly the statements the renderer emits for a scan --
-             the implicit init [prev = init] and rotation [prev = next] are [Set_local]s to it --
-             and records the carried ids for the storage-precision pin. *)
-          List.iter carried ~f:(fun c ->
-              Hash_set.add carried_state_scope_ids c.Low_level.prev;
-              Hash_set.add carried_state_scope_ids c.Low_level.next;
-              List.iter (scan_implicit_set_locals c) ~f:(scan ()));
-          scan () body
-      | Set_local (id, v) ->
-          if Low_level.mentions_rng_conversion v then Hash_set.add acc id;
-          let narrowing =
-            Low_level.narrowing_read ~scope_prec:(Lazy.force id.Low_level.tn.Tn.storage_prec) v
-          in
-          Hashtbl.update narrowing_cast_verdicts id ~f:(function
-            | Some seen -> seen && narrowing
-            | None -> narrowing);
-          scan_sc () v
-      | other -> Low_level.fold_stmt_children ~stmt:scan ~scalar:scan_sc ~init:() other
-    in
-    Array.iter B.procs ~f:(scan ());
-    acc
-
-  let narrowing_cast_scope id =
-    Option.value (Hashtbl.find narrowing_cast_verdicts id) ~default:false
-
-  (* Scope locals that are reduction ACCUMULATORS (gh-ocannl-663): every [Set_local] to the scope is
-     either an opening init (its value free of the local) or a reduce-shaped update
-     ([Low_level.accum_local_update_parts]'s grammar, the FMA form counting as Add), all updates
-     under ONE reduction operator — a general recurrence or a mixed-operator sequence keeps its
-     per-iteration narrowing by the source's own semantics and disqualifies the scope. Such locals
-     take [acc_prec] instead of [comp_prec] in [scope_prec_of], so a virtualized or schedule-minted
-     accumulator (Unroll ~materialize / Partition) resides at the same width as the widened serial
-     fallback below ([try_localize_serial_reduce], which registers its codegen-minted scopes here) —
-     on the backends where the two precisions coincide this census is inert. Classified per
-     [scope_id] over the scope's own updates wherever they sit, which covers [Local_scope] values,
-     the [Declare_local]-lifted form of [hoist_cross_statement_cse], and scopes inside a
-     [Tile_mma]'s scalar fallback (rendered on decline through the same [scope_prec_of]).
-
-     The residency must be observation-neutral, and it is only while no control flow reads the local
-     mid-reduction: a guard observing the accumulator (e.g. [If (local < c)] around [local += x])
-     would execute a DIFFERENT set of iterations under a widened local, since the wide value reaches
-     sums the per-step-narrowed one rounds away. So any local read by an [If] condition is
-     disqualified (Codex P1 round 2 on PR #396) — a stronger condition than the hoisting license
-     ([scope_updates_reduce_op] demands guard PURITY, because hoisting moves the init and store
-     across the guard; residency moves nothing, so a data-dependent guard that does not read the
-     local stays eligible). A nested [Local_scope] inside a condition is not a read of ITS local at
-     this level: the condition observes only that scope's once-narrowed result, which is
-     residency-neutral, and the main walk classifies its interior. *)
-  let accum_scope_ids =
-    let verdicts = Hashtbl.create (module Int) in
-    let classify (id : Low_level.scope_id) v =
-      (* [accum_local_update_op] rather than [accum_local_update_parts]: virtualization's
-         guarded-read updates — [Where (index-only cond, update, Get_local id)] — are reductions for
-         residency purposes (Codex P1 round 3 on PR #396); treating their self-read as a recurrence
-         left a virtualized reduction narrow while its materialized serial twin widened, a
-         placement-dependent width. *)
-      match Low_level.accum_local_update_op ~id v with
-      | Some op ->
-          Hashtbl.update verdicts id.scope_id ~f:(function
-            | None -> `Accum op
-            | Some (`Accum op0) when Ops.equal_binop op0 op -> `Accum op
-            | Some _ -> `Bad)
-      | None ->
-          if Low_level.scalar_reads_scope ~id v then
-            Hashtbl.set verdicts ~key:id.scope_id ~data:`Bad
-    in
-    let rec guarding_reads_sc () (llsc : Low_level.scalar_t) =
-      match llsc with
-      | Low_level.Get_local id -> Hashtbl.set verdicts ~key:id.Low_level.scope_id ~data:`Bad
-      | Local_scope _ -> ()
-      | other ->
-          Low_level.fold_scalar_children
-            ~stmt:(fun () _ -> ())
-            ~scalar:guarding_reads_sc ~init:() other
-    in
-    let rec scan_sc () (llsc : Low_level.scalar_t) =
-      Low_level.fold_scalar_children ~stmt:scan ~scalar:scan_sc ~init:() llsc
-    and scan () (llc : Low_level.t) =
-      match llc with
-      | Low_level.Scan_loop { carried; body; _ } ->
-          (* gh-ocannl-696: the implicit init and rotation are classified like the [Set_local]s they
-             render as. A carried update reads [prev] and writes [next], so the classifier sees no
-             self-update; the state's residency is decided by [carried_state_scope_ids] (its node's
-             storage precision), not here. *)
-          List.iter carried ~f:(fun c -> List.iter (scan_implicit_set_locals c) ~f:(scan ()));
-          scan () body
-      | If { cond = c, _; body } ->
-          guarding_reads_sc () c;
-          scan_sc () c;
-          scan () body
-      | Set_local (id, v) ->
-          classify id v;
-          scan_sc () v
-      | other -> Low_level.fold_stmt_children ~stmt:scan ~scalar:scan_sc ~init:() other
-    in
-    Array.iter B.procs ~f:(scan ());
-    let acc = Hash_set.create (module Int) in
-    Hashtbl.iteri verdicts ~f:(fun ~key ~data ->
-        match data with `Accum _ -> Hash_set.add acc key | `Bad -> ());
-    acc
+  let census = scope_census B.procs
 
   (* The precision a scope-local scalar is declared, written and read at. The rng carve-out takes
      precedence: a scope whose value consumes an RNG conversion is pinned to the storage precision
@@ -3796,9 +3784,8 @@ module C_syntax (B : C_syntax_config) = struct
   let scope_prec_in ~accum_scope_ids (id : Low_level.scope_id) =
     let p = Lazy.force id.tn.Tn.storage_prec in
     if
-      Hash_set.mem rng_scope_ids id
-      || Hash_set.mem carried_state_scope_ids id
-      || narrowing_cast_scope id
+      Hash_set.mem census.rng id || Hash_set.mem census.carried id
+      || Hash_set.mem census.narrowing id
     then p
     else if Hash_set.mem accum_scope_ids id.scope_id then acc_prec p
     else comp_prec p
@@ -3811,7 +3798,7 @@ module C_syntax (B : C_syntax_config) = struct
     let storage = Lazy.force id.tn.Tn.storage_prec in
     if
       Low_level.scalar_reads_scope ~id value
-      || Hash_set.mem rng_scope_ids id || narrowing_cast_scope id
+      || Hash_set.mem census.rng id || Hash_set.mem census.narrowing id
     then scope_prec
     else if Low_level.narrowing_read ~scope_prec:storage value then storage
     else comp_prec storage
@@ -3848,13 +3835,13 @@ module C_syntax (B : C_syntax_config) = struct
 
      Why each refusal: a draw renders at the store holding it, and [mentions_rng_conversion] stops
      at a scope, so a collapsed one can change the statement's [store_precs]. A scope with a
-     [Get_local] reader is shared, a scan's carried state among them ({!get_local_read_ids}). *)
+     [Get_local] reader is shared, a scan's carried state among them ([census.get_local_reads]). *)
   let exact_scope_collapse ~slot (id : Low_level.scope_id) value =
-    let scope_prec = scope_prec_in ~accum_scope_ids id in
+    let scope_prec = scope_prec_in ~accum_scope_ids:census.accum id in
     Ops.is_float scope_prec && Ops.equal_prec scope_prec slot
     && Ops.equal_prec scope_prec (set_local_value_prec ~scope_prec id value)
-    && (not (Hash_set.mem rng_scope_ids id))
-    && (not (Hash_set.mem get_local_read_ids id))
+    && (not (Hash_set.mem census.rng id))
+    && (not (Hash_set.mem census.get_local_reads id))
     && Low_level.typed_at ~prec:scope_prec value
 
   let collapse_exact_scopes (llc : Low_level.t) : Low_level.t =
@@ -3917,7 +3904,7 @@ module C_syntax (B : C_syntax_config) = struct
           then c
           else Set { set with llsc = collapsed }
       | Set_local (id, value) ->
-          let scope_prec = scope_prec_in ~accum_scope_ids id in
+          let scope_prec = scope_prec_in ~accum_scope_ids:census.accum id in
           Set_local (id, scalar ~slot:(set_local_value_prec ~scope_prec id value) value)
       | Set_dynamic _ | Set_from_vec _ | Tile_mma _ -> c
       (* Statement bodies only: a scan's carried inits and a guard's condition are kept. *)
@@ -4330,7 +4317,11 @@ module C_syntax (B : C_syntax_config) = struct
                else arg_prec);
             ]
         | Set_local (id, value) ->
-            [ set_local_value_prec ~scope_prec:(scope_prec_in ~accum_scope_ids id) id value ]
+            [
+              set_local_value_prec
+                ~scope_prec:(scope_prec_in ~accum_scope_ids:census.accum id)
+                id value;
+            ]
         | If { cond = _, cprec; _ } -> [ comp_prec cprec ]
         | Noop | Comment _ | Staged_compilation _ | Seq _ | For_loop _ | Scan_loop _ | Zero_out _
         | Declare_local _ | Workgroup_barrier | Tile_mma _ ->
@@ -6789,7 +6780,7 @@ module C_syntax (B : C_syntax_config) = struct
            the derivation is checked for it, not the oracle's census-based precision. *)
         let minted =
           Hash_set.mem ctx.accum_scope_ids id.Low_level.scope_id
-          && not (Hash_set.mem accum_scope_ids id.Low_level.scope_id)
+          && not (Hash_set.mem census.accum id.Low_level.scope_id)
         in
         let local_defs =
           pp_local_defs ctx
@@ -9481,7 +9472,7 @@ module C_syntax (B : C_syntax_config) = struct
         zero_out_seen = Hash_set.create (module Int);
         current_localized_zero_seed = ref None;
         serial_loop_stack = ref [];
-        accum_scope_ids = Hash_set.copy accum_scope_ids;
+        accum_scope_ids = Hash_set.copy census.accum;
         mma_census_enabled = ref !(mma_census_enabled ());
         mma_census = mma_census ();
         mma_scope_census = mma_scope_census ();
@@ -9799,7 +9790,7 @@ module C_syntax (B : C_syntax_config) = struct
     let proc, launch, grid_loops, minted_bound_names =
       if serial_workgroup_staging then
         let launch = Low_level.launch_dims llc in
-        let scope_prec = scope_prec_in ~accum_scope_ids in
+        let scope_prec = scope_prec_in ~accum_scope_ids:census.accum in
         let { Low_level.sw_proc; sw_grid_loops; sw_minted_tns } =
           Low_level.serialize_workgroup_barriers ~scope_prec
             ~set_local_value_prec:(fun id value ->
