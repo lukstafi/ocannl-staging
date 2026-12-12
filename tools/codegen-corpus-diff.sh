@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# Compare the code the backends emit at two revisions (gh-ocannl-2798): the evidence a
+# behaviour-preserving codegen refactor owes that emitted text did not move, beyond the sample the
+# goldens pin.
+# Usage: tools/codegen-corpus-diff.sh [-C REPO] [-j N] [--out DIR] [--targets FILE] [--logged]
+#                                     BASE [HEAD]
+#        tools/codegen-corpus-diff.sh [-C REPO] [--targets FILE] --list BASE [HEAD]
+#
+# Each revision is checked out in a throwaway `git worktree add --detach` (no checkout of REPO
+# moves, no hook runs), both at the SAME path one after the other, so a path the emitters embed
+# reads the same on both sides. There each alias is built by its own `dune build`, with
+# `output_debug_files_in_build_directory=true` and `autotune_search=false` in the environment, and
+# the files it leaves under a `build_files/` directory are moved out before the next alias runs:
+# variants running one executable write one `build_files/<exe>/` directory, and harvested together
+# the last writer would hide the others. The aliases are the inventory's codegen list, the lines of
+# `test/operations/codegen_text_inventory.expected`'s section `== the aliases a codegen change runs
+# ==`, at BASE and at HEAD together (an alias one side lacks builds nothing there, which the
+# comparison shows), or the `@ALIAS` lines of --targets FILE (blank and `#` lines skipped).
+# --logged repeats every alias in a second build directory with routine logging on
+# (`debug_log_from_routines=true`, `log_level=2`, `debug_log_to_stream_files=true`), the emitters'
+# logging paths. HEAD defaults to the commit checked out in REPO; REPO to the repository holding
+# this script. OCANNL_BACKEND and any other OCANNL_* setting in the caller's environment reach both
+# sides alike; unset, the backend is the one test/config/ocannl_config names. --list prints the
+# aliases, one per line, and builds nothing.
+#
+# The search is off because a tuned schedule is the winner of a timed search, so the code a search
+# emits moves from run to run; with it off every `Autotune.tune` compiles the untuned default,
+# deterministically. What only a search emits (its candidates, its winner) is outside the corpus.
+#
+# The corpus is every emitted source an alias leaves under `build_files/`: `.c`, `.h`, `.cu`,
+# `.hip`, `.metal` (kernels), `.ll` and `.cd` (the lowered and assignment IR). Any other file there
+# is counted by extension on stderr and not compared. A file a process names after itself
+# (Utils.owned_artifact_name: `<kernel>_pid<N>_n<nonce>_run<K>.<ext>`) is harvested with the pid
+# and the nonce, which no two runs share, written `_pidX_nX_`; two files of one alias left with one
+# name (two processes compiling one kernel at one run id) keep both, the later ones suffixed
+# `.dup<K>` in the order found. Each corpus file is compared byte for byte;
+# a file that differs is compared again with the counters the lowering mints renamed canonically,
+# by first appearance, in each file: loop symbols `i<N>` (also inside the Grid rendering's
+# `i<N>_chunk`, `i<N>_lo`, `i<N>_hi`) and scope-local ids `v<N>_`. Equal after that, a bijective
+# renaming of those counters relates the two: the file is RENUMBERED, not a difference. A tensor
+# node's id (`n<N>`) is the model's, not a counter the lowering mints, and is not renamed.
+#
+# stdout is `diff -u` of every file that DIFFERS (its raw text, labelled base/PATH and head/PATH)
+# and an `Only in base|head: PATH` line for each file one side lacks. stderr names, one line each:
+#   RENUMBERED  a file equal to the other side's modulo the minted counters;
+#   DIFFERS     a file that differs beyond them;
+#   ADDED / REMOVED  a file one side alone emits;
+#   STATUS      an alias whose `dune build` exit status differs between the sides (a test failing
+#               on one side only, an alias one side lacks);
+# then a closing `codegen-corpus-diff:` verdict line with the counts. PATH is
+# `MODE/ALIAS/PATH-UNDER-_build/default` (MODE `plain` or `logged`). A test's own verdict is
+# otherwise not read: the environment above can fail a golden on both sides alike.
+# --out DIR keeps both trees (DIR/base, DIR/head), each side's per-alias statuses
+# (DIR/base.status, DIR/head.status: `MODE ALIAS EXIT FILES`), its dune logs (DIR/logs) and the
+# diff (DIR/corpus.diff); DIR must not exist yet.
+#
+# Each alias is a dune invocation of its own, so the run costs the aliases' tests plus a dune start
+# per alias, on each side, twice with --logged; it takes no fleet slot itself: on a fleet box run
+# it under `fleet-worker.sh execution slot` (with `--cpu` when the backend holds no GPU). -j N is
+# passed to dune. Library builds are shared through the dune cache; `--cache=enabled-except-user-
+# rules` keeps a rule running a test from being restored from it instead of run.
+#
+# Exit status: 0 every corpus file is identical or RENUMBERED and every alias's status agrees;
+# 1 some file DIFFERS, is ADDED or REMOVED, or some STATUS differs; 2 a usage error, an
+# unresolvable revision, a failed worktree, an inventory section that cannot be read or lists
+# nothing, or a side whose corpus is empty (a corpus that went blind is no verdict).
+set -u
+# Name a locale before any subshell forks (gh-ocannl-2002, gh-ocannl-2462, gh-ocannl-2484).
+[ -n "${LANG:-}" ] || [ -n "${LC_ALL:-}" ] || export LANG=C
+me=codegen-corpus-diff
+die() { echo "$me: $*" >&2; exit 2; }
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 2
+jobs= out= targets= logged=0 list=0 revs=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -C) [ $# -ge 2 ] && [ -n "$2" ] || die "-C needs a repository"; repo=$2; shift ;;
+    -j) [ $# -ge 2 ] || die "-j needs a count"
+        case $2 in '' | *[!0-9]* | 0) die "-j needs a positive count, not '$2'" ;; esac
+        jobs=$2; shift ;;
+    --out) [ $# -ge 2 ] && [ -n "$2" ] || die "--out needs a directory"; out=$2; shift ;;
+    --targets) [ $# -ge 2 ] && [ -n "$2" ] || die "--targets needs a file"; targets=$2; shift ;;
+    --logged) logged=1 ;;
+    --list) list=1 ;;
+    -h|--help) sed -n '2,${/^#/!q;p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "unknown option '$1'" ;;
+    *) revs+=("$1") ;;
+  esac
+  shift
+done
+[ "${#revs[@]}" -ge 1 ] && [ "${#revs[@]}" -le 2 ] ||
+  die "usage: tools/codegen-corpus-diff.sh [-C REPO] [-j N] [--out DIR] [--targets FILE] [--logged | --list] BASE [HEAD]"
+[ "${#revs[@]}" = 2 ] || revs+=(HEAD)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
+command -v dune >/dev/null 2>&1 || . "$here/opam-env.sh" 2>/dev/null
+for tool in git dune diff perl; do
+  command -v "$tool" >/dev/null 2>&1 || die "no $tool on PATH"
+done
+# Credentials never reach dune, which records every spawned process's environment in
+# `_build/trace.csexp` (gh-ocannl-1280): the deny-list tools/test-run.sh applies, after the opam
+# environment above, whose updates could set one.
+# shellcheck source=credential-env.sh
+. "$here/credential-env.sh" || die "cannot read $here/credential-env.sh"
+eval "$(credential_env_scrub_text)" || die "cannot remove credential variables:$credential_env_left"
+# Every build goes to the throwaway worktree's own build directories, which is where the corpus is
+# read: an exported DUNE_BUILD_DIR would send it elsewhere.
+unset DUNE_BUILD_DIR
+repo=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || die "not a git repository: $repo"
+base=$(git -C "$repo" rev-parse --verify --quiet "${revs[0]}^{commit}") || die "BASE does not resolve to a commit: ${revs[0]}"
+head=$(git -C "$repo" rev-parse --verify --quiet "${revs[1]}^{commit}") || die "HEAD does not resolve to a commit: ${revs[1]}"
+if [ -n "$targets" ]; then
+  [ -f "$targets" ] || die "--targets $targets is not a file"
+fi
+if [ -n "$out" ]; then
+  [ "$list" = 0 ] || die "--list builds nothing: --out has nothing to keep"
+  [ ! -e "$out" ] || die "--out $out already exists"
+fi
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/$me.XXXXXX") || die "cannot create a temporary directory"
+wt=$tmp/tree
+wt_added=0 wt_admin=
+git_common=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)" && pwd -P) || die "cannot find $repo's git directory"
+remove_tree() {
+  [ "$wt_added" = 1 ] || return 0
+  wt_added=0
+  # Only this invocation's registration goes: never a repository-wide `worktree prune`, which
+  # could unregister another worktree whose path is unavailable for the moment.
+  git -C "$repo" worktree remove --force "$wt" >/dev/null 2>&1 && return 0
+  rm -rf "${wt:?}"
+  case $wt_admin in
+    "$git_common"/worktrees/?*) rm -rf "${wt_admin:?}" ;;
+  esac
+}
+cleanup() {
+  remove_tree
+  rm -rf "${tmp:?}"
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
+
+inventory=test/operations/codegen_text_inventory.expected
+section='== the aliases a codegen change runs =='
+# inventory_aliases SHA: the section's alias lines at SHA, nothing when the file is absent there.
+# Read fail-closed: the section runs to its first empty line, prose first, then nothing but
+# aliases; any other shape, or a section absent from a present file, refuses the run.
+inventory_aliases() {
+  git -C "$repo" cat-file -e "$1:$inventory" 2>/dev/null || return 0
+  git -C "$repo" show "$1:$inventory" >"$tmp/inventory" 2>"$tmp/err" || {
+    cat "$tmp/err" >&2; die "cannot read $inventory at $1"; }
+  awk -v section="$section" '
+    $0 == section { found = 1; inside = 1; next }
+    inside && $0 == "" { inside = 0; next }
+    inside && /^@/ { seen = 1; print; next }
+    inside && seen { bad = $0; exit }
+    END { if (bad != "") { print "BAD " bad; exit 1 } if (!found) { print "NO SECTION"; exit 1 } }
+  ' "$tmp/inventory" >"$tmp/section" || die "cannot read the alias section of $inventory at ${1:0:12}: $(tail -n 1 "$tmp/section")"
+  cat "$tmp/section"
+}
+if [ -n "$targets" ]; then
+  awk '/^[[:space:]]*(#|$)/ { next } { print }' "$targets" >"$tmp/aliases.raw" || die "cannot read $targets"
+  source_desc="--targets $targets"
+else
+  { inventory_aliases "$base" && inventory_aliases "$head"; } >"$tmp/aliases.raw" || exit 2
+  source_desc="$inventory at both revisions"
+fi
+env LC_ALL=C sort -u "$tmp/aliases.raw" >"$tmp/aliases" || die "cannot sort the aliases"
+while IFS= read -r alias; do
+  case $alias in
+    @[A-Za-z0-9_]*) case ${alias#@} in *[!A-Za-z0-9_./-]* | *..* | /*) die "not an alias: '$alias' ($source_desc)" ;; esac ;;
+    *) die "not an alias: '$alias' ($source_desc)" ;;
+  esac
+done <"$tmp/aliases"
+n_aliases=$(wc -l <"$tmp/aliases" | tr -d ' ')
+[ "$n_aliases" -gt 0 ] || die "no alias to build ($source_desc)"
+if [ "$list" = 1 ]; then
+  cat "$tmp/aliases"
+  exit 0
+fi
+[ -n "$out" ] || out=$tmp/out
+mkdir -p "$out/logs" || die "cannot create $out"
+modes=plain
+[ "$logged" = 0 ] || modes="plain logged"
+
+# harvest BUILD-DEFAULT DEST: move every file under a build_files directory of BUILD-DEFAULT into
+# DEST (path-preserving) when its extension is in the corpus, delete the others after counting
+# them in $tmp/other; print how many moved.
+harvest() {
+  local src=$1 dest=$2 f rel to k n=0
+  while IFS= read -r -d '' f; do
+    rel=${f#"$src"/}
+    case $f in
+      *.c | *.h | *.cu | *.hip | *.metal | *.ll | *.cd)
+        case $rel in
+          *_pid[0-9]*_n*_run[0-9]*)
+            rel=$(printf '%s\n' "$rel" | sed -E 's/_pid[0-9]+_n[0-9a-f]+_run([0-9]+)/_pidX_nX_run\1/g') ||
+              die "cannot rename $f" ;;
+        esac
+        to=$rel k=1
+        while [ -e "$dest/$to" ]; do k=$((k + 1)); to=$rel.dup$k; done
+        mkdir -p "$dest/$(dirname -- "$to")" && mv "$f" "$dest/$to" || die "cannot move $f"
+        n=$((n + 1)) ;;
+      *) case ${f##*/} in *.*) echo "${f##*.}" ;; *) echo "(none)" ;; esac >>"$tmp/other" ;;
+    esac
+  done < <(find "$src" -path '*/build_files/*' -type f -print0 2>/dev/null)
+  find "$src" -type d -name build_files -prune -exec rm -rf {} + 2>/dev/null
+  echo "$n"
+}
+
+# build ROLE SHA: build every alias of every mode at SHA, harvesting each into $out/ROLE/MODE/ALIAS.
+build() {
+  local role=$1 sha=$2 mode alias bdir rc n total=0 k=0
+  git -C "$repo" -c core.hooksPath=/dev/null worktree add --detach --quiet "$wt" "$sha" \
+    >"$tmp/log" 2>&1 || { cat "$tmp/log" >&2; die "$role: cannot check $sha out in a worktree"; }
+  wt_added=1
+  wt_admin=$(cd "$(git -C "$wt" rev-parse --absolute-git-dir)" && pwd -P) 2>/dev/null || wt_admin=
+  : >"$out/$role.status"
+  for mode in $modes; do
+    bdir=$wt/_build_$mode
+    while IFS= read -r alias; do
+      k=$((k + 1))
+      rc=0
+      if [ "$mode" = logged ]; then
+        env OCANNL_OUTPUT_DEBUG_FILES_IN_BUILD_DIRECTORY=true OCANNL_AUTOTUNE_SEARCH=false \
+          OCANNL_DEBUG_LOG_FROM_ROUTINES=true OCANNL_LOG_LEVEL=2 OCANNL_DEBUG_LOG_TO_STREAM_FILES=true \
+          dune build --root "$wt" --build-dir "$bdir" --cache=enabled-except-user-rules \
+          ${jobs:+-j "$jobs"} "$alias" >"$out/logs/$role.$k.log" 2>&1 || rc=$?
+      else
+        env OCANNL_OUTPUT_DEBUG_FILES_IN_BUILD_DIRECTORY=true OCANNL_AUTOTUNE_SEARCH=false \
+          dune build --root "$wt" --build-dir "$bdir" --cache=enabled-except-user-rules \
+          ${jobs:+-j "$jobs"} "$alias" >"$out/logs/$role.$k.log" 2>&1 || rc=$?
+      fi
+      n=$(harvest "$bdir/default" "$out/$role/$mode/${alias#@}") || exit 2
+      printf '%s %s %s %s\n' "$mode" "$alias" "$rc" "$n" >>"$out/$role.status"
+      total=$((total + n))
+    done <"$tmp/aliases"
+  done
+  [ "$total" -gt 0 ] || {
+    tail -n 30 "$out/logs/$role.1.log" >&2
+    die "$role ($sha): no emitted source under any build_files/ of $n_aliases alias(es): nothing to compare"; }
+  echo "$me: $role ${sha:0:12}: $total file(s) from $n_aliases alias(es), modes: $modes" >&2
+  remove_tree
+}
+
+: >"$tmp/other"
+build base "$base"
+build head "$head"
+
+# Aliases whose build status differs between the sides.
+statuses=0
+awk 'FNR == NR { b[$1 " " $2] = $3; next } { k = $1 " " $2; if (b[k] != $3) print k, b[k], $3 }' \
+  "$out/base.status" "$out/head.status" >"$tmp/statuses"
+while read -r mode alias bs hs; do
+  echo "$me: STATUS     $mode $alias: base exit $bs, head exit $hs" >&2
+  statuses=$((statuses + 1))
+done <"$tmp/statuses"
+
+# canon FILE: FILE with the minted counters renamed canonically, by first appearance.
+canon() {
+  perl -0777 -ne 'my (%i, %v);
+    s/\bi(\d+)(?=\b|_(?:chunk|lo|hi)\b)/"i#" . ($i{$1} \/\/= scalar keys %i)/ge;
+    s/\bv(\d+)_/"v#" . ($v{$1} \/\/= scalar keys %v) . "_"/ge;
+    print' "$1"
+}
+(cd "$out/base" && find . -type f) | sed 's|^\./||' | env LC_ALL=C sort >"$tmp/base.files"
+(cd "$out/head" && find . -type f) | sed 's|^\./||' | env LC_ALL=C sort >"$tmp/head.files"
+env LC_ALL=C comm -23 "$tmp/base.files" "$tmp/head.files" >"$tmp/removed"
+env LC_ALL=C comm -13 "$tmp/base.files" "$tmp/head.files" >"$tmp/added"
+env LC_ALL=C comm -12 "$tmp/base.files" "$tmp/head.files" >"$tmp/both"
+same=0 renumbered=0 differs=0
+: >"$out/corpus.diff"
+while IFS= read -r p; do
+  if cmp -s "$out/base/$p" "$out/head/$p"; then same=$((same + 1)); continue; fi
+  canon "$out/base/$p" >"$tmp/cb" && canon "$out/head/$p" >"$tmp/ch" || die "cannot canonicalize $p"
+  if cmp -s "$tmp/cb" "$tmp/ch"; then
+    echo "$me: RENUMBERED $p" >&2
+    renumbered=$((renumbered + 1))
+  else
+    echo "$me: DIFFERS    $p" >&2
+    differs=$((differs + 1))
+    diff -u --label "base/$p" --label "head/$p" "$out/base/$p" "$out/head/$p" >>"$out/corpus.diff"
+    [ $? -le 1 ] || die "diff failed on $p"
+  fi
+done <"$tmp/both"
+while IFS= read -r p; do
+  echo "$me: REMOVED    $p" >&2
+  echo "Only in base: $p" >>"$out/corpus.diff"
+done <"$tmp/removed"
+while IFS= read -r p; do
+  echo "$me: ADDED      $p" >&2
+  echo "Only in head: $p" >>"$out/corpus.diff"
+done <"$tmp/added"
+cat "$out/corpus.diff"
+removed=$(wc -l <"$tmp/removed" | tr -d ' ') added=$(wc -l <"$tmp/added" | tr -d ' ')
+if [ -s "$tmp/other" ]; then
+  echo "$me: not compared (outside the corpus's extensions): $(env LC_ALL=C sort "$tmp/other" | uniq -c | awk '{ printf "%s%s .%s", (NR > 1 ? ", " : ""), $1, $2 }')" >&2
+fi
+counts="$same identical, $renumbered RENUMBERED, $differs DIFFERS, $added ADDED, $removed REMOVED, $statuses STATUS"
+if [ $((differs + added + removed + statuses)) = 0 ]; then
+  echo "$me: no difference between ${base:0:12} and ${head:0:12} over $((same + renumbered)) file(s) from $n_aliases alias(es) ($source_desc), modes: $modes: $counts" >&2
+  exit 0
+fi
+echo "$me: emitted code differs between ${base:0:12} and ${head:0:12} over $n_aliases alias(es) ($source_desc), modes: $modes: $counts" >&2
+exit 1

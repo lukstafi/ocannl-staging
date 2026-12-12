@@ -2389,7 +2389,7 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   environment is applied, since a switch's environment updates could set one too:
   `tools/test-run.sh` scrubs at startup and again in `select_dune` after sourcing
   `tools/opam-env.sh`; `tools/promote.sh` and `tools/dune-quiet.sh` after their own opam-env
-  fallback; `tools/api-drift.sh`, `tools/ppx-output-diff.sh` and `tools/draw-pins-diff.sh` at startup; `tools/ci-shard.sh` in the subshells of its `dune show`
+  fallback; `tools/api-drift.sh`, `tools/ppx-output-diff.sh`, `tools/draw-pins-diff.sh` and `tools/codegen-corpus-diff.sh` at startup; `tools/ci-shard.sh` in the subshells of its `dune show`
   calls; `tools/fmt-check.sh` at startup and inside each `opam exec` of its default command (the
   formatter, then the scans); `tools/sweep.sh` starts
   every leg's dune as `opam exec -- sh -c <scrub; exec "$@"> dune ...` (`switch_dune_cmd`), in the
@@ -4409,6 +4409,25 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   gh-ocannl-1787's fix silently changed) is expanded by `tools/typecheck-scan-cases.sh` alone, and
   over that fix's merge (staging#1599) the script reports its two edited files as `SOURCE` and no
   `EXPANSION` anywhere. Harness: `tools/test-ppx-output-diff.sh`.
+- **A behaviour-preserving codegen refactor proves its emitted text unchanged with
+  `tools/codegen-corpus-diff.sh BASE [HEAD]`** (gh-ocannl-2798), since goldens pin only a sample of
+  that text. In a throwaway worktree per revision, at one path, it builds each alias of the
+  inventory's codegen list (the section `== the aliases a codegen change runs ==` of
+  `codegen_text_inventory.expected`, at both revisions; `--targets FILE` replaces it) by its own
+  `dune build`, with debug files on and `autotune_search=false`. It moves that alias's
+  `build_files/` sources out before the next alias runs, since variants of one executable share
+  `build_files/<exe>/` and `Generated.init` sweeps it. Then it compares the two corpora file by
+  file. A file equal after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are
+  renamed by first appearance is `RENUMBERED`, which still exits 0. `DIFFERS`, `ADDED`, `REMOVED`
+  and a per-alias `STATUS` mismatch exit 1. `--logged` adds a routine-logging build (the
+  emitters' logging paths), and `--out DIR` keeps both trees. The search is off because a timed
+  search's winner moves the text from run to run; what only a search emits is outside the corpus.
+  A test's own verdict is not read. Run it as a slot batch with the backend pinned
+  (`env OCANNL_BACKEND=cc`). The cc corpus is about 16,200 files per side, about 19 minutes per
+  side on macbook-pro, with `--logged` doubling that. A file named after its process
+  (`Utils.owned_artifact_name`'s `_pid<N>_n<nonce>_`) is paired across runs by that name with the
+  pid and nonce masked.
+  Harness: `tools/test-codegen-corpus-diff.sh`.
 - **Inline `%expect` tests get a per-MODULE alias too** (gh-ocannl-1037): the alias dune generates
   for an inline-test library, `runtest-operations_tutorials`, runs every module, so one tutorial
   checked on a GPU box used to cost the directory. Each module holding inline tests has a rule on

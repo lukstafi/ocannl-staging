@@ -153,6 +153,12 @@ tools/test-ci-times.sh	tools/ci-times.sh
 tools/test-ci-times.sh	tools/ci-timing.py
 tools/test-ci-times.sh	tools/opam-env.sh
 tools/test-ci-times.sh	tools/test-ci-times.sh
+tools/test-codegen-corpus-diff.sh	scripts/harness-support.sh
+tools/test-codegen-corpus-diff.sh	test/operations/codegen_text_inventory.expected
+tools/test-codegen-corpus-diff.sh	tools/codegen-corpus-diff.sh
+tools/test-codegen-corpus-diff.sh	tools/credential-env.sh
+tools/test-codegen-corpus-diff.sh	tools/opam-env.sh
+tools/test-codegen-corpus-diff.sh	tools/test-codegen-corpus-diff.sh
 tools/test-compare-bounded-outcomes.sh	scripts/harness-support.sh
 tools/test-compare-bounded-outcomes.sh	tools/compare-bounded-outcomes.py
 tools/test-compare-bounded-outcomes.sh	tools/opam-env.sh
