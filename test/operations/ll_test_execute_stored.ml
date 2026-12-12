@@ -55,17 +55,14 @@ let user_error_with ~substrings f =
    [OCANNL_VIRTUALIZE_MAX_INLINE_REDUCTION]) cannot flip the fixture placements before readback is
    exercised. *)
 let with_pinned_virtualize_settings f =
-  let s = Ir.Low_level.virtualize_settings in
-  let saved_visits = s.max_visits
-  and saved_red = s.max_inline_reduction
-  and saved_fanin = s.max_inline_fanin in
-  s.max_visits <- 2;
-  s.max_inline_reduction <- 16;
-  s.max_inline_fanin <- 8;
-  Exn.protect ~f ~finally:(fun () ->
-      s.max_visits <- saved_visits;
-      s.max_inline_reduction <- saved_red;
-      s.max_inline_fanin <- saved_fanin)
+  L.with_virtualize_settings
+    {
+      (L.virtualize_settings_snapshot ()) with
+      max_visits = 2;
+      max_inline_reduction = 16;
+      max_inline_fanin = 8;
+    }
+    f
 
 let n = 4
 let node = L.node_factory ~first_id:2452000 ~dims:[| n |] ()

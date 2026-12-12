@@ -152,9 +152,11 @@ let phase1 () =
   let seed = chain_seed c and read = [ c.out ] in
   let got = execute ~name:"vcf_chain" o ~seed ~read in
   p "chain: executed values match the reference" (same got [ expected_out ]);
-  LL.virtualize_settings.max_inline_fanin <- -1;
-  let o_off = optimize ~name:"vcf_chain_off" llc in
-  LL.virtualize_settings.max_inline_fanin <- 8;
+  let o_off =
+    with_virtualize_settings
+      { (virtualize_settings_snapshot ()) with max_inline_fanin = -1 }
+      (fun () -> optimize ~name:"vcf_chain_off" llc)
+  in
   p_all "cap disabled: whole chain virtual (the pre-fix behavior)" (Array.to_list c.xs)
     ~f:(known_virtual o_off);
   let got_off = execute ~name:"vcf_chain_off" o_off ~seed ~read in
@@ -647,12 +649,15 @@ let phase2 () =
     (xs, loss)
   in
   let run ~cap =
-    LL.virtualize_settings.max_inline_fanin <- cap;
-    let xs, loss = build () in
-    let ctx = Context.auto () in
-    let ctx, routine = Context.compile ctx (Train.forward loss) Ir.Indexing.Empty in
-    let ctx = Context.run ctx routine in
-    LL.virtualize_settings.max_inline_fanin <- 8;
+    let xs, loss, ctx =
+      with_virtualize_settings
+        { (virtualize_settings_snapshot ()) with max_inline_fanin = cap }
+        (fun () ->
+          let xs, loss = build () in
+          let ctx = Context.auto () in
+          let ctx, routine = Context.compile ctx (Train.forward loss) Ir.Indexing.Empty in
+          (xs, loss, Context.run ctx routine))
+    in
     (Context.get_values ctx loss.Tensor.value, Context.placements ctx, xs)
   in
   let lv_default, plc_default, xs_default = run ~cap:8 in
