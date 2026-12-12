@@ -189,17 +189,18 @@ end
    program).
 
    Naming a tree with [-I] does not make hiprtc read it first (gh-ocannl-2806). comgr puts [-isystem
-   R/include -isystem H/include] ahead of every caller option. R is [ROCM_PATH], or comgr's own ROCm
-   root when that is unset ([/usr] on the distro ROCm 7.1 stack). H is [HIP_PATH], or [R/hip]. clang
-   drops a caller [-I] that names a directory already among the system ones, so with [HIP_PATH] set,
-   this [-I] is a no-op and the [HIP_PATH] tree is searched after [R/include]. A planted [#error] in
-   its [rocwmma.hpp] did not fire, and [/usr/include]'s copy was compiled. No caller option can move
-   a directory comgr already lists ahead of [R/include]. Its environment can: [ROCM_PATH] set to the
-   [HIP_PATH] tree makes both system directories that tree. That is the user's remedy, and the
-   backend does not apply it itself, because it leaves the environment as it found it. A tree
-   outside R and H, such as a [ROCWMMA_PATH] clone, keeps its [-I] and is read first. hiprtc's
-   dependency list names what it read, so the timing identity ([observed_headers]) stays truthful
-   either way. *)
+   R/include -isystem H/include] ahead of every caller option. R is [ROCM_PATH] when it is
+   non-empty, else comgr's own ROCm root ([/usr] on the distro ROCm 7.1 stack). H is [HIP_PATH]
+   whenever it is set, even to the empty string (giving [/include]), else [R/hip]. comgr reads
+   [ROCM_PATH] once, at a process's first compile. clang drops a caller [-I] that names a directory
+   already among the system ones, so with [HIP_PATH] set, this [-I] is a no-op and the [HIP_PATH]
+   tree is searched after [R/include]. A planted [#error] in its [rocwmma.hpp] did not fire, and
+   [/usr/include]'s copy was compiled. No caller option can move a directory comgr already lists
+   ahead of [R/include]. Its environment can: [ROCM_PATH] set to the [HIP_PATH] tree before that
+   first compile makes both system directories that tree. That is the user's remedy, and the backend
+   does not apply it itself, because it leaves the environment as it found it. A tree outside R and
+   H, such as a [ROCWMMA_PATH] clone, keeps its [-I] and is read first. hiprtc's dependency list
+   names what it read, so the timing identity ([observed_headers]) stays truthful either way. *)
 (* gh-ocannl-1026: a once-computed value any domain may ask for first. Two domains forcing one OCaml
    [lazy] at once raise [Lazy.Undefined], and a timing-identity lookup, a compile and a capability
    query can each be the first to ask for an include directory. *)
