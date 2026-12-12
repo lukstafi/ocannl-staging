@@ -3276,6 +3276,100 @@ let render_doc doc =
   PPrint.ToBuffer.pretty 1.0 110 doc_buffer doc;
   Buffer.contents doc_buffer
 
+(** The source of kernels already rendered to text: [includes], the definitions of the [builtins]
+    the kernels use, then [doc_string]. A dialect supplies its [builtin_param_guards] and
+    [result_type_probes]. *)
+let prepend_builtins_to_text ~builtin_param_guards ~result_type_probes ?(conditional_includes = [])
+    ~routine_names ~includes ~builtins ~doc_string () =
+  let result_buffer = Buffer.create 4096 in
+  Buffer.add_string result_buffer includes;
+  Buffer.add_string result_buffer "\n";
+
+  (* Collect all needed keys, including dependencies. A key is "used" when it occurs as a whole
+     C identifier token in the KERNEL source, not as an arbitrary substring: only direct uses
+     appear there (intra-builtin needs are the explicit dependency lists), and every direct use
+     — a call, a type name — is a token. Substring matching over-included on longer identifiers
+     containing a key, which was harmless noise until a key gained an architecture floor: a
+     ROUTINE named [ocannl_cp_async4_probe] would inject the sm_80 [cp.async] helper into a
+     pre-Ampere kernel and [gpu_arch_options] would then emit PTX that device cannot load
+     (Codex P2 on PR #317, round 3; routine names are not covered by the tensor-identifier
+     blacklist). *)
+  (* Comments and string literals are not uses either: [Comment] statements render arbitrary
+     text as [/* ... */] and the debug-log mode renders node names into printf format literals,
+     so a stray helper token there would activate a builtin — and, on CUDA, its architecture
+     floor — without any call (Codex P2 on PR #317, round 5). Strip both before scanning;
+     genuine uses are code tokens and survive. Removed regions become a single space so tokens
+     cannot concatenate across them. *)
+  let tokens = Source_tokens.scan doc_string in
+  let mentions_token = Source_tokens.mentions_indexed tokens in
+  (* gh-ocannl-1768: under the parameter-guard seam, a backend with a guard dialect takes the seam's
+     definition overrides, and guards every function its prelude defines -- a function only a macro
+     of the table calls included, since that macro expands at its use in the kernel, after the
+     guards. *)
+  let guards =
+    match (Param_guards.active (), builtin_param_guards) with
+    | Some (guard, overrides), Some dialect -> Some (overrides, Option.some_if guard dialect)
+    | _ -> None
+  in
+  let builtins =
+    match guards with
+    | None -> builtins
+    | Some (overrides, _) ->
+        List.iter overrides ~f:(fun (key, _) ->
+            if not (List.exists builtins ~f:(fun (k, _, _) -> String.equal k key)) then
+              invalid_arg ("C_syntax.Param_guards: no builtin to override named " ^ key));
+        List.map builtins ~f:(fun ((key, _, deps) as entry) ->
+            match List.Assoc.find overrides ~equal:String.equal key with
+            | Some definition -> (key, definition, deps)
+            | None -> entry)
+  in
+  let used =
+    List.filter_map builtins ~f:(fun (key, _, _) ->
+        if (not (List.mem routine_names key ~equal:String.equal)) && mentions_token key then
+          Some key
+        else None)
+  in
+  let definitions = builtin_definitions builtins ~keys:used in
+  List.iter definitions ~f:(fun definition ->
+      Buffer.add_string result_buffer definition;
+      Buffer.add_string result_buffer "\n");
+  (* gh-ocannl-1675: the text is its parts joined by newlines, so its tokens are theirs -- the
+     includes' and the definitions', scanned once per domain, then the guards' and the kernels',
+     scanned above -- whenever no part ends inside a comment or literal ([Source_tokens.joined]).
+     Scanning the whole prelude again for every kernel was most of what an all-hit Metal link paid,
+     where the kernel code cache builds each kernel's key. *)
+  let parts = ref (List.rev_map definitions ~f:Source_tokens.scan_static) in
+  parts := !parts @ [ Source_tokens.scan_static includes ];
+  Option.iter (Option.bind guards ~f:snd) ~f:(fun dialect ->
+      let guarded =
+        List.filter_map builtins ~f:(fun (key, definition, _) ->
+            if not (List.mem definitions definition ~equal:phys_equal) then None
+            else
+              match Param_guards.parameter_types ~key definition with
+              | Ok (_ :: _ as types) -> Some (Param_guards.guard dialect ~key types)
+              | Ok [] | Error _ -> None)
+      in
+      if not (List.is_empty guarded) then (
+        Param_guards.note_emitted (List.length guarded);
+        List.iter (Param_guards.prelude dialect :: guarded) ~f:(fun line ->
+            parts := Source_tokens.scan line :: !parts;
+            Buffer.add_string result_buffer line;
+            Buffer.add_string result_buffer "\n")));
+  (* gh-ocannl-2117: the result-type probes' helpers, under their test seam. *)
+  if Option.is_some (Result_type_probes.active ()) && mentions_token Result_type_probes.call then (
+    let line = Result_type_probes.prelude result_type_probes in
+    parts := Source_tokens.scan line :: !parts;
+    Buffer.add_string result_buffer line;
+    Buffer.add_string result_buffer "\n");
+  Buffer.add_string result_buffer doc_string;
+  let source = Buffer.contents result_buffer in
+  let tokens =
+    match Source_tokens.joined (List.rev (tokens :: !parts)) with
+    | Some tokens -> tokens
+    | None -> Source_tokens.scan source
+  in
+  prepend_conditional_includes_scanned ~conditional_includes ~tokens source
+
 open Indexing
 open Doc_helpers
 
@@ -5080,97 +5174,10 @@ module C_syntax (B : C_syntax_config) = struct
     end
     else ident_doc
 
-  (** {!filter_and_prepend_builtins} on kernels already rendered to text. *)
-  let prepend_builtins_to_text ?(conditional_includes = []) ~routine_names ~includes ~builtins
-      ~doc_string () =
-    let result_buffer = Buffer.create 4096 in
-    Buffer.add_string result_buffer includes;
-    Buffer.add_string result_buffer "\n";
-
-    (* Collect all needed keys, including dependencies. A key is "used" when it occurs as a whole
-       C identifier token in the KERNEL source, not as an arbitrary substring: only direct uses
-       appear there (intra-builtin needs are the explicit dependency lists), and every direct use
-       — a call, a type name — is a token. Substring matching over-included on longer identifiers
-       containing a key, which was harmless noise until a key gained an architecture floor: a
-       ROUTINE named [ocannl_cp_async4_probe] would inject the sm_80 [cp.async] helper into a
-       pre-Ampere kernel and [gpu_arch_options] would then emit PTX that device cannot load
-       (Codex P2 on PR #317, round 3; routine names are not covered by the tensor-identifier
-       blacklist). *)
-    (* Comments and string literals are not uses either: [Comment] statements render arbitrary
-       text as [/* ... */] and the debug-log mode renders node names into printf format literals,
-       so a stray helper token there would activate a builtin — and, on CUDA, its architecture
-       floor — without any call (Codex P2 on PR #317, round 5). Strip both before scanning;
-       genuine uses are code tokens and survive. Removed regions become a single space so tokens
-       cannot concatenate across them. *)
-    let tokens = Source_tokens.scan doc_string in
-    let mentions_token = Source_tokens.mentions_indexed tokens in
-    (* gh-ocannl-1768: under the parameter-guard seam, a backend with a guard dialect takes the
-       seam's definition overrides, and guards every function its prelude defines -- a function only
-       a macro of the table calls included, since that macro expands at its use in the kernel, after
-       the guards. *)
-    let guards =
-      match (Param_guards.active (), B.builtin_param_guards) with
-      | Some (guard, overrides), Some dialect -> Some (overrides, Option.some_if guard dialect)
-      | _ -> None
-    in
-    let builtins =
-      match guards with
-      | None -> builtins
-      | Some (overrides, _) ->
-          List.iter overrides ~f:(fun (key, _) ->
-              if not (List.exists builtins ~f:(fun (k, _, _) -> String.equal k key)) then
-                invalid_arg ("C_syntax.Param_guards: no builtin to override named " ^ key));
-          List.map builtins ~f:(fun ((key, _, deps) as entry) ->
-              match List.Assoc.find overrides ~equal:String.equal key with
-              | Some definition -> (key, definition, deps)
-              | None -> entry)
-    in
-    let used =
-      List.filter_map builtins ~f:(fun (key, _, _) ->
-          if (not (List.mem routine_names key ~equal:String.equal)) && mentions_token key then
-            Some key
-          else None)
-    in
-    let definitions = builtin_definitions builtins ~keys:used in
-    List.iter definitions ~f:(fun definition ->
-        Buffer.add_string result_buffer definition;
-        Buffer.add_string result_buffer "\n");
-    (* gh-ocannl-1675: the text is its parts joined by newlines, so its tokens are theirs -- the
-       includes' and the definitions', scanned once per domain, then the guards' and the kernels',
-       scanned above -- whenever no part ends inside a comment or literal ([Source_tokens.joined]).
-       Scanning the whole prelude again for every kernel was most of what an all-hit Metal link
-       paid, where the kernel code cache builds each kernel's key. *)
-    let parts = ref (List.rev_map definitions ~f:Source_tokens.scan_static) in
-    parts := !parts @ [ Source_tokens.scan_static includes ];
-    Option.iter (Option.bind guards ~f:snd) ~f:(fun dialect ->
-        let guarded =
-          List.filter_map builtins ~f:(fun (key, definition, _) ->
-              if not (List.mem definitions definition ~equal:phys_equal) then None
-              else
-                match Param_guards.parameter_types ~key definition with
-                | Ok (_ :: _ as types) -> Some (Param_guards.guard dialect ~key types)
-                | Ok [] | Error _ -> None)
-        in
-        if not (List.is_empty guarded) then (
-          Param_guards.note_emitted (List.length guarded);
-          List.iter (Param_guards.prelude dialect :: guarded) ~f:(fun line ->
-              parts := Source_tokens.scan line :: !parts;
-              Buffer.add_string result_buffer line;
-              Buffer.add_string result_buffer "\n")));
-    (* gh-ocannl-2117: the result-type probes' helpers, under their test seam. *)
-    if Option.is_some (Result_type_probes.active ()) && mentions_token Result_type_probes.call then (
-      let line = Result_type_probes.prelude B.result_type_probes in
-      parts := Source_tokens.scan line :: !parts;
-      Buffer.add_string result_buffer line;
-      Buffer.add_string result_buffer "\n");
-    Buffer.add_string result_buffer doc_string;
-    let source = Buffer.contents result_buffer in
-    let tokens =
-      match Source_tokens.joined (List.rev (tokens :: !parts)) with
-      | Some tokens -> tokens
-      | None -> Source_tokens.scan source
-    in
-    prepend_conditional_includes_scanned ~conditional_includes ~tokens source
+  (* The prelude assembly for this dialect's parameter guards and result-type probes. *)
+  let prepend_builtins_to_text =
+    prepend_builtins_to_text ~builtin_param_guards:B.builtin_param_guards
+      ~result_type_probes:B.result_type_probes
 
   let filter_and_prepend_builtins ?conditional_includes ~routine_names ~includes ~builtins ~proc_doc
       () =
