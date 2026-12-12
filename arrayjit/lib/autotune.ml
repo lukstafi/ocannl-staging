@@ -10428,7 +10428,8 @@ module Make (D : Driver) = struct
                         Int.incr n_timings_retimed;
                       (* The family counters answer whether a candidate compiled and reached a
                          timing window, independently of whether that window yielded a usable
-                         verdict: a refused window counts as a timed one does. *)
+                         verdict: a refused window, or one cut as hopeless, counts as a timed one
+                         does. *)
                       let count_family_window () =
                         (match spec with
                         | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
@@ -10454,17 +10455,12 @@ module Make (D : Driver) = struct
                              does: the reference can move, so an equivalent later proposal is timed
                              against its own. *)
                           Int.incr n_timings_hopeless;
-                          (* gh-ocannl-1697: a seeded single reached its window, as a refused one
-                             does. *)
+                          (* gh-ocannl-2795: a hopeless candidate compiled and reached its window,
+                             so it counts as a refused one does. *)
+                          count_family_window ();
                           (match spec with
-                          | Fiss (F_swap _) ->
-                              Int.incr n_seeded_single_timed;
-                              Int.incr n_seeded_hopeless
-                          | Fiss (F_resplit _) ->
-                              Int.incr n_seeded_split_timed;
-                              Int.incr n_seeded_hopeless
+                          | Fiss (F_swap _ | F_resplit _) -> Int.incr n_seeded_hopeless
                           | _ -> ());
-                          if spec_expects_mma spec then Int.incr n_mma_timed;
                           depart c.digest_after;
                           logf
                             "%s: NOT RANKED, hopeless: its first %d samples read %.4f ms, over the \

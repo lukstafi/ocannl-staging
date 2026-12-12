@@ -763,7 +763,14 @@ let () =
       let cut = List.count windows ~f:(fun (_, _, batches) -> batches < 16) in
       p label
         (r.Autotune.seeded_hopeless = cut && r.timings_hopeless >= cut && is_seeded r.best_label
-       && Float.equal r.best_ms 10.))
+       && Float.equal r.best_ms 10.));
+  (* gh-ocannl-2795: a window cut as hopeless reached its window, so each family's timed counter is
+     every window of its label this search ran, the cut ones included. *)
+  claim "each seeded family's timed count is its windows, the cut ones included"
+    (fun label (r, windows) ->
+      p label
+        (r.Autotune.seeded_single_timed = List.count windows ~f:(fun (l, _, _) -> is_swap l)
+        && r.seeded_split_timed = List.count windows ~f:(fun (l, _, _) -> is_resplit l)))
 
 (* gh-ocannl-1697: a seeded single calibrates at the seeded plan's settled depth
    ({!Autotune.prior_depth_agrees}), on a scripted clock under [Queued] timing. Every launch is
