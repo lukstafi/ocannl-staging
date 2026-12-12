@@ -3060,11 +3060,11 @@ type localized_zero_seed = {
 
 type render_ctx = {
   grid_census : grid_entry list ref;
-  grid_census_enabled : bool ref;
+  grid_census_enabled : bool;
   grid_pool_available : bool ref;
   volatility_requested : bool ref;
   volatility_census : (string * volatility_site) list ref;
-  volatility_census_enabled : bool ref;
+  volatility_census_enabled : bool;
   peel_census : (string * peel_site) list ref;
   peel_census_enabled : bool ref;
   render_census_enabled : bool ref;
@@ -3080,7 +3080,7 @@ type render_ctx = {
   mma_census : (string * mma_rendering) list ref;
   mma_scope_census : string list ref;
   mma_emitted_census : emitted_mma list ref;
-  mma_census_enabled : bool ref;
+  mma_census_enabled : bool;
   current_placements : Tn.Placements.t;
       (** Set by [create_render_ctx]: the per-compilation-lineage placement resolution
           (docs/design/context-scoped-memory-modes.md). Codegen both consults and settles placements
@@ -3119,11 +3119,11 @@ type render_ctx = {
           decides whether it emitted a volatile read, while an inline [Local_scope] encloses that
           update. Keeping one event stream preserves their order relative to device-memory RMW sites
           in both forms. *)
-  current_hardware_axes : Low_level.hardware_axis_info list ref;
+  current_hardware_axes : Low_level.hardware_axis_info list;
       (** Set by [create_render_ctx]: the kernel's hardware-annotated loops with their positional
           slots (docs/design/axis-types-for-loops.md §1/§5), consulted by [pp_ll]'s [For_loop] case
           to render hardware index bindings. *)
-  current_loop_ranges : Affine.Loop_ranges.t ref;
+  current_loop_ranges : Affine.Loop_ranges.t;
       (** Every symbol bound by a loop in the routine, with the hull of its iteration ranges. The
           accumulator peel needs the COMPLEMENT: a guard symbol outside this set is bound outside
           every loop -- a static index parameter, a runtime extent -- so it cannot select among an
@@ -3132,11 +3132,11 @@ type render_ctx = {
           instances apart ([Affine.separates], gh-ocannl-721). *)
   dominating_accum_guards : Low_level.scalar_arg list;
       (** Guards that still enclose both transfers when a reduction is localized. *)
-  current_workgroup_shared : Set.M(Tn).t ref;
+  current_workgroup_shared : Set.M(Tn).t;
       (** Set by [create_render_ctx]: nodes placed in workgroup-shared memory. Their declarations
           carry [shared_decl_prefix] and cannot use [= {0}] (not allowed for
           [__shared__]/[threadgroup]), so their [Zero_out] is never elided. *)
-  current_thread_axes : (Indexing.symbol * Low_level.thread_slot) list ref;
+  current_thread_axes : (Indexing.symbol * Low_level.thread_slot) list;
       (** gh-ocannl-959: the legality of every binding this renderer emits, asked of the cells the
           bound threads write ([Low_level.unseparated_thread_write]). Set by [create_render_ctx]:
           [current_active_slots] is the launch's thread identity — the slots register-bound loops of
@@ -3151,10 +3151,10 @@ type render_ctx = {
           array per thread. Raised as a typed schedule cause: under the autotuner one candidate's
           decline, and [Invalid_argument] at the [Context.compile] boundary
           ([Schedule_outcome.exception_of_cause]). *)
-  current_active_slots : Low_level.thread_slot list ref;
-  current_kernel_llc : Low_level.t ref;
-  current_deferred_lanes : Indexing.symbol list ref;
-  current_simdgroup_fragments : Set.M(Tn).t ref;
+  current_active_slots : Low_level.thread_slot list;
+  current_kernel_llc : Low_level.t;
+  current_deferred_lanes : Indexing.symbol list;
+  current_simdgroup_fragments : Set.M(Tn).t;
       (** Marked local accumulator tiles and the one currently being rendered by a backend fragment
           scope. Outside such a scope they retain ordinary local-array semantics. *)
   rendered_simdgroup_fragments : Set.M(Tn).t ref;
@@ -3169,7 +3169,7 @@ type render_ctx = {
       (** The [(d, a, b)] storage triples of the tile-MMA emissions a backend hook accepted in this
           kernel (gh-ocannl-1255): what [compile_proc] hands [mma_kernel_prologue], so the kernel
           declares the scratch only an emitted scope reads. *)
-  current_swizzled : Low_level.swizzle_kind Map.M(Tn).t ref;
+  current_swizzled : Low_level.swizzle_kind Map.M(Tn).t;
       (** Set by [create_render_ctx]: nodes stored XOR-swizzled ([Schedule.Stage ~swizzle], see
           {!Low_level.optimized.swizzled}). Scalar element accesses go through [pp_tn_offset] below;
           renderings that assume row-major storage (contiguous vector loads/stores, [Tile_mma]
@@ -3177,25 +3177,25 @@ type render_ctx = {
   widest_vector_bytes : int ref;
       (** The widest GNU C vector a rendering that did not decline declared, in bytes: a kernel past
           32 carries [OCANNL_WIDE_VECTOR_KERNEL] (gh-ocannl-1103, [Builtins_cc] says why). *)
-  current_pipelined : Low_level.pipelined_tile Map.M(Tn).t ref;
+  current_pipelined : Low_level.pipelined_tile Map.M(Tn).t;
       (** Set by [create_render_ctx]: software-pipelined staged tiles
           ([Schedule.Stage ~pipeline_depth], see {!Low_level.optimized.pipelined}), allocated as
           [pt_depth] rotating copies with every element access offset by a buffer-selection term
           ([pp_pipelined_rotation] below). Renderings that assume single-copy storage (contiguous
           vector loads/stores, the register-tiled [Tile_mma] path) must decline these nodes; the
           intrinsic [Tile_mma] arms are fine — their operand pointers carry the rotation term. *)
-  current_async_tiles : Set.M(Tn).t ref;
+  current_async_tiles : Set.M(Tn).t;
       (** gh-487 phase 2: the pipelined tiles whose staging copies render asynchronously this proc
           ([B.async_copy] provided, no kernel logging, element size the hardware can copy). Decided
           once by [create_render_ctx]; membership drives both the [Set] case's copy emission and the
           rotor loop's wait+barrier prefix, so the two can never disagree about whether a wait is
           needed. *)
   active_mma_accumulator : active_mma_accumulator option ref;
-  current_parallel_grid : Set.M(Indexing.Symbol).t ref;
+  current_parallel_grid : Set.M(Indexing.Symbol).t;
       (** Set by [create_render_ctx]: outermost [Grid] loops eligible for pool-backed parallel
           rendering (docs/design/gh-ocannl-164.md), identified by index symbol. Empty unless
           [B.parallel_grid_syntax] renders in parallel. *)
-  current_grid_private : Tn.t list Map.M(Indexing.Symbol).t ref;
+  current_grid_private : Tn.t list Map.M(Indexing.Symbol).t;
       (** Set by [create_render_ctx] alongside [current_parallel_grid]: per eligible [Grid] symbol,
           the [Local]-placement tnodes privatized to per-chunk block-scope declarations inside the
           outermost [Grid] loops binding that symbol (gh-ocannl-469, gh-ocannl-2324: in-kernel
@@ -3203,7 +3203,7 @@ type render_ctx = {
           [Schedule.Partition] or [full_block_split]). Each loop declares only the subset its own
           body accesses; all of them are excluded from [compile_proc]'s function-scope
           [local_decls]. *)
-  current_local_ptr_alias : Set.M(Tn).t ref;
+  current_local_ptr_alias : Set.M(Tn).t;
       (** Set by [create_render_ctx] alongside [current_parallel_grid]: [Local]-placement tnodes
           kept at function scope but accessed inside a pool-parallel Grid loop rendered as a
           blocks-extension [dispatch_apply] ([`Dispatch]). Blocks cannot refer to a declaration with
@@ -3230,7 +3230,7 @@ let wrap_conversion (pre, post) doc =
 
 let record_accumulation_scope ctx (id : Low_level.scope_id) =
   if
-    !(ctx.volatility_census_enabled)
+    ctx.volatility_census_enabled
     && Hash_set.mem ctx.accum_scope_ids id.scope_id
     && not (Hash_set.mem ctx.rendered_accumulation_scopes id.scope_id)
   then begin
@@ -3793,7 +3793,7 @@ let vec_acc_grid_fold ~prec ~lanes ~op (grid : string array array) : PPrint.docu
 (* The hardware-axis entry of the loop over [i] in this render, if the loop is
    hardware-annotated. *)
 let find_hardware_axis ctx i =
-  List.find !(ctx.current_hardware_axes) ~f:(fun a -> Indexing.equal_symbol a.Low_level.ha_index i)
+  List.find ctx.current_hardware_axes ~f:(fun a -> Indexing.equal_symbol a.Low_level.ha_index i)
 
 (* The entry of a loop the caller knows is hardware-annotated: [create_render_ctx] tabulates every
    such loop of the kernel ({!Low_level.hardware_axes}), so a miss is an emitter bug. *)
@@ -3841,7 +3841,7 @@ let simd_tail_loop ~ivar ~to_ body =
    (gh-ocannl-440, gh-ocannl-441) read it -- the latter by coercing to {!mma_space}, which the tags
    are spelled to match and which adds only [`Fragment]. *)
 let thread_storage ctx tn : Low_level.thread_storage =
-  if Set.mem !(ctx.current_workgroup_shared) tn then `Shared
+  if Set.mem ctx.current_workgroup_shared tn then `Shared
   else if
     Tn.Placements.is_materialized_force ctx.current_placements tn (Site "959:thread-storage-class")
   then `Device
@@ -3864,11 +3864,11 @@ let touched_epilogue ctx (id : Low_level.scope_id) =
   | None -> PPrint.empty
 
 let refuse_unseparated_thread_write ctx ~site ~(deferred : Indexing.symbol list) =
-  let thread s = List.Assoc.find !(ctx.current_thread_axes) s ~equal:Indexing.equal_symbol in
+  let thread s = List.Assoc.find ctx.current_thread_axes s ~equal:Indexing.equal_symbol in
   let deferred s = List.mem deferred s ~equal:Indexing.equal_symbol in
   match
-    Low_level.unseparated_thread_write ~active:!(ctx.current_active_slots) ~thread ~deferred
-      ~storage:(thread_storage ctx) !(ctx.current_kernel_llc)
+    Low_level.unseparated_thread_write ~active:ctx.current_active_slots ~thread ~deferred
+      ~storage:(thread_storage ctx) ctx.current_kernel_llc
   with
   | None -> ()
   | Some (tn, idcs, why) ->
@@ -3895,9 +3895,9 @@ let refuse_unseparated_thread_write ctx ~site ~(deferred : Indexing.symbol list)
                       cells with a pinned final store (gh-ocannl-959)";
                } ))
 
-let swizzle_of ctx tn = Map.find !(ctx.current_swizzled) tn
+let swizzle_of ctx tn = Map.find ctx.current_swizzled tn
 let is_swizzled ctx tn = Option.is_some ((swizzle_of ctx) tn)
-let is_pipelined ctx tn = Map.mem !(ctx.current_pipelined) tn
+let is_pipelined ctx tn = Map.mem ctx.current_pipelined tn
 
 (* Elements per 16-byte unit for [Low_level.Swizzle_b128]: [u] and its log, with [units] the
    (power-of-two, checked by [Schedule.Stage]) count of units in one row of [c] elements. *)
@@ -4162,7 +4162,7 @@ let rec take_first_statement = function
    would read. *)
 let pp_pipelined_rotation ctx ~is_write tn =
   let open PPrint in
-  match Map.find !(ctx.current_pipelined) tn with
+  match Map.find ctx.current_pipelined tn with
   | None -> empty
   | Some { Low_level.pt_depth; pt_rotor } ->
       if List.mem !(ctx.serial_loop_stack) pt_rotor ~equal:Indexing.equal_symbol then
@@ -5646,7 +5646,7 @@ module C_syntax (B : C_syntax_config) = struct
   let private_array_cell_of ctx tn =
     Option.filter
       (B.private_array_cell (Lazy.force tn.Tn.storage_prec))
-      ~f:(fun _ -> (not (Set.mem !(ctx.current_workgroup_shared) tn)) && is_local ctx tn)
+      ~f:(fun _ -> (not (Set.mem ctx.current_workgroup_shared tn)) && is_local ctx tn)
 
   let load_cell ctx tn doc =
     let open PPrint in
@@ -5926,7 +5926,7 @@ module C_syntax (B : C_syntax_config) = struct
             (declinef ctx) "Grid loop %s stays serial%s: %s" (Indexing.symbol_ident index)
               (if repeated then " (a repeated launch)" else "")
               (grid_serial_reason_string why));
-        if !(ctx.grid_census_enabled) then
+        if ctx.grid_census_enabled then
           ctx.grid_census :=
             { kernel = ctx.current_kernel_name; loop = Indexing.symbol_ident index; site }
             :: !(ctx.grid_census)
@@ -6165,7 +6165,7 @@ module C_syntax (B : C_syntax_config) = struct
           fr_target_ld = t_ld;
           fr_tile = Tile_mma { a; b; ta; tb; m; n; k; lda; ldb; _ };
         }
-      when Set.mem !(ctx.current_simdgroup_fragments) fragment -> (
+      when Set.mem ctx.current_simdgroup_fragments fragment -> (
         let d_prec, target_raw = operand t_ld (target, target_base) in
         let a_prec, a_raw = source lda a in
         let b_prec, b_raw = source ldb b in
@@ -6228,7 +6228,7 @@ module C_syntax (B : C_syntax_config) = struct
             in
             if Option.is_some fragment_doc then (
               ctx.emitted_mma_triples := (d_prec, a_prec, b_prec) :: !(ctx.emitted_mma_triples);
-              if !(ctx.mma_census_enabled) then
+              if ctx.mma_census_enabled then
                 ctx.mma_scope_census := ctx.current_kernel_name :: !(ctx.mma_scope_census);
               if !(ctx.render_census_enabled) then
                 record_store_render ctx target
@@ -6256,7 +6256,7 @@ module C_syntax (B : C_syntax_config) = struct
     | _ -> None
 
   let try_mma_fragment_scope ctx ~render c =
-    if Set.is_empty !(ctx.current_simdgroup_fragments) then None
+    if Set.is_empty ctx.current_simdgroup_fragments then None
     else (render_mma_fragment_scope ctx) ~render c
 
   (** Eligibility bail-out of the explicit-SIMD renderings ([try_vectorize] /
@@ -6352,7 +6352,7 @@ module C_syntax (B : C_syntax_config) = struct
         let (Rendered_loop doc) =
           match axis with
           | Low_level.Serial -> (localize_or_serial ctx loop) ()
-          | Grid when Set.mem !(ctx.current_parallel_grid) i -> (parallel_grid_loop ctx loop) ()
+          | Grid when Set.mem ctx.current_parallel_grid i -> (parallel_grid_loop ctx loop) ()
           | Grid -> (hardware_binding ctx loop) `Grid
           | Workgroup ->
               (hardware_binding ctx loop) ~fallback:(localize_or_serial ctx loop) `Workgroup
@@ -6513,7 +6513,7 @@ module C_syntax (B : C_syntax_config) = struct
            else — a precision conversion, a surviving zero-fringe ternary, a non-global source —
            falls through to the plain synchronous store, which the same barrier publishes. *)
         let async_copy_doc =
-          if not (Set.mem !(ctx.current_async_tiles) tn) then None
+          if not (Set.mem ctx.current_async_tiles tn) then None
           else
             match (B.async_copy, llsc) with
             | Some ac, Low_level.Get (src, src_idcs)
@@ -6571,7 +6571,7 @@ module C_syntax (B : C_syntax_config) = struct
                the accumulator arm, its predicate is not evaluated at all on a backend that requests
                nothing — the capability short-circuits it — so there is no decision there to report,
                and [volatility_summary.requested] is what says so. *)
-            if volatile_read_emitted && !(ctx.volatility_census_enabled) then
+            if volatile_read_emitted && ctx.volatility_census_enabled then
               ctx.volatility_events :=
                 Site (Volatile_rmw_reads (get_ident tn)) :: !(ctx.volatility_events);
             let assignment =
@@ -6636,7 +6636,7 @@ module C_syntax (B : C_syntax_config) = struct
               (offset_doc, local_defs, val_doc, volatile_read_emitted))
         in
         record_classified_store ctx ~tn ~reads:(reads_of_uids emitted_reads) llsc;
-        if volatile_read_emitted && !(ctx.volatility_census_enabled) then
+        if volatile_read_emitted && ctx.volatility_census_enabled then
           ctx.volatility_events :=
             Site (Volatile_rmw_reads (get_ident tn)) :: !(ctx.volatility_events);
         let assignment =
@@ -6895,7 +6895,7 @@ module C_syntax (B : C_syntax_config) = struct
                   ~reads:(reads_of_uids [ dst.Tn.uid; (fst a).Tn.uid; (fst b).Tn.uid ])
                   Store_mma)
         in
-        if Set.mem !(ctx.current_simdgroup_fragments) d_tn && not fragment_is_active then (
+        if Set.mem ctx.current_simdgroup_fragments d_tn && not fragment_is_active then (
           (* [Schedule.op_legality] refuses the moves that leave such a statement (gh-ocannl-1342,
              [Schedule.fragment_scope_violations]); this is the backstop for IR that bypassed it. *)
           ctx.unscoped_simdgroup_fragments := Set.add !(ctx.unscoped_simdgroup_fragments) d_tn;
@@ -6944,7 +6944,7 @@ module C_syntax (B : C_syntax_config) = struct
           | None -> guarded
         in
         let record rendering =
-          if !(ctx.mma_census_enabled) then
+          if ctx.mma_census_enabled then
             ctx.mma_census := (ctx.current_kernel_name, rendering) :: !(ctx.mma_census)
         in
         (* Shape facts for the decline diagnostics: enough to identify the statement and check every
@@ -7447,7 +7447,7 @@ module C_syntax (B : C_syntax_config) = struct
                     in
                     record (if uses_ldmatrix then Mma_intrinsics_ldmatrix else Mma_intrinsics);
                     record_mma_store ();
-                    (if !(ctx.mma_census_enabled) then
+                    (if ctx.mma_census_enabled then
                        let mma_accum_prec =
                          match B.mma_arm ~a_prec ~b_prec ~d_prec ~scope with
                          | Some arm -> arm.Backend_intf.arm_accumulator
@@ -7571,8 +7571,8 @@ module C_syntax (B : C_syntax_config) = struct
         let async_prefix =
           match B.async_copy with
           | Some ac
-            when Map.existsi !(ctx.current_pipelined) ~f:(fun ~key ~data ->
-                     Set.mem !(ctx.current_async_tiles) key
+            when Map.existsi ctx.current_pipelined ~f:(fun ~key ~data ->
+                     Set.mem ctx.current_async_tiles key
                      && Indexing.equal_symbol data.Low_level.pt_rotor i) ->
               let rec first_real = function
                 | (Low_level.Noop | Low_level.Comment _) :: tl -> first_real tl
@@ -7618,7 +7618,7 @@ module C_syntax (B : C_syntax_config) = struct
        fold existed; [bound_register] asks the backend for the folded slot. *)
     let fold =
       match kind with
-      | `Grid when slot >= 2 -> Some (Low_level.grid_fold !(ctx.current_hardware_axes) ~slot)
+      | `Grid when slot >= 2 -> Some (Low_level.grid_fold ctx.current_hardware_axes ~slot)
       | _ -> None
     in
     match bound_register { axis_info with ha_kind = kind } with
@@ -7672,7 +7672,7 @@ module C_syntax (B : C_syntax_config) = struct
            [full_block_split]). Past the chunk's stack budget they are heap arrays, one allocation
            per chunk, freed when the chunk ends (gh-ocannl-1669). *)
         let privatized =
-          match Map.find !(ctx.current_grid_private) i with
+          match Map.find ctx.current_grid_private i with
           | None -> []
           | Some all_priv ->
               let body_locals = Hash_set.create (module Int) in
@@ -7774,8 +7774,8 @@ module C_syntax (B : C_syntax_config) = struct
        census verdict. *)
     match
       Low_level.decide_accum_width ~extra_level:(serialized_hardware ctx)
-        ~dominating_guards:ctx.dominating_accum_guards ~loop_ranges:!(ctx.current_loop_ranges)
-        ~index:i ~from_ ~to_ body
+        ~dominating_guards:ctx.dominating_accum_guards ~loop_ranges:ctx.current_loop_ranges ~index:i
+        ~from_ ~to_ body
     with
     | Low_level.Accum_not_a_nest refusal -> Accum_not_a_nest refusal
     | Low_level.Accum_base { tn; idcs; base; debug; rebuild; report; pinned } ->
@@ -8553,7 +8553,7 @@ module C_syntax (B : C_syntax_config) = struct
         | Some (op, contrib) ->
             let prec = (scope_prec_of ctx) id in
             let axis = find_hardware_axis ctx i in
-            let slot_max = workgroup_x_extent !(ctx.current_hardware_axes) in
+            let slot_max = workgroup_x_extent ctx.current_hardware_axes in
             let register =
               match axis with Some a when a.Low_level.ha_slot = 0 -> bound_register a | _ -> None
             in
@@ -8721,8 +8721,7 @@ module C_syntax (B : C_syntax_config) = struct
                         shuffle can render: a sibling statement, a guard, or an inner nest), and \
                         under that binding the kernel")
                     ~deferred:
-                      (List.filter !(ctx.current_deferred_lanes)
-                         ~f:(Fn.non (Indexing.equal_symbol i)))
+                      (List.filter ctx.current_deferred_lanes ~f:(Fn.non (Indexing.equal_symbol i)))
               | _ -> ());
               None)
       | Some ({ sa_tn = tn; sa_idcs = idcs; sa_op = op; sa_contrib = contrib; _ } as sa) ->
@@ -8779,7 +8778,7 @@ module C_syntax (B : C_syntax_config) = struct
             fail
               (Printf.sprintf "the extent (%d) to be a multiple of the warp size (%d)" extent warp);
           let num_warps = extent / warp in
-          let axes = !(ctx.current_hardware_axes) in
+          let axes = ctx.current_hardware_axes in
           if (hardware_axis_exn ctx i).Low_level.ha_slot <> 0 then
             fail "the reduce axis at workgroup slot 0 (warp lanes are consecutive .x threads)";
           if extent <> workgroup_x_extent axes then
@@ -9404,8 +9403,10 @@ module C_syntax (B : C_syntax_config) = struct
   let compile_main ctx llc : PPrint.document = (pp_ll ctx) llc
 
   (** Construct a complete, independent context before any rendering begins. The argument's
-      placements and traced store are mandatory, including for body-only rendering. *)
-  let create_render_ctx ~name (proc : Low_level.optimized) =
+      placements and traced store are mandatory, including for body-only rendering. [grid_loops],
+      with their extents, are the Grid loops a serialized workgroup staging wraps the kernel in; the
+      loop ranges bind them too. *)
+  let render_ctx_of ~grid_loops ~name (proc : Low_level.optimized) =
     let {
       Low_level.traced_store;
       llc;
@@ -9427,6 +9428,42 @@ module C_syntax (B : C_syntax_config) = struct
         (Low_level.inserted_collectives ~reassociable:Online_softmax.reassociable_local
            ~warp_size:B.warp_size llc)
     in
+    let hardware_axes = Low_level.hardware_axes llc in
+    let loop_ranges =
+      List.fold grid_loops ~init:(Low_level.loop_ranges llc) ~f:(fun env (sym, ext) ->
+          Affine.Loop_ranges.bind env sym (0, ext - 1))
+    in
+    let active_slots =
+      List.filter_map hardware_axes ~f:(fun a ->
+          if Option.is_some (bound_register a) && a.ha_extent > 1 then Some (a.ha_kind, a.ha_slot)
+          else None)
+      |> List.dedup_and_sort ~compare:Poly.compare
+    in
+    let deferred_lanes =
+      List.filter_map hardware_axes ~f:(fun a ->
+          if Low_level.equal_axis_type a.ha_axis Low_level.Workgroup_reduce && B.warp_size > 0 then
+            Some a.ha_index
+          else None)
+    in
+    (* gh-487 phase 2: which pipelined tiles stage asynchronously — backend hook present, no kernel
+       logging (logged [Set]s read the written value back, which an in-flight copy cannot provide),
+       and an element size the hardware copies at the alignment plain shared declarations guarantee
+       (4/8 bytes: element-type alignment; sub-4-byte tiles keep the portable form, and 16-byte
+       elements are excluded until a rendering guarantees 16-byte destination alignment — see
+       {!type-async_copy_syntax}). Per-tile, not per-statement: the rotor loop's wait+barrier prefix
+       keys on the same set, so a tile with only ineligible statements merely pays a redundant
+       wait. *)
+    let async_tiles =
+      match B.async_copy with
+      | Some _ when not (Utils.debug_log_from_routines ()) ->
+          Map.keys pipelined
+          |> List.filter ~f:(fun tn ->
+              match Ops.prec_in_bytes (Lazy.force tn.Tn.storage_prec) with
+              | 4 | 8 -> true
+              | _ -> false)
+          |> Set.of_list (module Tn)
+      | _ -> Set.empty (module Tn)
+    in
     let ctx =
       {
         current_placements = placements;
@@ -9443,31 +9480,31 @@ module C_syntax (B : C_syntax_config) = struct
         volatile_accumulation_scopes = Hash_set.create (module Int);
         rendered_accumulation_scopes = Hash_set.create (module Int);
         volatility_events = ref [];
-        current_hardware_axes = ref (Low_level.hardware_axes llc);
-        current_loop_ranges = ref (Low_level.loop_ranges llc);
+        current_hardware_axes = hardware_axes;
+        current_loop_ranges = loop_ranges;
         dominating_accum_guards = [];
-        current_workgroup_shared = ref workgroup_shared;
-        current_thread_axes = ref [];
-        current_active_slots = ref [];
-        current_kernel_llc = ref llc;
-        current_deferred_lanes = ref [];
-        current_simdgroup_fragments = ref simdgroup_fragments;
+        current_workgroup_shared = workgroup_shared;
+        current_thread_axes = [];
+        current_active_slots = active_slots;
+        current_kernel_llc = llc;
+        current_deferred_lanes = deferred_lanes;
+        current_simdgroup_fragments = simdgroup_fragments;
         rendered_simdgroup_fragments = ref (Set.empty (module Tn));
         unscoped_simdgroup_fragments = ref (Set.empty (module Tn));
         emitted_mma_triples = ref [];
-        current_swizzled = ref swizzled;
+        current_swizzled = swizzled;
         widest_vector_bytes = ref 0;
-        current_pipelined = ref pipelined;
-        current_async_tiles = ref (Set.empty (module Tn));
+        current_pipelined = pipelined;
+        current_async_tiles = async_tiles;
         active_mma_accumulator = ref None;
-        current_parallel_grid = ref (Set.empty (module Indexing.Symbol));
-        current_grid_private = ref (Map.empty (module Indexing.Symbol));
-        current_local_ptr_alias = ref (Set.empty (module Tn));
+        current_parallel_grid = Set.empty (module Indexing.Symbol);
+        current_grid_private = Map.empty (module Indexing.Symbol);
+        current_local_ptr_alias = Set.empty (module Tn);
         zero_out_seen = Hash_set.create (module Int);
         current_localized_zero_seed = ref None;
         serial_loop_stack = ref [];
         accum_scope_ids = Hash_set.copy census.accum;
-        mma_census_enabled = ref !(mma_census_enabled ());
+        mma_census_enabled = !(mma_census_enabled ());
         mma_census = mma_census ();
         mma_scope_census = mma_scope_census ();
         mma_emitted_census = mma_emitted_census ();
@@ -9480,57 +9517,38 @@ module C_syntax (B : C_syntax_config) = struct
         peel_scope_depth = ref 0;
         peeled_scope_ids = Hash_set.create (module Int);
         touched_flags = Hashtbl.create (module Int);
-        volatility_census_enabled = ref !(volatility_census_enabled ());
+        volatility_census_enabled = !(volatility_census_enabled ());
         volatility_census = volatility_census ();
         volatility_requested = volatility_requested ();
-        grid_census_enabled = ref !(grid_census_enabled ());
+        grid_census_enabled = !(grid_census_enabled ());
         grid_census = grid_census ();
         grid_pool_available = grid_pool_available ();
       }
     in
-    (let parallel_grid, grid_private, local_ptr_alias = (collect_parallel_grid ctx) llc in
-     ctx.current_parallel_grid := parallel_grid;
-     ctx.current_grid_private := grid_private;
-     ctx.current_local_ptr_alias := local_ptr_alias);
+    (* The pool-parallel Grid analysis reads the placements, the kernel name and the Grid census
+       cells, none of the facts it decides, so it runs over the context before they are filled
+       in. *)
+    let parallel_grid, grid_private, local_ptr_alias = (collect_parallel_grid ctx) llc in
     (* gh-ocannl-959: the kernel's thread identity, and the bindings judged before rendering. A
        [Workgroup_reduce] lane is left to its own rendering where the warp shuffle may own it; on cc
        the outermost pool-parallel Grid loops bind their chunks the way a register binds threads. *)
-    ctx.current_thread_axes :=
-      List.filter_map !(ctx.current_hardware_axes) ~f:(fun a ->
+    let thread_axes =
+      List.filter_map hardware_axes ~f:(fun a ->
           if
             Option.is_some (bound_register a)
-            || (Poly.equal a.ha_kind `Grid && Set.mem !(ctx.current_parallel_grid) a.ha_index)
+            || (Poly.equal a.ha_kind `Grid && Set.mem parallel_grid a.ha_index)
           then Some (a.ha_index, (a.ha_kind, a.ha_slot))
-          else None);
-    ctx.current_active_slots :=
-      List.filter_map !(ctx.current_hardware_axes) ~f:(fun a ->
-          if Option.is_some (bound_register a) && a.ha_extent > 1 then Some (a.ha_kind, a.ha_slot)
           else None)
-      |> List.dedup_and_sort ~compare:Poly.compare;
-    ctx.current_deferred_lanes :=
-      List.filter_map !(ctx.current_hardware_axes) ~f:(fun a ->
-          if Low_level.equal_axis_type a.ha_axis Low_level.Workgroup_reduce && B.warp_size > 0 then
-            Some a.ha_index
-          else None);
-    (* gh-487 phase 2: which pipelined tiles stage asynchronously — backend hook present, no kernel
-       logging (logged [Set]s read the written value back, which an in-flight copy cannot provide),
-       and an element size the hardware copies at the alignment plain shared declarations guarantee
-       (4/8 bytes: element-type alignment; sub-4-byte tiles keep the portable form, and 16-byte
-       elements are excluded until a rendering guarantees 16-byte destination alignment — see
-       {!type-async_copy_syntax}). Per-tile, not per-statement: the rotor loop's wait+barrier prefix
-       keys on the same set, so a tile with only ineligible statements merely pays a redundant
-       wait. *)
-    (ctx.current_async_tiles :=
-       match B.async_copy with
-       | Some _ when not (Utils.debug_log_from_routines ()) ->
-           Map.keys pipelined
-           |> List.filter ~f:(fun tn ->
-               match Ops.prec_in_bytes (Lazy.force tn.Tn.storage_prec) with
-               | 4 | 8 -> true
-               | _ -> false)
-           |> Set.of_list (module Tn)
-       | _ -> Set.empty (module Tn));
-    ctx
+    in
+    {
+      ctx with
+      current_parallel_grid = parallel_grid;
+      current_grid_private = grid_private;
+      current_local_ptr_alias = local_ptr_alias;
+      current_thread_axes = thread_axes;
+    }
+
+  let create_render_ctx = render_ctx_of ~grid_loops:[]
 
   (* The two cells of a render context that [arrayjit/test/test_render_context] reaches into: its
      negative control clears the zero-out record mid-emission, and its collection-bracket check
@@ -9804,14 +9822,10 @@ module C_syntax (B : C_syntax_config) = struct
         ({ proc with llc }, launch, [], [])
     in
     let { Low_level.traced_store; llc; optimize_ctx; workgroup_shared; _ } = proc in
-    let ctx = create_render_ctx ~name proc in
-    if not (List.is_empty grid_loops) then
-      ctx.current_loop_ranges :=
-        List.fold grid_loops ~init:!(ctx.current_loop_ranges) ~f:(fun env (sym, ext) ->
-            Affine.Loop_ranges.bind env sym (0, ext - 1));
+    let ctx = render_ctx_of ~grid_loops ~name proc in
     (refuse_unseparated_thread_write ctx)
       ~site:"C_syntax.compile_proc: the hardware binding of the kernel's Grid/Workgroup axes"
-      ~deferred:!(ctx.current_deferred_lanes);
+      ~deferred:ctx.current_deferred_lanes;
     let ptr_params, params =
       derive_kparams ctx ~llc ~alias_candidates:optimize_ctx.Low_level.alias_candidates ~merge_node
         ~idx_params
@@ -9916,7 +9930,7 @@ module C_syntax (B : C_syntax_config) = struct
     let shared_total_elems tn =
       Tn.num_elems tn
       *
-      match Map.find !(ctx.current_pipelined) tn with
+      match Map.find ctx.current_pipelined tn with
       | Some { Low_level.pt_depth; _ } -> pt_depth
       | None -> 1
     in
@@ -9940,7 +9954,7 @@ module C_syntax (B : C_syntax_config) = struct
               List.map groups ~f:(fun group -> (compile_main ctx) (Low_level.unflat_lines group)) )
     in
     ctx.volatility_requested := B.volatile_serial_accumulation;
-    if !(ctx.volatility_census_enabled) then
+    if ctx.volatility_census_enabled then
       ctx.volatility_census :=
         List.map !(ctx.volatility_events) ~f:(function
           | Accumulation id ->
@@ -9951,7 +9965,7 @@ module C_syntax (B : C_syntax_config) = struct
           | Site site -> (ctx.current_kernel_name, site))
         @ !(ctx.volatility_census);
     let grid_privatized =
-      Map.fold !(ctx.current_grid_private)
+      Map.fold ctx.current_grid_private
         ~init:(Set.empty (module Tn))
         ~f:(fun ~key:_ ~data acc -> List.fold data ~init:acc ~f:Set.add)
     in
@@ -10119,7 +10133,7 @@ module C_syntax (B : C_syntax_config) = struct
                  match Map.find scratch_arrays tn with
                  | None ->
                      local_array_decl
-                       ~alias_ptr:(Set.mem !(ctx.current_local_ptr_alias) tn)
+                       ~alias_ptr:(Set.mem ctx.current_local_ptr_alias tn)
                        ~heap:(Set.mem heap tn) ~typ ~zero_init tn
                  | Some (offset, bytes) ->
                      let ident = get_ident tn in
