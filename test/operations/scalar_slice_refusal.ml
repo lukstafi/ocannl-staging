@@ -230,6 +230,60 @@ let () =
         (String.concat ~sep:"; " (Array.to_list (Array.map source_dims ~f:Int.to_string)))
         (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
 
+(* A stated axis whose size the source's aligned axis already holds, and disagrees with, is refused
+   when the slice is built: the held size meets the stated one in the construction's solve. *)
+let () =
+  let source =
+    Ocannl.Operation.range_of_shape ~label:[ "mismatch_source" ] ~batch_dims:[ 2 ]
+      ~output_dims:[ 3; 4 ] ()
+  in
+  match slice_of ~batch_dims:[] ~input_dims:[ 4 ] ~output_dims:[ 9 ] source.Tensor.value with
+  | _ -> Verdict.fail "a slice stating [9] where its source holds 3 was unexpectedly built"
+  | exception Row.Shape_error (msg, _) ->
+      refused "construction mismatch" msg;
+      Tensor.rewind_to_last_closure ()
+
+(* Known limits (gh-ocannl-2823 follow-up): no constraint relates two unresolved extents by size
+   alone, nor lets a held size accept a symbol supplied later, so these are refused -- loudly, at
+   closure or at the setter -- rather than related. *)
+let () =
+  let late_source () =
+    let t_ref = Shape.get_variable_ref "t" and s_ref = Shape.get_variable_ref "s" in
+    let operand =
+      Tensor.term ~label:[ "limit_operand" ] ~batch_dims:[] ~input_dims:[] ~grad_spec:Prohibit_grad
+        ()
+    in
+    let source =
+      NTDSL.O.einsum1 ~label:[ "limit_source" ] ~capture_dims:[ t_ref; s_ref ] "ts => |->ts" operand
+    in
+    Shape.set_dim t_ref 2;
+    (source, s_ref)
+  in
+  let limit case f =
+    match f () with
+    | dims ->
+        Stdio.printf "limit, %s: slice dims [%s]\n" case
+          (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+    | exception Row.Shape_error (msg, _) ->
+        refused ("limit, " ^ case) msg;
+        Tensor.rewind_to_last_closure ()
+  in
+  limit "source sized after the slice" (fun () ->
+      let source, s_ref = late_source () in
+      let slice = slice_of ~batch_dims:[] ~output_dims:[] source.Tensor.value in
+      Shape.set_dim s_ref 4;
+      Lazy.force slice.Tensor.value.Ir.Tnode.dims);
+  limit "slice sizing an open-placed source axis" (fun () ->
+      let source, _ = late_source () in
+      let slice = slice_of ~input_dims:[ 3 ] source.Tensor.value in
+      Lazy.force slice.Tensor.value.Ir.Tnode.dims);
+  limit "symbol supplied after the slice" (fun () ->
+      let source, s_ref = late_source () in
+      let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 6 ] source.Tensor.value in
+      let sym, _ = Ir.Indexing.get_static_symbol ~static_range:6 Ir.Indexing.Empty in
+      Shape.set_sym_dim s_ref sym;
+      Lazy.force slice.Tensor.value.Ir.Tnode.dims)
+
 (* A padded hand-made node no frontend shape describes, its dims forced only after the slice is
    built: the closure judges the slice by the node's sizes without the padding, [2; 3], not by its
    padded dims [2; 5]. *)
