@@ -767,9 +767,11 @@ files.
   (`13:`) only the `Inline` one. Stored worlds validate every live read too (gh-ocannl-1152):
   a footprint may retract inside a virtual consumer's storage pass before instantiating that
   read, leaving a cap-materialized node with a retained template and an unservable inline flip
-  (`footprint_materialization.ml`, stored-refusal row). Validation uses a per-world placement copy
-  because packed-uniform instantiation can materialize its counter. The ordering is otherwise as
-  before: `specialize_proc` multiplies the one-read
+  (`footprint_materialization.ml`, stored-refusal row). Validation writes no placements, so a
+  stored world shares the walk's snapshot: `instantiate_computations` returns a packed-uniform
+  counter instead of committing it, and only the keepers of the body (`inline_computation`, and the
+  pricer's `instantiate_at_synthetic_read` on its private copy) pin it with
+  `pin_lane_extract_counter`. The ordering is otherwise as before: `specialize_proc` multiplies the one-read
   count by the instantiations (read multiplicity, or `per_cell` for a footprint reading) and falls
   back to the proxy (reduction extent × multiplicity × transitive fan-in, `fa_modeled = false`) when
   the op count is only a bound. A test that stages a "decoy" or a budget cut on cost ORDER must build

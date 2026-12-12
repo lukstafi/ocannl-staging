@@ -3496,20 +3496,21 @@ let code_mentions_tn tn llc = proc_mentions ~merge:true tn llc
 
 (* The instantiation half of [inline_computation] (gh-ocannl-1011): [computations] (a
    stored-template list, newest first) replayed at [call_args] as the body of the scope [id], or the
-   rejection code of the read site. Loop symbols it keeps come from [fresh_symbol]; the lane-extract
-   form commits its counter [Never_virtual] in [placements]. Given a copy of the lineage's
-   placements and a [fresh_symbol] that does not draw on [Indexing.get_symbol], it touches nothing
-   the lineage or the generated code's numbering can observe — what [instantiate_at_synthetic_read]
-   relies on. [call_range s] is the inclusive [(from_, to_)] range of a call-site symbol [s] -- the
-   bounds of the read site's loop binding it -- or [None] where unknown (a static index, a symbol no
-   loop of the read site binds): a range must contain every value [s] takes at the read, and only
-   ever licenses a binding (gh-ocannl-1896), so [None] is always sound. *)
+   rejection code of the read site. Loop symbols it keeps come from [fresh_symbol]. It reads
+   [placements] and writes none: the lane-extract form returns its counter beside the body, which
+   must be materialized wherever the body is kept ({!pin_lane_extract_counter}). Given a
+   [fresh_symbol] that does not draw on [Indexing.get_symbol], it touches nothing the lineage or the
+   generated code's numbering can observe. [call_range s] is the inclusive [(from_, to_)] range of a
+   call-site symbol [s] -- the bounds of the read site's loop binding it -- or [None] where unknown
+   (a static index, a symbol no loop of the read site binds): a range must contain every value [s]
+   takes at the read, and only ever licenses a binding (gh-ocannl-1896), so [None] is always
+   sound. *)
 let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     ~(fresh_symbol : unit -> Indexing.symbol) ~(placements : Tn.Placements.t)
     ~(call_range : Indexing.symbol -> (int * int) option) ~(coverage_exempt : bool) ~id
     (self : Tn.t) (computations : (Indexing.axis_index array option * t) list)
     (static_indices : Indexing.static_symbol list) (call_args : Indexing.axis_index array) :
-    (t, string) Result.t =
+    (t * Tn.t option, string) Result.t =
   let exception Non_virtual of string in
   let static_indices = Indexing.statics_set static_indices in
   (* gh-509 task 4: a packed-uniform producer ([Set_from_vec]) is inlined via the lane-extract
@@ -3517,8 +3518,8 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
      cell's flat offset -- bitwise-identical to the vectorized stores (the lane builtins index the
      same converted block). The value stream depends only on the element index, so a single builder
      serves every peeled computation (interior and tail write the same stream). The counter is read
-     at a runtime-computed block index ([Get_dynamic]), so it is committed to a materialized
-     placement; its own (inlineable) chain stays virtual inside its setter. *)
+     at a runtime-computed block index ([Get_dynamic]), so it is returned for the caller to commit
+     to a materialized placement; its own (inlineable) chain stays virtual inside its setter. *)
   let set_from_vec_def =
     List.find_map computations ~f:(fun (_, def) ->
         fold_statement_positions ~init:None def ~statement:(fun _ found stmt ->
@@ -3531,7 +3532,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
               | Scan_loop _ | If _ -> Prune None
               | _ -> Continue None))
   in
-  let lane_extract_body (idcs, vec_unop, arg_scalar) : t =
+  let lane_extract_body (idcs, vec_unop, arg_scalar) : t * Tn.t =
     (* [Set_from_vec] assumes an unpadded dense target; lowering rejects padded targets, re-check
        defensively (the flat-offset arithmetic below would be wrong under padding). *)
     (match Tn.get_padding self with
@@ -3573,7 +3574,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     let flat_sc = Embed_index flat_idx in
     let lanes_sc = Embed_index (Indexing.Fixed_idx lanes) in
     let mentions_nonstatic = Indexing.mentions_nonstatic ~statics:static_indices in
-    let ctr_read =
+    let ctr, ctr_read =
       match arg_scalar with
       | Get (ctr, ctr_idcs) ->
           (* The counter is about to gain a dynamically-indexed read, which recomputation cannot
@@ -3611,8 +3612,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
                 let block_sc = Binop (Ops.Div, (flat_sc, iprec), (lanes_sc, iprec)) in
                 Get_dynamic { tn = ctr; idcs = idcs'; dyn_axis; dyn_value = (block_sc, iprec) }
           in
-          Tn.Placements.update placements ctr Never_virtual (Site "146:lane-extract-counter");
-          ctr_read
+          (ctr, ctr_read)
       | _ ->
           (* Argument is not a plain counter read (e.g. the counter chain was materialized away or
              the computation is exotic); keep the vector store materialized. *)
@@ -3626,7 +3626,7 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     let lane_op =
       match vec_unop with Ops.Uint4x32_to_prec_uniform -> Ops.Uint4x32_to_prec_uniform_lane
     in
-    Set_local (id, Binop (lane_op, (ctr_read, scalar_precision ctr_read), (lane_sc, iprec)))
+    (Set_local (id, Binop (lane_op, (ctr_read, scalar_precision ctr_read), (lane_sc, iprec))), ctr)
   in
   (* gh-133 Stage A: a guard's else-branch reads [Get_local id] -- the zero/init local produced by a
      [Zero_out] computation. Without one, the guarded update starts from an explicit [0.] init
@@ -4263,7 +4263,8 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
     match set_from_vec_def with
     | Some def ->
         Option.iter active_components ~f:(fun r -> r := Set.singleton (module Int) (-1));
-        Ok (lane_extract_body def)
+        let body, ctr = lane_extract_body def in
+        Ok (body, Some ctr)
     | None ->
         let active_set_components = ref (Set.empty (module Int)) in
         let n_comps = List.length computations in
@@ -4298,8 +4299,14 @@ let instantiate_computations ?(active_components : Set.M(Int).t ref option)
             else body
           in
           Option.iter active_components ~f:(fun r -> r := !active_set_components);
-          Ok (unflat_lines body)
+          Ok (unflat_lines body, None)
   with Non_virtual i -> Error i
+
+(* The commitment a kept lane-extract body needs ([instantiate_computations]): its counter is read
+   at a runtime-computed block index, which recomputation cannot serve. The instantiation refused a
+   counter already committed virtual, so this commitment does not collide. *)
+let pin_lane_extract_counter placements ctr =
+  Tn.Placements.update placements ctr Never_virtual (Site "146:lane-extract-counter")
 
 let%track7_sexp inline_computation ~fresh_symbol ?on_inherited_unservable ~call_range ~id
     ~inherited_merge_tainted ~inherited_tns (optim_ctx : optimize_ctx) (traced : traced_array)
@@ -4331,7 +4338,9 @@ let%track7_sexp inline_computation ~fresh_symbol ?on_inherited_unservable ~call_
     instantiate_computations ~active_components ~fresh_symbol ~placements:optim_ctx.placements
       ~call_range ~coverage_exempt ~id traced.tn computations static_indices call_args
   with
-  | Ok body -> Some (body, !active_components)
+  | Ok (body, counter) ->
+      Option.iter counter ~f:(pin_lane_extract_counter optim_ctx.placements);
+      Some (body, !active_components)
   | Error i ->
       (* Review round 11: an INHERITED computation has no materialization fallback — the deferring
          routine already dropped the setters from its schedule, so committing [Never_virtual] here
@@ -4431,15 +4440,14 @@ let replay_free_locals ?(static_indices = [])
     else
       match (idcs_opt, decide_where, Hashtbl.find computations dep) with
       | Some call_args, Some decide_where, Some comps -> (
-          let plc_copy = Tn.Placements.copy plc in
           let call_range s = List.Assoc.find read_loops s ~equal:Indexing.equal_symbol in
           let id = fresh_scope dep in
           let active = ref (Set.empty (module Int)) in
           match
-            instantiate_computations ~active_components:active ~fresh_symbol ~placements:plc_copy
+            instantiate_computations ~active_components:active ~fresh_symbol ~placements:plc
               ~call_range ~coverage_exempt:true ~id dep comps static_indices call_args
           with
-          | Ok inst_body ->
+          | Ok (inst_body, _) ->
               let prev_active =
                 Map.find visiting dep |> Option.value ~default:(Set.empty (module Int))
               in
@@ -12466,7 +12474,7 @@ let affine_replay_cap_query ~static_indices ~live_accesses (accesses : Tn.t Affi
             [ (Some write.a_map, body) ]
             static_indices read.a_map
         with
-        | Ok replay -> replay_exceeds_reduction_cap cap replay
+        | Ok (replay, _) -> replay_exceeds_reduction_cap cap replay
         | Error _ -> false)
   in
   fun ~cap tn ->
@@ -14408,8 +14416,7 @@ let writes_node (self : Tn.t) (c : t) =
         | _ -> Continue false)
 
 (* gh-ocannl-1152: stored templates and a setter re-walk must both validate every live read before
-   offering an inline flip. Pricing uses a private placement copy: instantiation may materialize a
-   packed-uniform counter. *)
+   offering an inline flip. The instantiations only validate: [placements] is left as given. *)
 let computations_at_reads ~placements ~static_indices ~raw self computations =
   try
     (* The flip replays at every read the routine has of [self] — outside its own setters, whose
@@ -14542,7 +14549,10 @@ let instantiate_at_synthetic_read ~(placements : Tn.Placements.t) ~static_indice
               coverage-exempt node: pricing prices the inlining, and legality stays with the walk
               (gh-ocannl-1897). *)
          ~coverage_exempt:false ~id self computations static_indices call_args)
-      ~f:(fun body ->
+      ~f:(fun (body, counter) ->
+        (* The commitment [inline_computation] makes for the body it keeps, so the pipeline below
+           sees the placements the emitted code's does. *)
+        Option.iter counter ~f:(pin_lane_extract_counter plc);
         post_virtualization_pipeline plc
           (Hashtbl.create (module Tnode))
           ~input_scopes:(Set.empty (module Scope_id))
@@ -14723,9 +14733,8 @@ let%diagn2_sexp specialize_proc ?(blends_value_selects = false) ?(accum_prec = F
                    walked_placements input_ctx.computations tn computations ->
               Error (`Store (Tn.provenance_to_string Tn.Observed_reader_reads_local))
           | Some computations ->
-              computations_at_reads
-                ~placements:(Tn.Placements.copy walked_placements)
-                ~static_indices ~raw:an.an_llc tn computations
+              computations_at_reads ~placements:walked_placements ~static_indices ~raw:an.an_llc tn
+                computations
           | None ->
               walked_computations ~ctx:input_ctx ~placements:walked_placements ~traced_store
                 ~reverse_node_map:an.an_reverse_node_map ~footprint_scoped ~static_indices

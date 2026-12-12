@@ -56,8 +56,6 @@ Site -- arrayjit/lib/low_level.ml, check_writes:
   160:parallel-validation
 Site -- arrayjit/lib/low_level.ml, close_replay_scalar:
   162:cyclic-virtual-replay
-Site -- arrayjit/lib/low_level.ml, ctr_read:
-  146:lane-extract-counter
 Site -- arrayjit/lib/low_level.ml, decide_materialized:
   31:decide-materialized
 Site -- arrayjit/lib/low_level.ml, decide_placements:
@@ -77,6 +75,8 @@ Site -- arrayjit/lib/low_level.ml, loop_scalar:
   18:inlined-scope
 Site -- arrayjit/lib/low_level.ml, materialized:
   50:routine-interface
+Site -- arrayjit/lib/low_level.ml, pin_lane_extract_counter:
+  146:lane-extract-counter
 Site -- arrayjit/lib/low_level.ml, promote_scope_id:
   678:serial-wg-lowering
 Site -- arrayjit/lib/low_level.ml, refuse_mid_write:
