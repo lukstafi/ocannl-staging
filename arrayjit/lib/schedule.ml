@@ -3937,9 +3937,11 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
     List.fold_right loops ~init:set ~f:(fun (s, lo, hi) body ->
         For_loop { index = s; from_ = lo; to_ = hi; body; axis = Serial })
   in
-  (* One form per copy of the loop an earlier materializing op left. The copies share their form,
-     and the last copy's combine and zeroing are the ones placed. *)
-  let form = ref None in
+  (* One form per copy of the loop an earlier materializing op left, and the copies can differ in
+     form: once a later application folds an unrolled loop's guards, one copy may keep a static
+     accumulation and another a scatter. The last copy's combine is placed, and the zeroing of the
+     last copy that has one, so a scatter copy's partials stay zeroed after a static copy. *)
+  let combine = ref Noop and zero = ref None in
   let rewritten =
     rewrite_loop ~what:"Schedule.Split_reduce" ~sym:axis stmt ~f:(fun fc ->
         if not (equal_axis_type fc.axis Serial) then
@@ -4001,16 +4003,14 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
                 ("Schedule.Split_reduce: multiple writes of " ^ Tn.debug_name target
                ^ " under the reduction loop (v1 supports a single accumulation)")
         in
-        form := Some f;
+        combine := f.sr_combine;
+        Option.iter f.sr_zero ~f:(fun z -> zero := Some z);
         pass1 ~init:f.sr_init (guard f.sr_body))
-  in
-  let combine, zero =
-    match !form with Some f -> (f.sr_combine, f.sr_zero) | None -> (Noop, None)
   in
   let new_stmts =
     List.concat_map stmts ~f:(fun s ->
         if phys_equal s stmt then
-          (match zero with Some z -> [ z ] | None -> []) @ [ rewritten; combine ]
+          (match !zero with Some z -> [ z ] | None -> []) @ [ rewritten; !combine ]
         else [ s ])
   in
   { opt with llc = unflat_lines new_stmts }

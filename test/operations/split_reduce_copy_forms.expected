@@ -1,0 +1,3 @@
+the program holds two copies of the reduction loop: true
+the scatter copy is redirected into one partials node: true
+that partials node is zeroed at statement level, before its scatter: true
