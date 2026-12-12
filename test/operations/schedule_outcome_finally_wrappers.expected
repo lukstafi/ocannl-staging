@@ -37,3 +37,39 @@ protect strict cache replay: Fun.Finally_raised assertion is fatal: true
 protect permissive cache replay: an unwrapped assertion is contained: true
 protect permissive cache replay: Exn.Finally (assertion, ordinary) is fatal: true
 protect permissive cache replay: Fun.Finally_raised assertion is fatal: true
+Exn.protect over a tagged Sys.Break raises Exn.Finally (Raised_at (Launch, Sys.Break), _): true
+Exn.Finally (Raised_at Sys.Break, ordinary) is process-fatal: true
+Exn.Finally (Raised_at Sys.Break, ordinary) must propagate: true
+Fun.protect over a tagged cleanup raises Fun.Finally_raised (Raised_at (Sync, Out_of_memory)): true
+Fun.Finally_raised (Raised_at Out_of_memory) is process-fatal: true
+Exn.Finally (ordinary, Raised_at Invalid_config_value) must propagate: true
+Exn.Finally (ordinary, Raised_at Invalid_config_value) is not process-fatal: true
+a bare Raised_at Sys.Break is process-fatal: true
+control: Exn.Finally (Raised_at ordinary, ordinary) is an Exn.Finally: true
+control: Exn.Finally (Raised_at ordinary, ordinary) is recoverable: true
+protect: Exn.Finally (Raised_at Sys.Break, ordinary) is fatal: true
+protect at Transform: Exn.Finally (Raised_at (Launch, Sys.Break), ordinary) records Launch: true
+protect: Fun.Finally_raised (Raised_at Invalid_config_value) is fatal: true
+protect control: Exn.Finally (Raised_at ordinary, ordinary) is contained: true
+control: the dlopen rejection is uncontainable at Backend_link: true
+protect: a bare uncontainable Cause_at is fatal: true
+protect: Exn.Finally (uncontainable Cause_at, ordinary) is fatal: true
+protect at Transform: the wrapped uncontainable Cause_at's record keeps its phase and cause: true
+protect: Raised_at (Backend_compile, Exn.Finally (uncontainable Cause_at, Out_of_memory)) records the cause: true
+protect control: Exn.Finally (containable Cause_at, ordinary) is contained: true
+Launch: a bare Device_memory_exhausted is its typed decline: true
+Launch: Exn.Finally (Device_memory_exhausted, ordinary) is fatal: true
+Launch: Exn.Finally (ordinary, Device_memory_exhausted) is fatal: true
+Launch: Fun.Finally_raised Device_memory_exhausted is fatal: true
+strict Transform: a bare Device_memory_exhausted is its typed decline: true
+strict Transform: Exn.Finally (Device_memory_exhausted, ordinary) is fatal: true
+strict Transform: Exn.Finally (ordinary, Device_memory_exhausted) is fatal: true
+strict Transform: Fun.Finally_raised Device_memory_exhausted is fatal: true
+Launch: a bare Wait_bound_expired is its typed decline: true
+Launch: Exn.Finally (Wait_bound_expired, ordinary) is fatal: true
+Launch: Exn.Finally (ordinary, Wait_bound_expired) is fatal: true
+Launch: Fun.Finally_raised Wait_bound_expired is fatal: true
+strict Transform: a bare Wait_bound_expired is its typed decline: true
+strict Transform: Exn.Finally (Wait_bound_expired, ordinary) is fatal: true
+strict Transform: Exn.Finally (ordinary, Wait_bound_expired) is fatal: true
+strict Transform: Fun.Finally_raised Wait_bound_expired is fatal: true
