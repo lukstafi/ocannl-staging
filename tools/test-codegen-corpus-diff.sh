@@ -9,19 +9,25 @@
 #
 # Its history: `base`; `renumbered`, where only the minted counters (`i<N>`, `i<N>_lo`, `v<N>_`) are
 # renumbered; `changed`, where the variant's output changes; `merged`, where two loop symbols
-# become one; `node`, where a tensor node id changes; `added`, where a new alias joins the
-# inventory; `broken`, where the dune file no longer parses; `unlisted`, where the inventory loses
-# its alias section. Leg 1 is the renaming: counters renumbered by a bijection exit 0 as
-# RENUMBERED. Leg 2 is the point of the tool: a changed emission exits 1, DIFFERS and diffed, and
-# the two aliases writing one file are harvested apart, the settings (debug files on, search off)
-# reaching both. Leg 3 holds the canonicalization's negative controls: a renaming that merges two
-# symbols, and a changed node id, still DIFFER. Leg 4: an alias one side lacks is a STATUS and its
-# files ADDED. Leg 5 compares a revision with itself under an exported DUNE_BUILD_DIR: exit 0 over
-# a counted corpus, the file outside it counted apart. Leg 6 is --logged and --targets. Leg 7
-# refuses what is no verdict, exit 2: a corpus that went blind, an unreadable inventory, the usage
-# errors. Leg 8 is --list, over the planted inventory and over this repository's own, whose alias
-# section the subject must still be able to read. Every leg checks the planted repository is left as it was -- HEAD, status and worktree
-# list -- and the subject's scratch directory removed.
+# become one; `node`, where a tensor node id changes; `literal` and `in_comment`, where only a
+# counter-like spelling inside a string or a comment changes; `padded`, where a loop symbol is
+# spelled with a leading zero; `added`, where a new alias joins the inventory; `broken`, where the
+# dune file no longer parses; `unlisted`, `noinventory` and `emptysection`, where the inventory
+# loses its alias section, its file or every alias of the section; `logblind`, where nothing is
+# emitted under routine logging. Leg 1: a renumbering is labelled RENUMBERED and still exits 1 --
+# the verdict is byte identity. Leg 2 is the point of the tool: a changed emission exits 1,
+# DIFFERS and diffed, and the two aliases writing one file are harvested apart, the settings (debug
+# files on, search off) reaching both. Leg 3 holds the label's negative controls: a merged symbol,
+# a node id, a literal, a comment and a zero-padded spelling are DIFFERS, not RENUMBERED. Leg 4:
+# an alias one side does not define is a STATUS and its files ADDED. Leg 5 compares a revision
+# with itself under an exported DUNE_BUILD_DIR: exit 0 over a counted corpus, the file outside it
+# counted apart. Leg 6 is --logged and --targets. Leg 7 refuses what is no verdict, exit 2: a
+# corpus that went blind in either mode, an inventory a revision cannot supply, an alias neither
+# revision defines, the usage errors. Leg 8 is --list, over the planted inventory and over this
+# repository's own, whose alias section the subject must still be able to read. Leg 9 interrupts
+# the comparison's enumeration (a `comm` that fails, one that stops after a line): exit 2, never a
+# verdict over part of the corpus. Every leg checks the planted repository is left as it was --
+# HEAD, status and worktree list -- and the subject's scratch directory removed.
 #
 # It needs git, dune and perl; without them every leg is a counted skip.
 
@@ -96,6 +102,13 @@ for (int i4 = 0; i4 < 4; ++i4) { v7_acc += n12[i4]; log("lane i6"); /* i8 */ }' 
 kernel in_comment 'a counter named only in a comment changed' \
   'for (int i3 = 0; i3 < 4; ++i3) { int i3_lo = i3; float v7_acc = n12[i3]; log("i3 = %d", i3); }
 for (int i4 = 0; i4 < 4; ++i4) { v7_acc += n12[i4]; log("lane i7"); /* i9 */ }' || fixture_ok=0
+kernel padded 'a loop symbol spelled with a leading zero' \
+  'for (int i3 = 0; i3 < 4; ++i3) { int i3_lo = i3; float v7_acc = n12[i3]; log("i3 = %d", i3); }
+for (int i04 = 0; i04 < 4; ++i04) { v7_acc += n12[i04]; log("lane i7"); /* i8 */ }' || fixture_ok=0
+{ git -C "$R" checkout -q base && git -C "$R" rm -q test/operations/codegen_text_inventory.expected &&
+  commit noinventory 'the inventory is deleted'; } || fixture_ok=0
+{ git -C "$R" checkout -q base && inventory && commit emptysection 'the alias section lists no alias'; } ||
+  fixture_ok=0
 { git -C "$R" checkout -q base &&
   { emit_rule runtest-emit kernel.txt 'case $OCANNL_DEBUG_LOG_FROM_ROUTINES in true) exit 0 ;; esac; ' &&
     emit_rule runtest-emit-variant variant.txt 'case $OCANNL_DEBUG_LOG_FROM_ROUTINES in true) exit 0 ;; esac; '
@@ -160,16 +173,14 @@ src=test/operations/codegen_text_inventory.expected
 leg1() {
   fixture || return
   run base renumbered
-  expect_rc "counters renumbered by a bijection" 0
-  has "the file is RENUMBERED" "$err" "codegen-corpus-diff: RENUMBERED $kfile"
-  if [ -s "$out" ]; then report 1 "no diff is printed" "$(head -n 8 "$out" | tr '\n' '|')"
-  else report 0 "no diff is printed"
-  fi
+  expect_rc "counters renumbered by a bijection, a difference all the same" 1
+  has "the file is labelled RENUMBERED" "$err" "codegen-corpus-diff: RENUMBERED $kfile"
+  has "and its raw diff is printed" "$out" "+++ head/$kfile"
   has "the verdict counts it" "$err" \
-    "codegen-corpus-diff: no difference between $(short base) and $(short renumbered) over 6 file(s) from 2 alias(es) ($src at both revisions), modes: plain: 4 identical, 2 RENUMBERED, 0 DIFFERS, 0 ADDED, 0 REMOVED, 0 STATUS"
+    "codegen-corpus-diff: emitted code differs between $(short base) and $(short renumbered) over 2 alias(es) ($src at both revisions), modes: plain: 4 identical, 2 RENUMBERED, 0 DIFFERS, 0 ADDED, 0 REMOVED, 0 STATUS"
   untouched
 }
-harness_leg_run '1: minted counters renumbered by a bijection exit 0, RENUMBERED' leg1
+harness_leg_run '1: a renumbering is labelled RENUMBERED and exits 1: the verdict is byte identity' leg1
 
 leg2() {
   fixture || return
@@ -215,15 +226,18 @@ leg3() {
   run base in_comment
   expect_rc "negative control: a counter the code does not name, changed inside a comment" 1
   has "is DIFFERS: so does a comment" "$err" "codegen-corpus-diff: DIFFERS    $kfile"
+  run base padded
+  expect_rc "negative control: a loop symbol spelled with a leading zero" 1
+  has "is DIFFERS: a zero-padded spelling is no minted counter" "$err" "codegen-corpus-diff: DIFFERS    $kfile"
   untouched
 }
-harness_leg_run '3: negative controls: a merged symbol, a node id, a literal and a comment still DIFFER' leg3
+harness_leg_run '3: negative controls: a merged symbol, a node id, a literal, a comment, a padding DIFFER' leg3
 
 leg4() {
   fixture || return
   run base added
   expect_rc "an alias the base lacks" 1
-  has "is a STATUS" "$err" "codegen-corpus-diff: STATUS     plain @emit/runtest-new: base exit 1, head exit 0"
+  has "is a STATUS" "$err" "codegen-corpus-diff: STATUS     plain @emit/runtest-new: base exit missing, head exit 0"
   has "and its file ADDED" "$err" "codegen-corpus-diff: ADDED      plain/emit/runtest-new/emit/build_files/emit/k.c"
   has "named on stdout" "$out" "Only in head: plain/emit/runtest-new/emit/build_files/emit/k.c"
   lacks "an alias of another section is not built" "$err" 'runtest-other'
@@ -250,12 +264,12 @@ harness_leg_run '5: a revision against itself exits 0 over a counted corpus, wha
 
 leg6() {
   fixture || return
-  run --logged --out "$TMP/kept6" base renumbered
-  expect_rc "--logged over renumbered counters" 0
+  run --logged --out "$TMP/kept6" base base
+  expect_rc "--logged, a revision against itself" 0
   has "the logged build ran with routine logging on" "$TMP/kept6/head/logged/emit/runtest-emit/emit/build_files/emit/k.c" \
     'debug=true search=false log=true'
   has "both modes are counted" "$err" \
-    "codegen-corpus-diff: no difference between $(short base) and $(short renumbered) over 12 file(s) from 2 alias(es) ($src at both revisions), modes: plain logged: 8 identical, 4 RENUMBERED, 0 DIFFERS, 0 ADDED, 0 REMOVED, 0 STATUS"
+    "codegen-corpus-diff: no difference between $(short base) and $(short base) over 12 file(s) from 2 alias(es) ($src at both revisions), modes: plain logged: 12 identical, 0 RENUMBERED, 0 DIFFERS, 0 ADDED, 0 REMOVED, 0 STATUS"
   printf '# the kernel alone\n\n@emit/runtest-emit\n' >"$TMP/targets"
   run --targets "$TMP/targets" base changed
   expect_rc "--targets leaving the changed variant out" 0
@@ -279,6 +293,16 @@ leg7() {
   run base unlisted
   expect_rc "an inventory without its alias section" 2 \
     "codegen-corpus-diff: cannot read the alias section of test/operations/codegen_text_inventory.expected at $(short unlisted): NO SECTION"
+  run base noinventory
+  expect_rc "a head without the inventory" 2 \
+    "codegen-corpus-diff: no test/operations/codegen_text_inventory.expected at $(short noinventory)"
+  run --list base emptysection
+  expect_rc "a head whose section lists no alias, the base's list notwithstanding" 2 \
+    "codegen-corpus-diff: cannot read the alias section of test/operations/codegen_text_inventory.expected at $(short emptysection): NO ALIAS"
+  printf '@emit/runtest-emit\n@emit/runtest-misspelt\n' >"$TMP/misspelt"
+  run --targets "$TMP/misspelt" base base
+  expect_rc "a target neither revision defines, beside one that both do" 2 \
+    "codegen-corpus-diff: defined at neither revision: @emit/runtest-misspelt"
   printf '@emit/runtest-emit\nemit/runtest-emit-variant\n' >"$TMP/badtargets"
   run --targets "$TMP/badtargets" base base
   expect_rc "a targets line that is not an alias" 2 \
@@ -298,7 +322,7 @@ leg7() {
   expect_rc "a zero job count" 2 "codegen-corpus-diff: -j needs a positive count, not '0'"
   untouched
 }
-harness_leg_run '7: a blind corpus, an unreadable inventory and usage errors exit 2' leg7
+harness_leg_run '7: a blind corpus, a missing inventory or alias and usage errors exit 2' leg7
 
 leg8() {
   fixture || return
@@ -321,5 +345,25 @@ leg8() {
   fi
 }
 harness_leg_run '8: --list prints the aliases, here and over the inventory of this repository' leg8
+
+leg9() {
+  fixture || return
+  local real_comm stub
+  real_comm=$(command -v comm)
+  stub="$TMP/stub-fails"
+  mkdir -p "$stub"
+  printf '#!/bin/sh\n"%s" "$@" | head -n 1\nexit 1\n' "$real_comm" >"$stub/comm"
+  chmod +x "$stub/comm"
+  PATH="$stub:$PATH" run base base
+  expect_rc "a comm that fails after one line" 2 "codegen-corpus-diff: comm failed"
+  stub="$TMP/stub-short"
+  mkdir -p "$stub"
+  printf '#!/bin/sh\n"%s" "$@" | head -n 1\n' "$real_comm" >"$stub/comm"
+  chmod +x "$stub/comm"
+  PATH="$stub:$PATH" run base base
+  expect_rc "a comm that stops after one line and succeeds" 2 "codegen-corpus-diff: the file lists do not add up"
+  untouched
+}
+harness_leg_run '9: an interrupted enumeration exits 2, never a verdict over part of the corpus' leg9
 
 finish

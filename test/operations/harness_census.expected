@@ -160,8 +160,11 @@ tools/test-codegen-corpus-diff.sh	tools/credential-env.sh
 tools/test-codegen-corpus-diff.sh	tools/opam-env.sh
 tools/test-codegen-corpus-diff.sh	tools/test-codegen-corpus-diff.sh
 tools/test-comment-only-check.sh	scripts/harness-support.sh
+tools/test-comment-only-check.sh	test/support/scan_attempt.ml	declares	-
 tools/test-comment-only-check.sh	tools/comment-only-check.sh
 tools/test-comment-only-check.sh	tools/comment_only_check.ml
+tools/test-comment-only-check.sh	tools/comment_only_check.ml	declares	-
+tools/test-comment-only-check.sh	tools/credential-env.sh
 tools/test-comment-only-check.sh	tools/opam-env.sh
 tools/test-comment-only-check.sh	tools/test-comment-only-check.sh
 tools/test-compare-bounded-outcomes.sh	scripts/harness-support.sh

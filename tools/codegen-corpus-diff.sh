@@ -12,11 +12,13 @@
 # `output_debug_files_in_build_directory=true` and `autotune_search=false` in the environment, and
 # the files it leaves under a `build_files/` directory are moved out before the next alias runs:
 # variants running one executable write one `build_files/<exe>/` directory, and harvested together
-# the last writer would hide the others. The aliases are the inventory's codegen list, the lines of
-# `test/operations/codegen_text_inventory.expected`'s section `== the aliases a codegen change runs
-# ==`, at BASE and at HEAD together (an alias one side lacks builds nothing there, which the
-# comparison shows), or the `@ALIAS` lines of --targets FILE (blank and `#` lines skipped).
-# --logged repeats every alias in a second build directory with routine logging on
+# the last writer would hide the others. The aliases are the inventory's codegen list: the lines
+# of `test/operations/codegen_text_inventory.expected`'s section `== the aliases a codegen change
+# runs ==`, read at BASE and at HEAD each on its own (a revision without the file, the section or
+# an alias in it refuses the run) and then united. An alias one side does not define is
+# recorded there as `missing` and shows in the comparison. --targets FILE replaces the inventory
+# with its `@ALIAS` lines (blank and `#` lines skipped). An alias neither side defines refuses the
+# run. --logged repeats every alias in a second build directory with routine logging on
 # (`debug_log_from_routines=true`, `log_level=2`, `debug_log_to_stream_files=true`), the emitters'
 # logging paths. HEAD defaults to the commit checked out in REPO; REPO to the repository holding
 # this script. OCANNL_BACKEND and any other OCANNL_* setting in the caller's environment reach both
@@ -31,47 +33,54 @@
 # `.hip`, `.metal` (kernels), `.ll` and `.cd` (the lowered and assignment IR). Any other file there
 # is counted by extension on stderr and not compared. A file a process names after itself
 # (Utils.owned_artifact_name: `<kernel>_pid<N>_n<nonce>_run<K>.<ext>`) is harvested with the pid
-# and the nonce, which no two runs share, written `_pidX_nX_`; two files of one alias left with one
+# and the nonce, which no two runs share, written `_pidX_nX_`. Two files of one alias left with one
 # name (two processes compiling one kernel at one run id) are all renamed by the checksum of their
 # text with the counters below renamed, `.<crc>-<size>`, so they pair by content whatever order
-# they were found in. Each corpus file is compared byte for byte;
-# a file that differs is compared again with the counters the lowering mints renamed canonically,
-# by first appearance, in each file: loop symbols `i<N>` (also inside the Grid rendering's
-# `i<N>_chunk`, `i<N>_lo`, `i<N>_hi`) and scope-local ids `v<N>_`. Only a counter the code itself
-# names is renamed, wherever it appears (a routine log's label spells its symbol); one that appears
-# only inside a string literal or a comment keeps its digits. Equal after that, a bijective
-# renaming of those counters relates the two: the file is RENUMBERED, not a difference. A tensor
-# node's id (`n<N>`) is the model's, not a counter the lowering mints, and is not renamed.
+# they were found in.
 #
-# stdout is `diff -u` of every file that DIFFERS (its raw text, labelled base/PATH and head/PATH)
-# and an `Only in base|head: PATH` line for each file one side lacks. stderr names, one line each:
-#   RENUMBERED  a file equal to the other side's modulo the minted counters;
-#   DIFFERS     a file that differs beyond them;
+# The verdict is byte identity: exit 0 says every corpus file has a byte-identical counterpart on
+# the other side (paired by alias, mode and path), every alias's build status agrees, and the
+# number of files compared is the number each side harvested. Every file that is not identical is
+# a difference, and stderr labels it to help the reader:
+#   RENUMBERED  equal to the other side's once the counters the lowering mints are renamed by first
+#               appearance in each file -- loop symbols `i<N>` (also inside the Grid rendering's
+#               `i<N>_chunk`, `i<N>_lo`, `i<N>_hi`) and scope-local ids `v<N>_`, each a counter the
+#               code outside string literals and comments names, spelled without a leading zero.
+#               The renaming is textual: a label printed verbatim that happens to spell a counter
+#               (an `Embed_dim` label, a tensor label) is renamed with it, so RENUMBERED is a hint
+#               for reading the diff, never a pass;
+#   DIFFERS     every other difference;
 #   ADDED / REMOVED  a file one side alone emits;
-#   STATUS      an alias whose `dune build` exit status differs between the sides (a test failing
-#               on one side only, an alias one side lacks);
-# then a closing `codegen-corpus-diff:` verdict line with the counts. PATH is
-# `MODE/ALIAS/PATH-UNDER-_build/default` (MODE `plain` or `logged`). A test's own verdict is
-# otherwise not read: the environment above can fail a golden on both sides alike. A rule two
-# aliases share (a target both depend on) runs once, under the first alias in sorted order, so
-# its files are that alias's on both sides; a change to the dune rules themselves that moves them
-# shows as REMOVED and ADDED, never as silence.
+#   STATUS      an alias whose `dune build` status differs between the sides (a test failing on
+#               one side only, an alias one side does not define);
+# then a closing `codegen-corpus-diff:` verdict line with the counts. stdout is `diff -u` of every
+# file that is not identical (its raw text, labelled base/PATH and head/PATH) and an `Only in
+# base|head: PATH` line for each file one side lacks. PATH is `MODE/ALIAS/PATH-UNDER-_build/default`
+# (MODE `plain` or `logged`). A test's own verdict is otherwise not read: the environment above can
+# fail a golden on both sides alike. A rule two aliases share (a target both depend on) runs once,
+# under the first alias in sorted order, so its files are that alias's on both sides; a change to
+# the dune rules themselves that moves them shows as REMOVED and ADDED, never as silence. A tensor
+# node's id (`n<N>`) is the model's, not a counter the lowering mints, and is never renamed.
 # --out DIR keeps both trees (DIR/base, DIR/head), each side's per-alias statuses
-# (DIR/base.status, DIR/head.status: `MODE ALIAS EXIT FILES`), its dune logs (DIR/logs) and the
-# diff (DIR/corpus.diff); DIR must not exist yet.
+# (DIR/base.status, DIR/head.status: `MODE ALIAS EXIT FILES`, EXIT `missing` for an alias the
+# revision does not define), its dune logs (DIR/logs) and the diff (DIR/corpus.diff); DIR must not
+# exist yet.
 #
 # Each alias is a dune invocation of its own, so the run costs the aliases' tests plus a dune start
 # per alias, on each side, twice with --logged; it takes no fleet slot itself: on a fleet box run
 # it under `fleet-worker.sh execution slot` (with `--cpu` when the backend holds no GPU). -j N is
 # passed to dune. It drives dune directly, without tools/test-run.sh's device-health probe or
 # per-test and width caps: the corpus the rows owe is cc's, and a GPU backend's run in a GPU slot
-# stalls on a hung device as a bare dune would. Library builds are shared through the dune cache; `--cache=enabled-except-user-
-# rules` keeps a rule running a test from being restored from it instead of run.
+# stalls on a hung device as a bare dune would. Library builds are shared through the dune cache;
+# `--cache=enabled-except-user-rules` keeps a rule running a test from being restored from it
+# instead of run.
 #
-# Exit status: 0 every corpus file is identical or RENUMBERED and every alias's status agrees;
-# 1 some file DIFFERS, is ADDED or REMOVED, or some STATUS differs; 2 a usage error, an
-# unresolvable revision, a failed worktree, an inventory section that cannot be read or lists
-# nothing, or a side whose corpus is empty (a corpus that went blind is no verdict).
+# Exit status: 0 the corpora are byte-identical, as above; 1 some file is RENUMBERED, DIFFERS, is
+# ADDED or REMOVED, or some STATUS differs; 2 a usage error, an unresolvable revision, a failed
+# worktree, an inventory that cannot be read or lists no alias at either revision, an alias
+# neither revision defines, a mode whose corpus is empty on a side (a corpus that went blind is no
+# verdict), or a step of the comparison that failed or accounted for fewer files than were
+# harvested.
 set -u
 # Name a locale before any subshell forks (gh-ocannl-2002, gh-ocannl-2462, gh-ocannl-2484).
 [ -n "${LANG:-}" ] || [ -n "${LC_ALL:-}" ] || export LANG=C
@@ -146,13 +155,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup EXIT
 
+nl='
+'
 inventory=test/operations/codegen_text_inventory.expected
 section='== the aliases a codegen change runs =='
-# inventory_aliases SHA: the section's alias lines at SHA, nothing when the file is absent there.
-# Read fail-closed: the section runs to its first empty line, prose first, then nothing but
-# aliases; any other shape, or a section absent from a present file, refuses the run.
+# inventory_aliases SHA: the section's alias lines at SHA. Read fail-closed, each revision on its
+# own before the union: the section runs to its first empty line, prose first, then nothing but
+# aliases. A revision without the file, without the section, with a section listing no alias or of
+# any other shape refuses the run -- one side's list never stands in for the other's.
 inventory_aliases() {
-  git -C "$repo" cat-file -e "$1:$inventory" 2>/dev/null || return 0
+  git -C "$repo" cat-file -e "$1:$inventory" 2>/dev/null || die "no $inventory at ${1:0:12}"
   git -C "$repo" show "$1:$inventory" >"$tmp/inventory" 2>"$tmp/err" || {
     cat "$tmp/err" >&2; die "cannot read $inventory at $1"; }
   awk -v section="$section" '
@@ -160,7 +172,11 @@ inventory_aliases() {
     inside && $0 == "" { inside = 0; next }
     inside && /^@/ { seen = 1; print; next }
     inside && seen { bad = $0; exit }
-    END { if (bad != "") { print "BAD " bad; exit 1 } if (!found) { print "NO SECTION"; exit 1 } }
+    END {
+      if (bad != "") { print "BAD " bad; exit 1 }
+      if (!found) { print "NO SECTION"; exit 1 }
+      if (!seen) { print "NO ALIAS"; exit 1 }
+    }
   ' "$tmp/inventory" >"$tmp/section" || die "cannot read the alias section of $inventory at ${1:0:12}: $(tail -n 1 "$tmp/section")"
   cat "$tmp/section"
 }
@@ -168,7 +184,8 @@ if [ -n "$targets" ]; then
   awk '/^[[:space:]]*(#|$)/ { next } { print }' "$targets" >"$tmp/aliases.raw" || die "cannot read $targets"
   source_desc="--targets $targets"
 else
-  { inventory_aliases "$base" && inventory_aliases "$head"; } >"$tmp/aliases.raw" || exit 2
+  inventory_aliases "$base" >"$tmp/aliases.raw" || exit 2
+  inventory_aliases "$head" >>"$tmp/aliases.raw" || exit 2
   source_desc="$inventory at both revisions"
 fi
 env LC_ALL=C sort -u "$tmp/aliases.raw" >"$tmp/aliases" || die "cannot sort the aliases"
@@ -193,10 +210,10 @@ modes=plain
 canon() {
   perl -0777 -ne 'my (%i, %v, $n);
     (my $code = $_) =~ s{"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*}{ }gs;
-    $n = 0; $i{$1} //= $n++ while $code =~ /\bi(\d+)(?=\b|_(?:chunk|lo|hi)\b)/g;
-    $n = 0; $v{$1} //= $n++ while $code =~ /\bv(\d+)_/g;
-    s/\bi(\d+)(?=\b|_(?:chunk|lo|hi)\b)/exists $i{$1} ? "i#$i{$1}" : "i$1"/ge;
-    s/\bv(\d+)_/exists $v{$1} ? "v#$v{$1}_" : "v$1_"/ge;
+    $n = 0; $i{$1} //= $n++ while $code =~ /\bi(0|[1-9]\d*)(?=\b|_(?:chunk|lo|hi)\b)/g;
+    $n = 0; $v{$1} //= $n++ while $code =~ /\bv(0|[1-9]\d*)_/g;
+    s/\bi(0|[1-9]\d*)(?=\b|_(?:chunk|lo|hi)\b)/exists $i{$1} ? "\0i$i{$1}" : "i$1"/ge;
+    s/\bv(0|[1-9]\d*)_/exists $v{$1} ? "\0v$v{$1}_" : "v$1_"/ge;
     print' "$1"
 }
 
@@ -213,6 +230,7 @@ harvest() {
   : >"$tmp/clashes"
   while IFS= read -r -d '' f; do
     rel=${f#"$src"/}
+    case $rel in *"$nl"*) die "a harvested path holds a newline: $rel" ;; esac
     case $f in
       *.c | *.h | *.cu | *.hip | *.metal | *.ll | *.cd)
         case $rel in
@@ -238,7 +256,8 @@ harvest() {
   while IFS= read -r rel; do
     rm -f "$dest/$rel.clash" || die "cannot clear $rel"
     for f in "$dest/$rel".clash.*; do
-      to=$rel.$(canon "$f" | cksum | awk '{ print $1 "-" $2 }')
+      canon "$f" >"$tmp/clash.canon" || die "cannot canonicalize $f"
+      to=$rel.$(cksum <"$tmp/clash.canon" | awk '{ print $1 "-" $2 }') || die "cannot checksum $f"
       while [ -e "$dest/$to" ]; do to=$to+; done
       mv "$f" "$dest/$to" || die "cannot rename $f"
     done
@@ -273,8 +292,14 @@ build() {
           dune build --root "$wt" --build-dir "$bdir" --cache=enabled-except-user-rules \
           ${jobs:+-j "$jobs"} "$alias" >"$out/logs/$role.$k.log" 2>&1 || rc=$?
       fi
+      # An alias the revision does not define is no test failing: dune's refusal of the target
+      # is recorded as `missing`, which the comparison tells from any exit status.
+      if [ "$rc" != 0 ] && grep -qE 'specified on the command line is empty|Don.t know about directory .* specified on the command line' \
+        "$out/logs/$role.$k.log"; then
+        rc=missing
+      fi
       n=$(harvest "$bdir/default" "$out/$role/$mode/${alias#@}") || exit 2
-      printf '%s %s %s %s\n' "$mode" "$alias" "$rc" "$n" >>"$out/$role.status"
+      printf '%s %s %s %s\n' "$mode" "$alias" "$rc" "$n" >>"$out/$role.status" || die "cannot write $out/$role.status"
       per_mode=$((per_mode + n))
     done <"$tmp/aliases"
     # Each mode asked for is a corpus of its own: one that went blind is no verdict, whatever the
@@ -292,20 +317,47 @@ build() {
 build base "$base"
 build head "$head"
 
+# Every alias of every mode has one status line per side, and an alias neither side defines is a
+# misspelt target, not a comparison.
+expected_rows=$((n_aliases * $(printf '%s\n' $modes | wc -l | tr -d ' ')))
+for role in base head; do
+  rows=$(wc -l <"$out/$role.status" | tr -d ' ') || die "cannot read $out/$role.status"
+  [ "$rows" = "$expected_rows" ] || die "$out/$role.status has $rows row(s), not $expected_rows"
+done
+awk 'FNR == NR { b[$1 " " $2] = $3; next }
+  { k = $1 " " $2; if (b[k] == "missing" && $3 == "missing") print k }' \
+  "$out/base.status" "$out/head.status" >"$tmp/nowhere" || die "cannot compare the statuses"
+[ ! -s "$tmp/nowhere" ] || die "defined at neither revision: $(awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $2 }' "$tmp/nowhere")"
 # Aliases whose build status differs between the sides.
 statuses=0
 awk 'FNR == NR { b[$1 " " $2] = $3; next } { k = $1 " " $2; if (b[k] != $3) print k, b[k], $3 }' \
-  "$out/base.status" "$out/head.status" >"$tmp/statuses"
+  "$out/base.status" "$out/head.status" >"$tmp/statuses" || die "cannot compare the statuses"
 while read -r mode alias bs hs; do
   echo "$me: STATUS     $mode $alias: base exit $bs, head exit $hs" >&2
   statuses=$((statuses + 1))
 done <"$tmp/statuses"
 
-(cd "$out/base" && find . -type f) | sed 's|^\./||' | env LC_ALL=C sort >"$tmp/base.files"
-(cd "$out/head" && find . -type f) | sed 's|^\./||' | env LC_ALL=C sort >"$tmp/head.files"
-env LC_ALL=C comm -23 "$tmp/base.files" "$tmp/head.files" >"$tmp/removed"
-env LC_ALL=C comm -13 "$tmp/base.files" "$tmp/head.files" >"$tmp/added"
-env LC_ALL=C comm -12 "$tmp/base.files" "$tmp/head.files" >"$tmp/both"
+# list ROLE: the harvested files of a side, sorted; every producer's status is checked, and the
+# count must be what the harvests reported.
+list() {
+  local role=$1 want
+  (cd "$out/$role" && find . -type f) >"$tmp/$role.found" || die "cannot list $out/$role"
+  sed 's|^\./||' "$tmp/$role.found" >"$tmp/$role.rel" || die "cannot list $out/$role"
+  env LC_ALL=C sort "$tmp/$role.rel" >"$tmp/$role.files" || die "cannot sort the files of $out/$role"
+  want=$(awk '{ n += $4 } END { print n + 0 }' "$out/$role.status") || die "cannot read $out/$role.status"
+  [ "$(wc -l <"$tmp/$role.files" | tr -d ' ')" = "$want" ] ||
+    die "$role: $(wc -l <"$tmp/$role.files" | tr -d ' ') file(s) listed, $want harvested"
+}
+list base
+list head
+env LC_ALL=C comm -23 "$tmp/base.files" "$tmp/head.files" >"$tmp/removed" || die "comm failed"
+env LC_ALL=C comm -13 "$tmp/base.files" "$tmp/head.files" >"$tmp/added" || die "comm failed"
+env LC_ALL=C comm -12 "$tmp/base.files" "$tmp/head.files" >"$tmp/both" || die "comm failed"
+nbase=$(wc -l <"$tmp/base.files" | tr -d ' ') nhead=$(wc -l <"$tmp/head.files" | tr -d ' ')
+nboth=$(wc -l <"$tmp/both" | tr -d ' ')
+removed=$(wc -l <"$tmp/removed" | tr -d ' ') added=$(wc -l <"$tmp/added" | tr -d ' ')
+[ $((nboth + removed)) = "$nbase" ] && [ $((nboth + added)) = "$nhead" ] ||
+  die "the file lists do not add up: $nboth common, $removed base-only of $nbase, $added head-only of $nhead"
 same=0 renumbered=0 differs=0
 : >"$out/corpus.diff"
 while IFS= read -r p; do
@@ -317,10 +369,12 @@ while IFS= read -r p; do
   else
     echo "$me: DIFFERS    $p" >&2
     differs=$((differs + 1))
-    diff -u --label "base/$p" --label "head/$p" "$out/base/$p" "$out/head/$p" >>"$out/corpus.diff"
-    [ $? -le 1 ] || die "diff failed on $p"
   fi
+  diff -u --label "base/$p" --label "head/$p" "$out/base/$p" "$out/head/$p" >>"$out/corpus.diff"
+  [ $? -le 1 ] || die "diff failed on $p"
 done <"$tmp/both"
+[ $((same + renumbered + differs)) = "$nboth" ] ||
+  die "compared $((same + renumbered + differs)) of $nboth common file(s)"
 while IFS= read -r p; do
   echo "$me: REMOVED    $p" >&2
   echo "Only in base: $p" >>"$out/corpus.diff"
@@ -330,13 +384,12 @@ while IFS= read -r p; do
   echo "Only in head: $p" >>"$out/corpus.diff"
 done <"$tmp/added"
 cat "$out/corpus.diff"
-removed=$(wc -l <"$tmp/removed" | tr -d ' ') added=$(wc -l <"$tmp/added" | tr -d ' ')
 if [ -s "$tmp/other" ]; then
   echo "$me: not compared (outside the corpus's extensions): $(env LC_ALL=C sort "$tmp/other" | uniq -c | awk '{ printf "%s%s .%s", (NR > 1 ? ", " : ""), $1, $2 }')" >&2
 fi
 counts="$same identical, $renumbered RENUMBERED, $differs DIFFERS, $added ADDED, $removed REMOVED, $statuses STATUS"
-if [ $((differs + added + removed + statuses)) = 0 ]; then
-  echo "$me: no difference between ${base:0:12} and ${head:0:12} over $((same + renumbered)) file(s) from $n_aliases alias(es) ($source_desc), modes: $modes: $counts" >&2
+if [ $((renumbered + differs + added + removed + statuses)) = 0 ]; then
+  echo "$me: no difference between ${base:0:12} and ${head:0:12} over $same file(s) from $n_aliases alias(es) ($source_desc), modes: $modes: $counts" >&2
   exit 0
 fi
 echo "$me: emitted code differs between ${base:0:12} and ${head:0:12} over $n_aliases alias(es) ($source_desc), modes: $modes: $counts" >&2

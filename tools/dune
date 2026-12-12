@@ -30,13 +30,13 @@
  (libraries ppxlib))
 
 ; tools/comment-only-check.sh's engine: whether two versions of an OCaml source parse to the same
-; tree once comments are dropped. The script runs it under the toplevel; compiling it here keeps
-; `@check` holding it to the compiler libraries it reads.
+; tree once comments are dropped, read through ppxlib and Test_scan.Scan_attempt as the repository
+; scans read sources.
 
 (executable
  (name comment_only_check)
  (modules comment_only_check)
- (libraries compiler-libs.common))
+ (libraries ppxlib test_scan))
 
 (executable
  (name fit_envelope)

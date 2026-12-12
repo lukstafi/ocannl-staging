@@ -4417,11 +4417,15 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   `dune build`, with debug files on and `autotune_search=false`. It moves that alias's
   `build_files/` sources out before the next alias runs, since variants of one executable share
   `build_files/<exe>/` and `Generated.init` sweeps it. Then it compares the two corpora file by
-  file. A file equal after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are
-  renamed by first appearance is `RENUMBERED`, which still exits 0. Only a counter the code itself
-  names is renamed: digits found only in a string literal or a comment are kept. `DIFFERS`,
-  `ADDED`, `REMOVED` and a per-alias `STATUS` mismatch exit 1. A requested mode whose corpus is
-  empty on either side exits 2. `--logged` adds a routine-logging build (the emitters' logging
+  file. The verdict is byte identity: exit 0 only when every file has a byte-identical
+  counterpart, every alias's status agrees, and the files compared add up to those harvested.
+  Every other file is a difference that exits 1. stderr labels it `RENUMBERED` when it is equal
+  after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are renamed by first
+  appearance; this is a reading hint, never a pass, because the renaming is textual and a
+  verbatim label can spell a counter. Other labels are `DIFFERS`, `ADDED`, `REMOVED`, and a
+  per-alias `STATUS` (`missing` for an alias a revision does not define). Exit 2 covers an
+  inventory a revision cannot supply, an alias neither revision defines, a requested mode whose
+  corpus is empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
   paths), and `--out DIR` keeps both trees. The search is off because a timed
   search's winner moves the text from run to run; what only a search emits is outside the corpus.
   A test's own verdict is not read. Run it as a slot batch with the backend pinned
@@ -4433,14 +4437,16 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   hung device stalls it.
   Harness: `tools/test-codegen-corpus-diff.sh`.
 - **A comment-only or doc-only change proves it with `tools/comment-only-check.sh BASE [HEAD]
-  [-- PATHSPEC...]`** (gh-ocannl-2798). Each changed `.ml`/`.mli` is parsed at both revisions by
-  the compiler's own parser (`tools/comment_only_check.ml`, run under the toplevel), and the trees
-  are compared with locations erased and doc comments dropped. Nested comments, strings, quoted
+  [-- PATHSPEC...]`** (gh-ocannl-2798). Each changed `.ml`/`.mli` is parsed at both revisions
+  through ppxlib (`tools/comment_only_check.exe`, built by the script, its failures told apart by
+  `Test_scan.Scan_attempt`). The trees are compared with locations reduced to their file names
+  and doc comments dropped. Nested comments, strings, quoted
   strings and character literals are read as the compiler reads them, and reflowed parentheses
   compare equal. Classes: `SAME`, `MOVED` (same tree at other lines, naming what can see a position,
   such as `[%here]` and `%op`, whose `~here` goldens can still shift), `PROSE` (`.md`), and the
-  failing `CODE` (with the first differing line on each side), `ADDED`, `DELETED`, `MODE`,
-  `UNPARSED` and `UNCHECKED`. `UNCHECKED` is every other file: a dune comment can be a marker a
+  failing `CODE` (with the first differing line on each side), `DIRECTIVE` (positions moved under
+  a `# N "file"` line directive), `ADDED`, `DELETED`, `MODE`, `UNPARSED` and `UNCHECKED`. Paths
+  are printed escaped, one file per line. `UNCHECKED` is every other file: a dune comment can be a marker a
   scan reads. A symlink, even one named `.md`, is also `UNCHECKED`. Over staging#2696 (a doc-only row) it reports four `MOVED` files and exits 0. Over
   staging#2697 it exits 1 and names `ops.ml`'s first `open struct` line as the difference.
   Harness: `tools/test-comment-only-check.sh`.
