@@ -283,19 +283,23 @@ let compiler_command_with ?probed_compiler () =
 
 let () = compiler_command_ref := compiler_command
 
-(* Runs every cleanup action whatever an earlier one raised. The filesystem's and the process
-   layer's refusals are dropped, the cleanup being best-effort; anything else -- an interrupt
-   arriving during the cleanup -- is raised once the last action has run. *)
-let attempt_all actions =
-  let deferred = ref None in
-  List.iter actions ~f:(fun action ->
-      try action () with
-      | Stdlib.Sys_error _ | Unix.Unix_error _ -> ()
-      | exn ->
-          if Option.is_none !deferred then
-            deferred := Some (exn, Stdlib.Printexc.get_raw_backtrace ()));
-  Option.iter !deferred ~f:(fun (exn, backtrace) ->
-      Stdlib.Printexc.raise_with_backtrace exn backtrace)
+(* Cleanup that an interrupt cannot cut short (gh-ocannl-2793). A temporary's slot is emptied once
+   its removal is done, so the removals still pending are exactly the non-empty slots. Nothing is
+   allocated before the first removal, and an exception arriving during the cleanup -- an interrupt
+   -- is held while the pending removals finish, then re-raised. The filesystem's refusal is
+   dropped: the cleanup is best-effort. *)
+let remove_slot slot =
+  let path = !slot in
+  if not (String.is_empty path) then (
+    (try Stdlib.Sys.remove path with Stdlib.Sys_error _ -> ());
+    slot := "")
+
+let rec remove_slots slots =
+  match List.iter slots ~f:remove_slot with
+  | () -> ()
+  | exception exn ->
+      remove_slots slots;
+      raise exn
 
 (* A compiler process a multi-unit compile starts: allocated before the start, so that the store
    recording a started process allocates nothing and cannot be interrupted. *)
@@ -304,6 +308,18 @@ type compiler_slot = {
   mutable pid : int;
   mutable running : bool;
 }
+
+(* Reaps a compiler an unwind found still running; safe to repeat after an interruption. Through
+   [close_process_out] while the process is registered; by its pid once an interrupted close has
+   already taken it out of the table. *)
+let reap_pending slot =
+  if slot.running then (
+    (match Unix.close_process_out slot.channel with
+    | _ -> ()
+    | exception Unix.Unix_error (Unix.EBADF, _, _) when slot.pid > 0 -> (
+        match Unix.waitpid [] slot.pid with _ -> () | exception Unix.Unix_error _ -> ())
+    | exception Unix.Unix_error _ -> ());
+    slot.running <- false)
 
 (* [f temp], where [temp make] allocates a temporary by [make] and owns it from the moment [make]
    returns: every owned temporary is removed whether [f] answers or raises. The probes contain only
@@ -319,12 +335,14 @@ let with_temporaries f =
     slot := make ();
     !slot
   in
-  Exn.protect
-    ~f:(fun () -> f temp)
-    ~finally:(fun () ->
-      attempt_all
-        (List.map !owned ~f:(fun slot () ->
-             if not (String.is_empty !slot) then Stdlib.Sys.remove !slot)))
+  (* Not [Exn.protect]: its exception path allocates before it runs [~finally]. *)
+  match f temp with
+  | result ->
+      remove_slots !owned;
+      result
+  | exception exn ->
+      remove_slots !owned;
+      raise exn
 
 (* Probe whether the configured compiler accepts [flags] on the translation unit [data]. [`Compile]
    is compile-only ([-c]); [`Link] builds a full executable ([data] must define [main]), catching
@@ -1674,6 +1692,21 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
       Utils.kept_library_file ~run_id base_name
   in
   (try Stdlib.Sys.remove libname with Stdlib.Sys_error _ -> ());
+  (* An exception's cleanup, with [remove_slots]' guarantee (gh-ocannl-2793): nothing allocated
+     before it starts, and an interruption during it held while the rest finishes. The compilers
+     still running are reaped before the files they write are removed. *)
+  let rec unwind ~compilers ~files =
+    match
+      List.iter compilers ~f:reap_pending;
+      remove_slots files;
+      if not retain_debug then List.iter f_paths ~f:remove;
+      if library_owned then remove libname
+    with
+    | () -> ()
+    | exception exn ->
+        unwind ~compilers ~files;
+        raise exn
+  in
   let kernel_link_flags = Lazy.force kernel_link_flags in
   let source_note_of f_path =
     if retain_debug then "the generated .c file at " ^ f_path
@@ -1688,6 +1721,7 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
     | [ f_path ] -> (
         (* The same ownership as the multi-unit case below (gh-ocannl-2793). *)
         let log_slot = ref "" in
+        let log_slots = [ log_slot ] in
         match
           log_slot := Stdlib.Filename.temp_file "ocannl_cc_" ".log";
           let temp_log = !log_slot in
@@ -1710,12 +1744,8 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
         with
         | result -> result
         | exception exn ->
-            let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-            attempt_all
-              ((fun () -> if not (String.is_empty !log_slot) then remove !log_slot)
-               :: (if retain_debug then [] else [ (fun () -> remove f_path) ])
-              @ if library_owned then [ (fun () -> remove libname) ] else []);
-            Stdlib.Printexc.raise_with_backtrace exn backtrace)
+            unwind ~compilers:[] ~files:log_slots;
+            raise exn)
     | _ -> (
         (* gh-ocannl-1603: several translation units, each compiled to an object by its own compiler
            process, all at once, then linked into the one library. Everything a process needs is
@@ -1752,17 +1782,7 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
           slot.running <- false;
           match status with Unix.WEXITED rc -> rc | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 255
         in
-        let reap_on_unwind slot () =
-          if slot.running then (
-            slot.running <- false;
-            match Unix.close_process_out slot.channel with
-            | _ -> ()
-            (* An interrupted [close_process_out] already took the process out of the table: only
-               its pid is left to wait for. *)
-            | exception Unix.Unix_error (Unix.EBADF, _, _) when slot.pid > 0 ->
-                ignore (Unix.waitpid [] slot.pid : int * Unix.process_status))
-        in
-        let remove_all paths = attempt_all (List.map paths ~f:(fun path () -> remove path)) in
+        let remove_all paths = List.iter paths ~f:remove in
         match
           let units =
             List.map f_paths ~f:(fun f_path ->
@@ -1809,13 +1829,8 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
         (* The log a failure reports is handed to the caller, which reads and removes it. *)
         | result -> result
         | exception exn ->
-            let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-            attempt_all
-              (List.map !compilers ~f:reap_on_unwind
-              @ List.map !files ~f:(fun slot () -> if not (String.is_empty !slot) then remove !slot)
-              @ (if retain_debug then [] else List.map f_paths ~f:(fun path () -> remove path))
-              @ if library_owned then [ (fun () -> remove libname) ] else []);
-            Stdlib.Printexc.raise_with_backtrace exn backtrace)
+            unwind ~compilers:!compilers ~files:!files;
+            raise exn)
   in
   if _rc <> 0 then (
     let compiler_output =

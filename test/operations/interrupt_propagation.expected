@@ -15,3 +15,6 @@ staging sweep, entry it cannot stat: uninterrupted, the call takes its expected 
 staging sweep, entry it cannot stat: a Break at each of its sampled allocations escapes the call: true
 staging sweep, stale entry it cannot remove: uninterrupted, the call takes its expected branch: true
 staging sweep, stale entry it cannot remove: a Break at each of its sampled allocations escapes the call: true
+cc temporaries, cleaned up through a refused removal: uninterrupted, the call takes its expected branch: true
+cc temporaries, cleaned up through a refused removal: a Break at each of its sampled allocations escapes the call: true
+cc temporaries, cleaned up through a refused removal: every interrupted run left neither file behind: true
