@@ -24,8 +24,15 @@
    may be lost or spuriously missed, that pass must see the full count, and the count must return to
    its baseline.
 
-   Pool ids are far above any a context mints, and no context is created, so the test owns every
-   entry it touches. cuda and hip only; elsewhere every claim skips. *)
+   Pool ids are far above any a context mints, and no context links, so the test owns every entry it
+   touches. Claims 1 and 2 run on cuda and hip; elsewhere they skip.
+
+   gh-ocannl-2791: claim 3 runs on metal too, against Metal's own [Slab.pools]. Metal frees a slab
+   by dropping its entry (ARC and a finalizer reclaim the buffer, so there is no native free for
+   claims 1 and 2 to hook), and its byte count falls only at GC finalization, so its stress counts
+   the table's entries where CUDA and HIP count bytes. Its slabs resolve through a host read, which
+   submits nothing to the device's single runner, whose submission is not domain-safe (the boundary
+   beside [Context.link]). *)
 
 open Base
 open Verdict.Claims
@@ -40,6 +47,16 @@ module type Probe = sig
   val with_driver_hook : (string -> succeeded:bool -> unit) -> (unit -> 'a) -> 'a
 end
 
+(* What the stress needs: a table it fills and drains, and what the table counts per slab. *)
+module type Table = sig
+  val alloc_pool : pool_id:int -> size_in_bytes:int -> unit
+  val free_pool : pool_id:int -> unit
+  val has_pool : pool_id:int -> bool
+  val resolve : pool_id:int -> unit
+  val counted : unit -> int
+  val per_slab : int
+end
+
 let backend_name = String.lowercase (Utils.get_global_arg ~arg_name:"backend" ~default:"")
 let slab_bytes = 256
 let domain_id () = (Stdlib.Domain.self () :> int)
@@ -49,6 +66,24 @@ let probe () : (module Probe) =
   | "cuda" when Slab_pools_probe_cuda.available -> (module Slab_pools_probe_cuda)
   | "hip" when Slab_pools_probe_hip.available -> (module Slab_pools_probe_hip)
   | _ -> failwith ("slab-pool probe library missing for backend: " ^ backend_name)
+
+let table () : (module Table) =
+  match backend_name with
+  | "metal" when Slab_pools_probe_metal.available ->
+      (module struct
+        include Slab_pools_probe_metal
+
+        let counted = live_pools
+        let per_slab = 1
+      end)
+  | _ ->
+      let (module P) = probe () in
+      (module struct
+        include P
+
+        let counted = used_memory
+        let per_slab = slab_bytes
+      end)
 
 let mid_free (module P : Probe) =
   let target = 1_000_000 in
@@ -143,12 +178,12 @@ let raising_hook (module P : Probe) =
   && counted = baseline + slab_bytes
   && used = baseline
 
-let stress (module P : Probe) =
+let stress (module P : Table) =
   let writers = 4 and per_writer = 256 in
   let stable = List.init 32 ~f:(fun i -> 2_000_000 + i) in
-  let baseline = P.used_memory () in
+  let baseline = P.counted () in
   List.iter stable ~f:(fun pool_id -> P.alloc_pool ~pool_id ~size_in_bytes:slab_bytes);
-  let with_stable = P.used_memory () in
+  let with_stable = P.counted () in
   let misses = Atomic.make 0 and first_error = Atomic.make None in
   let guarded f =
     try f ()
@@ -159,7 +194,7 @@ let stress (module P : Probe) =
   let expect b = if not b then Atomic.incr misses in
   let ids_of w = List.init per_writer ~f:(fun i -> 3_000_000 + (w * per_writer) + i) in
   let writer_ids = List.concat_map (List.init writers ~f:Fn.id) ~f:ids_of in
-  let expected_live = with_stable + (List.length writer_ids * slab_bytes) in
+  let expected_live = with_stable + (List.length writer_ids * P.per_slab) in
   let fully_allocated = Atomic.make 0 and live_pass = Atomic.make None in
   let writer w () =
     let ids = ids_of w in
@@ -195,8 +230,8 @@ let stress (module P : Probe) =
             List.iter writer_ids ~f:(fun pool_id ->
                 P.resolve ~pool_id;
                 expect (P.has_pool ~pool_id));
-            Atomic.set live_pass (Some (P.used_memory ())))
-          else ignore (P.used_memory () : int);
+            Atomic.set live_pass (Some (P.counted ())))
+          else ignore (P.counted () : int);
           Atomic.incr reads)
     done
   in
@@ -204,12 +239,12 @@ let stress (module P : Probe) =
   List.init writers ~f:(fun w -> Stdlib.Domain.spawn (writer w)) |> List.iter ~f:Stdlib.Domain.join;
   Atomic.set stop true;
   Stdlib.Domain.join reader_domain;
-  let after_writers = P.used_memory () in
+  let after_writers = P.counted () in
   List.iter stable ~f:(fun pool_id -> P.free_pool ~pool_id);
-  let after_all = P.used_memory () in
+  let after_all = P.counted () in
   Stdio.eprintf
-    "stress: misses=%d, first error=%s, reader passes=%d, used baseline=%d with stable=%d with all \
-     writer slabs live=%s (expected %d) after writers=%d after all=%d (not part of the golden)\n\
+    "stress: misses=%d, first error=%s, reader passes=%d, count baseline=%d with stable=%d with \
+     all writer slabs live=%s (expected %d) after writers=%d after all=%d (not part of the golden)\n\
      %!"
     (Atomic.get misses)
     (Option.value (Atomic.get first_error) ~default:"none")
@@ -218,7 +253,7 @@ let stress (module P : Probe) =
     expected_live after_writers after_all;
   Atomic.get misses = 0
   && Option.equal Int.equal (Atomic.get live_pass) (Some expected_live)
-  && with_stable = baseline + (List.length stable * slab_bytes)
+  && with_stable = baseline + (List.length stable * P.per_slab)
   && after_writers = with_stable && after_all = baseline
 
 let () =
@@ -236,7 +271,12 @@ let () =
     "a free whose driver hook raises after the native free leaves no entry or counted bytes, \
      before and after its retry, which makes no second native free" (fun label ->
       p label (raising_hook (probe ())));
-  in_leg ~leg
+  let stress_leg =
+    Verdict.leg
+      ~when_:(List.mem [ "cuda"; "hip"; "metal" ] backend_name ~equal:String.equal)
+      ~on:backend_name ()
+  in
+  in_leg ~leg:stress_leg
     "four domains allocating, resolving and freeing their own slabs while a fifth reads the table \
-     lose no entry, the reader resolves and counts every slab while all are live, and the byte \
-     count returns to its baseline" (fun label -> p label (stress (probe ())))
+     lose no entry, the reader resolves and counts every slab while all are live, and the count \
+     returns to its baseline" (fun label -> p label (stress (table ())))

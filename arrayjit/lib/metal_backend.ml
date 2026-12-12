@@ -308,6 +308,18 @@ module Slab = struct
   type buffer_ptr = Me.Buffer.t
 
   let pools : (int * int, buffer_ptr) Hashtbl.Poly.t = Hashtbl.Poly.create ()
+
+  (* gh-ocannl-2791: the table is shared by every device of the backend, and several domains reach
+     it when backend operations run on them at once ([slab_pools_race] drives it so; [Context]
+     itself is not a concurrent interface, see the boundary beside its [link]). A Base hashtable is
+     not domain-safe -- a lookup racing an insert or a resize can miss an existing key, and
+     concurrent inserts into one bucket can lose one -- so, as in [Backend_impl.Make_slab] and the
+     CUDA/HIP tables (gh-ocannl-2728), every access goes through [pools_mutex]. No Metal call,
+     fault-injection hit or allocation tracking runs while it is held: a fault callback may read
+     [has_pool] or [Context.merge_slab_state], which would re-enter the non-reentrant mutex. *)
+  let pools_mutex = Stdlib.Mutex.create ()
+  let with_pools f = Stdlib.Mutex.protect pools_mutex f
+  let live_pools () = with_pools (fun () -> Hashtbl.length pools)
   let pools_allocated = Atomic.make 0
   let pools_freed = Atomic.make 0
 
@@ -317,11 +329,12 @@ module Slab = struct
     (* Free-first replacement avoids holding old and new merge slabs simultaneously. Invalidate the
        complete ownership transaction before the fallible allocation sequence, matching CUDA/HIP and
        Make_slab. *)
-    if Hashtbl.mem pools key then (
-      if Int.equal pool_id merge_buffer_pool_id then
-        invalidate_merge_slab device ~remove_slab_claim:(fun () -> Hashtbl.remove pools key)
-      else Hashtbl.remove pools key;
-      Atomic.incr pools_freed);
+    with_pools (fun () ->
+        if Hashtbl.mem pools key then (
+          if Int.equal pool_id merge_buffer_pool_id then
+            invalidate_merge_slab device ~remove_slab_claim:(fun () -> Hashtbl.remove pools key)
+          else Hashtbl.remove pools key;
+          Atomic.incr pools_freed));
     if Int.equal pool_id merge_buffer_pool_id then
       Resource_fault_injection.hit
         ~artifact:(Merge_slab { device_id = device.device_id; size_in_bytes })
@@ -346,37 +359,48 @@ module Slab = struct
     in
     track_allocation buffer;
     Atomic.incr pools_allocated;
-    if Int.equal pool_id merge_buffer_pool_id then
-      commit_merge_slab device ~size_in_bytes ~install_slab_claim:(fun () ->
-          Hashtbl.set pools ~key ~data:buffer)
-    else Hashtbl.set pools ~key ~data:buffer
+    with_pools (fun () ->
+        if Int.equal pool_id merge_buffer_pool_id then
+          commit_merge_slab device ~size_in_bytes ~install_slab_claim:(fun () ->
+              Hashtbl.set pools ~key ~data:buffer)
+        else Hashtbl.set pools ~key ~data:buffer)
 
   (* Rely on ARC and the finalizer attached in track_allocation for the actual reclamation, but
      still drop the private table entry on finalization so the strong reference is released
      (otherwise ARC can never reclaim a context's tnode buffers). Re-allocating a pool also
-     overwrites the entry. *)
+     overwrites the entry. The check, the removal and the count are one transaction, so two frees of
+     one pool count it once. *)
   let free_pool =
     Some
       (fun (device : device) ~pool_id ->
         let key = (device.device_id, pool_id) in
-        if Hashtbl.mem pools key then (
-          Hashtbl.remove pools key;
-          Atomic.incr pools_freed))
+        with_pools (fun () ->
+            if Hashtbl.mem pools key then (
+              Hashtbl.remove pools key;
+              Atomic.incr pools_freed)))
 
-  let has_pool (device : device) ~pool_id = Hashtbl.mem pools (device.device_id, pool_id)
+  let has_pool (device : device) ~pool_id =
+    with_pools (fun () -> Hashtbl.mem pools (device.device_id, pool_id))
+
+  let find_pool (device : device) pool_id =
+    with_pools (fun () -> Hashtbl.find_exn pools (device.device_id, pool_id))
 
   (* Every range filled by one blit pass in one command buffer, waited for once (gh-ocannl-1675): a
      command buffer per range waited for a GPU round trip each, about 0.5 ms on the M4 Max, which
      was a fifth of an all-hit link of a gpt2 train step (some 50 nodes zeroed). The wait stays: a
      later command buffer on the queue may overlap this one (untracked resources), and the host may
-     write a neighbouring region of the same shared slab next. *)
+     write a neighbouring region of the same shared slab next. The buffers are looked up before
+     encoding, so the table's lock is never held across a Metal call. *)
   let zero_ranges (device : device) ranges =
     if not (List.is_empty ranges) then (
       raise_on_failure device.runner;
+      let ranges =
+        List.map ranges ~f:(fun ({ pool_id; offset }, size_in_bytes) ->
+            (find_pool device pool_id, offset, size_in_bytes))
+      in
       let command_buffer = Me.CommandBuffer.on_queue device.runner.queue in
       let blit_encoder = Me.BlitCommandEncoder.on_buffer command_buffer in
-      List.iter ranges ~f:(fun ({ pool_id; offset }, size_in_bytes) ->
-          let buffer = Hashtbl.find_exn pools (device.device_id, pool_id) in
+      List.iter ranges ~f:(fun (buffer, offset, size_in_bytes) ->
           Me.BlitCommandEncoder.fill_buffer blit_encoder buffer
             { location = offset; length = size_in_bytes }
             ~value:0);
@@ -387,7 +411,7 @@ module Slab = struct
     (* Resolve the slab [Me.Buffer.t] for [pool_id]. Metal buffers are objects, not raw pointers, so
        the byte [offset] is NOT folded into the handle here; callers apply it via blit
        source/destination offsets, or fold it into a GPU address for the kernel pointer table. *)
-    Hashtbl.find_exn pools (device.device_id, pool_id)
+    find_pool device pool_id
 end
 
 (* Module defining the backend. The exact public signature is sealed by metal_backend.mli. *)
@@ -839,7 +863,7 @@ module Impl = struct
     in
     Sexp.message "metal_global_debug"
       [
-        ("live_pools", [%sexp_of: int] @@ Hashtbl.length Slab.pools);
+        ("live_pools", [%sexp_of: int] @@ Slab.live_pools ());
         ("pools_allocated", [%sexp_of: int] @@ Atomic.get Slab.pools_allocated);
         ("pools_freed", [%sexp_of: int] @@ Atomic.get Slab.pools_freed);
         ("live_stream_logs", [%sexp_of: int] live_stream_logs);
