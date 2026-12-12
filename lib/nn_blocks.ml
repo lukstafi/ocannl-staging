@@ -337,35 +337,49 @@ let%op rope ~freqs ~positions x =
     [-1e4], which still underflows [exp] to zero at every precision). *)
 let default_mask_fill = Float.neg_infinity
 
+(* The body [multi_head_attention] and [cross_attention] share: queries from [x], keys and values
+   from [kv]. Each caller passes its own name as [binding_label], so its results keep their labels
+   (gh-ocannl-2802); the caller's scheme traces the core, which has none of its own. *)
+open struct
+  let%op attention ~binding_label ~label ~num_heads ~d_k ~d_v ?temperature ~dropout_rate ~mask_fill
+      ~pos_embed () ~(train_step : Tensor.t option) ?(mask : Tensor.t option) x ~kv =
+    (match pos_embed with RoPE _ -> assert (Int.(d_k % 2 = 0)) | _ -> ());
+    let q = { w_q } * x in
+    let k = { w_k } * kv in
+    let v = { w_v } * kv in
+    (* RoPE rotates within the last output axis (d, the per-head width). The h axis (heads) is
+       preserved — no rotation across head boundaries. *)
+    let q, k =
+      match pos_embed with
+      | RoPE { freqs; positions } -> (rope ~freqs ~positions q, rope ~freqs ~positions k)
+      | _ -> (q, k)
+    in
+    let scores =
+      (q +* k " ... s | h d; ... t | h d => ... s | t -> h" [ "h"; "d" ]) /. sqrt (dim d)
+    in
+    Shape.set_dim h num_heads;
+    (* NOTE: often d_k = d_v = d_model / num_heads, but we allow for other values. *)
+    Shape.set_dim d d_k;
+    Shape.set_dim e d_v;
+    (* We don't need to lift [softmax ~spec ()] because it doesn't introduce any new params. *)
+    let attn_weights =
+      softmax ~spec:" ... | t -> ..." ?temperature ()
+        (match mask with None -> scores | Some mask -> where mask scores !.mask_fill)
+    in
+    let attn_weights = dropout ~rate:dropout_rate () ~train_step attn_weights in
+    (* w_o output shape will automatically be set to the model dimension(s) by shape inference. *)
+    { w_o } * (attn_weights +* v " ... s | t -> h; ... t | h e => ... s | h e" [ "e" ])
+  [@@ocannl.no_scheme]
+end
+
 let%op multi_head_attention ~label ~num_heads ~d_k ~d_v ?temperature ?(dropout_rate = 0.0)
-    ?(mask_fill = default_mask_fill) ?(pos_embed = No_pos_embed) () ~(train_step : Tensor.t option)
-    ?(mask : Tensor.t option) x =
-  (match pos_embed with RoPE _ -> assert (Int.(d_k % 2 = 0)) | _ -> ());
-  let q = { w_q } * x in
-  let k = { w_k } * x in
-  let v = { w_v } * x in
-  (* RoPE rotates within the last output axis (d, the per-head width). The h axis (heads) is
-     preserved — no rotation across head boundaries. *)
-  let q, k =
-    match pos_embed with
-    | RoPE { freqs; positions } -> (rope ~freqs ~positions q, rope ~freqs ~positions k)
-    | _ -> (q, k)
+    ?(mask_fill = default_mask_fill) ?(pos_embed = No_pos_embed) () =
+  let attention =
+    attention ~binding_label:[ "multi_head_attention" ] ~label ~num_heads ~d_k ~d_v ?temperature
+      ~dropout_rate ~mask_fill ~pos_embed ()
   in
-  let scores =
-    (q +* k " ... s | h d; ... t | h d => ... s | t -> h" [ "h"; "d" ]) /. sqrt (dim d)
-  in
-  Shape.set_dim h num_heads;
-  (* NOTE: often d_k = d_v = d_model / num_heads, but we allow for other values. *)
-  Shape.set_dim d d_k;
-  Shape.set_dim e d_v;
-  (* We don't need to lift [softmax ~spec ()] because it doesn't introduce any new params. *)
-  let attn_weights =
-    softmax ~spec:" ... | t -> ..." ?temperature ()
-      (match mask with None -> scores | Some mask -> where mask scores !.mask_fill)
-  in
-  let attn_weights = dropout ~rate:dropout_rate () ~train_step attn_weights in
-  (* w_o output shape will automatically be set to the model dimension(s) by shape inference. *)
-  { w_o } * (attn_weights +* v " ... s | t -> h; ... t | h e => ... s | h e" [ "e" ])
+  fun ~(train_step : Tensor.t option) ?(mask : Tensor.t option) x ->
+    attention ~train_step ?mask x ~kv:x
 
 let%op layer_norm ~label ?(epsilon = 1e-5) () x =
   let mean = (x ++ " ... | ..d..  => ... | 0 " [ "d" ]) /. dim d in
@@ -417,21 +431,15 @@ let%op decoder_only ~label ~num_layers ~num_heads ~d_k ~d_v ~d_ff ?epsilon ?drop
   fun ~(train_step : Tensor.t option) x ~(mask : Tensor.t) ->
     List.fold layers ~init:x ~f:(fun x layer -> layer ~train_step x ~mask)
 
-(* Cross-attention does not apply RoPE — position encoding is for self-attention only. *)
-let%op cross_attention ~label ~num_heads ~d_k ~d_v ?temperature ?(dropout_rate = 0.0) ()
-    ~(train_step : Tensor.t option) x ~enc_output =
-  let q = { w_q } * x in
-  let k = { w_k } * enc_output in
-  let v = { w_v } * enc_output in
-  let scores =
-    (q +* k " ... s | h d; ... t | h d => ... s | t -> h " [ "h"; "d" ]) /. sqrt (dim d)
+(* Cross-attention does not apply RoPE — position encoding is for self-attention only. Without a
+   mask, the core never reads its [mask_fill]. *)
+let%op cross_attention ~label ~num_heads ~d_k ~d_v ?temperature ?(dropout_rate = 0.0) () =
+  let attention =
+    attention ~binding_label:[ "cross_attention" ] ~label ~num_heads ~d_k ~d_v ?temperature
+      ~dropout_rate ~mask_fill:default_mask_fill ~pos_embed:No_pos_embed ()
   in
-  Shape.set_dim h num_heads;
-  Shape.set_dim d d_k;
-  Shape.set_dim e d_v;
-  let attn_weights = softmax ~spec:" ... | t -> ..." ?temperature () scores in
-  let attn_weights = dropout ~rate:dropout_rate () ~train_step attn_weights in
-  { w_o } * (attn_weights +* v " ... s | t -> h; ... t | h e => ... s | h e" [ "e" ])
+  fun ~(train_step : Tensor.t option) x ~(enc_output : Tensor.t) ->
+    attention ~train_step x ~kv:enc_output
 
 let%op transformer_decoder_block ~label ~num_heads ~d_k ~d_v ~d_ff ?epsilon ?mask_fill
     ?(pos_embed = No_pos_embed) () =
@@ -523,6 +531,38 @@ let%op depthwise_separable_conv2d ~label ?(kernel_size = 3) ?(stride = 1) ?(use_
   +* { pw_kernel } "... | h, w, ..ic..; |..ic.. -> ..oc.. => ... | h, w, ..oc.." [ "oc" ]
   +++ { bias = 0. } "... | h, w, ..oc..; |..oc.. => ... | h, w, ..oc.."
 
+(* The pool [max_pool2d] and [max_pool2d_copy] share; each caller passes its own name as
+   [binding_label], so its results keep their labels (gh-ocannl-2802). *)
+open struct
+  let%op max_pool ~binding_label ~stride ~window_size ~use_padding () x =
+    (* [@^+] expands to the [tropical] in scope (TDSL.O's, unless shadowed) — dispatch the gradient
+       gate here, where the window geometry is a plain value. *)
+    let tropical ?label ?capture_dims ?spec_source spec t1 t2 =
+      tropical ?label ?capture_dims ?spec_source ~nonoverlapping:(Int.( >= ) stride window_size)
+        spec t1 t2
+    in
+    Shape.set_dim wh window_size;
+    Shape.set_dim ww window_size;
+    (* NOTE: the constant kernel = 0.0 carries the window size as an operand axis. Projection
+       inference runs per-assignment in a distinct phase from shape inference; it once needed an
+       operand carrying the window's extent (https://github.com/ahrefs/ocannl/discussions/381), but
+       since gh-ocannl-1656/1691 a captured, set kernel also sizes a one-operand window. The layers
+       keep the binary form for signed-zero behavior (gh-ocannl-1741). On cc a window of negative
+       zeros yields positive zero with the per-tap addition and negative zero without it. [stretch]
+       makes the kernel acquire its axes from the einsum spec (gh-ocannl-544). *)
+    Shape.set_dim pwh window_size;
+    Shape.set_dim pww window_size;
+    if use_padding then
+      x
+      @^+ "... | stride*oh= + pwh, stride*ow= + pww, ..c..; |pwh, pww => ... | oh, ow, ..c.."
+            [ "pwh"; "pww" ] (stretch 0.0)
+    else
+      x
+      @^+ "... | stride*oh< + wh, stride*ow< + ww, ..c..; |wh, ww => ... | oh, ow, ..c.."
+            [ "wh"; "ww" ] (stretch 0.0)
+  [@@ocannl.no_scheme]
+end
+
 (** Max pooling for 2D spatial data - reduces spatial dimensions by taking maximum values.
 
     Without padding ([use_padding=false], the default), the input spatial dimensions must satisfy:
@@ -550,32 +590,9 @@ let%op depthwise_separable_conv2d ~label ?(kernel_size = 3) ?(stride = 1) ?(use_
     from exactly the windows it won, with ties gating every achieving pair. Non-overlapping pooling
     ([stride >= window_size], the common case) dispatches to the cheaper input-space gate (gh-527) —
     exact on that domain, ties included, see [Operation.tropical]. *)
-let%op max_pool2d ?(stride = 2) ?(window_size = 2) ?(use_padding = false) () x =
-  (* [@^+] expands to the [tropical] in scope (TDSL.O's, unless shadowed) — dispatch the gradient
-     gate here, where the window geometry is a plain value. *)
-  let tropical ?label ?capture_dims ?spec_source spec t1 t2 =
-    tropical ?label ?capture_dims ?spec_source ~nonoverlapping:(Int.( >= ) stride window_size) spec
-      t1 t2
-  in
-  Shape.set_dim wh window_size;
-  Shape.set_dim ww window_size;
-  (* NOTE: the constant kernel = 0.0 carries the window size as an operand axis. Projection
-     inference runs per-assignment in a distinct phase from shape inference; it once needed an
-     operand carrying the window's extent (https://github.com/ahrefs/ocannl/discussions/381), but
-     since gh-ocannl-1656/1691 a captured, set kernel also sizes a one-operand window. The layers
-     keep the binary form for signed-zero behavior (gh-ocannl-1741). On cc a window of negative
-     zeros yields positive zero with the per-tap addition and negative zero without it. [stretch]
-     makes the kernel acquire its axes from the einsum spec (gh-ocannl-544). *)
-  Shape.set_dim pwh window_size;
-  Shape.set_dim pww window_size;
-  if use_padding then
-    x
-    @^+ "... | stride*oh= + pwh, stride*ow= + pww, ..c..; |pwh, pww => ... | oh, ow, ..c.."
-          [ "pwh"; "pww" ] (stretch 0.0)
-  else
-    x
-    @^+ "... | stride*oh< + wh, stride*ow< + ww, ..c..; |wh, ww => ... | oh, ow, ..c.."
-          [ "wh"; "ww" ] (stretch 0.0)
+let%op max_pool2d ?(stride = 2) ?(window_size = 2) ?(use_padding = false) () =
+  let pool = max_pool ~binding_label:[ "max_pool2d" ] ~stride ~window_size ~use_padding () in
+  fun x -> pool x
 
 (** Like {!max_pool2d}, but with [use_padding=true] the pool reads a private materialized copy of
     the operand instead of the operand itself. Since the clamped-window lowering (gh-504) removed
@@ -586,28 +603,14 @@ let%op max_pool2d ?(stride = 2) ?(window_size = 2) ?(use_padding = false) () x =
     conflicts with), and for explicitly decoupling the pool's read from a shared buffer.
 
     Prefer {!max_pool2d}: it reads the operand directly, without the extra buffer and copy. *)
-let%op max_pool2d_copy ?(stride = 2) ?(window_size = 2) ?(use_padding = false) () x =
-  (* Same gradient-gate dispatch as {!max_pool2d} (gh-527). *)
-  let tropical ?label ?capture_dims ?spec_source spec t1 t2 =
-    tropical ?label ?capture_dims ?spec_source ~nonoverlapping:(Int.( >= ) stride window_size) spec
-      t1 t2
-  in
-  Shape.set_dim wh window_size;
-  Shape.set_dim ww window_size;
-  Shape.set_dim pwh window_size;
-  Shape.set_dim pww window_size;
-  if use_padding then
+let%op max_pool2d_copy ?(stride = 2) ?(window_size = 2) ?(use_padding = false) () =
+  let pool = max_pool ~binding_label:[ "max_pool2d_copy" ] ~stride ~window_size ~use_padding () in
+  fun x ->
     (* Note: the copy's beg-anchored row composes with beg-anchored producers (einsum outputs like
        conv2d's [oh, ow, ..oc..]), closed rows (data nodes), and — since the mixed-anchoring stage-6
        closing in [Row.unify_row] — open trailing-dims rows (plain broadcast results). *)
-    let x_pool = x ++ "... | h, w, ..c.. => ... | h, w, ..c.." in
-    x_pool
-    @^+ "... | stride*oh= + pwh, stride*ow= + pww, ..c..; |pwh, pww => ... | oh, ow, ..c.."
-          [ "pwh"; "pww" ] (stretch 0.0)
-  else
-    x
-    @^+ "... | stride*oh< + wh, stride*ow< + ww, ..c..; |wh, ww => ... | oh, ow, ..c.."
-          [ "wh"; "ww" ] (stretch 0.0)
+    let x_pool = if use_padding then x ++ "... | h, w, ..c.. => ... | h, w, ..c.." else x in
+    pool x_pool
 
 (** Average pooling for 2D spatial data - reduces spatial dimensions by averaging values.
 
