@@ -53,6 +53,7 @@ protect control: Exn.Finally (Raised_at ordinary, ordinary) is contained: true
 control: the dlopen rejection is uncontainable at Backend_link: true
 protect: a bare uncontainable Cause_at is fatal: true
 protect: Exn.Finally (uncontainable Cause_at, ordinary) is fatal: true
+protect at Transform: the wrapped uncontainable Cause_at's record keeps its phase and cause: true
 protect control: Exn.Finally (containable Cause_at, ordinary) is contained: true
 Launch: a bare Device_memory_exhausted is its typed decline: true
 Launch: Exn.Finally (Device_memory_exhausted, ordinary) is fatal: true

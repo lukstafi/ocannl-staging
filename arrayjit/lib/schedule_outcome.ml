@@ -151,15 +151,18 @@ let strict_failure_classification =
    fatal arm is [must_propagate]. gh-ocannl-2821: a tagged body's failure travels as [Raised_at],
    which [protect] unwraps only at the top level, so inside a wrapper it would hide its payload: the
    predicates see through it too. *)
-let rec through_finally_wrappers is_member exn =
-  is_member exn
-  ||
-  match exn with
-  | Exn.Finally (e, e') ->
-      through_finally_wrappers is_member e || through_finally_wrappers is_member e'
-  | Stdlib.Fun.Finally_raised e -> through_finally_wrappers is_member e
-  | Raised_at (_, e, _) -> through_finally_wrappers is_member e
-  | _ -> false
+let rec find_through_wrappers find exn =
+  match find exn with
+  | Some _ as found -> found
+  | None -> (
+      match exn with
+      | Exn.Finally (e, e') ->
+          Option.first_some (find_through_wrappers find e) (find_through_wrappers find e')
+      | Stdlib.Fun.Finally_raised e | Raised_at (_, e, _) -> find_through_wrappers find e
+      | _ -> None)
+
+let through_finally_wrappers is_member exn =
+  Option.is_some (find_through_wrappers (fun e -> Option.some_if (is_member e) ()) exn)
 
 let is_oom_or_interrupt =
   through_finally_wrappers (function Out_of_memory | Stdlib.Sys.Break -> true | _ -> false)
@@ -179,11 +182,12 @@ let is_process_fatal exn =
 let must_propagate exn = is_process_fatal exn || is_invalid_config exn
 
 (* [protect] makes a bare uncontainable [Cause_at] fatal; one beside a cleanup failure is fatal too
-   (gh-ocannl-2821), or the generic path would contain it as [Unclassified]. *)
-let holds_uncontainable_cause =
-  through_finally_wrappers (function
-    | Cause_at (phase, cause) -> uncontainable phase cause
-    | _ -> false)
+   (gh-ocannl-2821), or the generic path would contain it as [Unclassified]. Returned so the fatal
+   record keeps the cause and the phase it was raised at, as the bare one's does. *)
+let wrapped_uncontainable_cause =
+  find_through_wrappers (function
+    | Cause_at (phase, cause) when uncontainable phase cause -> Some (phase, cause)
+    | _ -> None)
 
 let is_compile_side = function
   | Lowering | Transform | Hardware_limits | Backend_codegen | Backend_compile | Backend_link ->
@@ -222,7 +226,10 @@ let classify_raw ~strict ~classify_backend ~provenance ~phase ~candidate exn bac
      compile-side branch below would -- the search runs on, crowning candidates that never read the
      key, as though the setting had been honored. *)
   | _ when must_propagate exn && not bare_replay_assert_or_stack -> fatal ()
-  | _ when holds_uncontainable_cause exn -> fatal ()
+  | _ when Option.is_some (wrapped_uncontainable_cause exn) ->
+      let cause_phase, cause = Option.value_exn (wrapped_uncontainable_cause exn) in
+      (* The wrapper stays the exception, so the cleanup's failure is not lost. *)
+      Fatal { exn; backtrace; phase = cause_phase; candidate; cause = Some cause }
   (* The two typed arms match a bare exception only (gh-ocannl-2821). Inside [Exn.Finally] or
      [Fun.Finally_raised] the typed cause explains one failure and leaves the cleanup's unexplained,
      so the wrapper takes the generic path below, [Fatal] wherever an unrecognized failure is (a

@@ -240,6 +240,17 @@ let () =
        (at_link (fun () -> raise (Outcome.Cause_at (Backend_link, uncontainable_cause)))));
   p "protect: Exn.Finally (uncontainable Cause_at, ordinary) is fatal"
     (String.equal "fatal" (at_link (wrapped uncontainable_cause)));
+  (* Under a [protect] of another phase, the fatal record names the rejection's own phase and cause,
+     as a bare one's does, and keeps the wrapper so the cleanup failure is not lost. *)
+  p "protect at Transform: the wrapped uncontainable Cause_at's record keeps its phase and cause"
+    (match
+       Outcome.protect ~strict:false
+         ~classify_backend:(fun _ _ -> None)
+         ~provenance:Outcome.Candidate ~phase:Transform (wrapped uncontainable_cause)
+     with
+    | Error (Outcome.Fatal { phase = Backend_link; cause = Some cause; exn = Exn.Finally _; _ }) ->
+        Outcome.equal_cause cause uncontainable_cause
+    | _ -> false);
   p "protect control: Exn.Finally (containable Cause_at, ordinary) is contained"
     (String.equal "contained" (at_link (wrapped containable_cause)))
 
