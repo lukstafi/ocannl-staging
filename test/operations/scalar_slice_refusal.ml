@@ -251,23 +251,24 @@ let () =
         (Shape.to_string_hum slice.Tensor.shape))
 
 (* A stated axis disagreeing with a size its source already knows is refused when the slice is
-   built, however the stated rows split the tail: no placement agrees with them, and the held source
-   sizes meet the stated ones in the construction's solve. A disagreement construction cannot see is
-   refused at closure ([late] above). Both refusals taint the session. *)
+   built, however the stated rows split the tail and whichever rows they leave open: no placement of
+   the tail agrees with them. A disagreement construction cannot see is refused at closure ([late]
+   above). Both refusals taint the session. *)
 let () =
-  let mismatch case ~output_dims ~input_dims =
+  let mismatch ?batch_dims ?input_dims case ~output_dims =
     let source =
       Ocannl.Operation.range_of_shape ~label:[ "mismatch_source" ] ~batch_dims:[ 2 ]
         ~output_dims:[ 3; 4 ] ()
     in
-    match slice_of ~batch_dims:[] ~input_dims ~output_dims source.Tensor.value with
+    match slice_of ?batch_dims ?input_dims ~output_dims source.Tensor.value with
     | _ -> Verdict.fail (case ^ ": a mismatched slice was unexpectedly built")
     | exception Row.Shape_error (msg, _) ->
         refused (case ^ ", at construction") msg;
         Tensor.rewind_to_last_closure ()
   in
-  mismatch "split differently" ~output_dims:[ 9 ] ~input_dims:[ 4 ];
-  mismatch "split as the source's" ~output_dims:[ 9; 4 ] ~input_dims:[]
+  mismatch "split differently" ~batch_dims:[] ~output_dims:[ 9 ] ~input_dims:[ 4 ];
+  mismatch "split as the source's" ~batch_dims:[] ~output_dims:[ 9; 4 ] ~input_dims:[];
+  mismatch "two rows open" ~output_dims:[ 9 ]
 
 (* A source tail axis still unresolved when the slice is built: the one placement of the tail on the
    slice's stated rows relates it either way -- the source's later size reaches the slice, and a

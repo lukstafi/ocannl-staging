@@ -1990,10 +1990,11 @@ let slice_split (tn : Tn.t) : (Row.dim list * Row.dim list * Row.dim list) optio
 
    The slice's rows are placed on the source's tail by the first that applies: the source's own
    split, when it agrees with every row the slice states; else the one placement of the tail that
-   agrees with the slice's stated rows, all of them closed; else the flattened tail, as basis-free
-   variables holding the source's sizes, which the solver places. A placed row the slice leaves
-   unstated takes its segment, axes and all; a placed stated row sizes the unresolved source axes
-   aligned with it. "Agrees" compares ranks and the sizes known on both sides. *)
+   agrees with the slice's stated rows, all of them closed -- where none does, the slice is refused;
+   else the flattened tail, as basis-free variables holding the source's sizes, which the solver
+   places. A placed row the slice leaves unstated takes its segment, axes and all; a placed stated
+   row sizes the unresolved source axes aligned with it. "Agrees" compares ranks and the sizes known
+   on both sides. *)
 let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ list =
   let unstated : Row.t -> bool = function
     | { beg_dims = []; dims = []; bcast = Row_var _; _ } -> true
@@ -2021,24 +2022,24 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ l
       && agree row.dims (List.drop segment (n - nd))
   in
   (* The placements of [tail] on the rows in order, each closed row taking a segment it agrees with
-     and each unstated row any segment. *)
-  let rec placements rows tail =
+     and each unstated row any segment; lazy, so that a caller stops at the second. *)
+  let rec placements rows tail : Row.dim list list Sequence.t =
     match rows with
-    | [] -> if List.is_empty tail then [ [] ] else []
+    | [] -> if List.is_empty tail then Sequence.singleton [] else Sequence.empty
     | row :: rest ->
         let lengths =
           if unstated row then List.range 0 (List.length tail) ~stop:`inclusive
           else [ List.length (row_axes row) ]
         in
-        List.concat_map lengths ~f:(fun k ->
-            if k > List.length tail then []
+        Sequence.concat_map (Sequence.of_list lengths) ~f:(fun k ->
+            if k > List.length tail then Sequence.empty
             else
               let segment = List.take tail k in
               if unstated row || fits row segment then
-                List.map
+                Sequence.map
                   (placements rest (List.drop tail k))
                   ~f:(fun segments -> segment :: segments)
-              else [])
+              else Sequence.empty)
   in
   match slice_split tn with
   | None -> (Row.dim_var_set_empty, [])
@@ -2077,17 +2078,29 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ l
             else [])
       in
       let tail = b @ o @ i in
-      let unique_placement =
+      let searched =
         if List.for_all rows ~f:(fun row -> unstated row || closed row) then
-          match placements rows tail with [ segments ] -> Some segments | _ -> None
+          Some (Sequence.to_list @@ Sequence.take (placements rows tail) 2)
         else None
       in
       if List.for_all2_exn rows [ b; o; i ] ~f:(fun row split -> unstated row || fits row split)
       then (Row.dim_var_set_empty, placed [ b; o; i ])
       else
-        match unique_placement with
-        | Some segments -> (Row.dim_var_set_empty, placed segments)
-        | None ->
+        match searched with
+        | Some [] ->
+            let show axes =
+              String.concat ~sep:"; "
+                (List.map axes ~f:(fun axis ->
+                     Option.value_map (size_of axis) ~default:"?" ~f:Int.to_string))
+            in
+            raise
+            @@ Row.Shape_error
+                 ( [%string
+                     "Slice of %{Tn.label_name tn}: no placement of its source's axes after the \
+                      leading one, [%{show tail}], agrees with the slice's stated rows"],
+                   [ Shape_mismatch [ sh ] ] )
+        | Some [ segments ] -> (Row.dim_var_set_empty, placed segments)
+        | Some _ | None ->
             let own = List.concat_map rows ~f:row_axes in
             let vars = List.map tail ~f:(fun _ -> Row.get_var ~name:"slice" ()) in
             let sized_vars =

@@ -52,8 +52,9 @@ late basis, naming first: source dims [2; 3], slice dims [3]
 late basis, no naming: source dims [2; 3], slice dims [3]
 zero extent, open input: slice dims [0], shape 0->
 zero extent, rgb input: slice dims [0], shape rgb=0->
-split differently, at construction: Shape_error: size constraint is numerically inconsistent
-split as the source's, at construction: Shape_error: size constraint is numerically inconsistent
+split differently, at construction: Shape_error: Slice of r2x3x4_mismatch_source: no placement of its source's axes after the leading one, [3; 4], agrees with the slice's stated rows
+split as the source's, at construction: Shape_error: Slice of r2x3x4_mismatch_source: no placement of its source's axes after the leading one, [3; 4], agrees with the slice's stated rows
+two rows open, at construction: Shape_error: Slice of r2x3x4_mismatch_source: no placement of its source's axes after the leading one, [3; 4], agrees with the slice's stated rows
 late extent, source sized after the slice: slice dims [4]
 late extent, slice sizing an open-placed source axis: slice dims [3]
 late extent, symbol supplied after the slice (known limit): Shape_error: solved dimensions for axis: mismatch
