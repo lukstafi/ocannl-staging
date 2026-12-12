@@ -11171,19 +11171,21 @@ module Make (D : Driver) = struct
                swept key the staff its sweep ran against (for the playoff), and the sweep of one
                key, which returns that key's results in its own backdrop. [single key staff choice]
                is the candidate; [describe] names a choice for the log; [fallbacks], when given,
-               counts the bare retries. Keys compare by [equal_key] and choices structurally. *)
-            let sweeper ?seeded_cut ?fallbacks ~finals ~equal_key ~keys ~single ~describe () =
+               counts the bare retries. Keys compare by [equal_key] and choices structurally. [mode]
+               is [`Staffed], or [`Seeded reference] for a seeded sweep (gh-ocannl-1697), whose
+               singles are cut against [reference] of the running composite's reading. *)
+            let sweeper ?fallbacks ~mode ~equal_key ~keys ~single ~describe () =
               let running = ref [] and running_ms = ref None and swept_against = ref [] in
               (* The schedule whose window took [running_ms], with the digest it timed when known:
                  the incumbent a staffed join's finals re-times. *)
               let running_src = ref None in
               (* gh-ocannl-1697: a seeded sweep's singles are whole seeded routines, each cut as
-                 hopeless against [seeded_cut] of the running composite's reading, and calibrated at
+                 hopeless against [reference] of the running composite's reading, and calibrated at
                  the seeded plan's settled depth ({!prior_depth_agrees}). *)
               let try_single spec =
-                match seeded_cut with
-                | None -> try_spec spec
-                | Some reference ->
+                match mode with
+                | `Staffed -> try_spec spec
+                | `Seeded reference ->
                     try_spec
                       ~hopeless_against:(fun () -> reference !running_ms)
                       ~hopeless_ratio:seeded_hopeless_ratio ?prior_depth:(seeded_depth ()) spec
@@ -11254,8 +11256,8 @@ module Make (D : Driver) = struct
                    seeded sweep's joins, and a pair whose schedules are unknown, compare the
                    readings. Returns the verdict and the log's note on how it was reached. *)
                 let beats ~challenger ~ms ~src ~incumbent_ms ~incumbent_src =
-                  match (finals, incumbent_src, src) with
-                  | true, Some (i_spec, i_digest), Some (c_spec, c_digest) -> (
+                  match (mode, incumbent_src, src) with
+                  | `Staffed, Some (i_spec, i_digest), Some (c_spec, c_digest) -> (
                       match
                         finals_settle ~what:"staffed finals" ~counted:n_staffed_finals
                           ~timed:n_staffed_finals_timed ~admitted:n_staffed_finals_admitted
@@ -11395,7 +11397,8 @@ module Make (D : Driver) = struct
             (* A segmentation's sketch sweeper, its keys in [heaviest_first] order. *)
             let sketch_sweeper ~plan ~fine ~keys =
               let ({ running; start; sweep_key; _ } as composite) =
-                sweeper ~finals:true ~equal_key:equal_seg_key ~keys ~fallbacks:n_backdrop_fallbacks
+                sweeper ~mode:`Staffed ~equal_key:equal_seg_key ~keys
+                  ~fallbacks:n_backdrop_fallbacks
                   ~single:(fun key staff p ->
                     Fiss (F_sketch { plan; entries = [ (key, p) ]; staff; fine }))
                   ~describe:(fun key p ->
@@ -11462,7 +11465,7 @@ module Make (D : Driver) = struct
             in
             let seeded_sweep_run ~start_ms plan entries pre =
               let { running; running_ms; sweep_key; _ } =
-                sweeper ~seeded_cut:seeded_cut_reference ~finals:false ~equal_key:equal_seg_key
+                sweeper ~mode:(`Seeded seeded_cut_reference) ~equal_key:equal_seg_key
                   ~keys:(List.map entries ~f:fst)
                   ~single:(fun key staff p -> Fiss (F_swap { plan; entries = [ (key, p) ]; staff }))
                   ~describe:(fun key p ->
@@ -11605,7 +11608,7 @@ module Make (D : Driver) = struct
                and extents. *)
             let same_site a b = Idx.equal_symbol a.sr_axis b.sr_axis in
             let { running = sr_running; running_ms = sr_running_ms; sweep_key = sr_sweep_key; _ } =
-              sweeper ~finals:true ~equal_key:same_site ~keys:sr_sites
+              sweeper ~mode:`Staffed ~equal_key:same_site ~keys:sr_sites
                 ~single:(fun s staff b -> Fiss (F_split { sites = [ (s, b) ]; staff }))
                 ~describe:(fun s b -> "split site " ^ split_site_label (s, b))
                 ()
