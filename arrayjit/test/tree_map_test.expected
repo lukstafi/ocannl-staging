@@ -28,3 +28,7 @@ equal_sharing holds after a map to equal data: true
 equal_sharing compares every binding a map rebuilt: true
 insertion order changes the tree's shape: true
 equal_sharing reads differently shaped trees as different, whatever their bindings: true
+find and mem search by a probe of another type than the key: true
+sparse_mapi takes targets of the probe type: true
+one empty map serves two value types: true
+a GADT recovers the value type from the map type: true

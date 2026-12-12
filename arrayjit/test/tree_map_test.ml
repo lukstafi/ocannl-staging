@@ -120,3 +120,36 @@ let () =
     (not (List.equal Int.equal (shape tree) (shape sorted)));
   p "equal_sharing reads differently shaped trees as different, whatever their bindings"
     ([%equal: (int * string) list] (to_alist tree) (to_alist sorted) && not (equal tree sorted))
+
+(* gh-ocannl-2814: sealing the tree kept the typing the transparent type gave. A lookup's probe has
+   its own type, so a map keyed by [(id, name)] and ordered by [id] is searched by [id]; the type is
+   covariant, so one empty map serves two value types; and it is injective, so a GADT recovers the
+   value type from it. Each of these fails to compile when the signature narrows it. *)
+type _ witness = W : 'a -> (int, 'a) Tree_map.t witness
+
+let () =
+  let open Tree_map in
+  let open Verdict.Claims in
+  let by_id id (stored, _) = Int.compare id stored in
+  let named =
+    of_alist
+      ~compare:(fun (a, _) (b, _) -> Int.compare a b)
+      [ ((7, "seven"), 7.0); ((3, "three"), 3.0) ]
+  in
+  p "find and mem search by a probe of another type than the key"
+    (Option.equal Float.equal (find ~compare:by_id ~key:7 named) (Some 7.0)
+    && mem ~compare:by_id ~key:3 named
+    && not (mem ~compare:by_id ~key:5 named));
+  p "sparse_mapi takes targets of the probe type"
+    (Option.equal Float.equal
+       (find ~compare:by_id ~key:3
+          (sparse_mapi ~compare:by_id ~targets:[ 3 ] named ~f:(fun ~key:_ ~data -> data +. 1.)))
+       (Some 4.0));
+  let vacant = of_alist ~compare:Int.compare [] in
+  let ints = add ~compare:Int.compare ~key:1 ~data:1 vacant in
+  let strings = add ~compare:Int.compare ~key:1 ~data:"one" vacant in
+  p "one empty map serves two value types"
+    (Option.equal Int.equal (find ~compare:Int.compare ~key:1 ints) (Some 1)
+    && Option.equal String.equal (find ~compare:Int.compare ~key:1 strings) (Some "one"));
+  let value_of (type a) (W v : (int, a) Tree_map.t witness) : a = v in
+  p "a GADT recovers the value type from the map type" (String.equal (value_of (W "w")) "w")

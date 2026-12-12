@@ -77,20 +77,23 @@ let sexp_of_safe_lazy sexp_of_elem gated =
     displays the tree structure. The tree type is abstract (gh-ocannl-2814): a caller reads the
     tree's shape only through [sexp_of_t] and the test hook [preorder_keys]. *)
 module Tree_map : sig
-  type ('k, 'v) t
+  type (!+'k, !+'v) t
 
   val empty : ('k, 'v) t
   val add : compare:('k -> 'k -> int) -> key:'k -> data:'v -> ('k, 'v) t -> ('k, 'v) t
-  val find : compare:('k -> 'k -> int) -> key:'k -> ('k, 'v) t -> 'v option
-  val mem : compare:('k -> 'k -> int) -> key:'k -> ('k, 'v) t -> bool
+
+  val find : compare:('p -> 'k -> int) -> key:'p -> ('k, 'v) t -> 'v option
+  (** [compare] compares the probe [key] with a stored key, so the probe can have its own type. *)
+
+  val mem : compare:('p -> 'k -> int) -> key:'p -> ('k, 'v) t -> bool
   val fold : ('k, 'v) t -> init:'a -> f:(key:'k -> data:'v -> 'a -> 'a) -> 'a
   val iter : ('k, 'v) t -> f:(key:'k -> data:'v -> unit) -> unit
   val map : ('k, 'v) t -> f:('v -> 'w) -> ('k, 'w) t
   val mapi : ('k, 'v) t -> f:(key:'k -> data:'v -> 'w) -> ('k, 'w) t
 
   val sparse_mapi :
-    compare:('k -> 'k -> int) ->
-    targets:'k list ->
+    compare:('p -> 'k -> int) ->
+    targets:'p list ->
     ('k, 'v) t ->
     f:(key:'k -> data:'v -> 'v) ->
     ('k, 'v) t
