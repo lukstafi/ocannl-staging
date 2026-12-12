@@ -45,6 +45,7 @@ symbolic: source dims [2; 6], slice dims [6]
 late basis, slice first: source dims [2; 3], slice dims [3]
 late basis, naming first: source dims [2; 3], slice dims [3]
 late basis, no naming: source dims [2; 3], slice dims [3]
+zero extent: slice dims [0], shape 0->
 construction mismatch: Shape_error: size constraint is numerically inconsistent
 limit, source sized after the slice: Shape_error: Slice of limit_source: its source's sizes after the leading axis are [4], but the slice's are [1]
 limit, slice sizing an open-placed source axis: Shape_error: Slice of limit_source: its source's sizes after the leading axis are [1], but the slice's are [3]

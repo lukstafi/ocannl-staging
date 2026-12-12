@@ -230,6 +230,20 @@ let () =
         (String.concat ~sep:"; " (Array.to_list (Array.map source_dims ~f:Int.to_string)))
         (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
 
+(* A zero extent in a tail the stated rows split differently still reaches the row they leave
+   open. *)
+let () =
+  let source =
+    Tensor.term ~label:[ "zero_source" ] ~batch_dims:[ 2 ] ~output_dims:[ 0 ] ~input_dims:[]
+      ~grad_spec:Prohibit_grad ()
+  in
+  ignore (Lazy.force source.Tensor.value.Ir.Tnode.dims : int array);
+  let slice = slice_of ~batch_dims:[] ~output_dims:[] source.Tensor.value in
+  let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+  Stdio.printf "zero extent: slice dims [%s], shape %s\n"
+    (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+    (Shape.to_string_hum slice.Tensor.shape)
+
 (* A stated axis whose size the source's aligned axis already holds, and disagrees with, is refused
    when the slice is built: the held size meets the stated one in the construction's solve. *)
 let () =

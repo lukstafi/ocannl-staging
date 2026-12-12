@@ -2045,18 +2045,25 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
           | Sym s -> Some (Row.sym_dim_extent_exn s)
           | Var _ | Affine _ | Concat _ -> None
         in
-        let vars = List.map tail ~f:(fun _ -> Row.Var (Row.get_var ~name:"slice" ())) in
-        let sized_vars =
-          List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
-              Option.map (size_of axis) ~f:(held_size var))
+        (* A held size cannot state 0 for a variable no one made emptiable ([Row.stated_zero]), so a
+           zero extent enters as the concrete axis. *)
+        let axes, sized_vars =
+          List.unzip
+          @@ List.map tail ~f:(fun axis ->
+              match size_of axis with
+              | Some 0 -> (Row.get_default_dim ~d:0 (), [])
+              | size ->
+                  let var = Row.Var (Row.get_var ~name:"slice" ()) in
+                  (var, Option.to_list (Option.map size ~f:(held_size var))))
         in
+        let sized_vars = List.concat sized_vars in
         let sized_source =
           if List.for_all rows ~f:(fun (row, _) -> closed row) && List.length own = List.length tail
           then sizing_source own tail
           else []
         in
         Row.Rows_constr
-          { r = Three_rows (sh.batch, sh.output, sh.input); constr = Exact vars; origin }
+          { r = Three_rows (sh.batch, sh.output, sh.input); constr = Exact axes; origin }
         :: (sized_vars @ sized_source)
 
 (* [projection_sizing]: given by {!derive_projections} only, the one way to ask for its constraints;
