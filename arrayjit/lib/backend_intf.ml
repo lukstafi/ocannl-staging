@@ -672,9 +672,9 @@ type hardware_limits = {
           compute leg. What orders a site's staged block tiles (64-, 32- and 16-wide) against each
           other, which the flat compute leg tied and the k-block depth does not explain. Where it
           resolves, the launch fill also takes the launch tail ({!Ir.Cost_model.context_fill}'s
-          [fm_tail]): the two were fitted together, on top of {!field-issue_rate} -- refit one,
-          refit both. The [auto] seeding gate also prices direct global scalar operand reads at this
-          rate (gh-ocannl-2279). It is the second half of [model_default]'s gate on the coalesced
+          [tail]): the two were fitted together, on top of {!field-issue_rate} -- refit one, refit
+          both. The [auto] seeding gate also prices direct global scalar operand reads at this rate
+          (gh-ocannl-2279). It is the second half of [model_default]'s gate on the coalesced
           layouts, beside {!field-transaction_rate}, as an alternative to
           {!field-workgroup_bytes_per_multiprocessor}. A FITTED constant
           ([benchmarks/gh1600_txn_fit.py --staged-rate], [benchmarks/gh1821_geometry_fit.py] on
@@ -709,7 +709,7 @@ type hardware_limits = {
           loads. Same cache identity as {!field-cache_capacity_bytes}. *)
   fill_lane_width : int option; [@sexp.option]
       (** [Untimed]: the lane group a block's threads issue in, as the launch fill counts them
-          (gh-ocannl-2262, {!Ir.Cost_model.context_fill}'s [fm_lane_width]): a block of [T] threads
+          (gh-ocannl-2262, {!Ir.Cost_model.context_fill}'s [lane_width]): a block of [T] threads
           occupies [W * ceil (T / W)] lanes, and saturated, does [T] lanes' work of them -- a
           16-thread block on 32-lane groups half a full group's. Unsaturated launches, and blocks of
           a multiple of [W] threads (every calibration kernel's), fill as without it. Not fitted:

@@ -345,39 +345,35 @@ val launch_contexts : ?is_private:(Tnode.t -> bool) -> Low_level.t -> launch_con
     beside [a[0]]) leaves the whole carrier uncounted. A serial loop outside the carrier -- a plain
     leaf's batch loop -- is never credited: its iterations are serial work. *)
 
-type fill_model = {
-  fm_multiprocessors : int;
-  fm_fill_threads : int;
-  fm_tail : bool;
-  fm_chains : int;
-  fm_lane_width : int;
-}
+type fill_model = { fm_multiprocessors : int; fm_fill_threads : int; fm_chains : int }
 [@@deriving sexp_of]
 (** The device's launch shape as the score reads it: [fm_multiprocessors] multiprocessors, each
     saturating its scalar issue at [fm_fill_threads] threads — a fitted constant
-    ([tools/calibrate_issue_rate.exe]), not the physical residency. [fm_tail] (gh-ocannl-1821)
-    quantizes the fill by the launch tail ({!context_fill}); the ranking score sets it exactly where
-    a staged-copy rate is priced, the two being one calibration. [fm_chains] (gh-ocannl-1639) is the
-    accumulation chains a thread needs to carry to count as a whole thread: the cap [L] of the
-    per-thread ILP credit, 1 for the thread-only fill. [fm_lane_width] (gh-ocannl-2262) is the lane
-    group a block's threads issue in, 1 for the thread-only fill ({!context_fill}). *)
+    ([tools/calibrate_issue_rate.exe]), not the physical residency. [fm_chains] (gh-ocannl-1639) is
+    the accumulation chains a thread needs to carry to count as a whole thread: the cap [L] of the
+    per-thread ILP credit, 1 for the thread-only fill. The launch tail and the lane group are not
+    part of it (gh-ocannl-2796): {!context_fill} takes them as arguments, and the ranking score
+    derives the tail from {!field-preset_rates.copy_rate} and reads the lane group from
+    {!field-rates.lane_width}. *)
 
-val context_fill : ?chains:int -> fill_model -> blocks:int -> threads:int -> float
+val context_fill :
+  ?chains:int -> ?tail:bool -> ?lane_width:int -> fill_model -> blocks:int -> threads:int -> float
 (** [min 1 (B * min T' t / (P * t))]: the fraction of the device's saturated issue a launch of [B]
     blocks of [T] threads reaches, each block counting at most one multiprocessor's saturating
-    share. Under [fm_tail], where [B > P]: [(B / P) * u n / n] with [n = ceil (B / P)] the busiest
-    multiprocessor's blocks and [u n = min 1 (n * min T' t / t)] its issue -- below the continuous
-    fill between multiples of [P], equal to it at a saturated multiple. Positive, at most 1.
+    share. Under [tail] (gh-ocannl-1821; default [false]: the continuous fill), where [B > P]:
+    [(B / P) * u n / n] with [n = ceil (B / P)] the busiest multiprocessor's blocks and
+    [u n = min 1 (n * min T' t / t)] its issue -- below the continuous fill between multiples of
+    [P], equal to it at a saturated multiple. Positive, at most 1.
 
     [T' = T * c / L] for [chains = c] below [L = fm_chains] (gh-ocannl-1639), else [T]: [t] is
     fitted on threads carrying at least [L] chains, and a thread with fewer counts as the fraction
     of one it fills. Without [chains], or at [L = 1], the thread-only fill, bitwise.
 
-    Under [W = fm_lane_width > 1] (gh-ocannl-2262) a block issues in [L = W * ceil (T / W)] lanes:
-    the formulas above read [L] (scaled by the chain credit as [T] is) where they read [T], and the
-    fill is that times [T / L], the lanes doing work. While a block's lanes stay within [t] and the
-    launch's within [P * t], that is the thread-only fill; a saturated sub-group block does [T / L]
-    of a full group's work. [T] a multiple of [W], or [W = 1]: bitwise the fill above. *)
+    Under [W = lane_width > 1] (gh-ocannl-2262; default 1) a block issues in [L = W * ceil (T / W)]
+    lanes: the formulas above read [L] (scaled by the chain credit as [T] is) where they read [T],
+    and the fill is that times [T / L], the lanes doing work. While a block's lanes stay within [t]
+    and the launch's within [P * t], that is the thread-only fill; a saturated sub-group block does
+    [T / L] of a full group's work. [T] a multiple of [W], or [W = 1]: bitwise the fill above. *)
 
 val fill_contexts : fill_model -> launch_context list -> launch_context list
 (** The contexts as a fill model prices them (gh-ocannl-1639): those of one launch shape whose
@@ -386,7 +382,7 @@ val fill_contexts : fill_model -> launch_context list -> launch_context list
     [fm_chains = 1] that is one context per launch shape, as before the chain census, so every sum
     over them is the thread-only fill's bitwise. *)
 
-val launch_fill : fill_model -> launch_context list -> float
+val launch_fill : ?tail:bool -> ?lane_width:int -> fill_model -> launch_context list -> float
 (** The scalar contexts' work-weighted harmonic fill: total scalar operations over the sum of each
     context's operations divided by its fill. 1 without scalar work. A diagnostic: the score sums
     per context. *)
@@ -396,7 +392,7 @@ type context_count = { cx_blocks : int; cx_threads : int; cx_count : float } [@@
     [cx_blocks] and [Workgroup] extents to [cx_threads], and [cx_count] counts over all executions
     in that context. Each {!operand_census} field says what it counts. *)
 
-val filled : ?fill_model:fill_model -> context_count list -> float
+val filled : ?fill_model:fill_model -> ?tail:bool -> ?lane_width:int -> context_count list -> float
 (** The counts as the compute leg divides them by their rate: each context's over its
     {!context_fill} under a fill model, the plain sum without one. *)
 
@@ -537,7 +533,9 @@ type preset_rates = {
           ceiling). *)
   gather_rate : float option;
       (** Device-memory per-lane operand gather rate in gathers/s ([None]: no gather term). *)
-  fill : fill_model option;  (** Launch fill model ({!context_fill}; [None]: no launch fill). *)
+  fill : fill_model option;
+      (** Launch fill model ({!context_fill}; [None]: no launch fill). Quantized by the launch tail
+          exactly where [copy_rate] is positive ({!ranking_filled}). *)
   sector_rate : float option;
       (** Excess memory-transaction rate in sectors/s ([None]: no transaction term, gh-ocannl-1600).
       *)
@@ -548,7 +546,7 @@ type preset_rates = {
 }
 [@@deriving sexp_of]
 (** The readings the [auto] seeding gate prices a sketch against its preset with
-    ([Autotune.seed_gate]'s [Ranked]); {!rates} adds the three that only order candidates. *)
+    ([Autotune.seed_gate]'s [Ranked]); {!rates} adds the four that only order candidates. *)
 
 type rates = {
   preset : preset_rates;
@@ -561,9 +559,13 @@ type rates = {
   sync_rate : float option;
       (** Explicit workgroup-barrier rate in thread-barriers/s pricing {!field-counts.barriers}
           ([None]: no barrier term, gh-ocannl-2516). *)
+  lane_width : int;
+      (** The lane group a block's threads issue in under {!field-preset_rates.fill}
+          ({!context_fill}'s [lane_width]; 1: the thread-only fill, gh-ocannl-2262). Not a preset
+          reading (gh-ocannl-2796): the [auto] seeding gate compares against its preset at 1. *)
 }
 [@@deriving sexp_of]
-(** The device's untimed ranking readings (section contract): the {!preset_rates} and the three that
+(** The device's untimed ranking readings (section contract): the {!preset_rates} and the four that
     only order candidates. Field names match {!Backend_intf.untimed_limits} except [capacity]
     ([cache_capacity]) and [wg_capacity] ([workgroup_capacity]), which keep the [Autotune.seed_gate]
     tag spelling, so none collide with {!Backend_intf.hardware_limits}'s [Untimed] labels. Envelope
@@ -571,9 +573,19 @@ type rates = {
     {!ranking_legs_of}, matching {!roofline_seconds}. *)
 
 val no_rates : rates
-(** All-absent {!rates}: every reading [None] and [wg_capacity = Auto], pricing distinct cells and
-    operations at the envelope ceilings with no fill, cache, or delivery terms (no fill model, so no
-    occupancy either). *)
+(** All-absent {!rates}: every reading [None], [wg_capacity = Auto] and [lane_width = 1], pricing
+    distinct cells and operations at the envelope ceilings with no fill, cache, or delivery terms
+    (no fill model, so no occupancy either). *)
+
+val ranking_filled : rates -> context_count list -> float
+(** {!filled} as {!ranking_legs_of} divides the counts by their rates: under
+    {!field-preset_rates.fill}, in the lane group {!field-rates.lane_width}, and quantized by the
+    launch tail ({!context_fill}'s [tail]) exactly where {!field-preset_rates.copy_rate} prices
+    delivery (is positive) -- the two are one calibration (gh-ocannl-1821), so the tail is derived
+    from the rate, never set beside it (gh-ocannl-2796). *)
+
+val ranking_launch_fill : rates -> launch_context list -> float
+(** {!launch_fill} under [rates] as {!ranking_filled} reads them; 1 without a fill model. *)
 
 val priced_reuse :
   ?max_resident_threads:int -> is_global:(Tnode.t -> bool) -> rates -> Low_level.t -> reuse option

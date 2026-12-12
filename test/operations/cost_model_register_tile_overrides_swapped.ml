@@ -28,7 +28,5 @@ let () =
     (Option.is_none (Autotune.ranking_shared_load_rate ~limits:advised));
   p "a stated lane group beats the backend's advisory one"
     (Autotune.ranking_fill_lane_width ~limits:advised = 16);
-  p "the fill model the score reads carries the overridden lane group"
-    (match Autotune.ranking_fill_model ~limits:advised with
-    | Some fm -> fm.Ir.Cost_model.fm_lane_width = 16
-    | None -> false)
+  p "the rates the score reads carry the overridden lane group"
+    ((Autotune.ranking_rates ~limits:advised).Ir.Cost_model.lane_width = 16)

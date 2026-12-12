@@ -209,14 +209,7 @@ let () =
    p label
      (match
         Cal.fit_issue_rate
-          ~fill:
-            {
-              Ir.Cost_model.fm_multiprocessors = np;
-              fm_fill_threads = t;
-              fm_tail = false;
-              fm_chains = 1;
-              fm_lane_width = 1;
-            }
+          ~fill:{ Ir.Cost_model.fm_multiprocessors = np; fm_fill_threads = t; fm_chains = 1 }
           ksweep
       with
      | Cal.Issue_fit { rate = normalized; _ } -> rel label normalized rate

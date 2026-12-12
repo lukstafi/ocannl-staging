@@ -45,15 +45,7 @@ let fresh_tn =
   fun label dims -> make ~dims label
 
 let it = Ll_test.iter
-
-let fm =
-  {
-    CM.fm_multiprocessors = 4;
-    fm_fill_threads = 64;
-    fm_tail = false;
-    fm_chains = 1;
-    fm_lane_width = 1;
-  }
+let fm = { CM.fm_multiprocessors = 4; fm_fill_threads = 64; fm_chains = 1 }
 
 (* [d[...] += x[...] * y[...]]: two operations per cell. *)
 let mac d didx x xidx y yidx =
@@ -85,11 +77,19 @@ let ctx_list code =
 let peak = 1024. (* operations/s and bytes/s: powers of two keep the quotients exact *)
 let issue = 256.
 
-let compute ?launch ?(mma_flops = 0) code =
+(* [tail]: the score quantizes its fill by the launch tail exactly where it prices a staged-copy
+   rate ({!CM.ranking_filled}); with no staged copies counted, the rate prices nothing else. *)
+let compute ?(tail = false) ?launch ?(mma_flops = 0) code =
   let rates =
     {
       CM.no_rates with
-      preset = { CM.no_rates.preset with scalar_rate = Some issue; fill = Option.map launch ~f:fst };
+      preset =
+        {
+          CM.no_rates.preset with
+          scalar_rate = Some issue;
+          fill = Option.map launch ~f:fst;
+          copy_rate = Option.some_if tail peak;
+        };
     }
   in
   let counts =
@@ -243,8 +243,8 @@ let () =
     && Option.is_none (Autotune.ranking_fill_model ~limits:only_cap)
     && Autotune.ranking_fill_chains ~limits:BI.no_hardware_limits = 1)
 
-let filled_under ?(private_ = []) model code =
-  compute
+let filled_under ?tail ?(private_ = []) model code =
+  compute ?tail
     ~launch:
       (model, CM.launch_contexts ~is_private:(fun tn -> List.mem private_ tn ~equal:Tn.equal) code)
     code
@@ -472,21 +472,13 @@ let () =
   (* The tail: 48 blocks over 32 multiprocessors of t = 64, blocks of 64 threads: 16 of them run
      two. Thread-only the busiest is full and the launch fills 48/32/2 = 3/4; one chain under a cap
      of 4 counts 16 threads a block, the busiest runs at 32/64, and the launch fills 3/8. *)
-  let tail =
-    {
-      CM.fm_multiprocessors = 32;
-      fm_fill_threads = 64;
-      fm_tail = true;
-      fm_chains = 4;
-      fm_lane_width = 1;
-    }
-  in
+  let shape = { CM.fm_multiprocessors = 32; fm_fill_threads = 64; fm_chains = 4 } in
   p "under the tail, 48 blocks of 64 one-chain threads fill 3/8, of four-chain ones 3/4"
-    (Float.equal (CM.context_fill ~chains:1 tail ~blocks:48 ~threads:64) 0.375
-    && Float.equal (CM.context_fill ~chains:4 tail ~blocks:48 ~threads:64) 0.75
+    (Float.equal (CM.context_fill ~chains:1 ~tail:true shape ~blocks:48 ~threads:64) 0.375
+    && Float.equal (CM.context_fill ~chains:4 ~tail:true shape ~blocks:48 ~threads:64) 0.75
     && Float.equal
-         (CM.context_fill ~chains:4 tail ~blocks:48 ~threads:64)
-         (CM.context_fill { tail with fm_chains = 1 } ~blocks:48 ~threads:64));
+         (CM.context_fill ~chains:4 ~tail:true shape ~blocks:48 ~threads:64)
+         (CM.context_fill ~tail:true { shape with fm_chains = 1 } ~blocks:48 ~threads:64));
   (* Mixed chains in one launch shape: two contexts, each over its own fill. *)
   let both = Ll_test.seq tiled single in
   p "equal launch shapes of 4 and 1 chains are two contexts, priced each over its own fill"
@@ -503,15 +495,7 @@ let () =
      contexts of different chains: under a non-dyadic stand-in (P = 46, t = 256), 7 blocks of 16
      threads with 2 and 3 operations a thread summed each over its own (rounded) fill differ from
      their sum over it in the last ulp -- the score merges them back first. *)
-  let rog_like ~tail =
-    {
-      CM.fm_multiprocessors = 46;
-      fm_fill_threads = 256;
-      fm_tail = tail;
-      fm_chains = 1;
-      fm_lane_width = 1;
-    }
-  in
+  let rog_like = { CM.fm_multiprocessors = 46; fm_fill_threads = 256; fm_chains = 1 } in
   let acc7, one7 = rt ~tag:"cf_m7" ~chains:1 ~nb:7 ~nw:16 ~nk:1 () in
   let e = fresh_tn "cf_mix_e" [| 7; 16 |] and xe = fresh_tn "cf_mix_x" [| 7; 16 |] in
   let mb = Ll_test.sym () and mw = Ll_test.sym () in
@@ -525,14 +509,14 @@ let () =
   in
   let mixed = Ll_test.seq one7 elementwise_beside in
   let private_ = [ acc7 ] in
-  let split model =
+  let split ~tail =
     List.fold
       (CM.launch_contexts ~is_private:(fun tn -> List.mem private_ tn ~equal:Tn.equal) mixed)
       ~init:0.
       ~f:(fun w c ->
         w
         +. Float.of_int c.CM.lc_ops
-           /. CM.context_fill ?chains:c.CM.lc_chains model ~blocks:c.CM.lc_blocks
+           /. CM.context_fill ?chains:c.CM.lc_chains ~tail rog_like ~blocks:c.CM.lc_blocks
                 ~threads:c.CM.lc_threads)
   in
   p "the mixed kernel's census splits one launch shape in two (1 and uncounted chains)"
@@ -540,17 +524,16 @@ let () =
   p_all ~min:2
     "at cap 1 a split launch shape scores bitwise as with no census, where an unmerged sum would \
      not"
-    [ rog_like ~tail:false; rog_like ~tail:true ]
-    ~f:(fun model ->
-      let unsplit = compute ~launch:(model, CM.launch_contexts mixed) mixed in
-      Option.equal Float.equal (filled_under ~private_ model mixed) unsplit
+    [ false; true ] ~f:(fun tail ->
+      let unsplit = compute ~tail ~launch:(rog_like, CM.launch_contexts mixed) mixed in
+      Option.equal Float.equal (filled_under ~tail ~private_ rog_like mixed) unsplit
       && Float.equal
-           (CM.launch_fill model
+           (CM.launch_fill ~tail rog_like
               (CM.launch_contexts
                  ~is_private:(fun tn -> List.mem private_ tn ~equal:Tn.equal)
                  mixed))
-           (CM.launch_fill model (CM.launch_contexts mixed))
-      && not (Option.equal Float.equal (Some (split model /. issue)) unsplit));
+           (CM.launch_fill ~tail rog_like (CM.launch_contexts mixed))
+      && not (Option.equal Float.equal (Some (split ~tail /. issue)) unsplit));
   p "the chains change no operation count: the contexts still sum to the census"
     (List.sum
        (module Int)
