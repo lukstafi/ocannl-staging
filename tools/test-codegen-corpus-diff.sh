@@ -117,6 +117,8 @@ for (int i4 = 0; i4 < 4; ++i4) { v7_acc += n12[i4]; log("lane i7"); /* i9 */ }' 
   printf 'let () = ()\n' >"$R/emit/elsewhere.ml" &&
   inventory @emit/runtest-emit @emit/runtest-emit-variant @emit/runtest-elsewhere &&
   commit hostonly 'the inventory lists an alias this host does not enable'; } || fixture_ok=0
+{ git -C "$R" checkout -q hostonly && inventory @emit/runtest-emit @emit/runtest-emit-variant &&
+  commit dropped 'the inventory drops that alias'; } || fixture_ok=0
 { git -C "$R" checkout -q base &&
   printf '(rule\n (alias runtest-logonly)\n (enabled_if\n  (= %%{env:OCANNL_DEBUG_LOG_FROM_ROUTINES=false} true))\n (action\n  (system\n   "mkdir -p build_files/lo && echo logged > build_files/lo/l.c")))\n' >>"$R/emit/dune" &&
   inventory @emit/runtest-emit @emit/runtest-emit-variant @emit/runtest-logonly &&
@@ -412,7 +414,8 @@ leg10() {
   printf '@emit/runtest-nested\n' >"$TMP/nested"
   run --targets "$TMP/nested" --out "$TMP/kept10" base base
   expect_rc "an alias whose action prints the unknown-alias diagnostic naming it" 0
-  lacks "it is not read as missing" "$err" 'UNAVAILABLE'
+  has "it is built and compared on both sides, its failure alike" "$TMP/kept10/head.status" \
+    'plain @emit/runtest-nested 1 3'
   # Two process-owned files of one name whose POSIX cksum and size collide (wrgrqzxaf, gagamunts):
   # named by their object ids, each pairs with its own bytes whatever order they are found in.
   local d f good=0
@@ -423,10 +426,25 @@ leg10() {
   if [ "$good" = 2 ]; then report 0 "two colliding-cksum files are named apart by their own bytes"
   else report 1 "two colliding-cksum files are named apart by their own bytes" "$(ls "$d" | tr '\n' ' ')"
   fi
-  run hostonly hostonly
-  expect_rc "an inventory alias this host enables at neither revision" 0
-  has "is UNAVAILABLE, named, not a difference" "$err" \
-    'codegen-corpus-diff: UNAVAILABLE plain @emit/runtest-elsewhere: built at neither revision on this host (exit 1 and 1, no file)'
+  run --out "$TMP/kept10b" hostonly hostonly
+  expect_rc "an inventory alias this host builds at neither revision, failing alike" 0
+  has "its equal statuses are compared and kept" "$TMP/kept10b/head.status" 'plain @emit/runtest-elsewhere 1 0'
+  # The same alias, its head build killed: a different exit status is a STATUS, whatever the
+  # sides emitted. A dune on PATH that dies with 137 for that alias at the head commit alone.
+  local stub="$TMP/stub-killed" head_sha
+  head_sha=$(git -C "$R" rev-parse hostonly)
+  mkdir -p "$stub"
+  printf '#!/bin/sh\ncase "$*" in *@emit/runtest-elsewhere*)\n  for a in "$@"; do case $prev in --root) root=$a ;; esac; prev=$a; done\n  [ "$(git -C "$root" rev-parse HEAD)" = "$KILL_AT" ] && exit 137 ;;\nesac\nexec "%s" "$@"\n' \
+    "$(command -v dune)" >"$stub/dune"
+  chmod +x "$stub/dune"
+  KILL_AT=$head_sha PATH="$stub:$PATH" run base hostonly
+  expect_rc "the head's build of a fileless alias killed" 1
+  has "is a STATUS, not an agreement of two failures" "$err" \
+    'codegen-corpus-diff: STATUS     plain @emit/runtest-elsewhere: base exit 1, head exit 137'
+  run hostonly dropped
+  expect_rc "an alias the head's inventory drops, failing alike on both sides" 1
+  has "is an INVENTORY difference" "$err" \
+    'codegen-corpus-diff: INVENTORY  @emit/runtest-elsewhere: listed at base only'
   untouched
 }
 harness_leg_run '10: whether an alias is defined is asked of dune, never read from a build log' leg10

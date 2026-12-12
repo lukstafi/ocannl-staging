@@ -47,10 +47,11 @@ harness_require git dune
 eval "$(credential_env_scrub_text)" ||
   harness_abandon_run "cannot remove credential variables:$credential_env_left"
 # The engine the subject builds, built here first. Whether the host has the project's dependencies
-# is asked apart from the engine: the repository's own test_scan library, which the engine links,
-# is built first. Only that library failing for a library dune cannot find is a host without
-# them (CI's toolchain job), and skips every leg; with it built, any failure of the engine's own
-# build -- a type error, a misspelt dependency -- is a FAIL. A dune holding the lock is no verdict.
+# is asked apart from any build: `dune installed-libraries` must list the libraries outside this
+# repository that the engine's stanza and its test_scan library name (base, stdio, ppxlib). One
+# of them missing is a host without the project's dependencies (CI's toolchain job), and skips
+# every leg; with all of them installed, any failure of the build -- a type error, a misspelt or
+# undeclared library of this repository's own -- is a FAIL. A dune holding the lock is no verdict.
 # The builds go to a directory of this run's own, which the subject inherits through
 # DUNE_BUILD_DIR: a dune busy in the checkout's _build (another harness, the caller's build) holds
 # that directory's lock, and the libraries are then restored from the dune cache rather than shared.
@@ -61,17 +62,17 @@ engine=$engine_dir/default/tools/comment_only_check.exe
 lock_held() { # LOG
   grep -qE 'Another Dune instance is currently running|instance has locked the (_build|build) directory|Build requests require a watch-mode server' "$1"
 }
-if ! dune build --root "$root" test/support/test_scan.cmxa >"$TMP/deps-build" 2>&1; then
-  lock_held "$TMP/deps-build" &&
-    harness_abandon_run "another dune holds the build directory's lock, so nothing could be built: run this again when that dune is done"
-  missing=$(harness_plain "$TMP/deps-build" | grep -m1 -E '^Error: Library "[^"]+" not found\.?$')
-  if [ -n "$missing" ]; then
-    skip "every leg: the engine needs ppxlib and the repository's test_scan library built" "$missing"
-  else
-    report 1 "the repository's test_scan library builds" "$(tail -n 12 "$TMP/deps-build" | tr '\n' '|')"
-  fi
+if ! dune installed-libraries --root "$root" >"$TMP/installed" 2>"$TMP/installed.err"; then
+  report 1 "dune lists the installed libraries" "$(tr '\n' '|' <"$TMP/installed.err")"
   finish
 fi
+for lib in base stdio ppxlib; do
+  if ! grep -q "^$lib " "$TMP/installed"; then
+    skip "every leg: the engine needs ppxlib and the repository's test_scan library built" \
+      "dune lists no installed $lib, a library the engine's build needs from outside this repository"
+    finish
+  fi
+done
 if ! dune build --root "$root" tools/comment_only_check.exe >"$TMP/engine-build" 2>&1; then
   lock_held "$TMP/engine-build" &&
     harness_abandon_run "another dune holds the build directory's lock, so the engine could not be built: run this again when that dune is done"
@@ -160,6 +161,10 @@ from_comments unparsed 'a source that does not parse' src/a.ml 'let apply f' 'le
   commit dir_space_a 'a lone directive whose file name holds two blanks'; } || fixture_ok=0
 { git -C "$R" checkout -q dir_space_a && printf '# 1 "a b.ml"\n' >"$R/src/e.ml" &&
   commit dir_space_b 'the file name holds one blank'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_empty_a && printf '# 1 "x.ml" 1 3\n' >"$R/src/e.ml" &&
+  commit dir_flags_a 'a lone directive with cpp flags'; } || fixture_ok=0
+{ git -C "$R" checkout -q dir_flags_a && printf '# 1 "x.ml" 1\t3\n' >"$R/src/e.ml" &&
+  commit dir_flags_b 'a tab between its flags'; } || fixture_ok=0
 { git -C "$R" checkout -q comments && printf 'let n = __LINE__\n' >"$R/src/n.ml" &&
   commit line_a 'a source reading its line'; } || fixture_ok=0
 { git -C "$R" checkout -q line_a && printf '# 2 "src/n.ml"\nlet n = __LINE__\n' >"$R/src/n.ml" &&
@@ -337,6 +342,9 @@ leg7() {
   run dir_space_a dir_space_b
   expect_rc "a lone directive's file name losing a blank" 1
   has "is DIRECTIVE: the quoted name is compared byte for byte" "$out" 'DIRECTIVE src/e.ml'
+  run dir_flags_a dir_flags_b
+  expect_rc "a tab instead of a blank between a directive's flags" 0
+  has "is SAME: the flags are compared field by field" "$out" 'SAME      src/e.ml'
   run line_a line_b
   expect_rc "a directive inserted that restates the physical line" 1
   has "is DIRECTIVE, not MOVED" "$out" 'DIRECTIVE src/n.ml'

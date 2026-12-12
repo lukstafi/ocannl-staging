@@ -56,13 +56,14 @@ let of_source content =
 
 (** [line_directives content] is every line directive ([# 12 "file.ml"]) the lexer honours in
     [content], in source order, each as the number of tokens before it (comments not counted) and
-    its text after the [#]: the line number, the quoted file name byte for byte, and the rest of the
-    line, joined by single blanks. A directive is no token: the lexer applies it to the positions of
-    what follows and skips it, so it is found where the lexer skipped. That is a line lying outside
-    every token and comment, starting with blanks and a [#] followed by a digit, which a comment or
-    a string literal holding the same characters never is. Read for tools/comment_only_check.ml
-    (gh-ocannl-2798): a directive changes positions without changing the parse tree, so whether one
-    was edited is read here. It raises the lexer's own error where [content] does not lex. *)
+    its text after the [#]: the line number, the quoted file name byte for byte, and the fields of
+    the rest of the line (cpp's flags), joined by single blanks. A directive is no token: the lexer
+    applies it to the positions of what follows and skips it, so it is found where the lexer
+    skipped. That is a line lying outside every token and comment, starting with blanks and a [#]
+    followed by a digit, which a comment or a string literal holding the same characters never is.
+    Read for tools/comment_only_check.ml (gh-ocannl-2798): a directive changes positions without
+    changing the parse tree, so whether one was edited is read here. It raises the lexer's own error
+    where [content] does not lex. *)
 let line_directives content =
   let lexbuf = Lexing.from_string content in
   Lexer.init ();
@@ -121,7 +122,13 @@ let line_directives content =
                   | None -> ("", String.strip after))
               | None -> ("", String.strip after)
             in
-            (tokens_before pos, String.concat ~sep:" " [ number; name; tail ]) :: acc
+            (* The tail (cpp's flags, say) is compared field by field: the blanks between fields
+               carry nothing. *)
+            let fields =
+              String.split_on_chars tail ~on:[ ' '; '\t'; '\r' ]
+              |> List.filter ~f:(fun w -> not (String.is_empty w))
+            in
+            (tokens_before pos, String.concat ~sep:" " (number :: name :: fields)) :: acc
         | _ -> acc
       in
       lines (eol + 1) acc

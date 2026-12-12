@@ -12,7 +12,7 @@ tools/test-typecheck-scan-cases.sh	planted project-syntax arms, checked in an ow
 tools/test-typecheck-scan-cases.sh	the repository tables, checked through a symbolic link to the checkout
 
 # The comment-only check's engine reads sources through Test_scan.Scan_attempt, so it links the
-# repository's test_scan library, which this job cannot build: the harness builds that library
-# first and skips only when it fails for a library dune does not find; ci.yml's "Run the
-# comment-only check's harness" step runs it strict where the libraries are built.
+# repository's test_scan library, which this job cannot build: the harness skips only when `dune
+# installed-libraries` lacks one of the external libraries the engine's build needs (base, stdio,
+# ppxlib); ci.yml's "Run the comment-only check's harness" step runs it strict where they are.
 tools/test-comment-only-check.sh	every leg: the engine needs ppxlib and the repository's test_scan library built

@@ -4423,12 +4423,11 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are renamed by first
   appearance; this is a reading hint, never a pass, because the renaming is textual and a
   verbatim label can spell a counter. Other labels are `DIFFERS`, `ADDED`, `REMOVED`, and a
-  per-alias `STATUS` (an exit status that differs, a revision not defining the alias among them).
-  Every alias is built as dune builds it, and nothing is read from a build log. An inventory alias
-  built at neither revision (a nonzero exit and no file on both sides; a backend's own, disabled on
-  this host) is `UNAVAILABLE`, named and no difference. Exit 2 covers an inventory a revision
-  cannot supply, a `--targets` alias built at neither revision, a requested mode whose corpus is
-  empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
+  per-alias `STATUS` (an exit status that differs, on every row, fileless failures included), and
+  `INVENTORY` (an alias one revision's inventory lists and the other's does not). Every alias is
+  built as dune builds it, and nothing is read from a build log. Exit 2 covers an inventory a
+  revision cannot supply, a `--targets` alias built at neither revision, a requested mode whose
+  corpus is empty on either side, and a comparison step that fails. `--logged` adds a routine-logging build (the emitters' logging
   paths), and `--out DIR` keeps both trees. The search is off because a timed
   search's winner moves the text from run to run; what only a search emits is outside the corpus.
   A test's own verdict is not read. Run it as a slot batch with the backend pinned

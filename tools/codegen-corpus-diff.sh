@@ -18,10 +18,13 @@
 # an alias in it refuses the run) and then united. --targets FILE replaces the inventory with its
 # `@ALIAS` lines (blank and `#` lines skipped). Every alias is built as dune builds it (recursive
 # aliases, aliases of directories dune creates and aliases enabled only under a mode's settings
-# included); an alias one side does not define fails its build there, a STATUS. One built at
-# neither revision (a nonzero exit and no file, on both sides) is UNAVAILABLE on this host when the
-# inventory lists it -- a backend's own alias, disabled here -- named and counted and no
-# difference; named by --targets, it is misspelt, and refuses the run. --logged repeats every alias in a second build directory with routine logging on
+# included). Every alias's exit status is compared on every row, so an alias one side does not
+# define, or a build killed on one side, is a STATUS; an alias the inventory lists at one revision
+# only is an INVENTORY difference. Equal statuses are no difference, two equal failures included
+# (an alias disabled on this host, a backend's own, fails alike on both sides and emits nothing).
+# A --targets alias built at neither revision (a nonzero exit and no file on both sides) is
+# misspelt or not this host's, and refuses the run. --logged repeats every alias in a second
+# build directory with routine logging on
 # (`debug_log_from_routines=true`, `log_level=2`, `debug_log_to_stream_files=true`), the emitters'
 # logging paths. HEAD defaults to the commit checked out in REPO; REPO to the repository holding
 # this script. OCANNL_BACKEND and any other OCANNL_* setting in the caller's environment reach both
@@ -56,6 +59,7 @@
 #   ADDED / REMOVED  a file one side alone emits;
 #   STATUS      an alias whose `dune build` exit status differs between the sides (a test
 #               failing on one side only, an alias one side does not define);
+#   INVENTORY   an alias the inventory lists at one revision only;
 # then a closing `codegen-corpus-diff:` verdict line with the counts. stdout is `diff -u` of every
 # file that is not identical (its raw text, labelled base/PATH and head/PATH) and an `Only in
 # base|head: PATH` line for each file one side lacks. PATH is `MODE/ALIAS/PATH-UNDER-_build/default`
@@ -78,7 +82,7 @@
 # instead of run.
 #
 # Exit status: 0 the corpora are byte-identical, as above; 1 some file is RENUMBERED, DIFFERS, is
-# ADDED or REMOVED, or some STATUS differs; 2 a usage error, an unresolvable revision, a failed
+# ADDED or REMOVED, some STATUS differs, or the inventories differ; 2 a usage error, an unresolvable revision, a failed
 # worktree, an inventory that cannot be read or lists no alias at either revision, a --targets
 # alias built at neither revision, a mode whose
 # corpus is empty on a side (a corpus that went blind is no verdict), or a step of the comparison
@@ -187,8 +191,9 @@ if [ -n "$targets" ]; then
   awk '/^[[:space:]]*(#|$)/ { next } { print }' "$targets" >"$tmp/aliases.raw" || die "cannot read $targets"
   source_desc="--targets $targets"
 else
-  inventory_aliases "$base" >"$tmp/aliases.raw" || exit 2
-  inventory_aliases "$head" >>"$tmp/aliases.raw" || exit 2
+  inventory_aliases "$base" >"$tmp/inventory.base" || exit 2
+  inventory_aliases "$head" >"$tmp/inventory.head" || exit 2
+  cat "$tmp/inventory.base" "$tmp/inventory.head" >"$tmp/aliases.raw" || die "cannot unite the inventories"
   source_desc="$inventory at both revisions"
 fi
 env LC_ALL=C sort -u "$tmp/aliases.raw" >"$tmp/aliases" || die "cannot sort the aliases"
@@ -325,38 +330,48 @@ build() {
 build base "$base"
 build head "$head"
 
-# Every alias of every mode has one status line per side. An alias built at neither revision --
-# its `dune build` failed and it left no file on both sides -- is no comparison: a target --targets
-# names then refuses the run (a misspelt alias is one), and an inventory alias is one this host
-# does not build at either revision (a backend's own, its `enabled_if` false here), counted as
-# UNAVAILABLE. Nothing about it is read from a build's log, where an action can print anything.
+# Every alias of every mode has one status line per side, and every row's exit status is
+# compared, whatever it is: a difference is a STATUS. Nothing is read from a build's log, where an
+# action can print anything.
 expected_rows=$((n_aliases * $(printf '%s\n' $modes | wc -l | tr -d ' ')))
 for role in base head; do
   rows=$(wc -l <"$out/$role.status" | tr -d ' ') || die "cannot read $out/$role.status"
   [ "$rows" = "$expected_rows" ] || die "$out/$role.status has $rows row(s), not $expected_rows"
 done
-awk 'FNR == NR { b[$1 " " $2] = $3 " " $4; next }
-  { k = $1 " " $2; split(b[k], o, " "); if (o[1] != 0 && o[2] == 0 && $3 != 0 && $4 == 0) print k, o[1], $3 }' \
-  "$out/base.status" "$out/head.status" >"$tmp/nowhere" || die "cannot compare the statuses"
-unavailable=0
-if [ -s "$tmp/nowhere" ]; then
-  [ -z "$targets" ] || die "built at neither revision (a nonzero exit and no file on both sides): $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }' "$tmp/nowhere")"
-  while read -r mode alias bs hs; do
-    echo "$me: UNAVAILABLE $mode $alias: built at neither revision on this host (exit $bs and $hs, no file)" >&2
-    unavailable=$((unavailable + 1))
-  done <"$tmp/nowhere"
-fi
-# Aliases whose build status differs between the sides.
 statuses=0
-# (FILENAME, not FNR == NR: the first file is empty whenever nothing is UNAVAILABLE.)
-awk 'FILENAME == ARGV[1] { u[$1 " " $2] = 1; next }
-  FILENAME == ARGV[2] { b[$1 " " $2] = $3; next }
-  { k = $1 " " $2; if (!(k in u) && b[k] != $3) print k, b[k], $3 }' \
-  "$tmp/nowhere" "$out/base.status" "$out/head.status" >"$tmp/statuses" || die "cannot compare the statuses"
+awk 'FNR == NR { b[$1 " " $2] = $3; next } { k = $1 " " $2; if (b[k] != $3) print k, b[k], $3 }' \
+  "$out/base.status" "$out/head.status" >"$tmp/statuses" || die "cannot compare the statuses"
 while read -r mode alias bs hs; do
   echo "$me: STATUS     $mode $alias: base exit $bs, head exit $hs" >&2
   statuses=$((statuses + 1))
 done <"$tmp/statuses"
+# An alias one revision's inventory lists and the other's does not is a difference of its own,
+# whatever its builds did: the union builds it on both sides, and two failures alike would say
+# nothing about the alias the change added or dropped.
+inventory=0
+if [ -z "$targets" ]; then
+  env LC_ALL=C sort -u "$tmp/inventory.base" >"$tmp/inventory.base.sorted" &&
+    env LC_ALL=C sort -u "$tmp/inventory.head" >"$tmp/inventory.head.sorted" ||
+    die "cannot sort the inventories"
+  env LC_ALL=C comm -3 "$tmp/inventory.base.sorted" "$tmp/inventory.head.sorted" >"$tmp/inventory.diff" ||
+    die "comm failed"
+  while IFS= read -r line; do
+    case $line in
+      "$(printf '\t')"*) echo "$me: INVENTORY  ${line#?}: listed at head only" >&2 ;;
+      *) echo "$me: INVENTORY  $line: listed at base only" >&2 ;;
+    esac
+    inventory=$((inventory + 1))
+  done <"$tmp/inventory.diff"
+fi
+# A target --targets names that neither revision builds -- a nonzero exit and no file on both
+# sides, in some mode -- is misspelt or not this host's, and refuses the run: nothing was compared.
+if [ -n "$targets" ]; then
+  awk 'FNR == NR { b[$1 " " $2] = $3 " " $4; next }
+    { k = $1 " " $2; split(b[k], o, " "); if (o[1] != 0 && o[2] == 0 && $3 != 0 && $4 == 0) print k }' \
+    "$out/base.status" "$out/head.status" >"$tmp/nowhere" || die "cannot compare the statuses"
+  [ ! -s "$tmp/nowhere" ] ||
+    die "built at neither revision (a nonzero exit and no file on both sides): $(awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }' "$tmp/nowhere")"
+fi
 
 # list ROLE: the harvested files of a side, sorted; every producer's status is checked, and the
 # count must be what the harvests reported.
@@ -417,8 +432,8 @@ if [ -s "$tmp/other" ]; then
   echo "$me: not compared (outside the corpus's extensions): $(env LC_ALL=C sort "$tmp/other" | uniq -c | awk '{ printf "%s%s .%s", (NR > 1 ? ", " : ""), $1, $2 }')" >&2
 fi
 counts="$same identical, $renumbered RENUMBERED, $differs DIFFERS, $added ADDED, $removed REMOVED, $statuses STATUS"
-[ "$unavailable" = 0 ] || counts="$counts; $unavailable UNAVAILABLE"
-if [ $((renumbered + differs + added + removed + statuses)) = 0 ]; then
+[ "$inventory" = 0 ] || counts="$counts, $inventory INVENTORY"
+if [ $((renumbered + differs + added + removed + statuses + inventory)) = 0 ]; then
   echo "$me: no difference between ${base:0:12} and ${head:0:12} over $same file(s) from $n_aliases alias(es) ($source_desc), modes: $modes: $counts" >&2
   exit 0
 fi
