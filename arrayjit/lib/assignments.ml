@@ -674,29 +674,17 @@ let is_padded tn = Option.is_some (Tn.get_padding tn)
    cannot represent is [`Overflow], never a wrapped range: a wrapped bound can look in range and
    drop a guard the access needs, so the caller keeps both guards. *)
 let index_interval ~sizes (idx : Indexing.axis_index) =
-  let exception Range_overflow in
-  let add a b =
-    let c = a + b in
-    if Bool.equal (a >= 0) (b >= 0) && not (Bool.equal (c >= 0) (a >= 0)) then raise Range_overflow
-    else c
-  in
-  let mul a b =
-    if a = 0 || b = 0 then 0
-    else
-      let c = a * b in
-      if c / a <> b || (a = -1 && b = Int.min_value) || (b = -1 && a = Int.min_value) then
-        raise Range_overflow
-      else c
-  in
-  match
-    Option.bind (Indexing.affine_terms idx)
-      ~f:
-        (Indexing.affine_range ~add ~mul ~range:(fun s ->
-             Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1))))
-  with
-  | Some range -> `Bounded range
+  match Indexing.affine_terms idx with
   | None -> `Unbounded
-  | exception Range_overflow -> `Overflow
+  | Some form -> (
+      match
+        Indexing.affine_range
+          ~range:(fun s -> Option.map (Map.find sizes s) ~f:(fun d -> (0, d - 1)))
+          form
+      with
+      | Bounded range -> `Bounded range
+      | Unbounded -> `Unbounded
+      | Overflow -> `Overflow)
 
 (* Range-guard conditions for the axes of an access at (semantic, pre-padding-shift) [idcs] that can
    escape the operand's valid region [0, N) — unless the escape is covered by committed margins

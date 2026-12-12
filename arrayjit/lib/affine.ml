@@ -90,8 +90,9 @@ let run_stays_in_minor ~range ~len outer minor =
   match minor with
   | Known k -> (
       match Idx.affine_range ~range (k.terms, k.offset) with
-      | Some (lo, hi) -> lo >= 0 && hi + len <= k.size
-      | None -> false)
+      (* [k.size - len], not [hi + len]: both are non-negative, so the bound cannot wrap. *)
+      | Bounded (lo, hi) -> lo >= 0 && hi <= k.size - len
+      | Unbounded | Overflow -> false)
   | Unknown _ -> false
 
 (* A vector store's opacity. The run is [len] consecutive FLAT cells ([Set_from_vec]), so it moves
@@ -326,13 +327,14 @@ let equation_of (rg : ranges) (l : coord) (r : coord) : ((int * var) list * int)
 let infeasible (rg : ranges) (terms, rhs) =
   match terms with
   | [] -> rhs <> 0
-  | _ -> (
-      let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
-      rhs % g <> 0
-      ||
-      match Idx.affine_range ~range:(var_range rg) (terms, 0) with
-      | Some (lo, hi) -> rhs < lo || rhs > hi
-      | None -> false)
+  | _ ->
+      (* [abs Int.min_value] is negative: a gcd taken over it is no modulus. *)
+      (not (List.exists terms ~f:(fun (c, _) -> c = Int.min_value)))
+      && (rhs % List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) <> 0
+         ||
+         match Idx.affine_range ~range:(var_range rg) (terms, 0) with
+         | Bounded (lo, hi) -> rhs < lo || rhs > hi
+         | Unbounded | Overflow -> false)
 
 (* A unit difference [x - y = 0] forces [x = y] without bounds, including for shared launch symbols.
    For a mixed-radix equation [Σ_k c_k·(x_k − y_k) = 0] with [x_k] all-[Left_v], [y_k]
@@ -362,21 +364,19 @@ let forced_equalities (rg : ranges) = function
               else
                 match (var_range rg vl, var_range rg vr) with
                 | Some (llo, lhi), Some (rlo, rhi) ->
-                    let w = max lhi rhi - min llo rlo + 1 in
-                    Some (abs cl, w, (vl, vr))
+                    Option.map
+                      (Option.bind
+                         (Idx.Checked.Int.sub (max lhi rhi) (min llo rlo))
+                         ~f:(Idx.Checked.Int.add 1))
+                      ~f:(fun w -> (cl, w, (vl, vr)))
                 | _ -> None)
         in
         match Option.all paired with
         | None -> []
         | Some triples ->
-            let sorted =
-              List.sort triples ~compare:(fun (c1, _, _) (c2, _, _) -> Int.compare c1 c2)
-            in
-            let rec radix acc = function
-              | [] -> true
-              | (c, w, _) :: tl -> c >= 1 + acc && radix (acc + (c * (w - 1))) tl
-            in
-            if radix 0 sorted then List.map triples ~f:(fun (_, _, p) -> p) else [])
+            if Idx.mixed_radix_injective (List.map triples ~f:(fun (c, w, _) -> (c, w))) then
+              List.map triples ~f:(fun (_, _, p) -> p)
+            else [])
   | _, _ -> []
 
 let axis_index_to_string (idx : Idx.axis_index) =
@@ -512,8 +512,8 @@ let within_box ~range (coords : coord array) : bool =
     | Unknown _ -> false
     | Known { size; terms; offset; _ } -> (
         match Idx.affine_range ~range (terms, offset) with
-        | Some (lo, hi) -> lo >= 0 && hi < size
-        | None -> false))
+        | Bounded (lo, hi) -> lo >= 0 && hi < size
+        | Unbounded | Overflow -> false))
 
 (** {2 The peel-guard legality query}
 
@@ -830,32 +830,63 @@ let image_cardinality_ub ?(range = fun _ -> None) ?run ~(domain : (Idx.symbol * 
    of the actual set, sound on the left of ⊆). *)
 type ap = { ap_lo : int; ap_hi : int; ap_step : int } [@@deriving sexp_of]
 
-let floor_div a b = if a >= 0 then a / b else -((-a + b - 1) / b)
-let ceil_div a b = if a >= 0 then (a + b - 1) / b else -(-a / b)
+(* Rounded division by [b > 0] from the truncated quotient and remainder: no intermediate leaves the
+   integer ([(a + b - 1) / b] wraps for [a] near [max_int]). *)
+let floor_div a b =
+  let q = a / b in
+  if Int.rem a b < 0 then q - 1 else q
+
+let ceil_div a b =
+  let q = a / b in
+  if Int.rem a b > 0 then q + 1 else q
+
+(* A progression's span [ap_hi - ap_lo] is representable: {!ap_of_form} and the vector-run extension
+   refuse one that is not, so [k_max] and a difference between two points of one progression need no
+   check. A difference between points of two progressions is checked where it is taken. *)
+let ap_spanned ap = Option.map (Idx.Checked.Int.sub ap.ap_hi ap.ap_lo) ~f:(fun _ -> ap)
 
 (* [terms]: [(coeff, (lo, hi))] with nonzero coeffs and nondegenerate ranges (width-1 symbols are
-   folded into the offset by the caller). *)
-let ap_of_form ~exact terms offset : ap option =
-  match terms with
-  | [] -> Some { ap_lo = offset; ap_hi = offset; ap_step = 0 }
-  | _ ->
-      let lo, hi = Option.value_exn (Idx.affine_range ~range:Option.some (terms, offset)) in
-      let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
-      let dense =
-        (* Sorted by ascending magnitude, each coefficient must not out-jump the span already
-           reachable plus one step: then every multiple of [g] in [lo, hi] is attained. *)
-        let sorted =
-          List.sort
-            (List.map terms ~f:(fun (c, (vlo, vhi)) -> (abs c, vhi - vlo)))
-            ~compare:(fun (c1, _) (c2, _) -> Int.compare c1 c2)
-        in
-        let rec go span = function
-          | [] -> true
-          | (c, w) :: tl -> c <= g + span && go (span + (c * w)) tl
-        in
-        go 0 sorted
-      in
-      if exact && not dense then None else Some { ap_lo = lo; ap_hi = hi; ap_step = g }
+   folded into the offset by the caller). [None] when the form is not proved dense under [exact],
+   when a value of its range (or, under [exact], its density proof) leaves [[lo, hi]] (default: the
+   whole integer), or when its span is not representable ({!ap_spanned}). *)
+let ap_of_form ?lo ?hi ~exact terms offset : ap option =
+  let module C = Idx.Checked.Int in
+  match Idx.affine_range ?lo ?hi ~range:Option.some (terms, offset) with
+  | Unbounded | Overflow -> None
+  | Bounded (ap_lo, ap_hi) when Option.is_none (C.sub ap_hi ap_lo) -> None
+  (* [abs Int.min_value] is negative: no gcd step or magnitude order over it. *)
+  | Bounded _ when List.exists terms ~f:(fun (c, _) -> c = Int.min_value) -> None
+  | Bounded (ap_lo, ap_hi) -> (
+      match terms with
+      | [] -> Some { ap_lo; ap_hi; ap_step = 0 }
+      | _ when not exact ->
+          Some { ap_lo; ap_hi; ap_step = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) }
+      | _ ->
+          let g = List.fold terms ~init:0 ~f:(fun g (c, _) -> gcd g c) in
+          let dense =
+            (* Sorted by ascending magnitude, each coefficient must not out-jump the span already
+               reachable plus one step: then every multiple of [g] in [lo, hi] is attained. No [c]
+               is [Int.min_value] (above), so [abs c] is exact. *)
+            let widths =
+              List.map terms ~f:(fun (c, (vlo, vhi)) ->
+                  Option.map (C.sub ?lo ?hi vhi vlo) ~f:(fun w -> (abs c, w)))
+              |> Option.all
+            in
+            let rec go span = function
+              | [] -> Some true
+              | (c, w) :: tl -> (
+                  match C.add ?lo ?hi g span with
+                  | None -> None
+                  | Some reach when c > reach -> Some false
+                  | Some _ ->
+                      Option.bind
+                        (Option.bind (C.mul ?lo ?hi c w) ~f:(C.add ?lo ?hi span))
+                        ~f:(fun span -> go span tl))
+            in
+            Option.bind widths ~f:(fun ws ->
+                go 0 (List.sort ws ~compare:(fun (c1, _) (c2, _) -> Int.compare c1 c2)))
+          in
+          if Option.value dense ~default:false then Some { ap_lo; ap_hi; ap_step = g } else None)
 
 (* The blocks of a product space: one symbol of each component, the last component's first. With
    [max], [None] once the count would pass it. *)
@@ -884,18 +915,11 @@ let is_surjective (proj : Idx.projections) =
   (* Keep all proof arithmetic well inside the machine integer, including the dense-image helper's
      intermediate span/gcd additions. Overflow is a refusal, never evidence. *)
   let limit = Int.max_value / 4 in
-  let magnitude x = if x < -limit || x > limit then raise Unknown else abs x in
-  let add a b =
-    let _ = magnitude a and _ = magnitude b in
-    let c = a + b in
-    ignore (magnitude c : int);
-    c
-  in
-  let mul a b =
-    let aa = magnitude a and bb = magnitude b in
-    if aa <> 0 && bb > limit / aa then raise Unknown;
-    a * b
-  in
+  let lo = -limit and hi = limit in
+  let checked = function Some v -> v | None -> raise Unknown in
+  let magnitude x = abs (checked (Idx.Checked.Int.in_range ~lo ~hi x)) in
+  let add a b = checked (Idx.Checked.Int.add ~lo ~hi a b) in
+  let mul a b = checked (Idx.Checked.Int.mul ~lo ~hi a b) in
   try
     if Array.length proj.project_lhs <> Array.length proj.lhs_dims then raise Unknown;
     if not (List.is_empty proj.extent_syms) then raise Unknown;
@@ -957,10 +981,13 @@ let is_surjective (proj : Idx.projections) =
       if not (Array.exists proj.project_lhs ~f:(function Idx.Sub_axis -> true | _ -> false)) then
         Array.iteri proj.project_lhs ~f:(fun ax idx ->
             let bound symbols offset =
-              Option.value_exn
-                (Idx.affine_range ~add ~mul
-                   ~range:(fun sym -> Some (0, Map.find_exn !widths (coordinate [ sym ]) - 1))
-                   (symbols, offset))
+              match
+                Idx.affine_range ~lo ~hi
+                  ~range:(fun sym -> Some (0, Map.find_exn !widths (coordinate [ sym ]) - 1))
+                  (symbols, offset)
+              with
+              | Bounded range -> range
+              | Unbounded | Overflow -> raise Unknown
             in
             let lo, hi =
               match idx with
@@ -1025,7 +1052,7 @@ let is_surjective (proj : Idx.projections) =
         (List.fold ranged ~init:(magnitude !offset) ~f:(fun n (c, (_, hi)) ->
              add n (mul (magnitude c) hi))
           : int);
-      match ap_of_form ~exact:true ranged !offset with
+      match ap_of_form ~lo ~hi ~exact:true ranged !offset with
       | Some { ap_lo = 0; ap_hi; ap_step } -> ap_hi = total - 1 && (total = 1 || ap_step = 1)
       | _ -> false
     end
@@ -1238,16 +1265,23 @@ let ap_covered_chunk r w : (int * int) option =
       let k = k_of w.ap_lo in
       Some (k, k)
     else None
-  else if (r.ap_lo - w.ap_lo) % w.ap_step = 0 && r.ap_step % w.ap_step = 0 then
-    let k_lo =
-      if r.ap_step = 0 then if w.ap_lo <= r.ap_lo then 0 else 1
-      else max 0 (ceil_div (w.ap_lo - r.ap_lo) r.ap_step)
-    and k_hi =
-      if r.ap_step = 0 then if w.ap_hi >= r.ap_lo then 0 else -1
-      else min k_max (floor_div (w.ap_hi - r.ap_lo) r.ap_step)
-    in
-    if k_lo <= k_hi then Some (k_lo, k_hi) else None
-  else None
+  else
+    (* Points of two progressions: their differences are checked, and a difference that is not
+       representable proves nothing. *)
+    let ( let* ) x f = Option.bind x ~f in
+    let* offset = Idx.Checked.Int.sub r.ap_lo w.ap_lo in
+    if offset % w.ap_step = 0 && r.ap_step % w.ap_step = 0 then
+      let* to_lo = Idx.Checked.Int.sub w.ap_lo r.ap_lo in
+      let* to_hi = Idx.Checked.Int.sub w.ap_hi r.ap_lo in
+      let k_lo =
+        if r.ap_step = 0 then if w.ap_lo <= r.ap_lo then 0 else 1
+        else max 0 (ceil_div to_lo r.ap_step)
+      and k_hi =
+        if r.ap_step = 0 then if w.ap_hi >= r.ap_lo then 0 else -1
+        else min k_max (floor_div to_hi r.ap_step)
+      in
+      if k_lo <= k_hi then Some (k_lo, k_hi) else None
+    else None
 
 (** Whether the runs of a vectorized access ([a_vec_last]) are pairwise disjoint in the node's flat
     cell space — the access then touches exactly [base image * a_vec_len] distinct cells
@@ -1274,10 +1308,14 @@ let vec_runs_disjoint ~dims (a : 'tn access) : bool =
       in
       match ranged with
       | None -> false
-      | Some cts ->
-          let lo, hi = Option.value_exn (Idx.affine_range ~range:Option.some (cts, offset)) in
-          let g = List.fold cts ~init:0 ~f:(fun g (c, _) -> gcd g c) in
-          lo >= 0 && hi + a.a_vec_len <= size && (g = 0 || g >= a.a_vec_len))
+      | Some cts -> (
+          match Idx.affine_range ~range:Option.some (cts, offset) with
+          | Unbounded | Overflow -> false
+          | Bounded (lo, hi) ->
+              let g = List.fold cts ~init:0 ~f:(fun g (c, _) -> gcd g c) in
+              (* [size - a_vec_len], not [hi + a_vec_len]: both are non-negative, so the bound
+                 cannot wrap. *)
+              lo >= 0 && hi <= size - a.a_vec_len && (g = 0 || g >= a.a_vec_len)))
 
 (* Exact box-union coverage of the lattice box [target] (inclusive per-axis bounds) by [boxes] (each
    one inclusive bound pair per axis), by coordinate-compression sweep: the first axis is cut at
@@ -1470,7 +1508,13 @@ let read_covered_before ?(thread = fun _ -> false) ?(static_range = fun _ -> Non
                     (* Fold width-1 ranges into offsets; drop zero-width... widths >= 1 always. *)
                     let fold_const terms off =
                       List.fold terms ~init:([], off) ~f:(fun (ts, off) (c, (lo, hi)) ->
-                          if lo = hi then (ts, off + (c * lo)) else ((c, (lo, hi)) :: ts, off))
+                          if lo = hi then
+                            match
+                              Option.bind (Idx.Checked.Int.mul c lo) ~f:(Idx.Checked.Int.add off)
+                            with
+                            | Some off -> (ts, off)
+                            | None -> raise Skip
+                          else ((c, (lo, hi)) :: ts, off))
                     in
                     let r_terms, r_off = fold_const (r_own @ r_univ @ r_unknown) ro in
                     let w_terms, w_off =
@@ -1478,7 +1522,11 @@ let read_covered_before ?(thread = fun _ -> false) ?(static_range = fun _ -> Non
                     in
                     sig_parts :=
                       (p, List.sort r_resid ~compare:[%compare: int * Idx.symbol]) :: !sig_parts;
-                    let r_ap = Option.value_exn (ap_of_form ~exact:false r_terms r_off) in
+                    let r_ap =
+                      match ap_of_form ~exact:false r_terms r_off with
+                      | Some r_ap -> r_ap
+                      | None -> raise Skip
+                    in
                     r_aps.(p) <- r_ap;
                     let w_ap =
                       match ap_of_form ~exact:true w_terms w_off with
@@ -1487,10 +1535,14 @@ let read_covered_before ?(thread = fun _ -> false) ?(static_range = fun _ -> Non
                           (* The vectorized run extends the base progression along the minor axis;
                              contiguous only when runs at least abut. *)
                           let len = w.a_vec_len in
-                          if w_ap.ap_step = 0 then
-                            Some { ap_lo = w_ap.ap_lo; ap_hi = w_ap.ap_lo + len - 1; ap_step = 1 }
-                          else if w_ap.ap_step <= len then
-                            Some { ap_lo = w_ap.ap_lo; ap_hi = w_ap.ap_hi + len - 1; ap_step = 1 }
+                          let run_end last =
+                            Option.bind
+                              (Idx.Checked.Int.add last (len - 1))
+                              ~f:(fun ap_hi ->
+                                ap_spanned { ap_lo = w_ap.ap_lo; ap_hi; ap_step = 1 })
+                          in
+                          if w_ap.ap_step = 0 then run_end w_ap.ap_lo
+                          else if w_ap.ap_step <= len then run_end w_ap.ap_hi
                           else None
                       | some -> some
                     in
@@ -1602,7 +1654,13 @@ let union_covers_box ?(max_boxes = 4096) ?(budget = 1_000_000)
                         | Some (lo, hi) ->
                             if lo > hi || not (small c && small lo && small hi) then raise Decline;
                             if lo = hi then (
-                              offset := !offset + (c * lo);
+                              (* Each product is below [2^60], but the sum of several is not. *)
+                              (match
+                                 Option.bind (Idx.Checked.Int.mul c lo)
+                                   ~f:(Idx.Checked.Int.add !offset)
+                               with
+                              | Some o -> offset := o
+                              | None -> raise Decline);
                               None)
                             else (
                               if List.mem !varying s ~equal:Idx.equal_symbol then raise Decline;

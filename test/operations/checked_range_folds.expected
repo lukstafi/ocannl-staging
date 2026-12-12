@@ -1,0 +1,94 @@
+=== Checked.Int ===
+add: max + 1 overflows: true
+add: max + 0 is max: true
+add: min + -1 overflows: true
+add: max + min is -1: true
+sub: min - 1 overflows: true
+sub: 0 - min overflows: true
+sub: -1 - min is max: true
+neg: -min overflows: true
+neg: -max is min + 1: true
+mul: min * -1 overflows: true
+mul: -1 * min overflows: true
+mul: 2^31 * 2^31 overflows (max is 2^62 - 1): true
+mul: 2^31 * 2^30 is 2^61: true
+mul: 0 * min is 0: true
+mul: -2^31 * 2^31 is -2^62 = min: true
+product: empty is 1: true
+product: [2^31; 2; 2^30] overflows: true
+product: [2^31; 2^30] is 2^61: true
+sum: [max; 1; -1] overflows on its partial sum: true
+bounds [-10, 10]: 6 + 5 leaves them: true
+bounds [-10, 10]: 11 + -5 refuses its operand: true
+bounds [-10, 10]: 0 * 11 refuses its operand: true
+bounds [-10, 10]: -2 * 5 is -10: true
+bounds [-10, 10]: -(-10) is 10: true
+bounds [-10, 0]: -(-10) leaves them: true
+bounds [-10, 10]: in_range 11 refuses: true
+
+=== Checked.Int64 ===
+add: max + 1 overflows: true
+sub: -1 - min is max: true
+mul: min * -1 overflows: true
+mul: 2^32 * 2^31 is 2^63 - overflows: true
+mul: 2^32 * 2^30 is 2^62: true
+int32 bounds: 2^16 * 2^15 = 2^31 leaves them: true
+int32 bounds: -2^16 * 2^15 = -2^31 is their minimum: true
+
+=== affine_range ===
+s + 1, s in [0, max]                                         Overflow
+s + 1, s in [0, max]: Overflow: true
+max * s, s in [0, 2]                                         Overflow
+max * s, s in [0, 2]: Overflow: true
+control: 2s - 3t + 5, s in [0, 4], t in [1, 2]               Bounded (-1, 10)
+control: 2s - 3t + 5, s in [0, 4], t in [1, 2]: Bounded (-1, 10): true
+control: max * s, s in [0, 1]                                Bounded (0, 4611686018427387903)
+control: max * s, s in [0, 1]: Bounded (0, 4611686018427387903): true
+unknown u: u + 1                                             Unbounded
+unknown u: u + 1: Unbounded: true
+u + max * s, u unknown first                                 Overflow
+u + max * s, u unknown first: Overflow: true
+max * s + u, u unknown last                                  Overflow
+max * s + u, u unknown last: Overflow: true
+max + u + s, s in [1, 1], u unknown first                    Overflow
+max + u + s, s in [1, 1], u unknown first: Overflow: true
+max + s + u, s in [1, 1], u unknown last                     Overflow
+max + s + u, s in [1, 1], u unknown last: Overflow: true
+offset only: max                                             Bounded (4611686018427387903, 4611686018427387903)
+offset only: max: Bounded (4611686018427387903, 4611686018427387903): true
+bounds [-10, 10]: 3s, s in [0, 3]                            Bounded (0, 9)
+bounds [-10, 10]: 3s, s in [0, 3]: Bounded (0, 9): true
+bounds [-10, 10]: 3s, s in [0, 4]                            Overflow
+bounds [-10, 10]: 3s, s in [0, 4]: Overflow: true
+bounds [-10, 10]: offset 11                                  Overflow
+bounds [-10, 10]: offset 11: Overflow: true
+
+=== chain extents ===
+crf_at_max: the queried routine binds i at the widened bound: true
+crf_below_max: the queried routine binds i at the widened bound: true
+to_ = max_int                                                declined
+to_ = max_int - 1                                            [4611686018427387903]
+to_ = max_int: no chain reports the loop (its extent is not representable): true
+control: to_ = max_int - 1: the loop chains at extent max_int: true
+
+=== guard narrowing ===
+If statements after optimization                             2
+guard narrowing keeps the inner guard [t < 1] under [c*s + t <= c*s]: true
+guard narrowing: the executed output equals the int64/single reference: true
+control: the reference writes the t = 0 cells and leaves every t = 1 cell: true
+
+=== inliner guard bounds ===
+crf_guard_end                                                166:guard-bound-overflow
+crf_guard_end: the node is not inlined under a wrapped guard bound: true
+crf_guard_end: the materialized run reads the closed form: true
+crf_guard_end: the ordinary run reads what the materialized run reads: true
+crf_guard_shift                                              166:guard-bound-overflow
+crf_guard_shift: the node is not inlined under a wrapped guard bound: true
+crf_guard_shift: the materialized run reads the closed form: true
+crf_guard_shift: the ordinary run reads what the materialized run reads: true
+
+=== colliding scatter contributions ===
+crf_span                                                     23.
+crf_span: the destination holds the sum of both contributions: true
+crf_threshold                                                13.
+crf_threshold: the destination holds the sum of both contributions: true
