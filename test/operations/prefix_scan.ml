@@ -410,7 +410,7 @@ let build ?(nr = n) ?(nq = n) ?(rws = 2) ?(range_prec = Ir.Ops.single) ?(order =
         in
         let p = mkp "p" in
         (* [doubled_source]: the stored operand reads [u = v + v], a computed source declared
-           [`Virtual] or [`Materialized]. *)
+           [`Virtual] or [`Materialized], or left [`Undecided]. *)
         let source, source_read =
           match doubled_source with
           | None -> ([], v_read)
@@ -418,7 +418,10 @@ let build ?(nr = n) ?(nq = n) ?(rws = 2) ?(range_prec = Ir.Ops.single) ?(order =
               let u =
                 B.node_factory ~first_id:(base + 18) ~dims:(Lazy.force v.Tn.dims) () "u_doubled"
               in
-              (match mode with `Virtual -> B.virtualize u | `Materialized -> B.materialize u);
+              (match mode with
+              | `Virtual -> B.virtualize u
+              | `Materialized -> B.materialize u
+              | `Undecided -> ());
               let sw = B.sym () and sk = B.sym () in
               let at = [| B.iter sw; B.iter sk |] in
               ( [
@@ -630,7 +633,14 @@ let () =
   (* The stored operand left to the optimizer, which drops it once the scan replaces its reader: the
      scan's rounded read of the computed source is that source's only reader. *)
   narrow_unfolded ~name:"ps_narrow_f16_computed (a computed, materialized f32 source)"
-    ~prec:Ir.Ops.half ~doubled_source:`Materialized ~materialize_stored:false ()
+    ~prec:Ir.Ops.half ~doubled_source:`Materialized ~materialize_stored:false ();
+  (* gh-ocannl-2809: the same over a source declared virtual, and over one left undecided. The
+     scan's rounded read is the source's only reader, and the optimizer inlines its computation
+     under the rounding as a scope. *)
+  narrow_unfolded ~name:"ps_narrow_f16_virtual (a computed, virtual f32 source)" ~prec:Ir.Ops.half
+    ~doubled_source:`Virtual ~materialize_stored:false ();
+  narrow_unfolded ~name:"ps_narrow_f16_undecided (a computed f32 source nobody placed)"
+    ~prec:Ir.Ops.half ~doubled_source:`Undecided ~materialize_stored:false ()
 
 (* {1 Leg 4: what the recognizer leaves alone} *)
 
@@ -729,12 +739,6 @@ let () =
   declined "an f16 stored operand computing its payload (a rounding cannot hold the arithmetic)"
     (build ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~mask:le ~op:add ~fill
        ~operand:(fun mask v -> B.where_own mask (B.mul_own v (B.c 3.)) (B.c 0.))
-       ());
-  (* Its computation would be inlined under the rounding, which holds only a read. *)
-  declined "an f16 stored operand over a virtual f32 source"
-    (build ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~doubled_source:`Virtual ~mask:le ~op:add
-       ~fill
-       ~operand:(fun mask v -> B.where_own mask v (B.c 0.))
        ());
   declined "an f16 stored operand over an f64 payload (an f32 value arm rounds it twice)"
     (build ~v_prec:Ir.Ops.double ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~mask:le ~op:add ~fill

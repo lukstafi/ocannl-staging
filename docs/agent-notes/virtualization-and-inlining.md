@@ -702,6 +702,16 @@ files.
   that check, so neither can answer a hand-built gather with a bare provenance collision. Only
   hand-built IR reaches this: `Assignments` lowering emits no `Get_dynamic`, and the pipeline's own
   comes from `rewrite_one_hot_reductions`, downstream of both arms.
+- **A virtual node read under a `Round_prec` inlines as a scope** (gh-ocannl-2809,
+  `test/operations/rounded_read_placement.ml`): the inliner leaves the computation as a
+  `Local_scope` whose local holds the value at the node's own precision, and a setter's rounded
+  self-read becomes a `Get_local`. `walk_operand_precisions` accepts both under the rounding: like a
+  `Get`, each is a stored value the rounding converts, so the producer keeps its evaluation
+  precision and the result is narrowed after it. `simplify`'s `collapsible` keeps such a scope,
+  since the rounding's slot evaluates at its narrow target. Before, the validator accepted only
+  tensor reads there, and the optimizer's last pass died with `Operand_precision_malformed`;
+  `Prefix_scan`'s narrow unfolded payload (gh-ocannl-2730) declined every source not declared
+  non-virtual to avoid it, and now rounds any read.
 - **`virtual_llc` owns every placement decision for a tensor read it leaves behind**
   (gh-ocannl-805, `test/operations/virtual_decision_coverage.ml`). The always-on
   `validate_virtualization_decision_coverage` seam runs immediately after the pass and before

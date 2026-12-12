@@ -13557,9 +13557,15 @@ let walk_operand_precisions ~(mode : [ `Refuse | `Describe ]) (llc : t) : t =
     | Binop (op, a, b) ->
         let a = own ~dest a in
         Binop (op, a, own ~dest b)
+    (* gh-ocannl-2809: a local's read, or the scope computing it, is a read too: the local holds its
+       value at its node's precision, whatever slot reads it, so the rounding still converts a
+       stored value. The inliner leaves a virtual node's scope here, and a setter's self-read of an
+       inlined node becomes a local's read. *)
     | Unop
-        (Ops.Round_prec, (((Get _ | Get_dynamic _ | Constant _ | Unop (Ops.Round_prec, _)), _) as a))
-      ->
+        ( Ops.Round_prec,
+          (( ( Get _ | Get_dynamic _ | Get_local _ | Local_scope _ | Constant _
+             | Unop (Ops.Round_prec, _) ),
+             _ ) as a) ) ->
         Unop (Ops.Round_prec, own ~dest a)
     | Unop (Ops.Round_prec, _) ->
         raise

@@ -15508,6 +15508,19 @@
  (modules round_up_total_termination)
  (libraries base ocannl stdio bounded_run arrayjit.verdict arrayjit.utils))
 
+; gh-ocannl-2809: the placement contract for a node read under a Round_prec reaching optimize --
+; an undecided node is materialized by the rounded read, a node declared virtual is refused with an
+; actionable message. Picks its backend from the environment for the two executed legs.
+
+(test
+ (name rounded_read_placement)
+ (package neural_nets_lib)
+ (deps
+  ocannl_config
+  (env_var OCANNL_BACKEND))
+ (modules rounded_read_placement)
+ (libraries base ocannl arrayjit.verdict ll_test arrayjit.ir arrayjit.utils))
+
 (test
  (name routine_artifact_paths)
  (package neural_nets_lib)
