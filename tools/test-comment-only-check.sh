@@ -38,6 +38,12 @@ harness_scratch test-comment-only-check
 # harnesses do, leaving a host with no opam to the counted skips below.
 command -v dune >/dev/null 2>&1 || . "$script_dir/opam-env.sh" 2>/dev/null
 harness_require git dune
+# Credentials never reach dune, which records every spawned process's environment in
+# `_build/trace.csexp` (gh-ocannl-1280): the build below scrubs them as the subject does.
+# shellcheck source=credential-env.sh
+. "$script_dir/credential-env.sh" || harness_abandon_run "cannot read $script_dir/credential-env.sh"
+eval "$(credential_env_scrub_text)" ||
+  harness_abandon_run "cannot remove credential variables:$credential_env_left"
 # The engine the subject builds, built here first: a host that cannot build it (no project
 # dependencies, as on CI's toolchain job) skips every leg, and a dune holding the lock is no verdict.
 root=$(CDPATH= cd -- "$script_dir/.." && pwd)
