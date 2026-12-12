@@ -31,7 +31,12 @@
 
    - leg 7, a node copied from a merge buffer: its scope collapses to the merge-buffer load, which
    the rounding then holds (executed in a context whose merge buffer a copy filled, and pinned
-   structurally too). *)
+   structurally too).
+
+   - leg 8 (gh-ocannl-2811), a node with no rounded read that only SELECTS among f32 reads, [u =
+   where(m, v, y)]: the inliner rounds its completed value as the store does, the same [Round_prec]
+   over the scope, read in an f32 product. Pinned structurally beside a selection over arithmetic
+   and one of reads that do not narrow, which keep gh-ocannl-1965's contract and get no rounding. *)
 
 (* cc-fp-contract: no-contraction -- each value is a sum or difference of reads, or a read times a
    constant that feeds no sum *)
@@ -306,3 +311,48 @@ let () =
        | LL.Unop (Ops.Round_prec, (LL.Get_merge_buffer _, _)) -> true
        | _ -> false)
     = 1)
+
+(* === leg 8: [u = where(m, v, y)], [u] f16 over f32 reads, read plainly, times 3 === *)
+let () =
+  let mask = Array.init n ~f:(fun i -> Float.of_int (i % 2))
+  and v_seed = Array.init n ~f:(fun i -> whole i +. Float.copysign delta (whole i))
+  and y_seed = Array.init n ~f:(fun i -> -.whole i -. Float.copysign delta (whole i))
+  and w_seed = Array.init n ~f:whole in
+  let selection ~arm ~(node : node) =
+    let m = node "sm" and v = node "sv" and y = node "sy" and w = node ~prec:half "sw" in
+    let u = node ~prec:half "su" and out = node "sout" in
+    let k = Ll_test.sym () and i = Ll_test.sym () in
+    let at tn s = Ll_test.get tn [| Ll_test.iter s |] in
+    let then_, else_ = arm ~v:(at v k) ~y:(at y k) ~w:(at w k) in
+    let llc =
+      Ll_test.seq
+        (Ll_test.loop_n k n
+           (Ll_test.set_at u (Ll_test.iter k) (Ll_test.where_own (at m k) then_ else_)))
+        (Ll_test.loop_n i n
+           (Ll_test.set_at out (Ll_test.iter i) (Ll_test.mul_own (at u i) (Ll_test.c 3.))))
+    in
+    (u, [ (m, mask); (v, v_seed); (y, y_seed); (w, w_seed) ], out, llc)
+  in
+  let f32_reads ~v ~y ~w:_ = (v, y) in
+  let pick f = Array.init n ~f:(fun i -> 3. *. if i % 2 = 1 then f v_seed i else f y_seed i) in
+  check ~label:"rrp_selection" ~first_id:10200 ~build:(selection ~arm:f32_reads)
+    ~want:(pick (fun seed i -> Float.round_nearest seed.(i)))
+    ~wrong:(pick (fun seed i -> seed.(i)))
+    ();
+  let roundings ~first_id ~arm =
+    let u, _, out, llc = selection ~arm ~node:(node_maker ~first_id) in
+    Ll_test.virtualize u;
+    let o =
+      with_pinned_virtualize_settings (fun () ->
+          Ll_test.optimize ~materialized:[ out ] ~name:"rrp_selection_form" llc)
+    in
+    Ll_test.count_scalar o.LL.llc ~f:(function
+      | LL.Unop (Ops.Round_prec, (LL.Local_scope { id; _ }, _)) -> Ir.Tnode.equal id.tn u
+      | _ -> false)
+  in
+  p "rrp_selection: the inlined selection of f32 reads is rounded once"
+    (roundings ~first_id:10240 ~arm:f32_reads = 1);
+  p "rrp_selection: a selection over arithmetic is not rounded (gh-ocannl-1965)"
+    (roundings ~first_id:10250 ~arm:(fun ~v ~y ~w:_ -> (Ll_test.add_own v v, y)) = 0);
+  p "rrp_selection: a selection of reads that do not narrow is not rounded"
+    (roundings ~first_id:10260 ~arm:(fun ~v:_ ~y:_ ~w -> (w, Ll_test.c 0.)) = 0)

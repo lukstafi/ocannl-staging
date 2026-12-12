@@ -40,3 +40,12 @@ rrp_merge (undecided): the result equals the materialized twin bitwise: true
 rrp_merge (declared virtual): the node is inlined, not materialized: true
 rrp_merge (declared virtual): the result equals the materialized twin bitwise: true
 rrp_merge: the rounding holds the merge-buffer load: true
+rrp_selection: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection: a misplaced rounding would differ in every cell: true
+rrp_selection (undecided): the node is inlined, not materialized: true
+rrp_selection (undecided): the result equals the materialized twin bitwise: true
+rrp_selection (declared virtual): the node is inlined, not materialized: true
+rrp_selection (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection: the inlined selection of f32 reads is rounded once: true
+rrp_selection: a selection over arithmetic is not rounded (gh-ocannl-1965): true
+rrp_selection: a selection of reads that do not narrow is not rounded: true

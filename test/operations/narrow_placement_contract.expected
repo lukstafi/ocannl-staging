@@ -39,6 +39,43 @@ half reduction, read in an f32 slot, materialized: placed as asked: true
 half reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 half reduction, read in an f32 slot, virtual: placed as asked: true
 half reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f32 read: the rounded and the unrounded value differ: true
+half selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+half selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+half selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+half selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+half selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+half selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+half masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+half masked selection, reduced in f32, materialized: placed as asked: true
+half masked selection, reduced in f32, materialized: gives what the precisions predict: true
+half masked selection, reduced in f32, virtual: placed as asked: true
+half masked selection, reduced in f32, virtual: gives what the precisions predict: true
+half selection under a fractional mask: the rounded and the unrounded value differ: true
+half selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+half selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+half selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+half selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+half selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+half selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+half selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+half selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true
 bfloat16 arithmetic: the rounded and the unrounded value differ: true
 bfloat16 arithmetic, read in an f32 slot, materialized: placed as asked: true
 bfloat16 arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
@@ -80,6 +117,43 @@ bfloat16 reduction, read in an f32 slot, materialized: placed as asked: true
 bfloat16 reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 bfloat16 reduction, read in an f32 slot, virtual: placed as asked: true
 bfloat16 reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of an f32 read: the rounded and the unrounded value differ: true
+bfloat16 selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+bfloat16 masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+bfloat16 masked selection, reduced in f32, materialized: placed as asked: true
+bfloat16 masked selection, reduced in f32, materialized: gives what the precisions predict: true
+bfloat16 masked selection, reduced in f32, virtual: placed as asked: true
+bfloat16 masked selection, reduced in f32, virtual: gives what the precisions predict: true
+bfloat16 selection under a fractional mask: the rounded and the unrounded value differ: true
+bfloat16 selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+bfloat16 selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true
 fp8 arithmetic: the rounded and the unrounded value differ: true
 fp8 arithmetic, read in an f32 slot, materialized: placed as asked: true
 fp8 arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
@@ -121,6 +195,43 @@ fp8 reduction, read in an f32 slot, materialized: placed as asked: true
 fp8 reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 fp8 reduction, read in an f32 slot, virtual: placed as asked: true
 fp8 reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of an f32 read: the rounded and the unrounded value differ: true
+fp8 selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+fp8 selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+fp8 selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+fp8 selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+fp8 masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+fp8 masked selection, reduced in f32, materialized: placed as asked: true
+fp8 masked selection, reduced in f32, materialized: gives what the precisions predict: true
+fp8 masked selection, reduced in f32, virtual: placed as asked: true
+fp8 masked selection, reduced in f32, virtual: gives what the precisions predict: true
+fp8 selection under a fractional mask: the rounded and the unrounded value differ: true
+fp8 selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+fp8 selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+fp8 selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+fp8 selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+fp8 selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+fp8 selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true
 half arithmetic: the rounded and the unrounded value differ: true
 half arithmetic, read in an f32 slot, materialized: placed as asked: true
 half arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
@@ -162,6 +273,43 @@ half reduction, read in an f32 slot, materialized: placed as asked: true
 half reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 half reduction, read in an f32 slot, virtual: placed as asked: true
 half reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f32 read: the rounded and the unrounded value differ: true
+half selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+half selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+half selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+half selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+half selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+half selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+half masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+half masked selection, reduced in f32, materialized: placed as asked: true
+half masked selection, reduced in f32, materialized: gives what the precisions predict: true
+half masked selection, reduced in f32, virtual: placed as asked: true
+half masked selection, reduced in f32, virtual: gives what the precisions predict: true
+half selection under a fractional mask: the rounded and the unrounded value differ: true
+half selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+half selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+half selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+half selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+half selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+half selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+half selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+half selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true
 bfloat16 arithmetic: the rounded and the unrounded value differ: true
 bfloat16 arithmetic, read in an f32 slot, materialized: placed as asked: true
 bfloat16 arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
@@ -203,6 +351,43 @@ bfloat16 reduction, read in an f32 slot, materialized: placed as asked: true
 bfloat16 reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 bfloat16 reduction, read in an f32 slot, virtual: placed as asked: true
 bfloat16 reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of an f32 read: the rounded and the unrounded value differ: true
+bfloat16 selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+bfloat16 selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+bfloat16 masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+bfloat16 masked selection, reduced in f32, materialized: placed as asked: true
+bfloat16 masked selection, reduced in f32, materialized: gives what the precisions predict: true
+bfloat16 masked selection, reduced in f32, virtual: placed as asked: true
+bfloat16 masked selection, reduced in f32, virtual: gives what the precisions predict: true
+bfloat16 selection under a fractional mask: the rounded and the unrounded value differ: true
+bfloat16 selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+bfloat16 selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+bfloat16 selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+bfloat16 selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+bfloat16 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true
 fp8 arithmetic: the rounded and the unrounded value differ: true
 fp8 arithmetic, read in an f32 slot, materialized: placed as asked: true
 fp8 arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
@@ -244,6 +429,43 @@ fp8 reduction, read in an f32 slot, materialized: placed as asked: true
 fp8 reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 fp8 reduction, read in an f32 slot, virtual: placed as asked: true
 fp8 reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of an f32 read: the rounded and the unrounded value differ: true
+fp8 selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+fp8 selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+fp8 selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+fp8 selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+fp8 masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+fp8 masked selection, reduced in f32, materialized: placed as asked: true
+fp8 masked selection, reduced in f32, materialized: gives what the precisions predict: true
+fp8 masked selection, reduced in f32, virtual: placed as asked: true
+fp8 masked selection, reduced in f32, virtual: gives what the precisions predict: true
+fp8 selection under a fractional mask: the rounded and the unrounded value differ: true
+fp8 selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+fp8 selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+fp8 selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+fp8 selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+fp8 selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+fp8 selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+fp8 selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+fp8 selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true
 half arithmetic: the rounded and the unrounded value differ: true
 half arithmetic, read in an f32 slot, materialized: placed as asked: true
 half arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
@@ -285,3 +507,40 @@ half reduction, read in an f32 slot, materialized: placed as asked: true
 half reduction, read in an f32 slot, materialized: gives what the precisions predict: true
 half reduction, read in an f32 slot, virtual: placed as asked: true
 half reduction, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f32 read: the rounded and the unrounded value differ: true
+half selection of an f32 read, read in an f32 slot, materialized: placed as asked: true
+half selection of an f32 read, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of an f32 read, read in an f32 slot, virtual: placed as asked: true
+half selection of an f32 read, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f32 read, read in a slot of its own precision, materialized: placed as asked: true
+half selection of an f32 read, read in a slot of its own precision, materialized: gives what the precisions predict: true
+half selection of an f32 read, read in a slot of its own precision, virtual: placed as asked: true
+half selection of an f32 read, read in a slot of its own precision, virtual: gives what the precisions predict: true
+half masked selection, reduced in f32: the rounded and the unrounded sum differ: true
+half masked selection, reduced in f32, materialized: placed as asked: true
+half masked selection, reduced in f32, materialized: gives what the precisions predict: true
+half masked selection, reduced in f32, virtual: placed as asked: true
+half masked selection, reduced in f32, virtual: gives what the precisions predict: true
+half selection under a fractional mask: the rounded and the unrounded value differ: true
+half selection under a fractional mask, read in an f32 slot, materialized: placed as asked: true
+half selection under a fractional mask, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection under a fractional mask, read in an f32 slot, virtual: placed as asked: true
+half selection under a fractional mask, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection under a fractional mask, read in a slot of its own precision, materialized: placed as asked: true
+half selection under a fractional mask, read in a slot of its own precision, materialized: gives what the precisions predict: true
+half selection under a fractional mask, read in a slot of its own precision, virtual: placed as asked: true
+half selection under a fractional mask, read in a slot of its own precision, virtual: gives what the precisions predict: true
+half selection under a fractional mask, read in an f32 slot: both twins placed as asked: true
+half selection under a fractional mask, read in an f32 slot: the virtual twin equals the materialized one: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+half selection of the f32 arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: placed as asked: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: placed as asked: true
+half selection of the virtual arithmetic arm over virtual arithmetic, read in an f32 slot, virtual: gives what the precisions predict: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, materialized: placed as asked: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, materialized: gives what the precisions predict: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, virtual: placed as asked: true
+half selection of an f64 read above a narrow tie, read in an f32 slot, virtual: gives what the precisions predict: true

@@ -1788,6 +1788,16 @@ files.
   `Operation.cast` is an identity, so it rounds nothing.
   The contract does not explain a difference at f32, or one between schedules of one placement: a
   k-blocked schedule's stored partials are the schedule's (`numerics.mli`).
+  **A selection is a read** (gh-ocannl-2811): a virtual narrow node assigned once with a `where`
+  among reads and literals, one of them narrowing, rounds in either placement, since rounding
+  commutes with selection. The inliner decides it (`Low_level.selection_rounding`, at
+  `replay_scope`) and wraps the scope in a `Round_prec`, so the selection still renders at
+  `compute_prec` as the store's does (an f64 arm rounds through f32 under wide compute) and arm
+  simplification cannot erase the decision. `narrowing_read` stays reads-only: its C_syntax pin would
+  render the selection at storage width. Arithmetic in an arm (`max`, `relu` included) and a node
+  assigned more than once stay under the contract above; rounding them is ahrefs/ocannl#2849's
+  question. Pinned by `narrow_placement_contract`'s selection forms and `rounded_read_placement`'s
+  leg 8.
 - **HIP's wide-f16/bf16 d boundary reads coordinates from the accumulator type, not from a
   second fragment type** (gh-ocannl-789, rewired by gh-ocannl-1064; `arrayjit/lib/hip_backend.ml`'s
   `mma_d_boundary_lines`). Under `Fp16_wide`/`Bf16_wide` the uniform arm pairs a `float` accumulator

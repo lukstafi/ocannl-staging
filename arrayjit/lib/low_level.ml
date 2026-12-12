@@ -2632,6 +2632,47 @@ let scope_id_retracts_to_buffer ?retractable_observable_scopes plc (id : scope_i
   && ((not (keeps_observable_scope plc id.tn))
      || Option.exists retractable_observable_scopes ~f:(fun s -> Set.mem s id))
 
+(* gh-ocannl-2811: the precision to round an inlined node's value to, where the node only selects
+   among stored values -- a [Where] whose arms are reads, literals or such selections, one of them a
+   read that does not widen exactly into the node's narrow float -- and assigns once. Rounding
+   commutes with selection, so this is a narrowing read (gh-ocannl-1866): the materialized node's
+   store rounds it, and so must the virtual one, which otherwise holds the unrounded value wherever
+   the backend computes the format wider. The rounding wraps the scope, which keeps the store's
+   evaluation (the selection renders at the compute precision, as the store's does), and is decided
+   here because simplifying the arms can collapse an arm's scope into arithmetic. Arithmetic in an
+   arm, a [Max] or a [Relu] included, is gh-ocannl-1965's: a virtual node computing it stays at its
+   compute precision, and so does one assigned more than once (an accumulation). A plain read is not
+   a selection: {!narrowing_read} has it. *)
+let selection_rounding (id : scope_id) (body : t) : Ops.prec option =
+  let prec = Lazy.force id.tn.Tn.storage_prec in
+  let narrows ~from =
+    (match Ops.prec_family from with Packed_integer -> false | _ -> true)
+    && not (Ops.widens_exactly ~from ~to_:prec)
+  in
+  (* [Some narrowing] for a value selected among stored values, [None] for one computed. *)
+  let rec selected = function
+    | Get (tn, _)
+    | Get_dynamic { tn; _ }
+    | Get_merge_buffer (tn, _)
+    | Get_local { tn; _ }
+    | Local_scope { id = { tn; _ }; _ } ->
+        Some (narrows ~from:(Lazy.force tn.Tn.storage_prec))
+    | Unop (Round_prec, (_, from)) -> Some (narrows ~from)
+    | Constant _ | Constant_bits _ -> Some false
+    | Unop (Identity, (v, _)) | Binop (Arg1, (v, _), _) | Binop (Arg2, _, (v, _)) -> selected v
+    | Ternop (Where, _, (a, _), (b, _)) -> Option.map2 (selected a) (selected b) ~f:( || )
+    | _ -> None
+  in
+  let rec selection = function
+    | Unop (Identity, (v, _)) | Binop (Arg1, (v, _), _) | Binop (Arg2, _, (v, _)) -> selection v
+    | Ternop (Where, _, _, _) as v -> Option.value (selected v) ~default:false
+    | _ -> false
+  in
+  match nonempty_stmts body with
+  | [ Set_local (id', v) ] when equal_scope_id id id' && Ops.is_narrow_float prec && selection v ->
+      Some prec
+  | _ -> None
+
 (* gh-ocannl-2258, gh-ocannl-2551: [Local_scope] binders living directly in a statement's scalar
    expression (outside any nested [Local_scope] body). [C_syntax.pp_local_defs] declares them in the
    containing statement's shared block and orders their dependencies, so sibling operands of the
@@ -5034,7 +5075,10 @@ let virtual_llc ?(fresh_symbol = Indexing.get_symbol) ?(fresh_scope = get_scope)
   in
   let replay_scope (id : scope_id) orig_indices body =
     if can_retract_observable_scope id.tn then Hash_set.add retractable_observable_scopes id;
-    Local_scope { id; body; orig_indices; mint = Inlined_computation }
+    let scope = Local_scope { id; body; orig_indices; mint = Inlined_computation } in
+    match selection_rounding id body with
+    | Some prec -> Unop (Ops.Round_prec, (scope, prec))
+    | None -> scope
   in
   (* gh-ocannl-2493, gh-ocannl-2510: a shared-loop capture leaves later candidates in [store_pf], so
      an earlier candidate's stored template can retain a [Get] of a later virtual candidate. Expand
@@ -14613,8 +14657,15 @@ let instantiate_at_synthetic_read ~(placements : Tn.Placements.t) ~static_indice
           (Hashtbl.create (module Tnode))
           ~input_scopes:(Set.empty (module Scope_id))
           ~static_indices:(static_indices @ List.rev !reader)
-          (Set_local
-             (sink, Local_scope { id; body; orig_indices = call_args; mint = Inlined_computation })))
+          (let scope =
+             Local_scope { id; body; orig_indices = call_args; mint = Inlined_computation }
+           in
+           (* The rounding [replay_scope] wraps the emitted read in. *)
+           Set_local
+             ( sink,
+               match selection_rounding id body with
+               | Some prec -> Unop (Ops.Round_prec, (scope, prec))
+               | None -> scope )))
   with Utils.User_error m | Invalid_argument m | Failure m -> Error m
 
 (* gh-ocannl-637, gh-ocannl-1011: the modeled op count of one read of a flip candidate — the cost
