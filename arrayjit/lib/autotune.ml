@@ -6766,6 +6766,16 @@ module Make (D : Driver) = struct
      the transform), so the callers keep their post-codegen check, on [routine.segments]. *)
   type gated_compile = Compiled of compiled | Duplicate of string | Failed of Outcome.failure
 
+  (* How one candidate attempt of a search ended. [Timed]: admitted, at that time. The rest are not
+     ranked; the staffed sweep (gh-ocannl-1138) tells two of them apart. [Dedup]: deduplicated
+     before codegen, with the time its twin was admitted at, if it was. [Declined]: refused by its
+     compile, or by a run that wrote nothing, so it is retried without its staff. [Unranked]:
+     anything else -- not attempted, pruned, not dispatched, hopeless, stopped, or a refused
+     window. *)
+  type attempt = Timed of (compiled * float) | Dedup of float option | Declined | Unranked
+
+  let timed_of = function Timed r -> Some r | Dedup _ | Declined | Unranked -> None
+
   let compile_candidate_gated ?name ?label ?seen ?(on_privatize_drops = fun _ -> ())
       ?(keep_code = fun (_ : D.code) -> ()) ?lowering ~static_indices ~base_opt ~canon ~limits
       ~is_gpu ~is_cpu ~provenance ctx comp bindings spec : gated_compile =
@@ -10058,11 +10068,9 @@ module Make (D : Driver) = struct
           (* A timed candidate's run failure, its decline already recorded. In every case the
              candidate is released (gh-ocannl-550): one that failed to run is as dead as one that
              lost, and an out-of-memory decline is exactly when the freed buffers are worth most. *)
-          let settle_run_failure ?(on_no_writes = fun () -> ()) c ~candidate
-              (failure : Outcome.failure) =
+          let settle_run_failure c ~candidate (failure : Outcome.failure) =
             match failure with
             | Classified { execution_effect = Outcome.No_device_writes; _ } ->
-                on_no_writes ();
                 (* [D.dispatch] marks a routine executed before the later [sync] can report an
                    asynchronous failure. A rejection the backend proved wrote nothing withdraws that
                    claim, so the next candidate compiled in this lineage does not wait on a routine
@@ -10166,11 +10174,6 @@ module Make (D : Driver) = struct
          candidates also reach [try_spec] without appearing in a seed list, and counting only
          seeds in the denominator would let [mma_timed] exceed [mma_candidates] on a
          multi-segment routine. *)
-            (* gh-ocannl-1138: how the last attempt that returned no timing ended, for the staffed
-         sweep: a refusal ([`Declined], a compile or run decline that wrote nothing) is retried
-         without its staff, and a dedup carries the time its code was already measured at, if
-         it was. *)
-            let last_attempt = ref `Other in
             (* gh-ocannl-1697: the depth the last candidate timing window settled at, from its own
                call record (a contention retry's last), for [timed_depth_by_digest]; beside it
                (gh-ocannl-2523), the settle exit for calibration TSV rows. *)
@@ -10202,8 +10205,8 @@ module Make (D : Driver) = struct
                completed one does. The untuned floors are exempt from all three ([floor]): the
                seeded untuned plan (gh-ocannl-1388) and the default-pipeline seed, so a cut search
                has measured what the caller ships without tuning and crowns nothing slower. A
-               skipped spec leaves [last_attempt] at [`Other]: the staffed sweep must neither retry
-               it bare nor rank a stale dedup time for it. *)
+               skipped spec's attempt is [Unranked]: the staffed sweep must neither retry it bare
+               nor rank a stale dedup time for it. *)
             let budget_spent = ref false in
             let spend_budget ~b ~elapsed reason =
               budget_spent := true;
@@ -10317,9 +10320,8 @@ module Make (D : Driver) = struct
                     `Timed (apply_measurement_seam ~label ~digest:c.digest_after timing_result)
                 | (`Stopped | `Hopeless _) as other -> other)
             in
-            let try_spec ?(hopeless_against = fun () -> None) ?hopeless_ratio:ratio ?prior_depth
-                spec =
-              last_attempt := `Other;
+            let compile_and_time ?(hopeless_against = fun () -> None) ?hopeless_ratio:ratio
+                ?prior_depth spec =
               Seam.get on_candidate_attempt (spec_label spec);
               let pruned_by_bound =
                 bound_prunable spec
@@ -10332,7 +10334,7 @@ module Make (D : Driver) = struct
                 logf "%s: BOUND-PRUNED (floor %.4f ms >= best %.4f ms)" (spec_label spec)
                   (Option.value_exn (Lazy.force floor_bound_ms))
                   (snd !best_so_far);
-                None)
+                Unranked)
               else (
                 (* Counted only past the pruning gate: [mma_candidates]' contract is candidates put
                    through candidate compilation, and a bound-pruned sketch never was. *)
@@ -10382,10 +10384,10 @@ module Make (D : Driver) = struct
                        only, and its identical twin, timed or refused, is the one the search reasons
                        about. *)
                     attribute digest_after;
-                    last_attempt := `Dedup (Hashtbl.find timed_ms_by_digest digest_after);
+                    let twin_ms = Hashtbl.find timed_ms_by_digest digest_after in
                     logf "%s: dedup before codegen (digest %s)" (spec_label spec)
                       (dshort digest_after);
-                    None
+                    Dedup twin_ms
                 | Failed (Outcome.Classified classified as failure) when is_not_dispatched failure
                   ->
                     (* Degenerated to the serial form (gh-ocannl-532), refused before codegen; the
@@ -10395,15 +10397,14 @@ module Make (D : Driver) = struct
                     logf "%s: NOT DISPATCHED, binds no hardware dimension, refused before codegen"
                       (spec_label spec);
                     record_decline declines classified;
-                    None
+                    Unranked
                 | Failed (Outcome.Classified classified) ->
                     (* A candidate refused for device memory is that candidate's decline: the
                        footprint question was the baseline's to answer (gh-ocannl-1493). *)
                     record_decline declines classified;
-                    last_attempt := `Declined;
                     logf "%s: FAILED at %s %s" (spec_label spec) (phase_label classified.phase)
                       (Outcome.detail_of_cause classified.cause);
-                    None
+                    Declined
                 | Failed (Outcome.Fatal fatal) -> emit_partial_and_raise fatal
                 | Compiled c ->
                     pending := Some c;
@@ -10423,7 +10424,7 @@ module Make (D : Driver) = struct
                              "%s shipped kernels binding no hardware dimension (gh-ocannl-532)"
                              (spec_label spec));
                       release_candidate c;
-                      None)
+                      Unranked)
                     else (
                       Hash_set.add seen c.digest_after;
                       if Hash_set.mem departed_digests c.digest_after then
@@ -10473,7 +10474,7 @@ module Make (D : Driver) = struct
                             (Option.value ratio ~default:hopeless_ratio)
                             (dshort c.digest_after);
                           release_candidate c;
-                          None
+                          Unranked
                       | Ok `Stopped ->
                           (* The budget passed during this candidate's timing: it is not ranked, and
                              a later floor of the same digest must compile and time afresh rather
@@ -10482,7 +10483,7 @@ module Make (D : Driver) = struct
                           logf "%s: NOT TIMED, the budget passed during its timing (digest %s)"
                             (spec_label spec) (dshort c.digest_after);
                           release_candidate c;
-                          None
+                          Unranked
                       | Ok (`Timed timing_result)
                         when Option.is_none (admitted_timing_ms timing_result) ->
                           (* The historical [timings_contended] counter covers every unusable timing
@@ -10512,7 +10513,7 @@ module Make (D : Driver) = struct
                               emit_calibration ~backend ~device ~limits
                                 ~routine:(Lazy.force routine_name) ~label:(spec_label spec)
                                 ~digest:c.digest_after ~settle ~timing_result c.all_opts);
-                          None
+                          Unranked
                       | Ok (`Timed timing_result) ->
                           (* gh-ocannl-1326: the timing is all a candidate is for, the
                              incumbent-to-be included, so its buffers go before anything else
@@ -10614,19 +10615,18 @@ module Make (D : Driver) = struct
                             grid_serial_timed :=
                               { grid_label = spec_label spec; grid_ms = ms; grid_record = grid }
                               :: !grid_serial_timed;
-                          Some (c, ms)
+                          Timed (c, ms)
                       | Error (Outcome.Classified classified as failure) ->
                           record_decline declines classified;
                           logf "%s: RUN FAILED at %s %s" (spec_label spec)
                             (phase_label classified.phase)
                             (Outcome.detail_of_cause classified.cause);
-                          settle_run_failure
-                            ~on_no_writes:(fun () -> last_attempt := `Declined)
-                            c ~candidate:(spec_label spec) failure;
-                          None
+                          settle_run_failure c ~candidate:(spec_label spec) failure;
+                          (* [settle_run_failure] returns only for a run that wrote nothing. *)
+                          Declined
                       | Error (Outcome.Fatal _ as failure) ->
                           settle_run_failure c ~candidate:(spec_label spec) failure;
-                          None))
+                          Unranked))
             in
             (* gh-ocannl-550: the per-candidate allocation census, on the same [autotune_log] stream
                as the candidate lines it follows, so a growth curve can be read against the classes
@@ -10637,8 +10637,8 @@ module Make (D : Driver) = struct
                accounting, which the census does not replace: it covers pools the shared seam does
                not allocate (the merge buffer) and, on [cc], counts host allocations whose GC
                finalizer has not yet run. *)
-            let try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec =
-              let result = try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec in
+            let compile_and_time_censused ?hopeless_against ?hopeless_ratio ?prior_depth spec =
+              let result = compile_and_time ?hopeless_against ?hopeless_ratio ?prior_depth spec in
               (* Gated explicitly, not just by [logf]: [logf]'s arguments are evaluated whether or
                  not the flag is on, and both readings here fold a hashtable. *)
               if log_enabled () then
@@ -10697,9 +10697,8 @@ module Make (D : Driver) = struct
                itself and raises -- is in the closing record's [attempts]. *)
             let try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec =
               check_abandon ();
-              if not (budget_allows ~what:(spec_label spec) ~floor:(budget_floor spec)) then (
-                last_attempt := `Other;
-                None)
+              if not (budget_allows ~what:(spec_label spec) ~floor:(budget_floor spec)) then
+                Unranked
               else (
                 Int.incr progress_attempts;
                 Int.incr progress_tried;
@@ -10708,7 +10707,7 @@ module Make (D : Driver) = struct
                 if progress_enabled () then
                   progress_line "candidate"
                     (Printf.sprintf "%s attempt=%S" (progress_where ()) (spec_label spec));
-                try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec)
+                compile_and_time_censused ?hopeless_against ?hopeless_ratio ?prior_depth spec)
             in
             (* The search's seeds for each lowering it seeds ({!search_seeding}, gh-ocannl-1490):
                the family seeds, then the coalesced layout's branch beside them (gh-ocannl-1165) —
@@ -10971,7 +10970,9 @@ module Make (D : Driver) = struct
                   None
             in
             let run_seed spec =
-              let result = try_spec ~hopeless_against:(seed_hopeless_against spec) spec in
+              let result =
+                timed_of (try_spec ~hopeless_against:(seed_hopeless_against spec) spec)
+              in
               (match (spec, result) with
               | Fiss (F_sketch { entries = [ (key, p) ]; fine; _ }), Some (_, ms) ->
                   fiss_single_results := (key, fine, (p, ms)) :: !fiss_single_results
@@ -11206,34 +11207,27 @@ module Make (D : Driver) = struct
                       | _ -> (
                           let spec = single key staff p in
                           match try_single spec with
-                          | Some (((c : compiled), ms) as r) ->
+                          | Timed (((c : compiled), ms) as r) ->
                               admit r;
                               staff_admitted := true;
                               Some (p, ms, Some (spec, Some c.digest_after))
-                          | None -> (
-                              match !last_attempt with
-                              | `Dedup (Some ms) ->
-                                  staff_admitted := true;
-                                  Some (p, ms, Some (spec, None))
-                              | `Declined when (not (List.is_empty staff)) && not !staff_admitted ->
-                                  Option.iter fallbacks ~f:Int.incr;
-                                  logf "%s: refused with its staff; retrying it bare"
-                                    (spec_label spec);
-                                  let bare_spec = single key [] p in
-                                  (match try_single bare_spec with
-                                  | Some (((c : compiled), ms) as r) ->
-                                      admit r;
-                                      bare :=
-                                        (p, ms, Some (bare_spec, Some c.digest_after)) :: !bare
-                                  | None -> (
-                                      (* A bare twin already timed under its digest still ranks
-                                         (Codex P2 on PR #1215). *)
-                                      match !last_attempt with
-                                      | `Dedup (Some ms) ->
-                                          bare := (p, ms, Some (bare_spec, None)) :: !bare
-                                      | _ -> ()));
-                                  None
-                              | _ -> None)))
+                          | Dedup (Some ms) ->
+                              staff_admitted := true;
+                              Some (p, ms, Some (spec, None))
+                          | Declined when (not (List.is_empty staff)) && not !staff_admitted ->
+                              Option.iter fallbacks ~f:Int.incr;
+                              logf "%s: refused with its staff; retrying it bare" (spec_label spec);
+                              let bare_spec = single key [] p in
+                              (match try_single bare_spec with
+                              | Timed (((c : compiled), ms) as r) ->
+                                  admit r;
+                                  bare := (p, ms, Some (bare_spec, Some c.digest_after)) :: !bare
+                              (* A bare twin already timed under its digest still ranks (Codex P2 on
+                                 PR #1215). *)
+                              | Dedup (Some ms) -> bare := (p, ms, Some (bare_spec, None)) :: !bare
+                              | Dedup None | Declined | Unranked -> ());
+                              None
+                          | Dedup None | Declined | Unranked -> None))
                 in
                 let by_time (_, a, _) (_, b, _) = Float.compare a b in
                 (* gh-ocannl-1698: whether [challenger] (read [ms] on [src]) beats the incumbent
@@ -11535,13 +11529,11 @@ module Make (D : Driver) = struct
                                   ~hopeless_ratio:seeded_hopeless_ratio
                                   ?prior_depth:(seeded_depth ()) spec
                               with
-                              | Some ((_, ms) as r) ->
+                              | Timed ((_, ms) as r) ->
                                   admit r;
                                   Some (derived, ms)
-                              | None -> (
-                                  match !last_attempt with
-                                  | `Dedup (Some ms) -> Some (derived, ms)
-                                  | _ -> None)))
+                              | Dedup (Some ms) -> Some (derived, ms)
+                              | Dedup None | Declined | Unranked -> None))
                   in
                   match List.min_elt results ~compare:(fun (_, a) (_, b) -> Float.compare a b) with
                   | Some (derived, ms)
@@ -11617,7 +11609,7 @@ module Make (D : Driver) = struct
                     seeded_retried := true;
                     logf "%s: its window was refused; retrying the seeded plan once"
                       (spec_label spec);
-                    Option.iter (try_spec spec) ~f:admit))
+                    Option.iter (timed_of (try_spec spec)) ~f:admit))
             in
             (* Its own phase, with no total announced: a bare retry or a start choice outside the
                menu adds an attempt, and a start choice already timed takes one away (Codex P2 on PR
@@ -11721,7 +11713,7 @@ module Make (D : Driver) = struct
             in
             let try_composite ~fine entries =
               Option.map
-                (try_spec (composite_spec ~fine entries))
+                (timed_of (try_spec (composite_spec ~fine entries)))
                 ~f:(fun (((c : compiled), ms) as r) ->
                   admit r;
                   (entries, fine, ms, Some c.digest_after))
@@ -11787,7 +11779,9 @@ module Make (D : Driver) = struct
             if eligible_now then
               if staffed && Option.is_some !sr_running_ms then sr_composite_timed := true
               else
-                Option.iter (try_spec (Fiss (F_split { sites = recombined; staff = [] }))) ~f:admit;
+                Option.iter
+                  (timed_of (try_spec (Fiss (F_split { sites = recombined; staff = [] }))))
+                  ~f:admit;
             (* The composite playoff (gh-ocannl-1166), after every recombination composite so the
                [playoff] progress phase holds only its windows: starting from the faster timed
                composite, each key in turn tries its near-tie singles in the composite's place, and
@@ -12056,7 +12050,7 @@ module Make (D : Driver) = struct
               in
               List.iter cands ~f:(fun spec ->
                   Option.iter
-                    (try_spec ~hopeless_against:round_hopeless_against spec)
+                    (timed_of (try_spec ~hopeless_against:round_hopeless_against spec))
                     ~f:round_admit);
               match !round with
               | [] -> continue_ := false
