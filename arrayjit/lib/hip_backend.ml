@@ -124,7 +124,7 @@ module Slab = struct
         (* gh-ocannl-1326: typed here, where the refused size is known, so that every allocation
            site reports one backend-independent shape ([Schedule_outcome.protect] classifies it). *)
         let free =
-          try Some (fst (H.Device.get_free_and_total_mem ())) with H.Hip_error _ -> None
+          try Some (fst (H.Device.get_free_and_total_mem ())) with _ -> None
         in
         raise
           (Schedule_outcome.Device_memory_exhausted
@@ -1904,7 +1904,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
       try launch ()
       with exn when is_out_of_memory exn ->
         let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-        let free, total = try H.Device.get_free_and_total_mem () with H.Hip_error _ -> (-1, -1) in
+        let free, total = try H.Device.get_free_and_total_mem () with _ -> (-1, -1) in
         let give_up = List.is_empty pauses in
         Stdio.eprintf
           "hip: %s %s was refused device memory (HIP_ERROR_OUT_OF_MEMORY): %s, with %d of %d B \
@@ -2167,7 +2167,7 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
             H.Graph.end_capture device.runner
           with exn ->
             (* Terminate the capture before propagating, else the stream stays in capture mode. *)
-            (try H.Graph.destroy (H.Graph.end_capture device.runner) with H.Hip_error _ -> ());
+            (try H.Graph.destroy (H.Graph.end_capture device.runner) with _ -> ());
             raise exn
         in
         (* Instantiation gets the launches' back-off too: on CUDA it is where a graph's kernels

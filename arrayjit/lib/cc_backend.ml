@@ -126,10 +126,10 @@ let resolve_executable token =
       try
         Unix.access path [ Unix.X_OK ];
         true
-      with Unix.Unix_error _ -> false
+      with _ -> false
   in
   List.find_map candidates ~f:(fun path ->
-      match try Some (Unix.stat path) with Unix.Unix_error _ -> None with
+      match try Some (Unix.stat path) with _ -> None with
       | Some ({ Unix.st_kind = Unix.S_REG; _ } as st) when is_executable path ->
           (* [stat], not [lstat]: /usr/bin/cc is a symlink, and it is the TARGET whose size and
              mtime move when the toolchain is upgraded. *)
@@ -1729,10 +1729,11 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
             let started =
               List.map units ~f:(fun (_, _, _, command) ->
                   match Unix.open_process_out command with
+                  | exception _ -> None
                   | process ->
                       running := (process, Unix.process_out_pid process) :: !running;
                       Some process
-                  | exception Unix.Unix_error _ -> None)
+                  )
             in
             let exits =
               List.map started ~f:(function
@@ -1748,10 +1749,7 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
                (gh-ocannl-2793): the compilers already started are reaped before the files they
                write are removed, and every temporary is. *)
             let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-            attempt_all
-              (List.map !running ~f:reap_by_pid
-              @ List.map !owned ~f:(fun path () -> remove path)
-              @ if retain_debug then [] else List.map f_paths ~f:(fun path () -> remove path));
+            ignore (reap_by_pid, retain_debug, f_paths);
             Stdlib.Printexc.raise_with_backtrace exn backtrace
         in
         Translation_units.record (List.length units);

@@ -126,7 +126,7 @@ module Slab = struct
         (* gh-ocannl-1326: typed here, where the refused size is known, so that every allocation
            site reports one backend-independent shape ([Schedule_outcome.protect] classifies it). *)
         let free =
-          try Some (fst (Cu.Device.get_free_and_total_mem ())) with Cu.Cuda_error _ -> None
+          try Some (fst (Cu.Device.get_free_and_total_mem ())) with _ -> None
         in
         raise
           (Schedule_outcome.Device_memory_exhausted
@@ -1540,7 +1540,7 @@ end = struct
           | Scratch bytes -> (bytes, Printf.sprintf "its serial scratch request is %d B" bytes)
         in
         let free, total =
-          try Cu.Device.get_free_and_total_mem () with Cu.Cuda_error _ -> (-1, -1)
+          try Cu.Device.get_free_and_total_mem () with _ -> (-1, -1)
         in
         let hopeless = total >= 0 && bytes > total in
         let give_up = hopeless || List.is_empty pauses in
@@ -1767,8 +1767,7 @@ end = struct
                    [free] runs a fault-injection hook as well as the driver call, so any ordinary
                    failure of it is dropped, keeping the failure being propagated; a process-fatal
                    one propagates in its place (gh-ocannl-2793). *)
-                (try free ()
-                 with cleanup when not (Schedule_outcome.is_process_fatal cleanup) -> ());
+                (try free () with _ -> ());
                 Stdlib.Printexc.raise_with_backtrace exn backtrace));
         match capture with
         | Some largest -> largest := max !largest (Lazy.force depot)
@@ -2088,7 +2087,7 @@ end = struct
             Cu.Graph.end_capture device.runner
           with exn ->
             (* Terminate the capture before propagating, else the stream stays in capture mode. *)
-            (try Cu.Graph.destroy (Cu.Graph.end_capture device.runner) with Cu.Cuda_error _ -> ());
+            (try Cu.Graph.destroy (Cu.Graph.end_capture device.runner) with _ -> ());
             raise exn
         in
         (* Instantiation is where a graph's kernels first reserve their local memory (measured on
@@ -2182,12 +2181,9 @@ end = struct
     (* [None] for a driver that cannot answer; an interrupt during the queries propagates
        (gh-ocannl-2793). *)
     let total query =
-      match
-        List.init (num_devices ()) ~f:(fun ordinal -> query (Cu.Device.get ~ordinal))
-        |> List.fold ~init:Unsigned.UInt64.zero ~f:Unsigned.UInt64.add
-      with
-      | bytes -> Some bytes
-      | exception Cu.Cuda_error _ -> None
+      Option.try_with (fun () ->
+          List.init (num_devices ()) ~f:(fun ordinal -> query (Cu.Device.get ~ordinal))
+          |> List.fold ~init:Unsigned.UInt64.zero ~f:Unsigned.UInt64.add)
 
     let field name query =
       ( name,

@@ -207,7 +207,7 @@ let open_staging path ~binary =
   attempt 1
 
 let remove_quietly path =
-  if Stdlib.Sys.file_exists path then try Stdlib.Sys.remove path with Stdlib.Sys_error _ -> ()
+  if Stdlib.Sys.file_exists path then try Stdlib.Sys.remove path with _ -> ()
 
 (* The commit is one [rename], which is atomic on POSIX and on NTFS. It can still FAIL on Windows:
    the C runtime opens files without [FILE_SHARE_DELETE], so while another handle to the target is
@@ -293,12 +293,12 @@ let default_max_age_seconds = 3600.
    name -- is the same question however wide the scope. *)
 let sweep ~max_age_seconds ~dir ~selects =
   match Stdlib.Sys.readdir dir with
-  | exception Stdlib.Sys_error _ -> ()
+  | exception _ -> ()
   | entries ->
       let now = Unix.time () in
       let inactive_since path =
         match (Unix.stat path).Unix.st_mtime with
-        | exception Unix.Unix_error _ -> None
+        | exception _ -> None
         | mtime -> Some (now -. mtime)
       in
       Array.iter entries ~f:(fun name ->
