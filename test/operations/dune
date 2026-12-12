@@ -18093,14 +18093,13 @@
   (pps ppx_here ppx_ocannl)))
 
 ; Row G10 (gh-ocannl-2666): Split_reduce over two copies of one reduction loop, a static copy then a
-; scatter copy, keeps the scatter's partials zeroing. Hand-built IR, no compile; backend-uniform.
+; scatter copy, keeps the scatter's partials zeroing before the scatter. Hand-built IR, no compile.
 
 (test
+ ; ocannl-backend: none -- applies a schedule to hand-built IR and inspects it; compiles nothing.
  (name split_reduce_copy_forms)
  (package neural_nets_lib)
- (deps
-  ocannl_config
-  (env_var OCANNL_BACKEND))
+ (deps ocannl_config)
  (modules split_reduce_copy_forms)
  (libraries base ocannl arrayjit.verdict ll_test)
  (preprocess

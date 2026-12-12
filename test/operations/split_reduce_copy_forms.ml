@@ -8,8 +8,9 @@
    nothing.
 
    Row G10 (gh-ocannl-2666) lifted the two forms into functions returning what they place; this pins
-   that the zeroing a scatter copy needs survives a later static copy, as it did before the lift.
-   The program is the post-unroll form itself, so no guard folding is involved. *)
+   that the zeroing a scatter copy needs survives a later static copy, ahead of the statement
+   holding the scatter, as it did before the lift. The program is the post-unroll form itself, so no
+   guard folding is involved. *)
 
 open Base
 open Ocannl.Operation.DSL_modules
@@ -64,14 +65,24 @@ let () =
   p "the program holds two copies of the reduction loop" (count_loops k opt.LL.llc = 2);
   let op, _, _, _ = Sched.split_reduce ~axis:k ~target ~num_blocks:2 in
   let split = Sched.apply_classified [ op ] opt in
-  let stmts = LL.flat_lines [ split.LL.llc ] in
+  (* Top-level statements with their positions: the zeroing must run before the statement whose
+     scatter accumulates into the partials it zeroes. *)
+  let stmts = List.mapi (LL.flat_lines [ split.LL.llc ]) ~f:(fun pos stmt -> (pos, stmt)) in
   let zeroed =
-    List.filter_map stmts ~f:(function LL.Zero_out tn when partials tn -> Some tn | _ -> None)
+    List.filter_map stmts ~f:(function
+      | pos, LL.Zero_out tn when partials tn -> Some (pos, tn)
+      | _ -> None)
   in
-  let scattered = ref [] in
-  walk split.LL.llc ~on_stmt:(function
-    | LL.Set_dynamic { tn; _ } when partials tn -> scattered := tn :: !scattered
-    | _ -> ());
-  p "the scatter copy is redirected into one partials node" (List.length !scattered = 1);
-  p "that partials node is zeroed at statement level, before its scatter"
-    (match (zeroed, !scattered) with [ z ], [ s ] -> Tn.equal z s | _ -> false)
+  let scattered =
+    List.concat_map stmts ~f:(fun (pos, stmt) ->
+        let found = ref [] in
+        walk stmt ~on_stmt:(function
+          | LL.Set_dynamic { tn; _ } when partials tn -> found := (pos, tn) :: !found
+          | _ -> ());
+        !found)
+  in
+  p "the scatter copy is redirected into one partials node" (List.length scattered = 1);
+  p "that partials node is zeroed at statement level, before the statement holding its scatter"
+    (match (zeroed, scattered) with
+    | [ (zpos, z) ], [ (spos, s) ] -> Tn.equal z s && zpos < spos
+    | _ -> false)
