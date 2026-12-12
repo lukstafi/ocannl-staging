@@ -589,6 +589,15 @@ let add_mentions index ~vars ~key ~empty =
   Set.fold vars ~init:index ~f:(fun index w ->
       Map.update index w ~f:(fun s -> Set.add (Option.value s ~default:empty) key))
 
+let mentioning index v ~empty = Option.value (Map.find index v) ~default:empty
+
+(* The entries solutions visited since the last reset, reported by [Shape.registration_counts]. *)
+let subst_visit_count = ref 0
+[@@mutation_serial.exempt "a work counter of solution substitution, not inference state"]
+
+let subst_visits () = !subst_visit_count
+let reset_subst_visits () = subst_visit_count := 0
+
 (* Sealed entry store (gh-ocannl-2679, gh-ocannl-2634): [dim_entry] and [row_entry] are [private],
    so no site outside this module can construct a [Bounds_dim]/[Bounds_row] directly, raise
    [is_in_param] without propagating down [res], add a [res] link under a flagged entry without
@@ -599,11 +608,13 @@ let add_mentions index ~vars ~key ~empty =
    is keyed (gh-ocannl-2738): [solve_*], [update_*_bounds] and [add_dim_uniq_constr_unless] take
    [~key] and read the entry they rewrite from under that key, so none of them writes one variable's
    entry under another key, dropping its [is_in_param], [has_uniq_constr_unless] or bound links. The
-   entry-level [solved_*], [update_row_entry] and [subst_*_bounds_links] serve whole-map rewrites
-   and views of an entry that are not written back. [environment] and its maps stay writable, so a
-   map rebuilt directly ([Utils.Tree_map] over [dim_env]/[row_env], installed by a record update)
-   relies on its caller to keep each entry under its own key and to reindex what it changed, as
-   {!visit_entries} does. *)
+   entry-level [update_row_entry] serves views of an entry that are not written back. [environment]
+   is [private] and its maps abstract (gh-ocannl-2814), so no site outside this module rebuilds a
+   map or installs one by a record update. A solution's visits rebuild each visited entry from the
+   entry they read, under its own key -- the caller supplies only the substitution of the values an
+   entry holds and what the rewrite emits, so it cannot hand one variable's flags or links to
+   another -- and reindex what they changed; the two whole-map rewrites
+   ([map_env_draw_coefficients], [populate_dim_proj_in_solved]) change nothing the index records. *)
 module Bounds_env : sig
   (** An entry implements inequalities [res ⊑ v ⊑ opnd] and/or an equality [v = solved]. [res] and
       [opnd] must be sorted using the [@@deriving compare] comparison. *)
@@ -632,17 +643,22 @@ module Bounds_env : sig
       }
   [@@deriving sexp_of, equal]
 
-  type dim_env = (dim_var, dim_entry) Utils.Tree_map.t
-  type row_env = (row_var, row_entry) Utils.Tree_map.t
+  type dim_env
+  type row_env
 
   val find_dim : dim_env -> dim_var -> dim_entry option
   val find_row : row_env -> row_var -> row_entry option
-  val dim_entry_mentions : dim_entry -> dim_var_set
+
+  val dim_bindings : dim_env -> (dim_var * dim_entry) list
+  (** The entries in key order. *)
+
+  val row_bindings : row_env -> (row_var * row_entry) list
+  (** The entries in key order. *)
+
   val row_entry_dim_mentions : row_entry -> dim_var_set
-  val row_entry_row_mentions : row_entry -> row_var_set
   val drop_origin : dim_entry -> dim_entry
 
-  type environment = {
+  type environment = private {
     dim_env : dim_env;
     row_env : row_env;
     discardable_vars : dim_var_set;
@@ -658,14 +674,81 @@ module Bounds_env : sig
   }
   [@@deriving sexp_of]
 
-  val solved_dim : dim -> dim_entry
-  val solved_row : t -> row_entry
+  val empty_env : environment
+
+  val bindings_unchanged : environment -> environment -> bool
+  (** The fixpoint test of [solve_inequalities]: whether the two environments hold equal bindings,
+      up to their entries' origins -- a pass can rebuild equal bindings, and an origin alone is no
+      progress. Exact for an [after] derived from [before] by this module's writers. *)
+
+  val set_param_dims : environment -> param_provenance Map.M(Dim_var).t -> environment
+  val set_param_rows : environment -> param_provenance Map.M(Row_var).t -> environment
+
+  val add_zero_permission_sets :
+    environment ->
+    discardable_vars:dim_var_set ->
+    emptiable_vars:dim_var_set ->
+    non_zero_vars:dim_var_set ->
+    environment
+  (** Adds to the zero permissions, every [discardable_vars] member also to [emptiable_vars]. *)
 
   val solve_dim : environment -> key:dim_var -> dim -> environment
-  (** Records [key = value], replacing whatever entry [key] had. *)
+  (** Records the solution [key = value], replacing whatever entry [key] had, after its visits
+      ({!visit_dims_for_dim}, {!visit_rows_for_dim}) substituted [key] in every entry mentioning it:
+      the index buckets of [key] itself are dropped. *)
 
   val solve_row : environment -> key:row_var -> t -> environment
-  (** Records [key = value], replacing whatever entry [key] had. *)
+  (** Records the solution [key = value], replacing whatever entry [key] had, after its visit
+      ({!visit_rows_for_row}) substituted [key] in every entry mentioning it: the index bucket of
+      [key] itself is dropped. *)
+
+  type 'v link_removal = { had_res : bool; res : 'v list; had_opnd : bool; opnd : 'v list }
+  (** What a solution's visit took out of a bounds entry's links: whether [res] / [opnd] held the
+      solved variable, and the links left. *)
+
+  val visit_dims_for_dim :
+    whole:bool ->
+    environment ->
+    dim_var ->
+    subst:(dim -> dim) ->
+    emit:(dim_entry -> dim_var link_removal -> 'c list) ->
+    environment * 'c list
+  (** The dimension solution [v := ...]'s visit of the dim entries mentioning [v] and the pending
+      ones (every entry under [~whole]). Each is rebuilt from itself, under its own key: [subst]
+      maps a solved value or a bounds entry's [glb], and [v] leaves a bounds entry's links; [emit]
+      reads the bounds entry before the rewrite and the links it lost, and returns the constraints
+      the rewrite emits. Returns the environment with the visited entries reindexed, and the emitted
+      constraints, the later entry's first. *)
+
+  val visit_rows_for_dim :
+    whole:bool ->
+    environment ->
+    dim_var ->
+    subst:(t -> t) ->
+    subst_constr:
+      (key:row_var -> origin:constraint_origin list -> row_constraint -> row_constraint * 'c list) ->
+    environment * 'c list
+  (** {!visit_dims_for_dim}'s counterpart over the row entries: [subst] maps a solved row or a
+      bounds entry's [glb], and [subst_constr] a bounds entry's constraint, returning what it emits.
+      A dimension solution leaves the row links as they are. *)
+
+  val visit_rows_for_row :
+    whole:bool ->
+    environment ->
+    row_var ->
+    subst:(t -> t) ->
+    emit:(row_entry -> row_var link_removal -> 'c list) ->
+    environment * 'c list
+  (** The row solution [v := ...]'s visit of the row entries mentioning [v] (every entry under
+      [~whole]), as {!visit_dims_for_dim}. *)
+
+  val map_draw_row_constraint :
+    f:(int Utils.safe_lazy -> int Utils.safe_lazy) -> row_constraint -> row_constraint
+
+  val map_env_draw_coefficients :
+    f:(int Utils.safe_lazy -> int Utils.safe_lazy) -> environment -> environment
+
+  val populate_dim_proj_in_solved : environment -> environment
 
   val set_fresh_dim :
     environment ->
@@ -705,12 +788,6 @@ module Bounds_env : sig
   (** Adds [unless_set] to [key]'s [has_uniq_constr_unless], recording a fresh bounds entry for an
       absent [key]; a solved [key] is left as it is. *)
 
-  val subst_dim_bounds_links :
-    dim_entry ->
-    remove:dim_var ->
-    glb:dim option ->
-    bool * dim_var list * bool * dim_var list * dim_entry
-
   val update_row_entry :
     row_entry ->
     ?glb:t option ->
@@ -718,8 +795,8 @@ module Bounds_env : sig
     ?origin:constraint_origin list ->
     unit ->
     row_entry
-  (** The entry-level form of {!update_row_bounds}, for whole-map rewrites and for views of an entry
-      that are not written back. *)
+  (** The entry-level form of {!update_row_bounds}, for views of an entry that are not written back.
+  *)
 
   val update_row_bounds :
     environment ->
@@ -731,12 +808,6 @@ module Bounds_env : sig
     environment
   (** Replaces the given fields of [key]'s bounds entry, keeping its flag and links. Raises
       [Invalid_argument] when [key] has no bounds entry. *)
-
-  val subst_row_bounds_links :
-    row_entry ->
-    remove:row_var ->
-    glb:t option ->
-    bool * row_var list * bool * row_var list * row_entry
 
   val mark_dim_in_param : environment -> dim_var -> environment
   val mark_row_in_param : environment -> row_var -> environment
@@ -783,6 +854,7 @@ end = struct
   let sexp_of_dim_env env = Utils.Tree_map.sexp_of_t sexp_of_dim_var sexp_of_dim_entry env
   let find_dim env var = Utils.Tree_map.find ~compare:compare_dim_var ~key:var env
   let add_dim_map env ~key ~data = Utils.Tree_map.add ~compare:compare_dim_var ~key ~data env
+  let dim_bindings = Utils.Tree_map.to_alist
 
   let drop_origin (entry : dim_entry) : dim_entry =
     match entry with Solved_dim _ -> entry | Bounds_dim b -> Bounds_dim { b with origin = [] }
@@ -792,10 +864,11 @@ end = struct
   let sexp_of_row_env env = Utils.Tree_map.sexp_of_t sexp_of_row_var sexp_of_row_entry env
   let find_row env var = Utils.Tree_map.find ~compare:compare_row_var ~key:var env
   let add_row_map env ~key ~data = Utils.Tree_map.add ~compare:compare_row_var ~key ~data env
+  let row_bindings = Utils.Tree_map.to_alist
 
-  (* What a solution's visit of an entry reads (gh-ocannl-1904): the dimension variables
-     [s_dim_one_in_entry] / [s_dim_one_in_row_entry] substitute or react to, and the row variables
-     [s_row_one_in_entry] does. *)
+  (* What a solution's visit of an entry reads (gh-ocannl-1904): the dimension variables a dimension
+     solution's visits ({!visit_dims_for_dim}, {!visit_rows_for_dim}) substitute or react to, and
+     the row variables {!visit_rows_for_row} does. *)
   let dim_entry_mentions : dim_entry -> dim_var_set = function
     | Solved_dim d -> vars_of_dim d
     | Bounds_dim { res; opnd; glb; _ } ->
@@ -866,8 +939,47 @@ end = struct
 
   let solved_dim d = Solved_dim d
   let solved_row r = Solved_row r
-  let solve_dim env ~key value = set_dim env ~key ~data:(Solved_dim value)
-  let solve_row env ~key value = set_row env ~key ~data:(Solved_row value)
+
+  let solve_dim env ~key value =
+    let env =
+      {
+        env with
+        dims_mentioning = Map.remove env.dims_mentioning key;
+        rows_mentioning_dim = Map.remove env.rows_mentioning_dim key;
+      }
+    in
+    set_dim env ~key ~data:(Solved_dim value)
+
+  let solve_row env ~key value =
+    let env = { env with rows_mentioning_row = Map.remove env.rows_mentioning_row key } in
+    set_row env ~key ~data:(Solved_row value)
+
+  let empty_env =
+    {
+      dim_env = Utils.Tree_map.empty;
+      row_env = Utils.Tree_map.empty;
+      discardable_vars = dim_var_set_empty;
+      emptiable_vars = dim_var_set_empty;
+      non_zero_vars = dim_var_set_empty;
+      dims_mentioning = Map.empty (module Dim_var);
+      rows_mentioning_dim = Map.empty (module Dim_var);
+      rows_mentioning_row = Map.empty (module Row_var);
+      pending_dims = dim_var_set_empty;
+      pending_rows = row_var_set_empty;
+      param_dims = Map.empty (module Dim_var);
+      param_rows = Map.empty (module Row_var);
+    }
+
+  let set_param_dims env param_dims = { env with param_dims }
+  let set_param_rows env param_rows = { env with param_rows }
+
+  let add_zero_permission_sets env ~discardable_vars ~emptiable_vars ~non_zero_vars =
+    {
+      env with
+      discardable_vars = Set.union discardable_vars env.discardable_vars;
+      emptiable_vars = Set.union emptiable_vars (Set.union discardable_vars env.emptiable_vars);
+      non_zero_vars = Set.union non_zero_vars env.non_zero_vars;
+    }
 
   let fresh_bounds_dim ?(has_uniq_constr_unless = None) ?(glb = None) ?(constr = Unconstrained_dim)
       ~origin () =
@@ -1085,6 +1197,194 @@ end = struct
                     { b2 with res = nonredundant ~compare:compare_row_var res_v b2.res; origin })
         in
         if b2.is_in_param && not b1.is_in_param then flag_rows_in_param env b1.res else env
+
+  let bindings_unchanged =
+    let equal_dim_data a b = equal_dim_entry (drop_origin a) (drop_origin b) in
+    let row_without_origin = function
+      | Bounds_row _ as entry -> update_row_entry entry ~origin:[] ()
+      | Solved_row _ as entry -> entry
+    in
+    let equal_row_data a b = equal_row_entry (row_without_origin a) (row_without_origin b) in
+    (* Every writer here derives a map by [Tree_map]'s adds and key-preserving maps, so
+       [equal_sharing] is exact. *)
+    fun before after ->
+      Utils.Tree_map.equal_sharing ~equal_key:equal_dim_var ~equal_data:equal_dim_data
+        before.dim_env after.dim_env
+      && Utils.Tree_map.equal_sharing ~equal_key:equal_row_var ~equal_data:equal_row_data
+           before.row_env after.row_env
+
+  (* A solution's visit (gh-ocannl-1904): maps [rewrite] over [targets] of [map] (every entry under
+     [~whole]), each entry from itself under its own key, counting it in [subst_visit_count].
+     Returns the new map, the emitted constraints -- the later visit's first, as the whole map's
+     fold accumulated them -- and, per visited entry, its new value, whether it changed, and whether
+     it stays pending for a dimension solution: unless the visit left an entry that does not mention
+     the solved variable unchanged and silent, the next unrelated visit can still change it. *)
+  let visit_entries ~whole ~compare ~equal ~mentions ~targets map ~rewrite =
+    let emitted = ref [] and visited = ref [] in
+    let g ~key ~data =
+      Int.incr subst_visit_count;
+      let data', more = rewrite ~key data in
+      emitted := more @ !emitted;
+      let changed = not (equal data data') in
+      visited :=
+        (key, data', changed, changed || (not (List.is_empty more)) || mentions data) :: !visited;
+      data'
+    in
+    let map =
+      if whole then Utils.Tree_map.mapi map ~f:g
+      else Utils.Tree_map.sparse_mapi ~compare ~targets:(Lazy.force targets) map ~f:g
+    in
+    (map, !emitted, !visited)
+
+  (* Records the visited entries' new mentions; [~dim_solution] says the visit applied a dimension
+     solution, whose verdict on pending applies: a row solution never normalizes, so it can only add
+     to the pending entries (by changing one). *)
+  let reindex_dims env visited =
+    List.fold visited ~init:env ~f:(fun env (key, data, changed, pending) ->
+        let dims_mentioning =
+          if changed then
+            add_mentions env.dims_mentioning ~vars:(dim_entry_mentions data) ~key
+              ~empty:(Set.empty (module Dim_var))
+          else env.dims_mentioning
+        in
+        let pending_dims =
+          if pending then Set.add env.pending_dims key else Set.remove env.pending_dims key
+        in
+        { env with dims_mentioning; pending_dims })
+
+  let reindex_rows ~dim_solution env visited =
+    List.fold visited ~init:env ~f:(fun env (key, data, changed, pending) ->
+        let env =
+          if changed then
+            {
+              env with
+              rows_mentioning_dim =
+                add_mentions env.rows_mentioning_dim ~vars:(row_entry_dim_mentions data) ~key
+                  ~empty:row_var_set_empty;
+              rows_mentioning_row =
+                add_mentions env.rows_mentioning_row ~vars:(row_entry_row_mentions data) ~key
+                  ~empty:row_var_set_empty;
+            }
+          else env
+        in
+        let pending_rows =
+          if dim_solution then
+            if pending then Set.add env.pending_rows key else Set.remove env.pending_rows key
+          else if changed then Set.add env.pending_rows key
+          else env.pending_rows
+        in
+        { env with pending_rows })
+
+  type 'v link_removal = { had_res : bool; res : 'v list; had_opnd : bool; opnd : 'v list }
+
+  let visit_dims_for_dim ~whole env v ~subst ~emit =
+    let rewrite ~key:_ entry =
+      match entry with
+      | Solved_dim d -> (Solved_dim (subst d), [])
+      | Bounds_dim b ->
+          let glb = Option.map b.glb ~f:subst in
+          let had_res, res, had_opnd, opnd, updated = subst_dim_bounds_links entry ~remove:v ~glb in
+          (updated, emit entry { had_res; res; had_opnd; opnd })
+    in
+    let dim_env, emitted, visited =
+      visit_entries ~whole ~compare:compare_dim_var ~equal:equal_dim_entry
+        ~mentions:(fun e -> Set.mem (dim_entry_mentions e) v)
+        ~targets:
+          (lazy
+            (Set.to_list
+               (Set.union
+                  (mentioning env.dims_mentioning v ~empty:(Set.empty (module Dim_var)))
+                  env.pending_dims)))
+        env.dim_env ~rewrite
+    in
+    (reindex_dims { env with dim_env } visited, emitted)
+
+  let visit_rows_for_dim ~whole env v ~subst ~subst_constr =
+    let rewrite ~key entry =
+      match entry with
+      | Solved_row r -> (Solved_row (subst r), [])
+      | Bounds_row b ->
+          let constr, more = subst_constr ~key ~origin:b.origin b.constr in
+          let glb = Option.map b.glb ~f:subst in
+          (Bounds_row { b with glb; constr }, more)
+    in
+    let row_env, emitted, visited =
+      visit_entries ~whole ~compare:compare_row_var ~equal:equal_row_entry
+        ~mentions:(fun e -> Set.mem (row_entry_dim_mentions e) v)
+        ~targets:
+          (lazy
+            (Set.to_list
+               (Set.union
+                  (mentioning env.rows_mentioning_dim v ~empty:row_var_set_empty)
+                  env.pending_rows)))
+        env.row_env ~rewrite
+    in
+    (reindex_rows ~dim_solution:true { env with row_env } visited, emitted)
+
+  let visit_rows_for_row ~whole env v ~subst ~emit =
+    let rewrite ~key:_ entry =
+      match entry with
+      | Solved_row r -> (Solved_row (subst r), [])
+      | Bounds_row b ->
+          let glb = Option.map b.glb ~f:subst in
+          let had_res, res, had_opnd, opnd, updated = subst_row_bounds_links entry ~remove:v ~glb in
+          (updated, emit entry { had_res; res; had_opnd; opnd })
+    in
+    let row_env, emitted, visited =
+      visit_entries ~whole ~compare:compare_row_var ~equal:equal_row_entry
+        ~mentions:(fun e -> Set.mem (row_entry_row_mentions e) v)
+        ~targets:
+          (lazy (Set.to_list (mentioning env.rows_mentioning_row v ~empty:row_var_set_empty)))
+        env.row_env ~rewrite
+    in
+    (reindex_rows ~dim_solution:false { env with row_env } visited, emitted)
+
+  (* A packed conversion's draw: only [Uint4x32_to_prec] mints a round-up [Strided_var], whose
+     coefficient is a lazy over its result node's precision. *)
+  let map_draw_row_constraint ~f = function
+    | Total_elems ({ numerator = Strided_var ({ round_up = true; coeff; _ } as s); _ } as t) ->
+        Total_elems { t with numerator = Strided_var { s with coeff = f coeff } }
+    | (Total_elems _ | Unconstrained | Exact _) as c -> c
+
+  (* The coefficient is no variable, and a constraint's coefficient decides nothing a visit reads:
+     the index carries over. *)
+  let map_env_draw_coefficients ~f env =
+    {
+      env with
+      row_env =
+        Utils.Tree_map.map env.row_env ~f:(function
+          | Bounds_row b as entry ->
+              update_row_entry entry ~constr:(map_draw_row_constraint ~f b.constr) ()
+          | Solved_row _ as e -> e);
+    }
+
+  let populate_dim_proj_in_solved env =
+    let rec fresh_dim = function
+      | Dim ({ proj_id = None; _ } as sd) -> Dim { sd with proj_id = Some (Proj_id.fresh ()) }
+      | Sym ({ sym_proj_id = None; _ } as s) -> Sym { s with sym_proj_id = Some (Proj_id.fresh ()) }
+      | (Dim _ | Sym _ | Var _) as d -> d
+      | Affine { stride; over; conv; stride_offset } ->
+          let conv =
+            Option.map conv ~f:(fun { dilation; kernel; use_padding } ->
+                { dilation; kernel = fresh_dim kernel; use_padding })
+          in
+          Affine { stride; over = fresh_dim over; conv; stride_offset }
+      | Concat dims -> Concat (List.map dims ~f:fresh_dim)
+    in
+    let fresh_row ({ beg_dims; dims; bcast; prov } : row) : row =
+      let beg_dims = List.map beg_dims ~f:fresh_dim in
+      let dims = List.map dims ~f:fresh_dim in
+      { beg_dims; dims; bcast; prov }
+    in
+    let f_dim = function Solved_dim dim -> solved_dim (fresh_dim dim) | entry -> entry in
+    let f_row = function Solved_row row -> solved_row (fresh_row row) | entry -> entry in
+    (* Proj ids change no entry's mentions, nor whether an unrelated visit changes it: the index
+       carries over. *)
+    {
+      env with
+      dim_env = Utils.Tree_map.map env.dim_env ~f:f_dim;
+      row_env = Utils.Tree_map.map env.row_env ~f:f_row;
+    }
 end
 
 include Bounds_env
@@ -1099,14 +1399,14 @@ include Bounds_env
 
     The remaining fields index the entries a solution must visit (gh-ocannl-1904), so that a
     solution need not map over the whole environment: [dims_mentioning] / [rows_mentioning_dim] take
-    a dimension variable to the dim / row entries mentioning it ({!dim_entry_mentions},
+    a dimension variable to the dim / row entries mentioning it ([dim_entry_mentions],
     {!row_entry_dim_mentions}), and [rows_mentioning_row] a row variable to the row entries
-    mentioning it. They over-approximate: written on every write of an entry ([Bounds_env]'s
-    writers, and {!reindex_dims} / {!reindex_rows} after a visit) and never pruned but for a solved
-    variable's own index, since visiting an entry that does not mention the solved variable leaves
-    it unchanged -- unless it is pending. [pending_dims] / [pending_rows] are the entries a visit by
-    an unrelated dimension solution can still change or make emit: every written entry, until a
-    visit leaves it unchanged without emitting. That covers the normalizations [s_dim_one] applies
+    mentioning it. They over-approximate: written on every write of an entry, by [Bounds_env]'s
+    writers and its visits, and never pruned but for a solved variable's own index (by {!solve_dim}
+    / {!solve_row}), since visiting an entry that does not mention the solved variable leaves it
+    unchanged -- unless it is pending. [pending_dims] / [pending_rows] are the entries a visit by an
+    unrelated dimension solution can still change or make emit: every written entry, until a visit
+    leaves it unchanged without emitting. That covers the normalizations [s_dim_one] applies
     whatever the variable ([Concat] sums, collapsing windows). *)
 
 (* gh-ocannl-2680: uncapped parameter provenance, carried beside [is_in_param] along terminals,
@@ -1138,7 +1438,7 @@ type ('v, 'cmp) param_provenance_ops = {
 let dim_param_ops : (dim_var, Dim_var.comparator_witness) param_provenance_ops =
   {
     get_map = (fun env -> env.param_dims);
-    set_map = (fun env param_dims -> { env with param_dims });
+    set_map = set_param_dims;
     find_links =
       (fun env v ->
         match find_dim env.dim_env v with
@@ -1151,7 +1451,7 @@ let dim_param_ops : (dim_var, Dim_var.comparator_witness) param_provenance_ops =
 let row_param_ops : (row_var, Row_var.comparator_witness) param_provenance_ops =
   {
     get_map = (fun env -> env.param_rows);
-    set_map = (fun env param_rows -> { env with param_rows });
+    set_map = set_param_rows;
     find_links =
       (fun env v ->
         match find_row env.row_env v with
@@ -2304,8 +2604,8 @@ let close_row_var_empty ~origin v prov =
     }
 
 let unsolved_constraints env =
-  let dims = Utils.Tree_map.to_alist env.dim_env in
-  let rows = Utils.Tree_map.to_alist env.row_env in
+  let dims = dim_bindings env.dim_env in
+  let rows = row_bindings env.row_env in
   let dims =
     List.filter_map dims ~f:(fun (var, entry) ->
         match entry with
@@ -2335,17 +2635,15 @@ let check_empty_row ~origin r =
       if List.is_empty r.beg_dims then [ close_row_var_empty ~origin v r.prov ]
       else raise @@ Shape_error ("check_empty_row: row is not empty", [ Row_mismatch [ r ] ])
 
-let s_dim_one_in_entry v ~value (in_ : dim_entry) : _ * dim_entry =
+(* What the dimension solution [v := value] emits for a bounds entry it visits, read from the entry
+   before the visit and the links the visit took out ({!visit_dims_for_dim}). *)
+let s_dim_one_entry_emissions v ~value (in_ : dim_entry) { had_res; res; had_opnd; opnd } =
   (* Every entry of the environment passes here at each dimension solution: build the provenance
      only for an entry that yields an inequality (gh-ocannl-1802). *)
   let from_ = lazy ([%sexp_of: dim_var * dim_entry] (v, drop_origin in_)) in
   match in_ with
-  | Solved_dim in_ -> ([], solved_dim (s_dim_one v ~value ~in_))
+  | Solved_dim _ -> []
   | Bounds_dim { glb; origin; _ } ->
-      let glb_subst = Option.map glb ~f:(fun in_ -> s_dim_one v ~value ~in_) in
-      let had_res, res, had_opnd, opnd, updated =
-        subst_dim_bounds_links in_ ~remove:v ~glb:glb_subst
-      in
       let ineqs0 =
         match (had_opnd, glb) with
         | true, Some glb ->
@@ -2364,7 +2662,7 @@ let s_dim_one_in_entry v ~value (in_ : dim_entry) : _ * dim_entry =
           List.map opnd ~f:(fun opnd ->
               Dim_ineq { res = value; opnd = Var opnd; from_ = Lazy.force from_; origin })
       in
-      (ineqs0 @ ineqs1 @ ineqs2, updated)
+      ineqs0 @ ineqs1 @ ineqs2
 
 let s_dim_one_in_row v ~value in_ =
   {
@@ -2375,7 +2673,7 @@ let s_dim_one_in_row v ~value in_ =
 
 (* The substituted constraint, and whether a dimension solution should re-emit it: the arms that
    learned something its stored form cannot show at once (a divisor or a solved counter) say [true]
-   ([s_dim_one_in_row_entry]). *)
+   ([s_dim_one_in_bounds_constr]). *)
 let subst_row_constraint_impl ~subst_in_dim ~get_dim_val stage constr : row_constraint * bool =
   let subst_total_elems_divided_by numerator divided_by ~keep_axis =
     let substituted_divided_by = List.map divided_by ~f:(fun v -> subst_in_dim (Var v)) in
@@ -2488,16 +2786,15 @@ let s_dim_one_in_row_constr stage v ~value constr =
 
 (* The entry after the dimension solution [v := value], and the re-emission of its constraint when
    the substitution asks for one. *)
-let s_dim_one_in_row_entry stage v ~value ~key ~data : row_entry * constraint_ list =
-  match data with
-  | Solved_row in_ -> (solved_row (s_dim_one_in_row v ~value in_), [])
-  | Bounds_row { glb; constr; origin; _ } ->
-      let constr, reapply = s_dim_one_in_row_constr stage v ~value constr in
-      let more =
-        if reapply then [ Rows_constr { r = One_row (row_of_var key []); constr; origin } ] else []
-      in
-      let glb = Option.map glb ~f:(s_dim_one_in_row v ~value) in
-      (update_row_entry data ~glb ~constr (), more)
+(* The dimension solution [v := value] in the constraint of [key]'s bounds entry, and what it
+   re-emits ({!visit_rows_for_dim}). *)
+let s_dim_one_in_bounds_constr stage v ~value ~key ~origin constr :
+    row_constraint * constraint_ list =
+  let constr, reapply = s_dim_one_in_row_constr stage v ~value constr in
+  let more =
+    if reapply then [ Rows_constr { r = One_row (row_of_var key []); constr; origin } ] else []
+  in
+  (constr, more)
 
 (* A concatenated axis of concrete components is a plain axis of their sum whatever brought it
    there: substituting a variable, or a spec with none to substitute ([2^3 =>], gh-ocannl-2019).
@@ -2552,15 +2849,13 @@ let is_bare_row_var : row -> bool = function
    increases decoder build allocation: [scheme_payoff]'s trace/build allocation pin fails (0.371
    against its 0.4 floor, depth 2). A bare variable carries no axes and still stops at the entry,
    avoiding the transitive closure of the bounds. *)
-let s_row_one_in_entry (v : row_var) ~(value : row) ~(in_ : row_entry) :
-    constraint_ list * row_entry =
+(* What the row solution [v := value] emits for a bounds entry it visits, read from the entry before
+   the visit and the links the visit took out ({!visit_rows_for_row}). *)
+let s_row_one_entry_emissions ~(value : row) (in_ : row_entry) { had_res; res; had_opnd; opnd } :
+    constraint_ list =
   match in_ with
-  | Solved_row in_ -> ([], solved_row (s_row_one v ~value ~in_))
+  | Solved_row _ -> []
   | Bounds_row { glb; origin; _ } ->
-      let glb_subst = Option.map glb ~f:(fun in_ -> s_row_one v ~value ~in_) in
-      let had_res, res, had_opnd, opnd, updated =
-        subst_row_bounds_links in_ ~remove:v ~glb:glb_subst
-      in
       let reference_ineqs =
         if not !transitive_row_emissions then []
         else
@@ -2584,7 +2879,7 @@ let s_row_one_in_entry (v : row_var) ~(value : row) ~(in_ : row_entry) :
           List.map opnd ~f:(fun opnd ->
               Row_ineq { opnd = row_of_var opnd value.prov; res = value; origin })
       in
-      (reference_ineqs @ ineqs2, updated)
+      reference_ineqs @ ineqs2
 
 (* The occurs check's refusal (gh-ocannl-2036): [what] names the relation that no finite value of
    the row variable both rows share satisfies, [surplus] by how many axes one side exceeds the
@@ -3191,11 +3486,11 @@ let unsized_window_pair_message env (d1, d2) =
 (* Substituting a solution (gh-ocannl-1904). A solution [v := value] visits the entries it can
    change -- those mentioning [v], and the pending ones (see {!environment}) for a dimension
    solution -- rather than mapping over the whole environment, which made inference quadratic in the
-   number of variables. [Utils.Tree_map.sparse_mapi] keeps the tree's shape and the whole map's
-   visiting order, so the environment and the emitted constraints, in their order, are those the
-   whole map produced. [with_whole_env_substitution] runs the whole map, for tests; the
-   [shape_substitution_cross_check] setting runs both at every solution and fails on any
-   difference. *)
+   number of variables. [Bounds_env]'s visits run [Utils.Tree_map.sparse_mapi], which keeps the
+   tree's shape and the whole map's visiting order, so the environment and the emitted constraints,
+   in their order, are those the whole map produced. [with_whole_env_substitution] runs the whole
+   map, for tests; the [shape_substitution_cross_check] setting runs both at every solution and
+   fails on any difference. *)
 let subst_whole_env = ref false
 [@@mutation_serial.exempt "a test switch, set only around a test's own run"]
 
@@ -3203,13 +3498,6 @@ let with_whole_env_substitution f =
   let saved = !subst_whole_env in
   subst_whole_env := true;
   Exn.protect ~f ~finally:(fun () -> subst_whole_env := saved)
-
-(* The entries solutions visited since the last reset, reported by [Shape.registration_counts]. *)
-let subst_visit_count = ref 0
-[@@mutation_serial.exempt "a work counter of solution substitution, not inference state"]
-
-let subst_visits () = !subst_visit_count
-let reset_subst_visits () = subst_visit_count := 0
 
 (* The inequalities row solutions' visits emitted since the last reset (gh-ocannl-1977), reported by
    [Shape.registration_counts]. *)
@@ -3232,31 +3520,11 @@ let with_substitution_cross_check f =
   subst_cross_check_forced := true;
   Exn.protect ~f ~finally:(fun () -> subst_cross_check_forced := saved)
 
-(* Visits [targets] of [map] (every entry under [subst_whole_env]) with [f], which returns an
-   entry's new value and the constraints it emits. Returns the new map, the emitted constraints --
-   the later visit's first, as the whole map's fold accumulated them -- and, per visited entry, its
-   new value, whether it changed, and whether it stays pending for a dimension solution: unless the
-   visit left an entry that does not mention the solved variable unchanged and silent, the next
-   unrelated visit can still change it. *)
-let visit_entries ~compare ~equal ~mentions ~targets map ~f =
-  let emitted = ref [] and visited = ref [] in
-  let g ~key ~data =
-    Int.incr subst_visit_count;
-    let data', more = f ~key ~data in
-    emitted := more @ !emitted;
-    let changed = not (equal data data') in
-    visited :=
-      (key, data', changed, changed || (not (List.is_empty more)) || mentions data) :: !visited;
-    data'
-  in
-  let map =
-    if !subst_whole_env then Utils.Tree_map.mapi map ~f:g
-    else Utils.Tree_map.sparse_mapi ~compare ~targets:(Lazy.force targets) map ~f:g
-  in
-  (map, !emitted, !visited)
-
-let checked_visit ~what ~compare ~equal ~sexp_of_key ~sexp_of_data ~mentions ~targets map ~f =
-  let visit () = visit_entries ~compare ~equal ~mentions ~targets map ~f in
+(* Runs [visit] -- one of [Bounds_env]'s visits -- whole under [subst_whole_env]; under the
+   cross-check also whole, as the reference the indexed visit's bindings and emissions must
+   equal. *)
+let checked_visit ~what ~compare ~equal ~sexp_of_key ~sexp_of_data ~bindings visit =
+  let visit () = visit ~whole:!subst_whole_env in
   if !subst_whole_env || not (substitution_cross_checked ()) then visit ()
   else
     (* The reference visit is not substitution's work: the counter keeps the indexed one's. *)
@@ -3276,17 +3544,17 @@ let checked_visit ~what ~compare ~equal ~sexp_of_key ~sexp_of_data ~mentions ~ta
         [%string "shape_substitution_cross_check: the indexed %{what} visit differs: %{detail}"]
     in
     match (reference, indexed) with
-    | Ok (map1, emitted1, _), Ok ((map2, emitted2, _) as result) ->
-        let alist m = Utils.Tree_map.to_alist m in
+    | Ok (env1, emitted1), Ok ((env2, emitted2) as result) ->
+        let alist = bindings in
         let sexp_of_alist m =
           List.sexp_of_t (fun (k, d) -> Sexp.List [ sexp_of_key k; sexp_of_data d ]) (alist m)
         in
         let entry_equal (k1, d1) (k2, d2) = compare k1 k2 = 0 && equal d1 d2 in
-        if not (List.equal entry_equal (alist map1) (alist map2)) then
+        if not (List.equal entry_equal (alist env1) (alist env2)) then
           fail
             (Sexp.to_string_hum
                (Sexp.List
-                  [ Sexp.Atom "whole"; sexp_of_alist map1; Sexp.Atom "indexed"; sexp_of_alist map2 ]));
+                  [ Sexp.Atom "whole"; sexp_of_alist env1; Sexp.Atom "indexed"; sexp_of_alist env2 ]));
         if not (List.equal equal_constraint_ emitted1 emitted2) then
           fail
             (Sexp.to_string_hum
@@ -3305,80 +3573,27 @@ let checked_visit ~what ~compare ~equal ~sexp_of_key ~sexp_of_data ~mentions ~ta
     | Ok _, Error e -> fail ("only the indexed visit raised: " ^ Exn.to_string e)
     | Error e, Ok _ -> fail ("only the whole visit raised: " ^ Exn.to_string e)
 
-let mentioning index v ~empty = Option.value (Map.find index v) ~default:empty
-
-(* Records the visited entries' new mentions; [~dim_solution] says the visit applied a dimension
-   solution, whose verdict on pending applies: a row solution never normalizes, so it can only add
-   to the pending entries (by changing one). *)
-let reindex_dims env visited =
-  List.fold visited ~init:env ~f:(fun env (key, data, changed, pending) ->
-      let dims_mentioning =
-        if changed then
-          add_mentions env.dims_mentioning ~vars:(dim_entry_mentions data) ~key
-            ~empty:(Set.empty (module Dim_var))
-        else env.dims_mentioning
-      in
-      let pending_dims =
-        if pending then Set.add env.pending_dims key else Set.remove env.pending_dims key
-      in
-      { env with dims_mentioning; pending_dims })
-
-let reindex_rows ~dim_solution env visited =
-  List.fold visited ~init:env ~f:(fun env (key, data, changed, pending) ->
-      let env =
-        if changed then
-          {
-            env with
-            rows_mentioning_dim =
-              add_mentions env.rows_mentioning_dim ~vars:(row_entry_dim_mentions data) ~key
-                ~empty:row_var_set_empty;
-            rows_mentioning_row =
-              add_mentions env.rows_mentioning_row ~vars:(row_entry_row_mentions data) ~key
-                ~empty:row_var_set_empty;
-          }
-        else env
-      in
-      let pending_rows =
-        if dim_solution then
-          if pending then Set.add env.pending_rows key else Set.remove env.pending_rows key
-        else if changed then Set.add env.pending_rows key
-        else env.pending_rows
-      in
-      { env with pending_rows })
-
 (* The dimension solution [v := value]'s visits: of the dim entries, then of the row entries. *)
 let visit_dims_for_dim_solution env v ~value =
   checked_visit ~what:"dim-entry" ~compare:compare_dim_var ~equal:equal_dim_entry
     ~sexp_of_key:sexp_of_dim_var ~sexp_of_data:sexp_of_dim_entry
-    ~mentions:(fun e -> Set.mem (dim_entry_mentions e) v)
-    ~targets:
-      (lazy
-        (Set.to_list
-           (Set.union
-              (mentioning env.dims_mentioning v ~empty:(Set.empty (module Dim_var)))
-              env.pending_dims)))
-    env.dim_env
-    ~f:(fun ~key:_ ~data ->
-      let more, data = s_dim_one_in_entry v ~value data in
-      (data, more))
+    ~bindings:(fun env -> dim_bindings env.dim_env)
+    (fun ~whole ->
+      visit_dims_for_dim ~whole env v
+        ~subst:(fun in_ -> s_dim_one v ~value ~in_)
+        ~emit:(s_dim_one_entry_emissions v ~value))
 
 let visit_rows_for_dim_solution ~stage env v ~value =
   checked_visit ~what:"row-entry (dimension solution)" ~compare:compare_row_var
     ~equal:equal_row_entry ~sexp_of_key:sexp_of_row_var ~sexp_of_data:sexp_of_row_entry
-    ~mentions:(fun e -> Set.mem (row_entry_dim_mentions e) v)
-    ~targets:
-      (lazy
-        (Set.to_list
-           (Set.union
-              (mentioning env.rows_mentioning_dim v ~empty:row_var_set_empty)
-              env.pending_rows)))
-    env.row_env
-    ~f:(s_dim_one_in_row_entry stage v ~value)
+    ~bindings:(fun env -> row_bindings env.row_env)
+    (fun ~whole ->
+      visit_rows_for_dim ~whole env v ~subst:(s_dim_one_in_row v ~value)
+        ~subst_constr:(s_dim_one_in_bounds_constr stage v ~value))
 
-(* The environment after the dimension solution [v := value], from the visits' results. *)
-let record_dim_solution env v ~value (dim_env, dim_visited) (row_env, row_visited) =
-  let env = reindex_dims { env with dim_env; row_env } dim_visited in
-  let env = reindex_rows ~dim_solution:true env row_visited in
+(* The environment after the dimension solution [v := value], from the environment its visits
+   returned. *)
+let record_dim_solution env v ~value =
   let env =
     match Map.find env.param_dims v with
     | None -> env
@@ -3387,24 +3602,16 @@ let record_dim_solution env v ~value (dim_env, dim_visited) (row_env, row_visite
         let env = add_param_dim_sites env ~direct:true direct targets in
         add_param_dim_sites env ~direct:false inherited targets
   in
-  let env =
-    {
-      env with
-      dims_mentioning = Map.remove env.dims_mentioning v;
-      rows_mentioning_dim = Map.remove env.rows_mentioning_dim v;
-    }
-  in
   solve_dim env ~key:v value
 
 let visit_rows_for_row_solution env v ~value =
   checked_visit ~what:"row-entry (row solution)" ~compare:compare_row_var ~equal:equal_row_entry
     ~sexp_of_key:sexp_of_row_var ~sexp_of_data:sexp_of_row_entry
-    ~mentions:(fun e -> Set.mem (row_entry_row_mentions e) v)
-    ~targets:(lazy (Set.to_list (mentioning env.rows_mentioning_row v ~empty:row_var_set_empty)))
-    env.row_env
-    ~f:(fun ~key:_ ~data ->
-      let more, data = s_row_one_in_entry v ~value ~in_:data in
-      (data, more))
+    ~bindings:(fun env -> row_bindings env.row_env)
+    (fun ~whole ->
+      visit_rows_for_row ~whole env v
+        ~subst:(fun in_ -> s_row_one v ~value ~in_)
+        ~emit:(s_row_one_entry_emissions ~value))
 
 (* From [solve_inequalities], at a fixpoint: an equation that leaves a window's output or kernel
    open takes the first tag whose consequences [fits] accepts, and [settled] says one did
@@ -3463,12 +3670,7 @@ let add_zero_permissions ?(discardable_vars = dim_var_set_empty)
   else (
     Set.iter non_zero_vars ~f:(fun v ->
         match subst_dim env (Var v) with Dim { d = 0; _ } as d0 -> refuse_zero_dim v d0 | _ -> ());
-    {
-      env with
-      discardable_vars = Set.union discardable_vars env.discardable_vars;
-      emptiable_vars = Set.union emptiable_vars (Set.union discardable_vars env.emptiable_vars);
-      non_zero_vars = Set.union non_zero_vars env.non_zero_vars;
-    })
+    add_zero_permission_sets env ~discardable_vars ~emptiable_vars ~non_zero_vars)
 
 (* Closure's guess-to-0 permission: a [Block] spec's discardable component, or an alias of one,
    unless the class also holds a required standalone/affine axis. Read by closure's four guess
@@ -3804,28 +4006,28 @@ let%track6_sexp rec unify_dim ?settling ~stage origin (eq : dim * dim) env : con
       | _ -> ());
       let ineqs = ref [] in
       (* The dim entries' visit, then the row entries': the order the whole maps ran in. *)
-      let visit_dims () =
-        let dim_env, more, visited = visit_dims_for_dim_solution env v ~value:dim2 in
+      let visit_dims env =
+        let env, more = visit_dims_for_dim_solution env v ~value:dim2 in
         ineqs := more @ !ineqs;
-        (dim_env, visited)
+        env
       in
-      let visit_rows () =
-        let row_env, more, visited = visit_rows_for_dim_solution ~stage env v ~value:dim2 in
+      let visit_rows env =
+        let env, more = visit_rows_for_dim_solution ~stage env v ~value:dim2 in
         (* Last of the emissions, so the row entries' re-emissions lead. *)
         ineqs := more @ !ineqs;
-        (row_env, visited)
+        env
       in
       let env =
         match find_dim env.dim_env v with
-        | None ->
-            let dims = visit_dims () in
-            record_dim_solution env v ~value:dim2 dims (visit_rows ())
+        | None -> record_dim_solution (visit_rows (visit_dims env)) v ~value:dim2
         | Some (Solved_dim _) -> assert false
         | Some (Bounds_dim { is_in_param; res; opnd; glb; constr; origin = origin1; _ } as in_) ->
             let origin = merge_origins origin origin1 in
             if is_in_param then ineqs := Terminal_dim (true, dim2, origin) :: !ineqs;
             let from_ = [%sexp_of: dim_var * dim_entry] (v, drop_origin in_) in
-            let dims = visit_dims () in
+            (* The row visit takes the dim visit's environment; the constraint below reads the
+               environment before both. *)
+            let visited = visit_dims env in
             List.iter res ~f:(fun res ->
                 ineqs := Dim_ineq { res = Var res; opnd = dim2; from_; origin } :: !ineqs);
             List.iter opnd ~f:(fun opnd ->
@@ -3838,7 +4040,7 @@ let%track6_sexp rec unify_dim ?settling ~stage origin (eq : dim * dim) env : con
               else Dim_constr { d = dim2; constr; origin } :: extras
             in
             ineqs := extras @ !ineqs;
-            record_dim_solution env v ~value:dim2 dims (visit_rows ())
+            record_dim_solution (visit_rows visited) v ~value:dim2
       in
       let dim_eqs, ineqs =
         List.partition_map !ineqs ~f:(function
@@ -4640,7 +4842,7 @@ let%debug5_sexp rec unify_row ~stage origin (eq : t * t) env : constraint_ list 
               (* Substituting reads [v = value] into every entry bounded by [v], so it belongs to
                  this arm alone: below, [value] is what is left of the other side, and [v] is not it
                  (gh-ocannl-1955). *)
-              let row_env, more, visited = visit_rows_for_row_solution env v ~value in
+              let visited, more = visit_rows_for_row_solution env v ~value in
               row_visit_emission_count := !row_visit_emission_count + List.length more;
               ineqs := more @ !ineqs;
               (match value.bcast with
@@ -4654,7 +4856,7 @@ let%debug5_sexp rec unify_row ~stage origin (eq : t * t) env : constraint_ list 
                     [ Rows_constr { r = One_row value; constr; origin } ]
                 | _ -> []
               in
-              let env = reindex_rows ~dim_solution:false { env with row_env } visited in
+              let env = visited in
               let env =
                 match Map.find env.param_rows v with
                 | None -> env
@@ -4670,7 +4872,6 @@ let%debug5_sexp rec unify_row ~stage origin (eq : t * t) env : constraint_ list 
                     in
                     env |> transfer ~direct:true direct |> transfer ~direct:false inherited
               in
-              let env = { env with rows_mentioning_row = Map.remove env.rows_mentioning_row v } in
               (constr, solve_row env ~key:v value))
             else
               let residual =
@@ -5229,26 +5430,9 @@ let add_constraint_origin o = function
   | Terminal_row (b, r, origin) -> Terminal_row (b, r, o :: origin)
   | Shape_row (r, origin) -> Shape_row (r, o :: origin)
 
-(* A packed conversion's draw: only [Uint4x32_to_prec] mints a round-up [Strided_var], whose
-   coefficient is a lazy over its result node's precision. *)
-let map_draw_row_constraint ~f = function
-  | Total_elems ({ numerator = Strided_var ({ round_up = true; coeff; _ } as s); _ } as t) ->
-      Total_elems { t with numerator = Strided_var { s with coeff = f coeff } }
-  | (Total_elems _ | Unconstrained | Exact _) as c -> c
-
 let map_draw_coefficients ~f = function
   | Rows_constr r -> Rows_constr { r with constr = map_draw_row_constraint ~f r.constr }
   | c -> c
-
-let map_env_draw_coefficients ~f env =
-  {
-    env with
-    row_env =
-      Utils.Tree_map.map env.row_env ~f:(function
-        | Bounds_row b as entry ->
-            update_row_entry entry ~constr:(map_draw_row_constraint ~f b.constr) ()
-        | Solved_row _ as e -> e);
-  }
 
 (* Any other lazy coefficient is of unknown provenance: a scheme cannot tell what it reads. The
    product ties of capture references are constants (a [Utils.safe_value]). *)
@@ -7046,22 +7230,6 @@ let%track5_sexp process_shape_row ~deferred_dims ~held_totals ~(stage : stage) o
       | _ when final -> Env_result.make (keep @ (close_row_var_empty ~origin v prov :: dim_eqs)) env
       | _ -> Env_result.make (Shape_row (r, origin) :: dim_eqs) env)
 
-let empty_env =
-  {
-    dim_env = Utils.Tree_map.empty;
-    row_env = Utils.Tree_map.empty;
-    discardable_vars = dim_var_set_empty;
-    emptiable_vars = dim_var_set_empty;
-    non_zero_vars = dim_var_set_empty;
-    dims_mentioning = Map.empty (module Dim_var);
-    rows_mentioning_dim = Map.empty (module Dim_var);
-    rows_mentioning_row = Map.empty (module Row_var);
-    pending_dims = dim_var_set_empty;
-    pending_rows = row_var_set_empty;
-    param_dims = Map.empty (module Dim_var);
-    param_rows = Map.empty (module Row_var);
-  }
-
 let update_row_is_param ~origin r is_p env =
   if not is_p then env
   else
@@ -7100,7 +7268,7 @@ let draw_counter_leaves ineqs env =
       | _ -> acc)
   in
   let counters =
-    List.fold (Utils.Tree_map.to_alist env.row_env) ~init:counters ~f:(fun acc -> function
+    List.fold (row_bindings env.row_env) ~init:counters ~f:(fun acc -> function
       | _, Bounds_row { constr; _ } -> add_counter acc constr
       | _, Solved_row _ -> acc)
   in
@@ -7295,22 +7463,6 @@ let concat_bounded_waiting ~parameter_axes ineqs env =
         | _ -> [])
     | _ -> [])
 
-(* The fixpoint test of [solve_inequalities]: a pass can rebuild equal bindings, and an origin alone
-   is no progress. A pass derives [after] from [before] by [Tree_map]'s adds and maps, so
-   [equal_sharing] is exact here. *)
-let bindings_unchanged =
-  let equal_dim_data a b = equal_dim_entry (drop_origin a) (drop_origin b) in
-  let row_without_origin = function
-    | Bounds_row _ as entry -> update_row_entry entry ~origin:[] ()
-    | Solved_row _ as entry -> entry
-  in
-  let equal_row_data a b = equal_row_entry (row_without_origin a) (row_without_origin b) in
-  fun before after ->
-    Utils.Tree_map.equal_sharing ~equal_key:equal_dim_var ~equal_data:equal_dim_data before.dim_env
-      after.dim_env
-    && Utils.Tree_map.equal_sharing ~equal_key:equal_row_var ~equal_data:equal_row_data
-         before.row_env after.row_env
-
 let%debug4_sexp rec solve_inequalities ~(stage : stage)
     ?(discardable_vars : dim_var_set = dim_var_set_empty)
     ?(emptiable_vars : dim_var_set = dim_var_set_empty)
@@ -7331,7 +7483,7 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     if not (is_stage7 stage) then (ineqs, env)
     else
       let waiting, _ = closing_dim_dependencies ineqs env in
-      let entries = Utils.Tree_map.to_alist env.dim_env in
+      let entries = dim_bindings env.dim_env in
       (* A minimum chosen for a result can flow back through its broadcast bounds and size a
          parameter. Exclude that whole unresolved bound component from this early guess, without
          changing its members' roles or the later closing rules (gh-ocannl-2236). *)
@@ -8258,34 +8410,6 @@ let fresh_row_proj r =
   in
   { r with beg_dims = List.map r.beg_dims ~f:fresh_dim; dims = List.map r.dims ~f:fresh_dim }
 
-let populate_dim_proj_in_solved env =
-  let rec fresh_dim = function
-    | Dim ({ proj_id = None; _ } as sd) -> Dim { sd with proj_id = Some (Proj_id.fresh ()) }
-    | Sym ({ sym_proj_id = None; _ } as s) -> Sym { s with sym_proj_id = Some (Proj_id.fresh ()) }
-    | (Dim _ | Sym _ | Var _) as d -> d
-    | Affine { stride; over; conv; stride_offset } ->
-        let conv =
-          Option.map conv ~f:(fun { dilation; kernel; use_padding } ->
-              { dilation; kernel = fresh_dim kernel; use_padding })
-        in
-        Affine { stride; over = fresh_dim over; conv; stride_offset }
-    | Concat dims -> Concat (List.map dims ~f:fresh_dim)
-  in
-  let fresh_row ({ beg_dims; dims; bcast; prov } : row) : row =
-    let beg_dims = List.map beg_dims ~f:fresh_dim in
-    let dims = List.map dims ~f:fresh_dim in
-    { beg_dims; dims; bcast; prov }
-  in
-  let f_dim = function Solved_dim dim -> solved_dim (fresh_dim dim) | entry -> entry in
-  let f_row = function Solved_row row -> solved_row (fresh_row row) | entry -> entry in
-  (* Proj ids change no entry's mentions, nor whether an unrelated visit changes it: the index
-     carries over. *)
-  {
-    env with
-    dim_env = Utils.Tree_map.map env.dim_env ~f:f_dim;
-    row_env = Utils.Tree_map.map env.row_env ~f:f_row;
-  }
-
 type convolution_proj = { dilation : int; kernel : proj; kernel_size : int; use_padding : bool }
 [@@deriving compare, equal, sexp]
 
@@ -8487,8 +8611,7 @@ let%track4_sexp get_proj_equations ?spec (inequalities : constraint_ list) proj_
             Concat proj_dims)
   in
   let rec expand_dims = function
-    | { beg_dims; dims; bcast = Row_var v; _ }
-      when Utils.Tree_map.mem ~compare:compare_row_var ~key:v env.row_env -> (
+    | { beg_dims; dims; bcast = Row_var v; _ } when Option.is_some (find_row env.row_env v) -> (
         match find_row env.row_env v with
         | Some (Solved_row r) ->
             let more_dims = expand_dims r in
