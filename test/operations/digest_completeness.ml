@@ -165,9 +165,11 @@ let () =
      each is claimed is not, since a variant does not force its constructors to be used. The lowered
      digest and concrete device/toolchain identity are facts, not config keys; every other component
      must be claimed by configuration. *)
+  (* A component is claimed by a key, not by a group: a [Keyed] group left with no keys claims
+     nothing. *)
   let claimed =
     List.filter_map Utils.config_key_classification ~f:(function
-      | Utils.Keyed component, _, _ -> Some component
+      | Utils.Keyed component, _, _ :: _ -> Some component
       | _ -> None)
   in
   let unclaimed =

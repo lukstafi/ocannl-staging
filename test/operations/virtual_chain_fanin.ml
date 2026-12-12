@@ -1947,7 +1947,7 @@ let phase7 () =
 (* === Phase 8: tied setter maxima commute (gh-ocannl-2047) === *)
 
 let phase8 () =
-  let saved_cap = LL.virtualize_settings.max_inline_fanin in
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   let check label groups ~first_id ~cap =
     LL.virtualize_settings.max_inline_fanin <- cap;
     let cells = dim * List.length groups in
@@ -2014,13 +2014,12 @@ let phase8 () =
   (* After two ties the union is larger than either charge: compare the next charge with the maximum
      SIZE, not that union's size. A later wider charge must replace all narrower ties. *)
   check "three" [ [ 0; 1 ]; [ 1; 2 ]; [ 2; 3 ] ] ~first_id:8520 ~cap:4;
-  check "unequal" [ [ 0 ]; [ 1 ]; [ 2; 3 ] ] ~first_id:8540 ~cap:3;
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+  check "unequal" [ [ 0 ]; [ 1 ]; [ 2; 3 ] ] ~first_id:8540 ~cap:3
 
 (* === Phase 9: local x inherited tied maxima commute === *)
 
 let phase9 () =
-  let saved_cap = LL.virtualize_settings.max_inline_fanin in
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   LL.virtualize_settings.max_inline_fanin <- 4;
   List.iteri [ false; true ] ~f:(fun inherited_order reverse_inherited ->
       List.iteri [ false; true ] ~f:(fun local_order reverse_local ->
@@ -2094,8 +2093,7 @@ let phase9 () =
           let got_mat = execute ~name:mat_name mat ~seed ~read:[ out ] in
           p
             (prefix ^ "execution matches the reference and materialized reading")
-            (same got expected && same got got_mat)));
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+            (same got expected && same got got_mat)))
 
 (* === Phase 10: a select's tied arms commute (gh-ocannl-2098) ===
 
@@ -2114,7 +2112,7 @@ let phase9 () =
    and the spellings against each other. *)
 
 let phase10 () =
-  let saved_cap = LL.virtualize_settings.max_inline_fanin in
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   let mk = node_factory ~first_id:8700 ~dims:[| dim |] () in
   let m = mk "sm" and n = mk "sn" in
   let x = mk "sx" and y = mk "sy" and z = mk "sz" and w = mk "sw" and v = mk "sv" in
@@ -2264,8 +2262,7 @@ let phase10 () =
         got)
   in
   p "successive select ties: the two spellings execute the same values"
-    (match q_gots with [ a; b ] -> same a b | _ -> false);
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+    (match q_gots with [ a; b ] -> same a b | _ -> false)
 
 (* === Phase 11: narrower alternatives reach the consumer (gh-ocannl-2128) ===
 
@@ -2285,7 +2282,7 @@ let phase10 () =
    a materialized reading. *)
 
 let phase11 () =
-  let saved_cap = LL.virtualize_settings.max_inline_fanin in
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   let mk = node_factory ~first_id:8800 ~dims:[| dim |] () in
   let m = mk "nm" and x = mk "nx" and y = mk "ny" and z = mk "nz" and w = mk "nw" in
   let leaves = [ x; y; z; w ] in
@@ -2532,8 +2529,7 @@ let phase11 () =
         (prefix ^ "execution matches the reference and the materialized reading")
         (check_exec ~name ~materialized:[ a; d ]
            ~seed:((out, blank bcells) :: bseed)
-           ~out ~expected llc o));
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+           ~out ~expected llc o))
 
 (* === Phase 12: a read at two sites runs two alternatives (gh-ocannl-2196) ===
 
@@ -2570,6 +2566,7 @@ let no_footprint_scratch name (o : LL.optimized) =
   p_empty name ~over:(Hashtbl.keys o.LL.traced_store) (footprint_scratches o)
 
 let phase12 () =
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   let saved_cap = LL.virtualize_settings.max_inline_fanin in
   let cells = 2 * dim in
   let lmk = node_factory ~first_id:9200 ~dims:[| 3 * dim |] () in
@@ -3114,34 +3111,33 @@ let phase12 () =
      stored computation already carries [a] inlined at both sites, so its loads name both slices and
      the base charged it right too: this leg pins the replay, not the multiplicity (the collector's
      own stored-computation claim is in [access_fold]). *)
-  (let a = lmk ~dims:[| cells |] "ma_x"
-   and c_ = cmk "mc_x"
-   and d = cmk "md_x"
-   and out = cmk "mo_x" in
-   materialize out;
-   let ctx = LL.empty_optimize_ctx () in
-   LL.virtualize_settings.max_inline_fanin <- -1;
-   let offsets = [ 0; dim ] in
-   let setters = List.mapi concat_parts ~f:(fun part ks -> slice_setter a part ks) in
-   let o_a =
-     optimize_in ctx ~name:"vcf_sites_x_a"
-       (List.reduce_exn ~f:seq (setters @ [ consumer ~extra:[] ~offsets c_ a ]))
-   in
-   LL.virtualize_settings.max_inline_fanin <- 3;
-   let o_b =
-     optimize_in ctx ~name:"vcf_sites_x_b" (seq (consumer ~offsets:[ 0 ] d c_) (copy out d))
-   in
-   p "cross-routine two-site read: routine A commits the concat and its reader virtual"
-     (known_virtual o_a a && known_virtual o_a c_);
-   p
-     "cross-routine two-site read: the stored reader is charged both slices (3), so B's consumer \
-      with w (4) is materialized by the fan-in cap"
-     (fanin o_b c_ = 3 && fanin o_b d = 4 && is_fanin_cap o_b d);
-   let got = execute ~name:"vcf_sites_x_b" o_b ~seed:(seed out) ~read:[ out ] in
-   let src = slice_ref concat_parts in
-   p "cross-routine two-site read: execution matches the reference"
-     (same got [ Array.init dim ~f:(fun j -> src j +. src (j + dim) +. v w j) ]));
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+  let a = lmk ~dims:[| cells |] "ma_x"
+  and c_ = cmk "mc_x"
+  and d = cmk "md_x"
+  and out = cmk "mo_x" in
+  materialize out;
+  let ctx = LL.empty_optimize_ctx () in
+  LL.virtualize_settings.max_inline_fanin <- -1;
+  let offsets = [ 0; dim ] in
+  let setters = List.mapi concat_parts ~f:(fun part ks -> slice_setter a part ks) in
+  let o_a =
+    optimize_in ctx ~name:"vcf_sites_x_a"
+      (List.reduce_exn ~f:seq (setters @ [ consumer ~extra:[] ~offsets c_ a ]))
+  in
+  LL.virtualize_settings.max_inline_fanin <- 3;
+  let o_b =
+    optimize_in ctx ~name:"vcf_sites_x_b" (seq (consumer ~offsets:[ 0 ] d c_) (copy out d))
+  in
+  p "cross-routine two-site read: routine A commits the concat and its reader virtual"
+    (known_virtual o_a a && known_virtual o_a c_);
+  p
+    "cross-routine two-site read: the stored reader is charged both slices (3), so B's consumer \
+     with w (4) is materialized by the fan-in cap"
+    (fanin o_b c_ = 3 && fanin o_b d = 4 && is_fanin_cap o_b d);
+  let got = execute ~name:"vcf_sites_x_b" o_b ~seed:(seed out) ~read:[ out ] in
+  let src = slice_ref concat_parts in
+  p "cross-routine two-site read: execution matches the reference"
+    (same got [ Array.init dim ~f:(fun j -> src j +. src (j + dim) +. v w j) ])
 
 (* === Shared by phases 13 and 14: a concat [a] = [{x,y}] | [{z}] over [2*dim] cells and a few more
    leaves, every leaf varying with its identity and its cell, away from zero. Every node is sized
@@ -3232,7 +3228,7 @@ let parity ?blends ~name ~seed ~materialized ~out ~expected llc o =
    materialized reading. *)
 
 let phase13 () =
-  let saved_cap = LL.virtualize_settings.max_inline_fanin in
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   let f = seq_fixture ~first_id:9400 in
   let cmk = node_factory ~first_id:9450 ~dims:[| 2 * dim |] () in
   (* The reduction's nodes: one cell per [j < dim]. Its concat is [cmk]'s, sized exactly to the
@@ -3396,26 +3392,25 @@ let phase13 () =
   (* Control across routines: A commits the concat alone; B's [d[j] := a[j] + w[j]] reads it at one
      site. The stored components write disjoint slices, so they stay apart: [{x,y,w}] = 3, virtual
      at cap 3 -- grouping them would charge [{x,y,z,w}] = 4. *)
-  (let a = cmk "sa_xd" and d = cmk "sd_xd" and out = cmk "so_xd" in
-   materialize out;
-   let ctx = LL.empty_optimize_ctx () in
-   LL.virtualize_settings.max_inline_fanin <- -1;
-   let o_a = optimize_in ctx ~name:"vcf_seq_xd_a" (List.reduce_exn ~f:seq (concat a)) in
-   LL.virtualize_settings.max_inline_fanin <- 3;
-   let reader =
-     let j = sym () in
-     loop_n j cells (set d [| iter j |] (add (get a [| iter j |]) (get f.sw [| iter j |])))
-   in
-   let o_b = optimize_in ctx ~name:"vcf_seq_xd_b" (seq reader (copy_cells ~cells out d)) in
-   p "cross-routine disjoint components: routine A commits the concat virtual" (known_virtual o_a a);
-   p
-     "cross-routine disjoint components: kept apart, so B's one-site reader is charged one slice \
-      with w (3), virtual at cap 3"
-     (fanin_of o_b d = 3 && known_virtual o_b d);
-   let got = execute ~name:"vcf_seq_xd_b" o_b ~seed:(f.sseed out) ~read:[ out ] in
-   p "cross-routine disjoint components: execution matches the reference"
-     (same got [ Array.init cells ~f:(fun j -> concat_ref j +. v f.sw j) ]));
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+  let a = cmk "sa_xd" and d = cmk "sd_xd" and out = cmk "so_xd" in
+  materialize out;
+  let ctx = LL.empty_optimize_ctx () in
+  LL.virtualize_settings.max_inline_fanin <- -1;
+  let o_a = optimize_in ctx ~name:"vcf_seq_xd_a" (List.reduce_exn ~f:seq (concat a)) in
+  LL.virtualize_settings.max_inline_fanin <- 3;
+  let reader =
+    let j = sym () in
+    loop_n j cells (set d [| iter j |] (add (get a [| iter j |]) (get f.sw [| iter j |])))
+  in
+  let o_b = optimize_in ctx ~name:"vcf_seq_xd_b" (seq reader (copy_cells ~cells out d)) in
+  p "cross-routine disjoint components: routine A commits the concat virtual" (known_virtual o_a a);
+  p
+    "cross-routine disjoint components: kept apart, so B's one-site reader is charged one slice \
+     with w (3), virtual at cap 3"
+    (fanin_of o_b d = 3 && known_virtual o_b d);
+  let got = execute ~name:"vcf_seq_xd_b" o_b ~seed:(f.sseed out) ~read:[ out ] in
+  p "cross-routine disjoint components: execution matches the reference"
+    (same got [ Array.init cells ~f:(fun j -> concat_ref j +. v f.sw j) ])
 
 (* === Phase 14: an arm re-reading an enclosing site runs nothing new (gh-ocannl-2228) ===
 
@@ -3428,7 +3423,7 @@ let phase13 () =
    and a materialized reading of [a] and [c]. *)
 
 let phase14 () =
-  let saved_cap = LL.virtualize_settings.max_inline_fanin in
+  with_virtualize_settings (virtualize_settings_snapshot ()) @@ fun () ->
   let f = seq_fixture ~first_id:9500 in
   let cmk = node_factory ~first_id:9550 ~dims:[| 2 * dim |] () in
   (* A consumer over [j < dim] owns [dim] cells: a node written over part of its cells lands the cap
@@ -3503,18 +3498,17 @@ let phase14 () =
       at cap 4"
      (fanin_of o c = 4 && known_virtual o c);
    p "nested re-read: execution matches the reference and the materialized reading" exec_ok);
-  (let c, o, exec_ok =
-     leg ~label:"other_cell" ~blends:false ~cap:3 ~extent:dim
-       ~rhs:(fun a j ->
-         add
-           (get a [| iter j |])
-           (where_at (get f.sm [| iter j |]) (get a [| aff [ (1, j) ] dim |]) one))
-       ~expected:(fun j -> a_ref j +. pick (v f.sm j) (a_ref (j + dim)))
-   in
-   p "an arm reading another cell runs the other slice too (4), materialized by the fan-in cap"
-     (fanin_of o c = 4 && fanin_capped o c);
-   p "another cell: execution matches the reference and the materialized reading" exec_ok);
-  LL.virtualize_settings.max_inline_fanin <- saved_cap
+  let c, o, exec_ok =
+    leg ~label:"other_cell" ~blends:false ~cap:3 ~extent:dim
+      ~rhs:(fun a j ->
+        add
+          (get a [| iter j |])
+          (where_at (get f.sm [| iter j |]) (get a [| aff [ (1, j) ] dim |]) one))
+      ~expected:(fun j -> a_ref j +. pick (v f.sm j) (a_ref (j + dim)))
+  in
+  p "an arm reading another cell runs the other slice too (4), materialized by the fan-in cap"
+    (fanin_of o c = 4 && fanin_capped o c);
+  p "another cell: execution matches the reference and the materialized reading" exec_ok
 
 let () =
   phase1 ();

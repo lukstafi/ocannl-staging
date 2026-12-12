@@ -521,7 +521,8 @@ let install_virtualize_settings (src : Ir.Low_level.virtualize_settings) =
 (** [with_virtualize_settings settings f] runs [f] with [settings] installed in the process-wide
     [Ir.Low_level.virtualize_settings], restoring the values it found on every exit. A fixture
     overriding a few fields passes [{ (virtualize_settings_snapshot ()) with ... }]; one that pins
-    every field writes the whole record, so a new field makes it choose a value. *)
+    every field writes the whole record, so a new field makes it choose a value; one that writes
+    fields itself as it goes passes [virtualize_settings_snapshot ()], scoping those writes. *)
 let with_virtualize_settings settings f =
   let saved = virtualize_settings_snapshot () in
   install_virtualize_settings settings;

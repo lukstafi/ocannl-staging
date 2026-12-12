@@ -196,8 +196,9 @@ let config_key_registry : config_key_group list =
       {
         why = "it changes the assignments the front end builds, hence the code they lower to";
         keys =
-          plain [ "default_prec"; "default_prng_variant"; "debug_gc_backprop_roots" ]
-          @ [ with_default "limit_constant_fill_size" Exact_integer "16" ];
+          plain [ "default_prec"; "default_prng_variant" ]
+          @ [ with_default "limit_constant_fill_size" Exact_integer "16" ]
+          @ plain [ "debug_gc_backprop_roots" ];
       };
     Code_borne_keys
       {

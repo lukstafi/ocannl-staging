@@ -95,10 +95,23 @@ let read_as (kind : Utils.config_value_kind) ~arg_name =
 let unparsable (kind : Utils.config_value_kind) =
   match kind with
   | Flag -> Some "maybe"
-  | Integer | Exact_integer -> Some "two"
+  | Integer -> Some "two"
+  (* An integer its kind does not strip: [Integer] would read it as 2. *)
+  | Exact_integer -> Some "2 "
   | Float_number | Float_at_least _ -> Some "nan"
   | Positive_float_or_unset -> Some "fast"
   | Keyword | Text -> None
+
+(* Which parse a kind is, as a name to tell kinds apart by. *)
+let parse_name : Utils.config_value_kind -> string = function
+  | Flag -> "flag"
+  | Integer -> "integer"
+  | Exact_integer -> "exact integer"
+  | Float_number -> "float"
+  | Keyword -> "keyword"
+  | Text -> "text"
+  | Positive_float_or_unset -> "positive float or unset"
+  | Float_at_least _ -> "float at least"
 
 let refused_naming key f =
   match f () with
@@ -122,14 +135,15 @@ let typed_getters defaults =
   in
   p "autotune_rounds=two is refused, by an error naming the key" (took_effect && refused);
   (* One key of every kind that can refuse a value, derived from the registry: a kind given to a key
-     later is covered with no list to extend here. *)
+     later is covered with no list to extend here. By parse, not by getter: [Integer] and
+     [Exact_integer] share [registered_int] and refuse different text. *)
   let examples =
     List.filter_map defaults ~f:(fun (key, kind, _) ->
         Option.map (unparsable kind) ~f:(fun spelling -> (key, kind, spelling)))
     |> List.dedup_and_sort ~compare:(fun (_, a, _) (_, b, _) ->
-        String.compare (Utils.registered_getter_of_kind a) (Utils.registered_getter_of_kind b))
+        String.compare (parse_name a) (parse_name b))
   in
-  p_all ~min:5 "one key of each kind that can refuse, stated unparsable, is refused naming the key"
+  p_all ~min:6 "one key of each kind that can refuse, stated unparsable, is refused naming the key"
     examples ~f:(fun (key, kind, spelling) ->
       Option.is_none (Utils.canonical_config_value kind spelling)
       &&
@@ -290,7 +304,10 @@ let without_profile () =
        with_stated [ ("gpu_lane_preamble_reduction", " Refused") ] (fingerprint ~resolve)
      in
      took_effect && String.equal shape "gpu_lane_preamble_reduction=refused;");
-  typed_getters defaults
+  (* The getters serve every registered default, not only the [Search_shaping] class the identity
+     renders. *)
+  typed_getters
+    (List.map Utils.config_key_defaults ~f:(fun (key, (kind, default)) -> (key, kind, default)))
 
 (* Run by the dune rule with --ocannl_profile=performance --ocannl_autotune_rounds=2. The payload
    sets autotune_search=true (the default), autotune_beam_width=4 and autotune_rounds=4. *)
