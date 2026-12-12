@@ -28,6 +28,32 @@ files.
   (and on CUDA/HIP eagerly destroys live merge-using cached graphs), and Metal translates
   `newBufferWithLength:options:` failures into `Schedule_outcome.Device_memory_exhausted`.
 
+- **Host domains: `Context` is not a concurrent interface; the backend state below it is
+  hardened** (gh-ocannl-2791; the boundary paragraph beside `Context.link`). Why no table lock makes
+  concurrent links safe: contexts on one device share its `next_pool_id` (read, then assigned, in
+  `allocate_pools`), its `updating_for` table, the constant-cache inserts `allocate_delta` makes
+  outside `constant_mutex`, and its single runner (on Metal `commit_tracked`'s
+  `counter`/`in_flight`, which a link's zero fills and uploads reach). Two domains linking on one
+  device can mint one pool id twice, so the second `alloc_pool` replaces the first's slab and a
+  later resolve raises `Not_found_s "Hashtbl.find_exn"` -- what a two-domain `Context.link` control
+  on gh-ocannl-2764 reported. Releases race on the runner too (two contexts' `finalize` take
+  different `finalize_mutex`es). And separate devices do not isolate everything: process-wide
+  first-use settings (plain lazies such as `debug_fill_fresh_outputs`, `debug_check_upload_arenas`,
+  HIP's `hip_scratch_validation`), node creation (`recompute_all_to_host`'s proxies, `fresh_uid`),
+  shared nodes' lazy fields and `Host_inits` initializers, and `multidev_cc`'s main-domain
+  `schedule_task` are shared by every context. What several domains do reach below the boundary
+  (`multidev_cc` worker domains, backend operations driven directly) is hardened: device opens and
+  Metal's first-use caches (`once`), every backend's `Slab.pools` under its own mutex with no driver
+  or Metal call, fault hit or allocation tracking inside it (Metal's `zero_ranges` looks its buffers
+  up before encoding), the host timing environment (`Utils.macos_timing_environment ()`, a locked
+  memo, not a `lazy`: cc and Metal both ask), and transfer sizes (`Tn.size_in_bytes_peek`, which
+  forces no per-node suspension). Pins: `slab_pools_race` (its stress leg runs on Metal too,
+  counting `live_pools` table entries since Metal's byte count drops only at GC finalization) and
+  `shared_lazies_domains`. A failed link's cleanup cannot replace its exception: `allocate_delta`'s
+  unwind and `with_delta`'s `free_delta` swallow every non-wedge cleanup failure, and `free_delta`
+  runs its unheld-constant phase even when an owned free was refused (`resource_fault_injection`
+  pins both through `Delta_unwind_before_free`; [the inventory](../resource-fault-injection-inventory.md)).
+
 - **Device buffers are not GC-reclaimable, and the reason is a table, not GC pressure**
   (gh-ocannl-550). Each backend's private `Slab.pools` (`(device_id, pool_id) -> base`) holds a
   strong reference to every slab it allocated, so no finalizer on a pool can ever run; the one
@@ -226,8 +252,8 @@ files.
   plus the writer ledger's `observed_tokens`); `run` refuses a `routine.shared_reads` member whose
   current token its ledger did not leave or adopt, a no-op copy adopts only from a source that is
   current, and `rollback_execution` restores both tokens while nothing wrote since. Ordering needs
-  no edge: roots on one device share its single FIFO runner (concurrent host domains are outside
-  this, as for all of `Context`). Not refused: `to_host`/`get_values` and real copies out of a stale
+  no edge: roots on one device share its single FIFO runner (concurrent host domains on one device
+  are outside this, as for all of `Context`: see the host-domain boundary below). Not refused: `to_host`/`get_values` and real copies out of a stale
   source, since reads check no initialization. Lookups (`plan_delta`, `link_floor`,
   `owned_pool_ids`) go through `BI.find_constant`, root first; insertion through `BI.constant_key`.
   Rooted constants pack into pools of their own (`dp_new_root_constants`), and each release unit
