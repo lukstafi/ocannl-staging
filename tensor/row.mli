@@ -86,12 +86,6 @@ val get_sym_dim : ?basis:string -> Ir.Indexing.static_symbol -> dim
 
 (** {2 Session bookkeeping (gh-ocannl-1301)} *)
 
-val mutation_serial : unit -> int
-(** Counts writes a failed construction can leave behind in the inference session; see
-    [Tensor.rewind_to_last_closure]. Only {!note_mutation} advances it. *)
-
-val note_mutation : unit -> unit
-
 val is_used_as_extent : Ir.Indexing.static_symbol -> bool
 (** Whether the symbol's extent role is committed or claimed since the last closure. *)
 
@@ -107,18 +101,19 @@ val commit_symbol_roles : commit:(Ir.Indexing.static_symbol -> [ `Extent | `Slic
 val drop_symbol_roles : unit -> unit
 
 type globals
-(** The solver's module-level inference state -- the pending role claims, the safe-to-guess,
-    use-site-resolution and concatenation-component sets, parameter-output checks, the rank graph
-    and the template cache -- as persistent values (gh-ocannl-903). *)
+(** The solver's part of the inference session ({!Session}) -- the pending role claims, the
+    safe-to-guess, use-site-resolution and concatenation-component sets, parameter-output checks,
+    the rank graph and the template cache -- with the closing search's trial index and log, as
+    persistent values (gh-ocannl-903). *)
 
 val capture_globals : unit -> globals
-(** A pointer capture, O(1): what a checkpoint records. *)
+(** A pointer capture of each cell: what a checkpoint records. *)
 
 val restore_globals : globals -> unit
 (** Puts a capture back, as part of a rewind. *)
 
-val globals_differences : globals -> globals -> string list
-(** The components that differ between two captures (physically), by name: a diagnostic. *)
+val globals_differences : globals -> string list
+(** The session cells whose value differs (physically) from the capture's, by name: a diagnostic. *)
 
 val retire_closed_variables : unit -> unit
 (** Empties the per-variable tables {!globals} holds, all but the pending role claims, which

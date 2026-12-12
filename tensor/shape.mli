@@ -393,9 +393,9 @@ val propagate_shapes : update_step -> unit
 
     [finish_inference] is the session's only commit point: it marks every shape of the steps it
     commits {!field:closed}. A construction that fails after mutating the inference session (see
-    [Row.mutation_serial]) taints it; while tainted, constructions, finalization and compilation
-    raise [Row.Shape_error] naming the first failure. [Tensor.rewind_to_last_closure] restores a
-    usable session. *)
+    [Session]) taints it; while tainted, constructions, finalization and compilation raise
+    [Row.Shape_error] naming the first failure. [Tensor.rewind_to_last_closure] restores a usable
+    session. *)
 
 module For_testing : sig
   val with_closure_publication_hook : (unit -> unit) -> (unit -> 'a) -> 'a
