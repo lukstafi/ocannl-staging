@@ -335,6 +335,40 @@ let no_search_report ~timing =
     compile_cost = Ir.Compile_cost.empty;
   }
 
+(* The crown taken off a report whose routine is not what its search measured -- the untuned default
+   shipped unmeasured in its place -- with the search's census kept (gh-ocannl-2365,
+   gh-ocannl-2416). *)
+let clear_crown (r : report) outcome =
+  {
+    r with
+    outcome;
+    best_ms = Float.infinity;
+    best_spread = None;
+    best_label = "";
+    best_tensorized = false;
+    best_tensorization = None;
+    best_mma_statements = 0;
+    best_mma_scalar_fallbacks = 0;
+    best_grid = None;
+    best_schedule = [];
+    fissioned = false;
+    best_steps = [];
+  }
+
+(* Where a search is: its seed pass, the seeded and staffed sweeps, the recombination composites,
+   the composite playoff (gh-ocannl-1166), one beam round, or the beam finals. Named on the
+   [autotune_progress] stream (gh-ocannl-1061) and in each timing call's trace (gh-ocannl-1199). *)
+type search_phase = Seeds | Seeded | Staffed | Recombine | Playoff | Round of int | Finals
+
+let search_phase_name = function
+  | Seeds -> "seeds"
+  | Seeded -> "seeded"
+  | Staffed -> "staffed"
+  | Recombine -> "recombine"
+  | Playoff -> "playoff"
+  | Round n -> Printf.sprintf "round%d" n
+  | Finals -> "finals"
+
 (** The stable one-word name of an outcome state, for logs, JSON records and test goldens. *)
 let outcome_name = function
   | Searched -> "searched"
@@ -6746,6 +6780,16 @@ module Make (D : Driver) = struct
      the transform), so the callers keep their post-codegen check, on [routine.segments]. *)
   type gated_compile = Compiled of compiled | Duplicate of string | Failed of Outcome.failure
 
+  (* How one candidate attempt of a search ended. [Timed]: admitted, at that time. The rest are not
+     ranked; the staffed sweep (gh-ocannl-1138) tells two of them apart. [Dedup]: deduplicated
+     before codegen, with the time its twin was admitted at, if it was. [Declined]: refused by its
+     compile, or by a run that wrote nothing, so it is retried without its staff. [Unranked]:
+     anything else -- not attempted, pruned, not dispatched, hopeless, stopped, or a refused
+     window. *)
+  type attempt = Timed of (compiled * float) | Dedup of float option | Declined | Unranked
+
+  let timed_of = function Timed r -> Some r | Dedup _ | Declined | Unranked -> None
+
   let compile_candidate_gated ?name ?label ?seen ?(on_privatize_drops = fun _ -> ())
       ?(keep_code = fun (_ : D.code) -> ()) ?lowering ~static_indices ~base_opt ~canon ~limits
       ~is_gpu ~is_cpu ~provenance ctx comp bindings spec : gated_compile =
@@ -8114,16 +8158,31 @@ module Make (D : Driver) = struct
   let restore_timing_state search_ctx snapshot =
     List.iter snapshot ~f:(fun (tn, nd) -> ignore (D.from_host search_ctx tn nd : D.ctx))
 
-  (* What a search hands back: the compile of what it ships, as a thunk. Without [defer] the thunk
-     is already forced (it returns the routine [tune] compiled before reporting); with it
-     (gh-ocannl-1408, {!tune_deferred}) the search has reported, released everything it compiled,
-     and the thunk compiles the shipped schedule on first call. [substituted] is set when that
-     compile ships the untuned default in place of the schedule the report named (a winner or cache
-     replay that failed or degenerated), which a deferred caller ranking by the report must hear
-     about. *)
-  let tune_in_stream_scope ~timing_state ~defer ~substituted ?name ?search ?beam_width ?rounds
-      ?repeats ?timing ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites
-      ?timing_ctx ?abandon ?call_budget ?report ctx comp bindings : unit -> D.ctx * D.routine =
+  (* What a shipping compile produced: the schedule the report named, or the untuned default in its
+     place (a winner or cache replay that failed or degenerated). A report delivered before the
+     compile still names that schedule, so its caller must hear about a substitute. *)
+  type shipped = As_reported of (D.ctx * D.routine) | Substituted of (D.ctx * D.routine)
+
+  let shipped_routine = function As_reported r | Substituted r -> r
+
+  (* What a search ships. [Compile]: nothing is compiled for it yet. [Replayed]: a cache hit, whose
+     validating replay is already compiled and linked -- [replay] -- and whose kept code [relink]
+     links again on the caller's context, for a caller that releases [replay] before shipping
+     (gh-ocannl-1440). *)
+  type ship =
+    | Compile of (unit -> shipped)
+    | Replayed of { replay : D.ctx * D.routine; relink : unit -> shipped }
+
+  (* A search's result: its report, not yet delivered, and what it ships. [deliver] is the call's
+     report sink: it stamps the call's compile counters at delivery, writes the closing progress
+     line and runs [?report]; after it, the call's failure paths report nothing (gh-ocannl-1408). So
+     the order of delivery and shipping decides what the report counts: {!tune} ships first,
+     {!tune_deferred} delivers first. *)
+  type searched = { report : report; ship : ship; deliver : report -> unit }
+
+  let tune_in_stream_scope ~timing_state ?name ?search ?beam_width ?rounds ?repeats ?timing
+      ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites ?timing_ctx ?abandon
+      ?call_budget ?report ctx comp bindings : searched =
     (* gh-ocannl-559: with the search off, [tune] still replays an explicitly provided cache -- a
        pinned schedule is deterministic, and committing one is how a reproducible run keeps a tuned
        schedule -- but never times candidates, whose crowning is the largest cross-machine
@@ -8363,9 +8422,9 @@ module Make (D : Driver) = struct
           call_share_s=%s"
          backend device search beam_width rounds (opt budget_s) (opt call_budget_s)
          (opt call_share_s));
-    (* gh-ocannl-1408: set once a deferred call has delivered its report. The deferred compile runs
-       after that, and its failure paths ([raise_pre_search], [emit_partial_and_raise]) would
-       otherwise report a second time. *)
+    (* gh-ocannl-1408: set once [deliver] has delivered the call's report. A {!tune_deferred}
+       compile runs after that, and its failure paths ([raise_pre_search], [emit_partial_and_raise])
+       would otherwise report a second time. *)
     let sealed = ref false in
     (* Every report goes through here, exactly once per call on every path (gh-ocannl-550), so this
        is where a search's closing progress line is written: before the callback, which may
@@ -8433,56 +8492,16 @@ module Make (D : Driver) = struct
         Stdio.eprintf "autotune: pre-search failure report callback failed: %s\n%!"
           (Exn.to_string report_exn)
     in
-    let report_or_release r result =
-      report_or_release ~what:"the routine of a failed completion report"
-        ~report:(fun () -> emit_report r)
-        result
+    let deliver r =
+      emit_report r;
+      sealed := true
     in
-    (* gh-ocannl-1408: the deferred compile of a {!tune_deferred} call. The report has been
-       delivered and sealed, so the compile's own failure paths raise without a second one; the
-       streams this call ran under are re-entered, since the compile runs after the call's scope has
-       closed; and the compile happens at most once, a second call returning the same routine. *)
-    let deferred_compile compile =
-      sealed := true;
-      let log = log_enabled () and progress = progress_enabled () in
-      let compiled = ref None in
-      let outcome () =
-        match !compiled with
-        | Some (Ok result) -> result
-        | Some (Error (exn, backtrace)) -> Stdlib.Printexc.raise_with_backtrace exn backtrace
-        | None -> invalid_arg "Autotune.compile_deferred: no outcome recorded"
-      in
-      fun () ->
-        if Option.is_some !compiled then outcome ()
-        else
-          (* The search's own compile, so it holds the search like the search did (gh-ocannl-1352)
-             -- only where it runs: a memoized outcome is returned unguarded. A failure is kept too:
-             the compile runs once, and a caller catching its exception and asking again gets the
-             same exception, not a second attempt's side effects. *)
-          match
-            exclusive_search (fun () ->
-                (* Rechecked under the guard: another domain may have compiled between the read
-                   above and the acquisition. *)
-                if Option.is_none !compiled then
-                  compiled :=
-                    Some
-                      (match with_streams ~log ~progress compile with
-                      | result -> Ok result
-                      | exception exn -> Error (exn, Stdlib.Printexc.get_raw_backtrace ())))
-          with
-          | () -> outcome ()
-          (* The guard refused before anything ran: not an outcome, so a later turn compiles. *)
-          | exception (Concurrent_search _ as exn) -> raise exn
-    in
-    (* The end of every path that ships a routine: [compile] produces it. Eagerly, it is compiled
-       first and reported after -- a report is a record of what the call achieved, and a compile
-       that raises reports its own failure instead (gh-ocannl-550). Deferred, the report comes first
-       and the compile is handed back. *)
-    let finish r compile =
-      if defer then (
-        emit_report r;
-        deferred_compile compile)
-      else Fn.const (report_or_release r (compile ()))
+    (* The end of every path that ships a routine [compile] produces and has nothing compiled for it
+       yet. Its caller orders the two: {!tune} compiles first and reports after -- a report is a
+       record of what the call achieved, and a compile that raises reports its own failure instead
+       (gh-ocannl-550) -- and {!tune_deferred} reports first and hands the compile back. *)
+    let ships r compile =
+      { report = r; ship = Compile (fun () -> As_reported (compile ())); deliver }
     in
     let raise_pre_search ?base (failure : Outcome.failure) =
       (match failure with
@@ -8556,11 +8575,12 @@ module Make (D : Driver) = struct
     if (not search) && String.is_empty cache_dir then (
       logf
         "search disabled (autotune_search=false) and no chosen cache: compiling the untuned default";
-      (* Report AFTER the fallback compile ([finish]): a report is a record of what this call
-         achieved, and the base report says the untuned default shipped. Emitting it first would
-         leave a consumer holding a clean, non-partial report for a call that then raised (Codex P2
-         on PR #291); a compile that raises reports its own failure instead (gh-ocannl-550). *)
-      finish base_report (fun () -> compile_untuned_default ()))
+      (* {!tune} reports AFTER the fallback compile ([ships]): a report is a record of what this
+         call achieved, and the base report says the untuned default shipped. Emitting it first
+         would leave a consumer holding a clean, non-partial report for a call that then raised
+         (Codex P2 on PR #291); a compile that raises reports its own failure instead
+         (gh-ocannl-550). *)
+      ships base_report (fun () -> compile_untuned_default ()))
     else
       let is_gpu = Ir.Backend_intf.binds_hardware_grid facts
       and is_cpu = Ir.Backend_intf.renders_on_host_pool facts in
@@ -9187,14 +9207,14 @@ module Make (D : Driver) = struct
                  refused replay (gh-ocannl-1340). This arm is the post-codegen check on what was
                  shipped.
 
-                 gh-ocannl-1440: a deferred call keeps the compiled code, so the routine it ships is
-                 this compile's code linked again rather than a second compile. *)
+                 gh-ocannl-1440: the compiled code is kept, so the routine a {!tune_deferred} call
+                 ships is this compile's code linked again rather than a second compile. *)
               let kept_code = ref None in
-              let keep_code = if defer then Some (fun code -> kept_code := Some code) else None in
+              let keep_code code = kept_code := Some code in
               (* Counted as the backend compiles the replay completed, a replay whose link then
                  failed included (review round 2). *)
               let before = D.backend_compiles () in
-              let replay_compile = compile_spec_real ?keep_code Outcome.Cache_replay spec in
+              let replay_compile = compile_spec_real ~keep_code Outcome.Cache_replay spec in
               replay_compiles := !replay_compiles + (D.backend_compiles () - before);
               match replay_compile with
               | Ok c when not (shipped_dispatchable ~is_gpu c) ->
@@ -9222,19 +9242,6 @@ module Make (D : Driver) = struct
               | Ok c ->
                   logf "cache hit: %s (best %.4f ms, baseline %.4f ms)" (spec_label spec)
                     entry.SC.best_ms entry.SC.baseline_ms;
-                  (* gh-ocannl-550: the report happens INSIDE the construction of [cached], so a
-                     [report] callback that raises here abandons the replayed winner — a rooted
-                     routine footprint per call, for a caller that retries. Released before the
-                     callback's exception propagates; the exception and its backtrace are
-                     unchanged. *)
-                  let emit_report report =
-                    match emit_report report with
-                    | () -> ()
-                    | exception exn ->
-                        let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-                        release_quietly ~what:"the replay of a failed cache-hit report" c.cctx;
-                        Stdlib.Printexc.raise_with_backtrace exn backtrace
-                  in
                   let hit_report =
                     {
                       outcome = Cache_replay;
@@ -9367,48 +9374,45 @@ module Make (D : Driver) = struct
                       compile_cost = Ir.Compile_cost.empty;
                     }
                   in
-                  if not defer then (
-                    emit_report hit_report;
-                    Some (Fn.const (c.cctx, c.routine)))
-                  else (
-                    (* gh-ocannl-1408: the replay above validated the entry -- a stale one goes on
-                       to search, which only a compile can tell -- and supplied the emission census
-                       the report carries. Its routine is not kept: a deferred call leaves nothing
-                       resident. gh-ocannl-1440: its compiled code is, holding no working pools, and
-                       the routine the caller asks for is that code linked again on [ctx]
-                       ([D.link_outcome]) -- the census the report carries is the shipped code's,
-                       and the schedule compiles once. A link that fails anyway ships the untuned
-                       default rather than a search, which has already been reported as not
-                       needed. *)
-                    release_quietly ~what:"the validating cache replay of a deferred call" c.cctx;
-                    emit_report hit_report;
-                    let kept_code = !kept_code in
-                    Some
-                      (deferred_compile (fun () ->
-                           progress_stage "cache_replay_relink";
-                           match
-                             match kept_code with
-                             | Some code ->
-                                 D.link_outcome ~provenance:Outcome.Cache_replay
-                                   ~candidate:(spec_label spec) code
-                             | None ->
-                                 failwith
-                                   "Autotune: a deferred cache replay compiled without retaining \
-                                    its code"
-                           with
-                           | Ok result -> result
-                           | Error (Outcome.Classified classified) ->
-                               logf
-                                 "the deferred cache replay's link FAILED (%s), compiling the \
-                                  untuned default"
-                                 (Outcome.detail_of_cause classified.cause);
-                               substituted := true;
-                               compile_untuned_default ~base:(census ()) ()
-                               [@searchless
-                                 "a cache hit's relink: no search ran, and nothing is timed or \
-                                  stored"]
-                           | Error (Outcome.Fatal _ as failure) ->
-                               raise_pre_search ~base:(census ()) failure)))
+                  (* gh-ocannl-1408: the replay above validated the entry -- a stale one goes on to
+                     search, which only a compile can tell -- and supplied the emission census the
+                     report carries. {!tune} ships it as it is. {!tune_deferred} leaves nothing
+                     resident, so it releases the replay; gh-ocannl-1440: its compiled code holds no
+                     working pools and is kept, and the routine that call ships is that code linked
+                     again on [ctx] ([D.link_outcome]) -- the census the report carries is the
+                     shipped code's, and the schedule compiles once. A link that fails anyway ships
+                     the untuned default rather than a search, which has already been reported as
+                     not needed. *)
+                  let kept_code = !kept_code in
+                  let relink () =
+                    progress_stage "cache_replay_relink";
+                    match
+                      match kept_code with
+                      | Some code ->
+                          D.link_outcome ~provenance:Outcome.Cache_replay
+                            ~candidate:(spec_label spec) code
+                      | None ->
+                          failwith "Autotune: a cache replay compiled without retaining its code"
+                    with
+                    | Ok result -> As_reported result
+                    | Error (Outcome.Classified classified) ->
+                        logf
+                          "the deferred cache replay's link FAILED (%s), compiling the untuned \
+                           default"
+                          (Outcome.detail_of_cause classified.cause);
+                        Substituted
+                          (compile_untuned_default ~base:(census ()) ()
+                           [@searchless
+                             "a cache hit's relink: no search ran, and nothing is timed or stored"])
+                    | Error (Outcome.Fatal _ as failure) ->
+                        raise_pre_search ~base:(census ()) failure
+                  in
+                  Some
+                    {
+                      report = hit_report;
+                      ship = Replayed { replay = (c.cctx, c.routine); relink };
+                      deliver;
+                    }
               | Error (Outcome.Classified classified) ->
                   (* Stale or corrupt entry: fall through to a fresh search, whose store then
                      overwrites the entry. A reference the canonical form cannot resolve
@@ -9460,7 +9464,7 @@ module Make (D : Driver) = struct
           let reached =
             { (census ()) with outcome = Lineage_refused { caller_digest; timing_digest } }
           in
-          finish reached (fun () ->
+          ships reached (fun () ->
               (compile_untuned_default ~base:reached ()
                [@searchless "a refused lineage: no search runs, and nothing is timed or stored"]))
       | None, Some result, _ -> result
@@ -9481,8 +9485,8 @@ module Make (D : Driver) = struct
           (* After the compile, as in the no-cache branch above. The census the base compile already
              produced is carried whether this succeeds or fails. *)
           let reached = census () in
-          finish reached (fun () -> compile_untuned_default ~base:reached ())
-      | None, None, None ->
+          ships reached (fun () -> compile_untuned_default ~base:reached ())
+      | None, None, None -> (
           (* A rejected explicit schedule cannot justify admitting its smaller footprint for the
              generated candidates about to run. *)
           if Option.is_some !cache_replay_refusal && Lazy.force shared_replay then
@@ -9800,9 +9804,6 @@ module Make (D : Driver) = struct
           in
           let n_fiss_sketch_timed = ref 0
           and fs_composite = ref `Ineligible
-          (* gh-ocannl-1166: while the composite playoff runs, its F_sketch windows are counted as
-             playoff windows rather than as singles or as the coarse composite's own outcome. *)
-          and in_playoff = ref false
           and n_playoff_timed = ref 0
           and n_playoff_swaps = ref 0
           (* gh-ocannl-1665: the playoff's near ties decided in shared windows, and their
@@ -10078,11 +10079,9 @@ module Make (D : Driver) = struct
           (* A timed candidate's run failure, its decline already recorded. In every case the
              candidate is released (gh-ocannl-550): one that failed to run is as dead as one that
              lost, and an out-of-memory decline is exactly when the freed buffers are worth most. *)
-          let settle_run_failure ?(on_no_writes = fun () -> ()) c ~candidate
-              (failure : Outcome.failure) =
+          let settle_run_failure c ~candidate (failure : Outcome.failure) =
             match failure with
             | Classified { execution_effect = Outcome.No_device_writes; _ } ->
-                on_no_writes ();
                 (* [D.dispatch] marks a routine executed before the later [sync] can report an
                    asynchronous failure. A rejection the backend proved wrote nothing withdraws that
                    claim, so the next candidate compiled in this lineage does not wait on a routine
@@ -10151,13 +10150,33 @@ module Make (D : Driver) = struct
                     plain_default_or_raise ()
                 | Error (Outcome.Fatal fatal) -> emit_partial_and_raise fatal)
           in
+          (* The search's failure boundary: an exception escaping the search, or {!tune}'s compile
+             of what it ships, ends the call with a partial report unless one was already emitted.
+
+             A raise that carries its phase keeps it: the lineage-wide pre-dispatch validation is
+             deliberately raised outside the candidate loop's failure boundary (gh-ocannl-569), so
+             it arrives here rather than at a classifier, and reporting it under the [Transform]
+             default would tell the caller a validation error was a transform failure. The original
+             exception is re-raised, not the wrapper, so the caller still sees its message. *)
+          let escaped exn backtrace =
+            let phase, exn, backtrace =
+              match exn with
+              | Outcome.Raised_at (phase, exn, backtrace) -> (phase, exn, backtrace)
+              | exn -> (Outcome.Transform, exn, backtrace)
+            in
+            if !partial_emitted then Stdlib.Printexc.raise_with_backtrace exn backtrace
+            else emit_partial_and_raise { exn; backtrace; phase; candidate = None; cause = None }
+          in
           let exception Abandon_now of abandonment in
           let search () =
             progress_stage "seed_enumeration";
             (* gh-ocannl-1061: where the search is, on the [autotune_progress] stream (the rest of
                its state is defined with [progress_phase_begin] below), and passed to each
                candidate's timing call for the trace's decisions (gh-ocannl-1199). *)
-            let progress_phase = ref "seeds" in
+            let progress_phase = ref Seeds in
+            (* gh-ocannl-1166: the composite playoff's F_sketch windows are counted as playoff
+               windows rather than as singles or as the coarse composite's own outcome. *)
+            let in_playoff () = match !progress_phase with Playoff -> true | _ -> false in
             (* gh-ocannl-521: tensorized candidates are counted where they are TIMED, not where they
          are enumerated — a family can be seeded in bulk and rejected in bulk at candidate
          compile, and the enumerated count alone reads as coverage it does not have. Both
@@ -10166,11 +10185,6 @@ module Make (D : Driver) = struct
          candidates also reach [try_spec] without appearing in a seed list, and counting only
          seeds in the denominator would let [mma_timed] exceed [mma_candidates] on a
          multi-segment routine. *)
-            (* gh-ocannl-1138: how the last attempt that returned no timing ended, for the staffed
-         sweep: a refusal ([`Declined], a compile or run decline that wrote nothing) is retried
-         without its staff, and a dedup carries the time its code was already measured at, if
-         it was. *)
-            let last_attempt = ref `Other in
             (* gh-ocannl-1697: the depth the last candidate timing window settled at, from its own
                call record (a contention retry's last), for [timed_depth_by_digest]; beside it
                (gh-ocannl-2523), the settle exit for calibration TSV rows. *)
@@ -10202,8 +10216,8 @@ module Make (D : Driver) = struct
                completed one does. The untuned floors are exempt from all three ([floor]): the
                seeded untuned plan (gh-ocannl-1388) and the default-pipeline seed, so a cut search
                has measured what the caller ships without tuning and crowns nothing slower. A
-               skipped spec leaves [last_attempt] at [`Other]: the staffed sweep must neither retry
-               it bare nor rank a stale dedup time for it. *)
+               skipped spec's attempt is [Unranked]: the staffed sweep must neither retry it bare
+               nor rank a stale dedup time for it. *)
             let budget_spent = ref false in
             let spend_budget ~b ~elapsed reason =
               budget_spent := true;
@@ -10304,9 +10318,9 @@ module Make (D : Driver) = struct
                          failure of the candidate, so caught inside the boundary. *)
                       match
                         time_routine ~label ~on_retry ~on_call:on_window_call ~tag_failures:true
-                          ~phase:!progress_phase ~stop ?hopeless_against ?hopeless_ratio
-                          ?prior_depth ~incumbent_ms:(snd !best_so_far) ~timing ~repeats c.cctx
-                          c.routine
+                          ~phase:(search_phase_name !progress_phase)
+                          ~stop ?hopeless_against ?hopeless_ratio ?prior_depth
+                          ~incumbent_ms:(snd !best_so_far) ~timing ~repeats c.cctx c.routine
                       with
                       | timing_result -> `Timed timing_result
                       | exception Timing_stopped -> `Stopped
@@ -10317,9 +10331,8 @@ module Make (D : Driver) = struct
                     `Timed (apply_measurement_seam ~label ~digest:c.digest_after timing_result)
                 | (`Stopped | `Hopeless _) as other -> other)
             in
-            let try_spec ?(hopeless_against = fun () -> None) ?hopeless_ratio:ratio ?prior_depth
-                spec =
-              last_attempt := `Other;
+            let compile_and_time ?(hopeless_against = fun () -> None) ?hopeless_ratio:ratio
+                ?prior_depth spec =
               Seam.get on_candidate_attempt (spec_label spec);
               let pruned_by_bound =
                 bound_prunable spec
@@ -10332,7 +10345,7 @@ module Make (D : Driver) = struct
                 logf "%s: BOUND-PRUNED (floor %.4f ms >= best %.4f ms)" (spec_label spec)
                   (Option.value_exn (Lazy.force floor_bound_ms))
                   (snd !best_so_far);
-                None)
+                Unranked)
               else (
                 (* Counted only past the pruning gate: [mma_candidates]' contract is candidates put
                    through candidate compilation, and a bound-pruned sketch never was. *)
@@ -10382,10 +10395,10 @@ module Make (D : Driver) = struct
                        only, and its identical twin, timed or refused, is the one the search reasons
                        about. *)
                     attribute digest_after;
-                    last_attempt := `Dedup (Hashtbl.find timed_ms_by_digest digest_after);
+                    let twin_ms = Hashtbl.find timed_ms_by_digest digest_after in
                     logf "%s: dedup before codegen (digest %s)" (spec_label spec)
                       (dshort digest_after);
-                    None
+                    Dedup twin_ms
                 | Failed (Outcome.Classified classified as failure) when is_not_dispatched failure
                   ->
                     (* Degenerated to the serial form (gh-ocannl-532), refused before codegen; the
@@ -10395,15 +10408,14 @@ module Make (D : Driver) = struct
                     logf "%s: NOT DISPATCHED, binds no hardware dimension, refused before codegen"
                       (spec_label spec);
                     record_decline declines classified;
-                    None
+                    Unranked
                 | Failed (Outcome.Classified classified) ->
                     (* A candidate refused for device memory is that candidate's decline: the
                        footprint question was the baseline's to answer (gh-ocannl-1493). *)
                     record_decline declines classified;
-                    last_attempt := `Declined;
                     logf "%s: FAILED at %s %s" (spec_label spec) (phase_label classified.phase)
                       (Outcome.detail_of_cause classified.cause);
-                    None
+                    Declined
                 | Failed (Outcome.Fatal fatal) -> emit_partial_and_raise fatal
                 | Compiled c ->
                     pending := Some c;
@@ -10423,7 +10435,7 @@ module Make (D : Driver) = struct
                              "%s shipped kernels binding no hardware dimension (gh-ocannl-532)"
                              (spec_label spec));
                       release_candidate c;
-                      None)
+                      Unranked)
                     else (
                       Hash_set.add seen c.digest_after;
                       if Hash_set.mem departed_digests c.digest_after then
@@ -10436,7 +10448,7 @@ module Make (D : Driver) = struct
                         (match spec with
                         | Fiss (F_swap _) -> Int.incr n_seeded_single_timed
                         | Fiss (F_resplit _) -> Int.incr n_seeded_split_timed
-                        | Fiss (F_sketch _) when !in_playoff -> Int.incr n_playoff_timed
+                        | Fiss (F_sketch _) when in_playoff () -> Int.incr n_playoff_timed
                         | Fiss (F_sketch { staff; _ }) ->
                             Int.incr n_fiss_sketch_timed;
                             if not (List.is_empty staff) then Int.incr n_staffed_timed
@@ -10473,7 +10485,7 @@ module Make (D : Driver) = struct
                             (Option.value ratio ~default:hopeless_ratio)
                             (dshort c.digest_after);
                           release_candidate c;
-                          None
+                          Unranked
                       | Ok `Stopped ->
                           (* The budget passed during this candidate's timing: it is not ranked, and
                              a later floor of the same digest must compile and time afresh rather
@@ -10482,14 +10494,15 @@ module Make (D : Driver) = struct
                           logf "%s: NOT TIMED, the budget passed during its timing (digest %s)"
                             (spec_label spec) (dshort c.digest_after);
                           release_candidate c;
-                          None
+                          Unranked
                       | Ok (`Timed timing_result)
                         when Option.is_none (admitted_timing_ms timing_result) ->
                           (* The historical [timings_contended] counter covers every unusable timing
                              result. *)
                           count_family_window ();
                           (match spec with
-                          | Fiss (F_sketch { entries; fine = false; _ }) when not !in_playoff -> (
+                          | Fiss (F_sketch { entries; fine = false; _ }) when not (in_playoff ())
+                            -> (
                               match entries with
                               | [ (key, _) ] -> Hash_set.add coarse_single_refused key
                               | _ :: _ :: _ -> fs_composite := `Refused
@@ -10512,7 +10525,7 @@ module Make (D : Driver) = struct
                               emit_calibration ~backend ~device ~limits
                                 ~routine:(Lazy.force routine_name) ~label:(spec_label spec)
                                 ~digest:c.digest_after ~settle ~timing_result c.all_opts);
-                          None
+                          Unranked
                       | Ok (`Timed timing_result) ->
                           (* gh-ocannl-1326: the timing is all a candidate is for, the
                              incumbent-to-be included, so its buffers go before anything else
@@ -10527,8 +10540,8 @@ module Make (D : Driver) = struct
                              can raise, and the partial report still owns this completed window. *)
                           count_family_window ();
                           (match spec with
-                          | Fiss (F_sketch { entries; staff; fine = false; _ }) when not !in_playoff
-                            -> (
+                          | Fiss (F_sketch { entries; staff; fine = false; _ })
+                            when not (in_playoff ()) -> (
                               match (entries, staff) with
                               | [ (key, _) ], [] -> Hash_set.add coarse_single_measured key
                               | [ (key, _) ], _ :: _ ->
@@ -10614,19 +10627,18 @@ module Make (D : Driver) = struct
                             grid_serial_timed :=
                               { grid_label = spec_label spec; grid_ms = ms; grid_record = grid }
                               :: !grid_serial_timed;
-                          Some (c, ms)
+                          Timed (c, ms)
                       | Error (Outcome.Classified classified as failure) ->
                           record_decline declines classified;
                           logf "%s: RUN FAILED at %s %s" (spec_label spec)
                             (phase_label classified.phase)
                             (Outcome.detail_of_cause classified.cause);
-                          settle_run_failure
-                            ~on_no_writes:(fun () -> last_attempt := `Declined)
-                            c ~candidate:(spec_label spec) failure;
-                          None
+                          settle_run_failure c ~candidate:(spec_label spec) failure;
+                          (* [settle_run_failure] returns only for a run that wrote nothing. *)
+                          Declined
                       | Error (Outcome.Fatal _ as failure) ->
                           settle_run_failure c ~candidate:(spec_label spec) failure;
-                          None))
+                          Unranked))
             in
             (* gh-ocannl-550: the per-candidate allocation census, on the same [autotune_log] stream
                as the candidate lines it follows, so a growth curve can be read against the classes
@@ -10637,8 +10649,8 @@ module Make (D : Driver) = struct
                accounting, which the census does not replace: it covers pools the shared seam does
                not allocate (the merge buffer) and, on [cc], counts host allocations whose GC
                finalizer has not yet run. *)
-            let try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec =
-              let result = try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec in
+            let compile_and_time_censused ?hopeless_against ?hopeless_ratio ?prior_depth spec =
+              let result = compile_and_time ?hopeless_against ?hopeless_ratio ?prior_depth spec in
               (* Gated explicitly, not just by [logf]: [logf]'s arguments are evaluated whether or
                  not the flag is on, and both readings here fold a hashtable. *)
               if log_enabled () then
@@ -10664,7 +10676,9 @@ module Make (D : Driver) = struct
               Printf.sprintf "best_ms=%s best=%S" (progress_ms best_ms) label
             in
             let progress_where () =
-              Printf.sprintf "phase=%s tried=%d/%s timed=%d %s %s" !progress_phase !progress_tried
+              Printf.sprintf "phase=%s tried=%d/%s timed=%d %s %s"
+                (search_phase_name !progress_phase)
+                !progress_tried
                 (Option.value_map !progress_total ~default:"?" ~f:Int.to_string)
                 !n_timed (progress_costs ()) (progress_best ())
             in
@@ -10674,8 +10688,8 @@ module Make (D : Driver) = struct
               progress_tried := 0;
               Option.iter total ~f:(fun n ->
                   progress_line "phase"
-                    (Printf.sprintf "phase=%s candidates=%d timed=%d %s %s" phase n !n_timed
-                       (progress_costs ()) (progress_best ())))
+                    (Printf.sprintf "phase=%s candidates=%d timed=%d %s %s"
+                       (search_phase_name phase) n !n_timed (progress_costs ()) (progress_best ())))
             in
             (* gh-ocannl-1110: the caller's abandonment rule, decided once, as soon as the search
                has [beam_width] admitted timings. Checked as the NEXT attempt starts, so every
@@ -10697,9 +10711,8 @@ module Make (D : Driver) = struct
                itself and raises -- is in the closing record's [attempts]. *)
             let try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec =
               check_abandon ();
-              if not (budget_allows ~what:(spec_label spec) ~floor:(budget_floor spec)) then (
-                last_attempt := `Other;
-                None)
+              if not (budget_allows ~what:(spec_label spec) ~floor:(budget_floor spec)) then
+                Unranked
               else (
                 Int.incr progress_attempts;
                 Int.incr progress_tried;
@@ -10708,7 +10721,7 @@ module Make (D : Driver) = struct
                 if progress_enabled () then
                   progress_line "candidate"
                     (Printf.sprintf "%s attempt=%S" (progress_where ()) (spec_label spec));
-                try_spec ?hopeless_against ?hopeless_ratio ?prior_depth spec)
+                compile_and_time_censused ?hopeless_against ?hopeless_ratio ?prior_depth spec)
             in
             (* The search's seeds for each lowering it seeds ({!search_seeding}, gh-ocannl-1490):
                the family seeds, then the coalesced layout's branch beside them (gh-ocannl-1165) —
@@ -10942,7 +10955,7 @@ module Make (D : Driver) = struct
             in
             let post_sweep_specs = if staffed then [] else fine_single_specs @ sr_specs in
             let fiss_single_results = ref [] in
-            progress_phase_begin "seeds"
+            progress_phase_begin Seeds
               (Some
                  (List.length pre_sweep_specs
                  + (if staffed then 0 else List.length coarse_single_specs)
@@ -10971,7 +10984,9 @@ module Make (D : Driver) = struct
                   None
             in
             let run_seed spec =
-              let result = try_spec ~hopeless_against:(seed_hopeless_against spec) spec in
+              let result =
+                timed_of (try_spec ~hopeless_against:(seed_hopeless_against spec) spec)
+              in
               (match (spec, result) with
               | Fiss (F_sketch { entries = [ (key, p) ]; fine; _ }), Some (_, ms) ->
                   fiss_single_results := (key, fine, (p, ms)) :: !fiss_single_results
@@ -11153,19 +11168,21 @@ module Make (D : Driver) = struct
                swept key the staff its sweep ran against (for the playoff), and the sweep of one
                key, which returns that key's results in its own backdrop. [single key staff choice]
                is the candidate; [describe] names a choice for the log; [fallbacks], when given,
-               counts the bare retries. Keys compare by [equal_key] and choices structurally. *)
-            let sweeper ?seeded_cut ?fallbacks ~finals ~equal_key ~keys ~single ~describe () =
+               counts the bare retries. Keys compare by [equal_key] and choices structurally. [mode]
+               is [`Staffed], or [`Seeded reference] for a seeded sweep (gh-ocannl-1697), whose
+               singles are cut against [reference] of the running composite's reading. *)
+            let sweeper ?fallbacks ~mode ~equal_key ~keys ~single ~describe () =
               let running = ref [] and running_ms = ref None and swept_against = ref [] in
               (* The schedule whose window took [running_ms], with the digest it timed when known:
                  the incumbent a staffed join's finals re-times. *)
               let running_src = ref None in
               (* gh-ocannl-1697: a seeded sweep's singles are whole seeded routines, each cut as
-                 hopeless against [seeded_cut] of the running composite's reading, and calibrated at
+                 hopeless against [reference] of the running composite's reading, and calibrated at
                  the seeded plan's settled depth ({!prior_depth_agrees}). *)
               let try_single spec =
-                match seeded_cut with
-                | None -> try_spec spec
-                | Some reference ->
+                match mode with
+                | `Staffed -> try_spec spec
+                | `Seeded reference ->
                     try_spec
                       ~hopeless_against:(fun () -> reference !running_ms)
                       ~hopeless_ratio:seeded_hopeless_ratio ?prior_depth:(seeded_depth ()) spec
@@ -11206,34 +11223,27 @@ module Make (D : Driver) = struct
                       | _ -> (
                           let spec = single key staff p in
                           match try_single spec with
-                          | Some (((c : compiled), ms) as r) ->
+                          | Timed (((c : compiled), ms) as r) ->
                               admit r;
                               staff_admitted := true;
                               Some (p, ms, Some (spec, Some c.digest_after))
-                          | None -> (
-                              match !last_attempt with
-                              | `Dedup (Some ms) ->
-                                  staff_admitted := true;
-                                  Some (p, ms, Some (spec, None))
-                              | `Declined when (not (List.is_empty staff)) && not !staff_admitted ->
-                                  Option.iter fallbacks ~f:Int.incr;
-                                  logf "%s: refused with its staff; retrying it bare"
-                                    (spec_label spec);
-                                  let bare_spec = single key [] p in
-                                  (match try_single bare_spec with
-                                  | Some (((c : compiled), ms) as r) ->
-                                      admit r;
-                                      bare :=
-                                        (p, ms, Some (bare_spec, Some c.digest_after)) :: !bare
-                                  | None -> (
-                                      (* A bare twin already timed under its digest still ranks
-                                         (Codex P2 on PR #1215). *)
-                                      match !last_attempt with
-                                      | `Dedup (Some ms) ->
-                                          bare := (p, ms, Some (bare_spec, None)) :: !bare
-                                      | _ -> ()));
-                                  None
-                              | _ -> None)))
+                          | Dedup (Some ms) ->
+                              staff_admitted := true;
+                              Some (p, ms, Some (spec, None))
+                          | Declined when (not (List.is_empty staff)) && not !staff_admitted ->
+                              Option.iter fallbacks ~f:Int.incr;
+                              logf "%s: refused with its staff; retrying it bare" (spec_label spec);
+                              let bare_spec = single key [] p in
+                              (match try_single bare_spec with
+                              | Timed (((c : compiled), ms) as r) ->
+                                  admit r;
+                                  bare := (p, ms, Some (bare_spec, Some c.digest_after)) :: !bare
+                              (* A bare twin already timed under its digest still ranks (Codex P2 on
+                                 PR #1215). *)
+                              | Dedup (Some ms) -> bare := (p, ms, Some (bare_spec, None)) :: !bare
+                              | Dedup None | Declined | Unranked -> ());
+                              None
+                          | Dedup None | Declined | Unranked -> None))
                 in
                 let by_time (_, a, _) (_, b, _) = Float.compare a b in
                 (* gh-ocannl-1698: whether [challenger] (read [ms] on [src]) beats the incumbent
@@ -11243,8 +11253,8 @@ module Make (D : Driver) = struct
                    seeded sweep's joins, and a pair whose schedules are unknown, compare the
                    readings. Returns the verdict and the log's note on how it was reached. *)
                 let beats ~challenger ~ms ~src ~incumbent_ms ~incumbent_src =
-                  match (finals, incumbent_src, src) with
-                  | true, Some (i_spec, i_digest), Some (c_spec, c_digest) -> (
+                  match (mode, incumbent_src, src) with
+                  | `Staffed, Some (i_spec, i_digest), Some (c_spec, c_digest) -> (
                       match
                         finals_settle ~what:"staffed finals" ~counted:n_staffed_finals
                           ~timed:n_staffed_finals_timed ~admitted:n_staffed_finals_admitted
@@ -11384,7 +11394,8 @@ module Make (D : Driver) = struct
             (* A segmentation's sketch sweeper, its keys in [heaviest_first] order. *)
             let sketch_sweeper ~plan ~fine ~keys =
               let ({ running; start; sweep_key; _ } as composite) =
-                sweeper ~finals:true ~equal_key:equal_seg_key ~keys ~fallbacks:n_backdrop_fallbacks
+                sweeper ~mode:`Staffed ~equal_key:equal_seg_key ~keys
+                  ~fallbacks:n_backdrop_fallbacks
                   ~single:(fun key staff p ->
                     Fiss (F_sketch { plan; entries = [ (key, p) ]; staff; fine }))
                   ~describe:(fun key p ->
@@ -11451,7 +11462,7 @@ module Make (D : Driver) = struct
             in
             let seeded_sweep_run ~start_ms plan entries pre =
               let { running; running_ms; sweep_key; _ } =
-                sweeper ~seeded_cut:seeded_cut_reference ~finals:false ~equal_key:equal_seg_key
+                sweeper ~mode:(`Seeded seeded_cut_reference) ~equal_key:equal_seg_key
                   ~keys:(List.map entries ~f:fst)
                   ~single:(fun key staff p -> Fiss (F_swap { plan; entries = [ (key, p) ]; staff }))
                   ~describe:(fun key p ->
@@ -11535,13 +11546,11 @@ module Make (D : Driver) = struct
                                   ~hopeless_ratio:seeded_hopeless_ratio
                                   ?prior_depth:(seeded_depth ()) spec
                               with
-                              | Some ((_, ms) as r) ->
+                              | Timed ((_, ms) as r) ->
                                   admit r;
                                   Some (derived, ms)
-                              | None -> (
-                                  match !last_attempt with
-                                  | `Dedup (Some ms) -> Some (derived, ms)
-                                  | _ -> None)))
+                              | Dedup (Some ms) -> Some (derived, ms)
+                              | Dedup None | Declined | Unranked -> None))
                   in
                   match List.min_elt results ~compare:(fun (_, a) (_, b) -> Float.compare a b) with
                   | Some (derived, ms)
@@ -11596,7 +11605,7 @@ module Make (D : Driver) = struct
                and extents. *)
             let same_site a b = Idx.equal_symbol a.sr_axis b.sr_axis in
             let { running = sr_running; running_ms = sr_running_ms; sweep_key = sr_sweep_key; _ } =
-              sweeper ~finals:true ~equal_key:same_site ~keys:sr_sites
+              sweeper ~mode:`Staffed ~equal_key:same_site ~keys:sr_sites
                 ~single:(fun s staff b -> Fiss (F_split { sites = [ (s, b) ]; staff }))
                 ~describe:(fun s b -> "split site " ^ split_site_label (s, b))
                 ()
@@ -11617,7 +11626,7 @@ module Make (D : Driver) = struct
                     seeded_retried := true;
                     logf "%s: its window was refused; retrying the seeded plan once"
                       (spec_label spec);
-                    Option.iter (try_spec spec) ~f:admit))
+                    Option.iter (timed_of (try_spec spec)) ~f:admit))
             in
             (* Its own phase, with no total announced: a bare retry or a start choice outside the
                menu adds an attempt, and a start choice already timed takes one away (Codex P2 on PR
@@ -11625,14 +11634,14 @@ module Make (D : Driver) = struct
             (match seeded_singles_plan with
             | Some plan ->
                 retry_seeded ();
-                progress_phase_begin "seeded" None;
+                progress_phase_begin Seeded None;
                 let plan, start_ms = seeded_split_sweep plan in
                 let entries, pre = seeded_menu plan in
                 n_seeded_single_candidates :=
                   List.sum (module Int) entries ~f:(fun (_, ps) -> List.length ps);
                 seeded_sweep_run ~start_ms plan entries pre
             | None when staffed ->
-                progress_phase_begin "staffed" None;
+                progress_phase_begin Staffed None;
                 sweep ~pre_of:coarse_pre
                   ~start:
                     (Seam.get on_staffed_start ~menu:fiss_sketch_entries
@@ -11668,7 +11677,7 @@ module Make (D : Driver) = struct
             (* At most three composites, each proposed only if its singles justify it: no total to
                announce, so no phase line either; a composite's attempt still counts and can
                print. *)
-            progress_phase_begin "recombine" None;
+            progress_phase_begin Recombine None;
             Option.iter (seeded_ms ()) ~f:(fun ms ->
                 logf "seeded untuned plan: %.4f ms (gh-ocannl-1388 floor)" ms);
             (match default_ms () with
@@ -11721,7 +11730,7 @@ module Make (D : Driver) = struct
             in
             let try_composite ~fine entries =
               Option.map
-                (try_spec (composite_spec ~fine entries))
+                (timed_of (try_spec (composite_spec ~fine entries)))
                 ~f:(fun (((c : compiled), ms) as r) ->
                   admit r;
                   (entries, fine, ms, Some c.digest_after))
@@ -11787,7 +11796,9 @@ module Make (D : Driver) = struct
             if eligible_now then
               if staffed && Option.is_some !sr_running_ms then sr_composite_timed := true
               else
-                Option.iter (try_spec (Fiss (F_split { sites = recombined; staff = [] }))) ~f:admit;
+                Option.iter
+                  (timed_of (try_spec (Fiss (F_split { sites = recombined; staff = [] }))))
+                  ~f:admit;
             (* The composite playoff (gh-ocannl-1166), after every recombination composite so the
                [playoff] progress phase holds only its windows: starting from the faster timed
                composite, each key in turn tries its near-tie singles in the composite's place, and
@@ -11867,53 +11878,46 @@ module Make (D : Driver) = struct
             | _ when playoff_width = 0 -> ()
             | None -> ()
             | Some (entries, fine, ms, digest) ->
-                progress_phase_begin "playoff" None;
-                in_playoff := true;
-                Exn.protect
-                  ~finally:(fun () -> in_playoff := false)
-                  ~f:(fun () ->
-                    ignore
-                      (List.fold entries ~init:(entries, ms, digest)
-                         ~f:(fun ((incumbent, _, _) as state) (key, _) ->
-                           let current = List.Assoc.find_exn incumbent ~equal:equal_seg_key key in
-                           (* gh-ocannl-1138: a key whose staffed sweep ran against exactly this
-                              incumbent's other choices timed its contenders inside it already;
-                              re-timing them would compile the same code again. *)
-                           let swept_here =
-                             Option.exists
-                               (List.Assoc.find
-                                  (if fine then !fine_swept_against else !swept_against)
-                                  ~equal:equal_seg_key key)
-                               ~f:(fun staff -> List.equal Poly.equal staff (without key incumbent))
+                progress_phase_begin Playoff None;
+                ignore
+                  (List.fold entries ~init:(entries, ms, digest)
+                     ~f:(fun ((incumbent, _, _) as state) (key, _) ->
+                       let current = List.Assoc.find_exn incumbent ~equal:equal_seg_key key in
+                       (* gh-ocannl-1138: a key whose staffed sweep ran against exactly this
+                          incumbent's other choices timed its contenders inside it already;
+                          re-timing them would compile the same code again. *)
+                       let swept_here =
+                         Option.exists
+                           (List.Assoc.find
+                              (if fine then !fine_swept_against else !swept_against)
+                              ~equal:equal_seg_key key)
+                           ~f:(fun staff -> List.equal Poly.equal staff (without key incumbent))
+                       in
+                       List.fold
+                         (if swept_here then [] else playoff_contenders ~fine_ok:fine ~current key)
+                         ~init:state
+                         ~f:(fun ((incumbent, incumbent_ms, incumbent_digest) as state) p ->
+                           (* What [p] would replace: [current] until an earlier alternate of this
+                              key swapped in. *)
+                           let replaced = List.Assoc.find_exn incumbent ~equal:equal_seg_key key in
+                           let alternate =
+                             List.map incumbent ~f:(fun (k, q) ->
+                                 if equal_seg_key k key then (k, p) else (k, q))
                            in
-                           List.fold
-                             (if swept_here then []
-                              else playoff_contenders ~fine_ok:fine ~current key)
-                             ~init:state
-                             ~f:(fun ((incumbent, incumbent_ms, incumbent_digest) as state) p ->
-                               (* What [p] would replace: [current] until an earlier alternate of
-                                  this key swapped in. *)
-                               let replaced =
-                                 List.Assoc.find_exn incumbent ~equal:equal_seg_key key
-                               in
-                               let alternate =
-                                 List.map incumbent ~f:(fun (k, q) ->
-                                     if equal_seg_key k key then (k, p) else (k, q))
-                               in
-                               match try_composite ~fine alternate with
-                               | None -> state
-                               | Some (_, _, alt_ms, alt_digest) ->
-                                   if
-                                     playoff_swaps ~fine ~key ~incumbent ~incumbent_ms
-                                       ~incumbent_digest ~alternate ~alt_ms ~alt_digest
-                                   then (
-                                     Int.incr n_playoff_swaps;
-                                     logf "playoff: segment %s: %s replaces %s" (seg_key_tag key)
-                                       (spec_label (Whole (W_sketch p)))
-                                       (spec_label (Whole (W_sketch replaced)));
-                                     (alternate, alt_ms, alt_digest))
-                                   else state))
-                        : (seg_key * sketch_params) list * float * string option)));
+                           match try_composite ~fine alternate with
+                           | None -> state
+                           | Some (_, _, alt_ms, alt_digest) ->
+                               if
+                                 playoff_swaps ~fine ~key ~incumbent ~incumbent_ms ~incumbent_digest
+                                   ~alternate ~alt_ms ~alt_digest
+                               then (
+                                 Int.incr n_playoff_swaps;
+                                 logf "playoff: segment %s: %s replaces %s" (seg_key_tag key)
+                                   (spec_label (Whole (W_sketch p)))
+                                   (spec_label (Whole (W_sketch replaced)));
+                                 (alternate, alt_ms, alt_digest))
+                               else state))
+                    : (seg_key * sketch_params) list * float * string option));
             (* [None] iff the beam is empty: no candidate timed and the baseline was not eligible
                (an undispatched GPU baseline never enters the beam with a finite rank; a declined
                one does not enter it at all). *)
@@ -12046,7 +12050,7 @@ module Make (D : Driver) = struct
                  wholesale. Its entries were released at their timings, like every candidate's. *)
               round := [];
               let round_admit entry = keep_fastest round entry in
-              progress_phase_begin (Printf.sprintf "round%d" !rounds_run) (Some (List.length cands));
+              progress_phase_begin (Round !rounds_run) (Some (List.length cands));
               (* gh-ocannl-1527: a round candidate feeds only the round's own accumulator, which
                  keeps its [beam_width] fastest; once that is full, a reading over its slowest
                  enters nothing, so that is its window's hopeless reference. *)
@@ -12056,7 +12060,7 @@ module Make (D : Driver) = struct
               in
               List.iter cands ~f:(fun spec ->
                   Option.iter
-                    (try_spec ~hopeless_against:round_hopeless_against spec)
+                    (timed_of (try_spec ~hopeless_against:round_hopeless_against spec))
                     ~f:round_admit);
               match !round with
               | [] -> continue_ := false
@@ -12111,7 +12115,7 @@ module Make (D : Driver) = struct
                              (dshort c.digest_after))));
                  (* No total, like the playoff's: a finals window is no attempt, so no candidate
                     line follows the phase. *)
-                 progress_phase_begin "finals" None;
+                 progress_phase_begin Finals None;
                  let readings =
                    finals_readings ~what:"finals" ~timed:n_finals_timed ~admitted:n_finals_admitted
                      (List.map contenders ~f:(fun ((c : compiled), _) ->
@@ -12352,16 +12356,15 @@ module Make (D : Driver) = struct
                 compile_cost = Ir.Compile_cost.empty;
               }
             in
-            (* What ships, as the compile that produces it: run here unless the call is deferred
-               (gh-ocannl-1408). Every branch sweeps the candidates first, so a deferred call leaves
-               nothing of its search resident. *)
+            (* What ships, as the compile that produces it (gh-ocannl-1408). Every branch sweeps the
+               candidates first, so a deferred call leaves nothing of its search resident. *)
             let ship =
               if budget_fallback then (
                 logf
                   "the budget cut the search before it measured the untuned default: shipping the \
                    untuned default compile (gh-ocannl-1409)";
                 release_all_candidates ();
-                untuned_default_or_raise)
+                fun () -> As_reported (untuned_default_or_raise ()))
               else if nothing_timed then (
                 (* Returning the incumbent here would hand the caller the very serial routine this
                    search refused to dispatch (gh-ocannl-532) — slower than not tuning at all, and
@@ -12371,7 +12374,7 @@ module Make (D : Driver) = struct
                 logf
                   "nothing was timed: falling back to the untuned default compile (gh-ocannl-532)";
                 release_all_candidates ();
-                untuned_default_or_raise)
+                fun () -> As_reported (untuned_default_or_raise ()))
               else
                 (* [nothing_timed] is false, so the beam holds a timed winner. *)
                 let best_c = Option.value_exn best_c ~message:timed_winner_exists in
@@ -12412,11 +12415,10 @@ module Make (D : Driver) = struct
                          memory. Same one-liner as the rejected cache replay above; the pre-replay
                          sweep could not cover this context, which did not exist yet. *)
                       release_quietly ~what:"the rejected winner replay" c.cctx;
-                      substituted := true;
-                      untuned_default_or_raise ()
+                      Substituted (untuned_default_or_raise ())
                   | Ok c ->
                       logf "winner replay ok: %s" label;
-                      (c.cctx, c.routine)
+                      As_reported (c.cctx, c.routine)
                   | Error (Outcome.Classified classified) ->
                       logf "winner replay FAILED (%s), falling back to the default compile: %s"
                         label
@@ -12432,93 +12434,52 @@ module Make (D : Driver) = struct
                          %!"
                         (Lazy.force routine_name) label
                         (Outcome.detail_of_cause classified.cause);
-                      substituted := true;
-                      untuned_default_or_raise ()
+                      Substituted (untuned_default_or_raise ())
                   | Error (Outcome.Fatal fatal) -> emit_partial_and_raise fatal
             in
-            let result = if defer then ship else Fn.const (ship ()) in
-            (* Both fallbacks discarded the search's timed candidates and shipped the untuned
+            (* The budget fallback discarded the search's timed candidates and ships the untuned
                default unmeasured. Keep the search census without crediting the default with a crown
-               or its measurement (gh-ocannl-2365, gh-ocannl-2416). For [tune_deferred] ([defer]),
-               [ship] has not run yet, so a later replay substitution is reported through
-               [shipped_substitute] instead. *)
-            let clear_crown r outcome =
-              {
-                r with
-                outcome;
-                best_ms = Float.infinity;
-                best_spread = None;
-                best_label = "";
-                best_tensorized = false;
-                best_tensorization = None;
-                best_mma_statements = 0;
-                best_mma_scalar_fallbacks = 0;
-                best_grid = None;
-                best_schedule = [];
-                fissioned = false;
-                best_steps = [];
-              }
-            in
+               or its measurement (gh-ocannl-2365, gh-ocannl-2416); the replay fallback's is
+               {!tune}'s to clear, once its compile has shipped a substitute. *)
             let completed_report =
               if budget_fallback then clear_crown completed_report Searched_budget_fallback
-              else if (not defer) && !substituted then
-                clear_crown completed_report Searched_replay_fallback
               else completed_report
             in
-            (result, completed_report)
-          in
-          let result, completed_report =
-            let escaped ~phase exn backtrace =
-              if !partial_emitted then Stdlib.Printexc.raise_with_backtrace exn backtrace
-              else emit_partial_and_raise { exn; backtrace; phase; candidate = None; cause = None }
+            (* Inside the boundary only while the report is undelivered, i.e. under {!tune}. A
+               {!tune_deferred} compile runs after [deliver] sealed it, so its exception propagates
+               as it was raised -- a [Raised_at] wrapper included -- with no second sweep. *)
+            let ship () =
+              try ship ()
+              with exn when not !sealed -> escaped exn (Stdlib.Printexc.get_raw_backtrace ())
             in
-            try search () with
-            | Abandon_now ab ->
-                logf
-                  "abandoned after %d timed candidates: best %.4f ms trails the incumbent's %.4f \
-                   ms at the same depth by more than %.4gx"
-                  ab.ab_timed ab.ab_best_ms ab.ab_incumbent_ms ab.ab_ratio;
-                (* Built before the sweep, which the report's winner label outlives (see
-                   [release_all_candidates]). No winner is crowned, but the clean measured prefix
-                   can spare a replay this same search (gh-ocannl-1136). *)
-                let r = partial_report (Abandoned ab) in
-                release_all_candidates ();
-                if
-                  use_cache
-                  && search_measurements_cacheable ~nothing_timed:false
-                       ~timings_contended:r.timings_contended
-                then
-                  SC.store_abandonment ~dir:cache_dir ~key
-                    {
-                      SC.version = SC.entry_version;
-                      source_digest = base_digest;
-                      trajectory =
-                        { SC.search_shape = Lazy.force search_shape; steps = r.best_steps };
-                    };
-                (* The callback's own exception propagates, as on the completion path. *)
-                emit_report r;
-                raise (Search_abandoned ab)
-            (* A raise that carries its phase keeps it: the lineage-wide pre-dispatch validation is
-               deliberately raised outside the candidate loop's failure boundary (gh-ocannl-569), so
-               it arrives here rather than at a classifier, and reporting it under the [Transform]
-               default below would tell the caller a validation error was a transform failure. The
-               original exception is re-raised, not the wrapper, so the caller still sees its
-               message. *)
-            | Outcome.Raised_at (phase, exn, backtrace) -> escaped ~phase exn backtrace
-            | exn -> escaped ~phase:Outcome.Transform exn (Stdlib.Printexc.get_raw_backtrace ())
+            { report = completed_report; ship = Compile ship; deliver }
           in
-          (* A callback failure on the ordinary completion path is the callback's own exception and
-             propagates normally; only fatal-path callbacks are best-effort. But propagating means
-             the caller never receives [result], so its buffers become unreachable while the pool
-             table keeps rooting them (gh-ocannl-550) — one full winner's footprint per aborted
-             report, which for a caller that retries would accumulate exactly like the candidates
-             used to. The exit sweep above deliberately kept this one; nothing is keeping it now. *)
-          if defer then (
-            emit_report completed_report;
-            deferred_compile result)
-          else (
-            ignore (report_or_release completed_report (result ()) : _ * _);
-            result)
+          try search () with
+          | Abandon_now ab ->
+              logf
+                "abandoned after %d timed candidates: best %.4f ms trails the incumbent's %.4f ms \
+                 at the same depth by more than %.4gx"
+                ab.ab_timed ab.ab_best_ms ab.ab_incumbent_ms ab.ab_ratio;
+              (* Built before the sweep, which the report's winner label outlives (see
+                 [release_all_candidates]). No winner is crowned, but the clean measured prefix can
+                 spare a replay this same search (gh-ocannl-1136). *)
+              let r = partial_report (Abandoned ab) in
+              release_all_candidates ();
+              if
+                use_cache
+                && search_measurements_cacheable ~nothing_timed:false
+                     ~timings_contended:r.timings_contended
+              then
+                SC.store_abandonment ~dir:cache_dir ~key
+                  {
+                    SC.version = SC.entry_version;
+                    source_digest = base_digest;
+                    trajectory = { SC.search_shape = Lazy.force search_shape; steps = r.best_steps };
+                  };
+              (* The callback's own exception propagates, as on the completion path. *)
+              emit_report r;
+              raise (Search_abandoned ab)
+          | exn -> escaped exn (Stdlib.Printexc.get_raw_backtrace ()))
 
   (* [?log] and [?progress] scope [autotune_log] and [autotune_progress] to this call: every
      diagnostic the search emits, the untuned control it gates, the cache-hit and fallback lines,
@@ -12529,45 +12490,108 @@ module Make (D : Driver) = struct
     exclusive_search @@ fun () ->
     with_streams ?log ?progress (fun () ->
         with_timing_state_restored (fun timing_state ->
-            tune_in_stream_scope ~timing_state ~defer:false ~substituted:(ref false) ?name ?search
-              ?beam_width ?rounds ?repeats ?timing ?seed_block_sizes ?cache_dir ?keep_fraction
-              ?max_split_reduce_sites ?timing_ctx ?abandon ?report ctx comp bindings ()))
+            let { report; ship; deliver } =
+              tune_in_stream_scope ~timing_state ?name ?search ?beam_width ?rounds ?repeats ?timing
+                ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites ?timing_ctx
+                ?abandon ?report ctx comp bindings
+            in
+            (* Shipped first, reported after: the report counts the shipping compile, and one that
+               raises reports its own failure instead (gh-ocannl-550). A substitute for the searched
+               winner discarded the search's work and shipped the untuned default unmeasured, so the
+               report takes its crown off (gh-ocannl-2416). *)
+            let shipped, report, what =
+              match ship with
+              | Compile compile -> (
+                  match compile () with
+                  | As_reported shipped ->
+                      (shipped, report, "the routine of a failed completion report")
+                  | Substituted shipped ->
+                      ( shipped,
+                        clear_crown report Searched_replay_fallback,
+                        "the routine of a failed completion report" ))
+              | Replayed { replay; relink = _ } ->
+                  (replay, report, "the replay of a failed cache-hit report")
+            in
+            (* A callback failure on the ordinary completion path is the callback's own exception
+               and propagates normally; only fatal-path callbacks are best-effort. But propagating
+               means the caller never receives the routine, so its buffers become unreachable while
+               the pool table keeps rooting them (gh-ocannl-550) -- one full winner's footprint per
+               aborted report, which for a caller that retries would accumulate exactly like the
+               candidates used to. *)
+            report_or_release ~what ~report:(fun () -> deliver report) shipped))
 
+  (* The memoised outcome of a {!tune_deferred} call's compile: absent until it has run. *)
   type deferred = {
-    compile : unit -> D.ctx * D.routine;
-    substituted : bool ref;
-    compiles : int Atomic.t;
+    compile : unit -> shipped;
+    outcome : (shipped, exn * Stdlib.Printexc.raw_backtrace) Result.t option ref;
   }
 
   let tune_deferred ?name ?search ?beam_width ?rounds ?repeats ?timing ?seed_block_sizes ?cache_dir
       ?keep_fraction ?max_split_reduce_sites ?timing_ctx ?abandon ?call_budget ?log ?progress
       ?report ctx comp bindings =
-    let substituted = ref false in
     exclusive_search @@ fun () ->
     with_streams ?log ?progress (fun () ->
-        {
-          substituted;
-          compiles = Atomic.make 0;
-          compile =
-            (* The search runs here, so its lineage is restored here, before the thunk is handed
-               back. *)
-            with_timing_state_restored (fun timing_state ->
-                tune_in_stream_scope ~timing_state ~defer:true ~substituted ?name ?search
-                  ?beam_width ?rounds ?repeats ?timing ?seed_block_sizes ?cache_dir ?keep_fraction
-                  ?max_split_reduce_sites ?timing_ctx ?abandon ?call_budget ?report ctx comp
-                  bindings);
-        })
+        let compile =
+          (* The search runs here, so its lineage is restored here, before the compile is handed
+             back. *)
+          with_timing_state_restored (fun timing_state ->
+              let { report; ship; deliver } =
+                tune_in_stream_scope ~timing_state ?name ?search ?beam_width ?rounds ?repeats
+                  ?timing ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites
+                  ?timing_ctx ?abandon ?call_budget ?report ctx comp bindings
+              in
+              (* Reported first, compiled on demand (gh-ocannl-1408): nothing the search compiled
+                 stays resident, a validating cache replay included, whose kept code the compile
+                 links again (gh-ocannl-1440). After [deliver] the compile's own failure paths raise
+                 without a second report. *)
+              let compile =
+                match ship with
+                | Compile compile -> compile
+                | Replayed { replay; relink } ->
+                    release_quietly ~what:"the validating cache replay of a deferred call"
+                      (fst replay);
+                    relink
+              in
+              deliver report;
+              compile)
+        in
+        (* The compile runs after this call's scope has closed, so it re-enters the streams the call
+           ran under. *)
+        let log = log_enabled () and progress = progress_enabled () in
+        { compile = (fun () -> with_streams ~log ~progress compile); outcome = ref None })
 
   let compile_deferred d =
-    let before = D.backend_compiles () in
-    (* Atomic (review round 3): a memoized call on another domain adds its zero concurrently with
-       the compiling call's count. The counter itself is per domain, and the compile runs on the
-       caller's. *)
-    Exn.protect ~f:d.compile ~finally:(fun () ->
-        ignore (Atomic.fetch_and_add d.compiles (D.backend_compiles () - before) : int))
+    let outcome () =
+      match !(d.outcome) with
+      | Some (Ok shipped) -> shipped_routine shipped
+      | Some (Error (exn, backtrace)) -> Stdlib.Printexc.raise_with_backtrace exn backtrace
+      | None -> invalid_arg "Autotune.compile_deferred: no outcome recorded"
+    in
+    if Option.is_some !(d.outcome) then outcome ()
+    else
+      (* The search's own compile, so it holds the search like the search did (gh-ocannl-1352) --
+         only where it runs: a memoized outcome is returned unguarded. A failure is kept too: the
+         compile runs once, and a caller catching its exception and asking again gets the same
+         exception, not a second attempt's side effects. *)
+      match
+        exclusive_search (fun () ->
+            (* Rechecked under the guard: another domain may have compiled between the read above
+               and the acquisition. *)
+            if Option.is_none !(d.outcome) then
+              d.outcome :=
+                Some
+                  (match d.compile () with
+                  | shipped -> Ok shipped
+                  | exception exn -> Error (exn, Stdlib.Printexc.get_raw_backtrace ())))
+      with
+      | () -> outcome ()
+      (* The guard refused before anything ran: not an outcome, so a later turn compiles. *)
+      | exception (Concurrent_search _ as exn) -> raise exn
 
-  let deferred_compiles d = Atomic.get d.compiles
-  let shipped_substitute d = !(d.substituted)
+  let shipped_substitute d =
+    match !(d.outcome) with
+    | Some (Ok (Substituted _)) -> true
+    | Some (Ok (As_reported _)) | Some (Error _) | None -> false
 end
 
 (** {2 The production instantiation}

@@ -3772,9 +3772,9 @@ files.
   the source again: the library is memoized on the code value (`Metal_backend`'s `library_memo`),
   and the link-time compile is counted with the others. The counters: `Context.backend_compiles`
   (per domain, `Utils.count_backend_compile`: every code generation plus every link-time device
-  compile), `report.compiles`/`replay_compiles`, `Autotune.deferred_compiles`, and
-  `Train.shipped.ship_compiles`, which together account for every compile of a call
-  (`test/operations/deferred_hit_compiles.ml`). A searched winner still recompiles from its saved
+  compile), `report.compiles`/`replay_compiles`, and `Train.shipped.ship_compiles`, which
+  together account for every compile of a call (`test/operations/deferred_hit_compiles.ml`, which
+  counts `compile_deferred` itself as `Train` does). A searched winner still recompiles from its saved
   form: its candidate was compiled in the search lineage, which a `timing_ctx` makes another
   context. A backend-level code cache (the HIP code-object cache of gh-ocannl-1314) composes:
   the relink is the backend's own `link`.

@@ -2469,20 +2469,12 @@ module Make (D : Driver) : sig
       second call returns the same context and routine, or raises the same exception. A [deferred]
       dropped without this call costs nothing on the device. *)
 
-  val deferred_compiles : deferred -> int
-  (** The backend compiles ({!Context.backend_compiles}) {!compile_deferred} has performed for this
-      call so far (gh-ocannl-1440): 0 before it, and after it 0 for a cache hit, whose routine is
-      the validating replay's code linked again, one compile's count (1, or 2 on Metal, whose device
-      compile is counted at link) for a searched winner recompiled from its saved form, and the
-      untuned default's compiles where the call ships that. A memoized second call adds nothing.
-      Exposed for tests. *)
-
   val shipped_substitute : deferred -> bool
   (** Whether {!compile_deferred} shipped the untuned default IN PLACE of the schedule the call's
       report named -- the winner's or the cache entry's replay failed or degenerated, the fallbacks
       {!tune} takes too. The report, delivered before the compile, still describes that schedule, so
       a caller that ranked or recorded by it reads this before relying on the routine: what it got
-      was never measured. [false] before the compile. *)
+      was never measured. [false] before the compile, and after one that raised: nothing shipped. *)
 end
 
 (** {!Context} as a {!Driver}: the only declarations of this interface naming [Context] or
