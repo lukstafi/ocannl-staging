@@ -45,6 +45,7 @@ tensor/shape.ml: memoized_draw_coefficient (ref) -- exempt: a negative control's
 tensor/shape.ml: update_uid (ref) -- exempt: a fresh-id counter: ids are never reused, so a rewind need not restore it
 tensor/shape.ml: unused_shapes (ref) -- accounted: every write noted or at a boundary; captured by capture_globals
 tensor/shape.ml: state (ref) -- fingerprinted by mutated_since; captured by capture_globals
+tensor/shape.ml: node_shapes (Ephemeron) -- exempt: a weak registry naming, for each frontend node, the shape of the tensor that created it: written once at the node's creation, it holds no state a rewind restores
 tensor/shape.ml: construction_depth (ref) -- exempt: the construction window's depth, restored by the window's own finally
 tensor/shape.ml: active_update_steps (ref) -- fingerprinted by mutated_since; captured by capture_globals
 tensor/shape.ml: active_constraints (ref) -- fingerprinted by mutated_since; captured by capture_globals
@@ -57,7 +58,6 @@ tensor/shape.ml: closure_count (ref) -- exempt: a count of commits, which only e
 tensor/shape.ml: checkpoint_lineage (ref) -- exempt: the lineage of valid checkpoints: bookkeeping of checkpoints, not inference state
 tensor/shape.ml: checkpoint_seq (ref) -- exempt: a fresh-id counter: ids are never reused, so a rewind need not restore it
 tensor/shape.ml: failed_reads (ref) -- exempt: a record of reads that raised, consulted by a rewind's validity check: never restored
-tensor/shape.ml: node_shapes (Ephemeron) -- exempt: a weak registry naming, for each frontend node, the shape of the tensor that created it: written once at the node's creation, it holds no state a rewind restores
 tensor/shape.ml: counts (ref) -- exempt: registration statistics, not inference state
 tensor/shape.ml: times (ref) -- exempt: registration timings, not inference state
 tensor/shape.ml: timing_paused (ref) -- exempt: registration timings, not inference state
