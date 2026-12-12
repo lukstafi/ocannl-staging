@@ -6196,19 +6196,20 @@ let access_rows_verdict ~plc ~(syms : Indexing.symbol list) ~(outside : (int, bo
           in
           combine_verdicts v node_v)
 
-(* {!access_rows_verdict} over the rows of the [For_loop] [loop], downgraded to [Op_unknown] where
-   the access rows are not the whole proof: an effect of the loop carries a value or does memory
-   work they do not enumerate (gh-ocannl-2822). Staged code's accesses are not enumerated at all. A
-   local the loop body binds is fresh per iteration, so only its reads and writes within one
-   iteration meet; a local bound outside the loop and written in it carries its value from one
-   iteration into the next (and out of the loop), which is a dependency however the compiler treats
-   scalars. A scope body's accesses are rows of their own, a merge-buffer read is an input the loop
-   does not write, and a barrier or a [Tile_mma] hides no memory traffic (the latter's fallback
-   accesses are its footprint): the renderer-facing refusals of those are
-   {!loop_iterations_independent}'s. A proven violation stays [Op_illegal]. *)
+(* {!access_rows_verdict} over the rows of the [For_loop] [loop] ([relations], its
+   {!Low_level.affine_relations}), downgraded to [Op_unknown] where the access rows are not the
+   whole proof: an effect of the loop carries a value or does memory work they do not enumerate
+   (gh-ocannl-2822). Staged code's accesses are not enumerated at all. A local the loop body binds
+   is fresh per iteration, so only its reads and writes within one iteration meet; a local bound
+   outside the loop and written in it carries its value from one iteration into the next (and out of
+   the loop), which is a dependency however the compiler treats scalars. A scope body's accesses are
+   rows of their own, a merge-buffer read is an input the loop does not write, and a barrier or a
+   [Tile_mma] hides no memory traffic (the latter's fallback accesses are its footprint): the
+   renderer-facing refusals of those are {!loop_iterations_independent}'s. A proven violation stays
+   [Op_illegal]. *)
 let loop_verdict ~plc ~(syms : Indexing.symbol list) ~(outside : (int, bool) Hashtbl.t) ~licensed
+    ~relations:((accs, effects) : Tn.t Affine.access list * Tn.t Affine.statement_effect list)
     (loop : Low_level.t) : op_verdict =
-  let accs, effects = Low_level.affine_relations loop in
   match access_rows_verdict ~plc ~syms ~outside ~licensed ~accs loop with
   | (Op_illegal _ | Op_unknown _) as v -> v
   | Op_legal -> (
@@ -6243,7 +6244,10 @@ let loops_independent (opt : Low_level.optimized) ~(syms : Indexing.symbol list)
       if cross_nest then accesses_outside opt.Low_level.llc ~skip:loop
       else (Hashtbl.create (module Int), false)
     in
-    let v = loop_verdict ~plc:opt.Low_level.optimize_ctx.placements ~syms ~outside ~licensed loop in
+    let v =
+      loop_verdict ~plc:opt.Low_level.optimize_ctx.placements ~syms ~outside ~licensed
+        ~relations:(Low_level.affine_relations loop) loop
+    in
     if staged_outside && equal_op_verdict v Op_legal then
       Op_unknown
         "staged code outside the parallelized statement, whose accesses are not enumerated \
@@ -6269,13 +6273,14 @@ let loop_iterations_independent ~plc (loop : Low_level.t) : op_verdict =
         | Affine.Scope_body | Affine.Merge_read _ ->
             None
       in
-      match List.find_map (snd (Low_level.affine_relations loop)) ~f:construct with
+      let relations = Low_level.affine_relations loop in
+      match List.find_map (snd relations) ~f:construct with
       | Some what -> Op_unknown ("the loop holds " ^ what)
       | None ->
           loop_verdict ~plc ~syms:[ index ]
             ~outside:(Hashtbl.create (module Int))
             ~licensed:(fun _ _ -> false)
-            loop)
+            ~relations loop)
   | _ -> invalid_arg "Schedule.loop_iterations_independent: not a For_loop"
 
 (* [Stage] legality: apply the op on a hermetic copy — [apply_stage]'s precondition surface (source
