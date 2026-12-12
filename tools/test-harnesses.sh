@@ -299,6 +299,7 @@ toolchain tools/test-fmt-check.sh
 toolchain tools/test-typecheck-scan-cases.sh
 toolchain tools/test-ppx-output-diff.sh
 toolchain tools/test-codegen-corpus-diff.sh
+toolchain tools/test-comment-only-check.sh
 promotion tools/test-promote.sh
 promotion tools/test-promotion-record.sh
 promotion tools/test-affected-tests.sh

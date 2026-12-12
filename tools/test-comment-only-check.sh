@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Controls for tools/comment-only-check.sh, the comment-and-whitespace equivalence check
+# (gh-ocannl-2798), over a planted repository.
+#
+#   tools/test-comment-only-check.sh          # run every leg
+#   tools/test-comment-only-check.sh --keep   # keep the scratch directory
+#
+# Its history: `base`; `comments`, where only comments, doc comments, whitespace and Markdown
+# change; then, each from `comments`, one commit per thing a comment stripper can get wrong.
+# Leg 1 is the point of the tool: the comment-only commits exit 0, each file classed as SAME,
+# MOVED or PROSE, through a nested comment holding a string that closes a comment and a comment
+# after a character literal holding a double quote. Leg 2 holds the negative controls, each a code
+# edit a hand-rolled stripper can take for a comment or for whitespace, each exiting 1 with the
+# file named CODE: a renamed identifier, an edit inside a string that reads like a comment, an
+# edit inside a quoted string, two tokens merged by deleting the space between them. Leg 3 is the fail-closed allowlist: a dune file's comment,
+# an added source, a mode change and a source that no longer parses are not comment-only. Leg 4
+# narrows the diff with a pathspec and defaults HEAD to the checked-out commit. Leg 5 refuses what
+# is no verdict, exit 2: an empty diff and the usage errors. Leg 6 calls the engine itself with
+# arguments it refuses, exit 2. Every leg checks the planted
+# repository is left as it was and the subject's scratch directory removed.
+#
+# It needs git and the OCaml toplevel with compiler-libs; without them every leg is a counted skip.
+
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+subject="$script_dir/comment-only-check.sh"
+engine="$script_dir/comment_only_check.ml"
+. "$script_dir/../scripts/harness-support.sh"
+harness_args "$@"
+harness_scratch test-comment-only-check
+# A CI step does not carry setup-ocaml's switch on its PATH: load it as the other toolchain
+# harnesses do, leaving a host with no opam to the counted skips below.
+command -v ocaml >/dev/null 2>&1 || . "$script_dir/opam-env.sh" 2>/dev/null
+harness_require git ocaml
+
+# The fixture's own git: no ambient configuration, identity or repository selection.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  GIT_COMMON_DIR GIT_CEILING_DIRECTORIES
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+  GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid \
+  GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+
+R=$TMP/repo
+mkdir -p "$R/src" "$TMP/subject-tmp"
+cat >"$R/src/a.ml" <<'EOF'
+(* A planted module. *)
+let total x y = x + y (* the sum *)
+let banner = "(* not a comment *)"
+let quoted = {|kept (* verbatim *)|}
+let quote_char = '"'
+let apply f x = f x
+EOF
+cat >"$R/src/a.mli" <<'EOF'
+val total : int -> int -> int
+(** [total x y] adds. *)
+
+val banner : string
+EOF
+printf '# Notes\n\nOne line.\n' >"$R/notes.md"
+printf '; a dune comment\n(library (name a))\n' >"$R/src/dune"
+commit() { # TAG MESSAGE
+  git -C "$R" add -A && git -C "$R" commit -q -m "$2" && git -C "$R" tag "$1"
+}
+edit() { # FILE FROM TO: replace the one line FROM of FILE by TO
+  harness_line_mutant "$R/$1" "$TMP/edit" "$2" "$3" && mv "$TMP/edit" "$R/$1"
+}
+fixture_ok=1
+{ git -C "$R" init -q && commit base 'base'; } || fixture_ok=0
+# Comment-only: an edited comment on a code line (positions kept), a doc comment moved above its
+# value (positions moved), a nested comment holding a string that closes a comment, a reflowed
+# expression, and prose.
+{ edit src/a.ml 'let total x y = x + y (* the sum *)' 'let total x y = x + y (* the sum, edited *)' &&
+  edit src/a.ml "let quote_char = '\"'" "let quote_char = '\"' (* a double quote *)" &&
+  edit src/a.ml 'let apply f x = f x' '(* apply: "*)" (* nested *) *)
+let apply f
+    x = f x' &&
+  printf '(** [total x y] adds [x] and [y]. *)\nval total : int -> int -> int\n\nval banner : string\n' \
+    >"$R/src/a.mli" &&
+  printf '# Notes\n\nTwo lines\nnow.\n' >"$R/notes.md" &&
+  commit comments 'comments only'; } || fixture_ok=0
+from_comments() { # TAG MESSAGE FILE FROM TO: one edit on top of `comments`
+  git -C "$R" checkout -q comments && edit "$3" "$4" "$5" && commit "$1" "$2"
+}
+from_comments renamed 'an identifier renamed' src/a.ml 'let total x y = x + y (* the sum, edited *)' \
+  'let total x z = x + z (* the sum, edited *)' || fixture_ok=0
+from_comments in_string 'a string that reads like a comment' src/a.ml 'let banner = "(* not a comment *)"' \
+  'let banner = "(* not a comment! *)"' || fixture_ok=0
+from_comments in_quoted 'a quoted string' src/a.ml 'let quoted = {|kept (* verbatim *)|}' \
+  'let quoted = {|kept (* verbatim, edited *)|}' || fixture_ok=0
+from_comments merged 'two tokens merged' src/a.ml '    x = f x' '    x = fx' || fixture_ok=0
+from_comments inplace 'a comment edited in place' src/a.ml 'let total x y = x + y (* the sum, edited *)' \
+  'let total x y = x + y (* the total *)' || fixture_ok=0
+from_comments dune_comment 'a dune comment' src/dune '; a dune comment' '; ocannl-backend: cc -- planted' ||
+  fixture_ok=0
+{ git -C "$R" checkout -q comments && printf 'let b = 1\n' >"$R/src/b.ml" && commit added 'a source added'; } ||
+  fixture_ok=0
+{ git -C "$R" checkout -q comments && chmod +x "$R/src/a.ml" && commit mode 'a mode change'; } || fixture_ok=0
+from_comments unparsed 'a source that does not parse' src/a.ml 'let apply f' 'let apply f (' || fixture_ok=0
+git -C "$R" checkout -q comments || fixture_ok=0
+snapshot() {
+  git -C "$R" rev-parse HEAD
+  git -C "$R" status --porcelain --untracked-files=all
+}
+snapshot >"$TMP/before" 2>&1 || fixture_ok=0
+
+out="$TMP/out" err="$TMP/err"
+run() { # run the subject on the planted repository; status in $rc, stdout in $out, stderr in $err
+  rc=0
+  TMPDIR="$TMP/subject-tmp" "$subject" -C "$R" "$@" >"$out" 2>"$err" || rc=$?
+}
+expect_rc() { # LABEL WANT [STDERR-REASON]; exit 2 always needs its reason
+  if [ "$rc" = "$2" ] &&
+    { [ "$2" != 2 ] || { [ -n "${3:-}" ] && grep -qF -- "$3" "$err"; }; }; then
+    report 0 "$1 exits $2${3:+: $3}"
+  else report 1 "$1 exits $2${3:+: $3}" "exited $rc; stdout: $(head -n 12 "$out" | tr '\n' '|') stderr: $(tail -n 12 "$err" | tr '\n' '|')"
+  fi
+}
+has() { # LABEL FILE FIXED-LINE: FILE carries exactly this line
+  if grep -qxF -- "$3" "$2"; then report 0 "$1"
+  else report 1 "$1" "no line '$3' in: $(head -n 16 "$2" | tr '\n' '|')"
+  fi
+}
+untouched() { # the planted repository as the fixture left it, the subject's scratch removed
+  snapshot >"$TMP/after" 2>&1
+  if cmp -s "$TMP/before" "$TMP/after"; then report 0 "the planted repository is left as it was"
+  else report 1 "the planted repository is left as it was" "$(diff "$TMP/before" "$TMP/after" | tr '\n' '|')"
+  fi
+  if [ -z "$(ls -A "$TMP/subject-tmp")" ]; then report 0 "the subject's scratch directory is removed"
+  else report 1 "the subject's scratch directory is removed" "left: $(ls -A "$TMP/subject-tmp" | tr '\n' ' ')"
+  fi
+}
+fixture() { # abandon the leg when the shared fixture is not what its checks assume
+  [ "$fixture_ok" = 1 ] || { harness_abandon "the planted repository could not be built"; return 1; }
+}
+short() { git -C "$R" rev-parse --short=12 "$1"; }
+
+leg1() {
+  fixture || return
+  run base comments
+  expect_rc "a comment-only commit" 0
+  has "the moved doc comment shifts the interface: MOVED, with no position reader" "$out" \
+    'MOVED     src/a.mli  (position readers: -)'
+  has "the implementation's new comment lines move its code: MOVED" "$out" \
+    'MOVED     src/a.ml  (position readers: -)'
+  has "Markdown is PROSE" "$out" 'PROSE     notes.md'
+  has "the verdict counts them" "$err" \
+    "comment-only-check: comment-only: 3 file(s) between $(short base) and $(short comments): 0 SAME, 2 MOVED, 1 PROSE"
+  untouched
+  run comments inplace
+  expect_rc "a comment edited in place" 0
+  has "leaves its code where it was: SAME" "$out" 'SAME      src/a.ml'
+  untouched
+}
+harness_leg_run '1: comment-only commits exit 0, their files SAME, MOVED or PROSE' leg1
+
+leg2() {
+  fixture || return
+  local tag line
+  for tag in renamed in_string in_quoted merged; do
+    run comments "$tag"
+    expect_rc "negative control: $(git -C "$R" log -1 --format=%s "$tag")" 1
+    line=$(grep -F 'src/a.ml' "$out")
+    case $line in
+      'CODE      src/a.ml  (first difference: base line '*) report 0 "  and names src/a.ml CODE" ;;
+      *) report 1 "  and names src/a.ml CODE" "report: $(tr '\n' '|' <"$out")" ;;
+    esac
+  done
+  run comments renamed
+  has "the first difference is located on both sides" "$out" \
+    'CODE      src/a.ml  (first difference: base line 2, head line 2)'
+  has "the verdict says NOT comment-only" "$err" \
+    "comment-only-check: NOT comment-only: 1 file(s) between $(short comments) and $(short renamed): 0 SAME, 0 MOVED, 0 PROSE; 1 CODE, 0 ADDED, 0 DELETED, 0 MODE, 0 UNPARSED, 0 UNCHECKED"
+  untouched
+}
+harness_leg_run '2: negative controls: a code edit hidden among comment syntax exits 1 as CODE' leg2
+
+leg3() {
+  fixture || return
+  run comments dune_comment
+  expect_rc "a dune file's comment" 1
+  has "is UNCHECKED: comments outside OCaml can carry meaning" "$out" 'UNCHECKED src/dune'
+  run comments added
+  expect_rc "an added source" 1
+  has "is ADDED" "$out" 'ADDED     src/b.ml'
+  run comments mode
+  expect_rc "a mode change" 1
+  has "is MODE" "$out" 'MODE      src/a.ml'
+  run comments unparsed
+  expect_rc "a source that no longer parses" 1
+  if grep -q '^UNPARSED  src/a.ml  (head: ' "$out"; then report 0 "is UNPARSED, its side named"
+  else report 1 "is UNPARSED, its side named" "$(tr '\n' '|' <"$out")"
+  fi
+  untouched
+}
+harness_leg_run '3: outside the allowlist, added, re-moded or unparsable files are not comment-only' leg3
+
+leg4() {
+  fixture || return
+  run base renamed -- notes.md src/a.mli
+  expect_rc "a pathspec leaving the code edit out" 0
+  has "counts only what it selects" "$err" \
+    "comment-only-check: comment-only: 2 file(s) between $(short base) and $(short renamed): 0 SAME, 1 MOVED, 1 PROSE"
+  run base
+  expect_rc "HEAD defaulting to the checked-out commit" 0
+  has "which is comments" "$err" \
+    "comment-only-check: comment-only: 3 file(s) between $(short base) and $(short comments): 0 SAME, 2 MOVED, 1 PROSE"
+  untouched
+}
+harness_leg_run '4: a pathspec narrows the diff, and HEAD defaults to the checked-out commit' leg4
+
+leg5() {
+  fixture || return
+  run comments comments
+  expect_rc "a revision against itself" 2 \
+    "comment-only-check: no file changed between $(short comments) and $(short comments): nothing to check"
+  run base comments -- src/none.ml
+  expect_rc "a pathspec matching no change" 2 "nothing to check"
+  run
+  expect_rc "no revision" 2 "comment-only-check: usage: tools/comment-only-check.sh"
+  run base comments renamed
+  expect_rc "three revisions" 2 "comment-only-check: usage: tools/comment-only-check.sh"
+  run base no-such-revision
+  expect_rc "an unresolvable revision" 2 'comment-only-check: HEAD does not resolve to a commit: no-such-revision'
+  run --frobnicate base
+  expect_rc "an unknown option" 2 "comment-only-check: unknown option '--frobnicate'"
+  untouched
+}
+harness_leg_run '5: an empty diff and usage errors exit 2' leg5
+
+leg6() {
+  printf 'let x = 1\n' >"$TMP/x.ml"
+  rc=0
+  ocaml -noinit -I +compiler-libs ocamlcommon.cma "$engine" a.ml "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
+  expect_rc "the engine given an incomplete triple" 2 \
+    "comment_only_check: usage: comment_only_check.ml (PATH BASE-FILE HEAD-FILE)..."
+  rc=0
+  ocaml -noinit -I +compiler-libs ocamlcommon.cma "$engine" a.sh "$TMP/x.ml" "$TMP/x.ml" >"$out" 2>"$err" || rc=$?
+  expect_rc "the engine given a path outside .ml and .mli" 2 "comment_only_check: not an .ml or .mli path: a.sh"
+  rc=0
+  ocaml -noinit -I +compiler-libs ocamlcommon.cma "$engine" a.ml "$TMP/x.ml" "$TMP/none.ml" >"$out" 2>"$err" || rc=$?
+  expect_rc "the engine given a file it cannot read" 2 "comment_only_check: $TMP/none.ml"
+}
+harness_leg_run '6: the engine refuses arguments it cannot classify, exit 2' leg6
+
+finish
