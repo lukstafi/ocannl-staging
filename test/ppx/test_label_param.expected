@@ -75,3 +75,5 @@ a tensor named binding_label: without (): [+; tensor_binding_label; 0...2; x; 0.
 a tensor named binding_label: without (): the label is as stated: true
 a tensor named binding_label: after (): [+; tensor_binding_label_late]
 a tensor named binding_label: after (): the label is as stated: true
+a tensor named binding_label: in the function () returns: [+; tensor_binding_label_returned]
+a tensor named binding_label: in the function () returns: the label is as stated: true

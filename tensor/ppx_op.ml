@@ -590,6 +590,19 @@ let rec mark_tail ~name (e : expression) =
       { e with pexp_desc = Pexp_letmodule (n, m, mark_tail ~name body) }
   | _ -> e
 
+(* The parameters of the function [mark_tail] reaches: the stage a unit body returns, when it
+   returns one directly or behind [let]s, sequences, constraints and opens. *)
+let rec tail_function_params (e : expression) =
+  match e.pexp_desc with
+  | Pexp_function (params, _, _) -> params
+  | Pexp_constraint (body, _)
+  | Pexp_let (_, _, body)
+  | Pexp_sequence (_, body)
+  | Pexp_open (_, body)
+  | Pexp_letmodule (_, _, body) ->
+      tail_function_params body
+  | _ -> []
+
 (* The schemed form of a translated function [fn] with tensor parameters [params]: [let
    __ocannl_body = fn in let __ocannl_scheme = make ~name ~arity trace in fun params -> apply
    __ocannl_scheme [args] (fun () -> __ocannl_body params)]. With an option-valued parameter, the
@@ -1185,11 +1198,14 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
          core shared by several [%op] functions labels its result as the calling function would
          (gh-ocannl-2802). Inline declarations never take the binding's name, so they are
          unaffected. *)
-      (* A tensor named [binding_label], by the evidence [is_label_list] reads, stays a tensor. *)
-      let binding_label_param ?shadowed params =
+      (* A tensor named [binding_label], by the evidence [is_label_list] reads, stays a tensor. A
+         body operand is no evidence for a name a later parameter (or one in [shadowed]) binds
+         again: the operand may read that one. *)
+      let binding_label_param ?(shadowed = []) params =
         List.find_mapi params ~f:(fun i -> function
           | { pparam_desc = Pparam_val (Labelled "binding_label", None, pat); _ }
-            when is_label_list ?shadowed pat -> (
+            when is_label_list ~shadowed:(shadowed @ params_idents (List.drop params (i + 1))) pat
+            -> (
               let loc = pat.ppat_loc in
               match pat.ppat_desc with
               | Ppat_var { txt; _ } -> Some (i, txt, [%expr ([%e pat2expr pat] : string list)])
@@ -1253,7 +1269,13 @@ let rec translate ~dsl_name ~is_toplevel ?(in_block = false) ?scheme_name ~opt_l
                 ~f:(rebinding_refusal before_unit ~upto:(List.length before_unit))
             with
             | Some _ as refusal -> refusal
-            | None when Option.is_some (binding_label_param after_unit) ->
+            | None
+              when Option.is_some (binding_label_param after_unit)
+                   ||
+                   match (after_unit, body) with
+                   | [], Pfunction_body body ->
+                       Option.is_some (binding_label_param (tail_function_params body))
+                   | _ -> false ->
                 Some
                   ( no_vbs,
                     Ast_builder.Default.pexp_extension ~loc

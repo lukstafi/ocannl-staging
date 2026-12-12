@@ -296,3 +296,24 @@ let%op binding_label_after_unit () ~binding_label x = relu x
    there. *)
 let%op binding_label_rebound ~binding_label ?(binding_label = [ "late" ]) () x = relu x
 let%op binding_label_rebound_no_unit ~binding_label ?(binding_label = [ "late" ]) x = relu x
+
+(* A body operand reading a later binder of the name is no tensor evidence for the [~binding_label]:
+   each of these is refused, before [()], without one, and after it. *)
+let%op binding_label_operand_rebound ~binding_label:p ?(_saved = (p : string list)) ~operand:p () x
+    =
+  p + x
+
+let%op binding_label_operand_rebound_no_unit ~binding_label:p ?(_saved = (p : string list))
+    ~operand:p x =
+  p + x
+
+let%op binding_label_operand_rebound_late () ~binding_label:p ?(_saved = (p : string list))
+    ~operand:p x =
+  p + x
+
+(* The function a unit stage returns is after [()] too, behind a [let] as well. *)
+let%op binding_label_returned () =
+  let apply = Fun.id in
+  fun ~(binding_label : string list) x ->
+    ignore binding_label;
+    relu (apply x)

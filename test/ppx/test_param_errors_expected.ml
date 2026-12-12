@@ -862,3 +862,19 @@ let binding_label_rebound_no_unit =
   let open! TDSL.O in
     [%ocaml.error
       "ppx_ocannl %op: a parameter after ~binding_label rebinds binding_label, which the result's label reads; rename one of them"]
+let binding_label_operand_rebound =
+  let open! TDSL.O in
+    [%ocaml.error
+      "ppx_ocannl %op: a parameter after ~binding_label rebinds p, which the result's label reads; rename one of them"]
+let binding_label_operand_rebound_no_unit =
+  let open! TDSL.O in
+    [%ocaml.error
+      "ppx_ocannl %op: a parameter after ~binding_label rebinds p, which the result's label reads; rename one of them"]
+let binding_label_operand_rebound_late =
+  let open! TDSL.O in
+    [%ocaml.error
+      "ppx_ocannl %op: a ~binding_label parameter must come before the unit parameter (), where the result's label is fixed"]
+let binding_label_returned =
+  let open! TDSL.O in
+    [%ocaml.error
+      "ppx_ocannl %op: a ~binding_label parameter must come before the unit parameter (), where the result's label is fixed"]

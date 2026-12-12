@@ -134,9 +134,11 @@ files.
   A `~binding_label` parameter (gh-ocannl-2802) replaces the binding's name in the result list
   (`binding_label_param`, both arms, under `is_label_list`'s tensor-evidence exclusion; with
   `()` it is captured at the unit stage like `label`, without `()` on the body's entry; after
-  `()`, or rebound by a later parameter before its capture, it is refused). It reaches only the
-  RESULT: a `let x = ...` inside the body labels its right-hand side `x`, so the binding's name
-  (or its stand-in) is on the tail tensor alone.
+  `()` (the function a unit body returns, through `mark_tail`'s forms, included), or rebound by
+  a later parameter before its capture, it is refused; a body operand is no tensor evidence for a
+  name a later parameter binds again). It reaches only the RESULT: a `let x = ...` inside the
+  body labels its right-hand side `x`, so the binding's name (or its stand-in) is on the tail
+  tensor alone.
   `test/operations/nn_block_cores` pins `Nn_blocks`' shared cores (`attention`, `max_pool`)
   against the blocks' graphs as they were before the cores.
 - Refusals that name the fix (gh-ocannl-1987, `test/ppx/test_param_errors.ml`, expansion only):
