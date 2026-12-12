@@ -4,14 +4,13 @@ open Verdict.Claims
 
 (* gh-ocannl-2628: from Stage6a on, eliminating a [Strided_var] total whose counter is solved to an
    affine dimension with an open part, at [denom = coeff] and with no GLB, takes the composite-parts
-   arm (gh-ocannl-2159): it closes the part to 1, then substitutes the constraint again. That
-   substitution now finds the counter concrete and raises the transient [reapply_rows_constr] flag.
-   Every other caller of [subst_row_constraint] clears the flag at once; this arm re-eliminates the
-   substituted constraint itself, and the re-elimination here answers with an equation directly,
-   never reaching [apply_row_constraint], which would clear it. A flag left raised fails the assert
-   at the head of [s_dim_one_in_row_entry] on the next dimension solution that visits a row entry:
-   here, [w], which a GLB stored by an earlier pass mentions, solved in the same pass or in the next
-   one. These are solver tests, with no backend. *)
+   arm (gh-ocannl-2159): it closes the part to 1, then substitutes the constraint again, which now
+   finds the counter concrete and asks for a reapplication. The re-elimination answers with an
+   equation directly, never reaching [apply_row_constraint]. That request once travelled in a global
+   flag this arm left raised, failing the next dimension solution that visited a row entry; the
+   substitution now returns it (gh-ocannl-2842). The cases pin the solution that follows: [w], which
+   a GLB stored by an earlier pass mentions, solved in the same pass or in the next one. These are
+   solver tests, with no backend. *)
 let origin : Row.constraint_origin list = []
 let open_row = Row.get_row_for_var Row.empty_provenance
 
@@ -28,9 +27,6 @@ let coeff = 4
 let w_size = 5
 
 let check ~stage ~same_pass =
-  (* Each case starts from a clean solver state, as a shape session does, so that a flag one case
-     leaves raised fails only that case. *)
-  Row.reset_transient ();
   let label = stage_name stage ^ if same_pass then ", same pass" else ", next pass" in
   let c = Row.get_var () and p = Row.get_var () and w = Row.get_var () in
   let rv = Row.get_row_var () and rv2 = Row.get_row_var () in

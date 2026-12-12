@@ -62,7 +62,6 @@ let stage_name stage = Sexp.to_string (Row.sexp_of_stage stage)
 
 (* Direct solver: an [Exact] over two closed rows, as [wrap]'s batch and output rows. *)
 let solver_case ~stage ~rows:(r1, r2) ~exact () =
-  Row.reset_transient ();
   let constr = Row.Exact (List.map exact ~f:dim) in
   let _pending, _env =
     Row.solve_inequalities ~stage

@@ -412,7 +412,6 @@ let test_open_row_exact () =
     }
   in
   let solver_open ~stage ~beg ~dims ~exact () =
-    Row.reset_transient ();
     let r = open_row ~beg ~dims in
     let constr = Row.Exact (List.map exact ~f:dim) in
     ignore
@@ -445,7 +444,6 @@ let test_open_row_exact () =
      [eliminate_rows_constraint] takes the group instead. A row is [`Open (beg, dims)] around a
      fresh row variable or [`Closed dims]. *)
   let solver_rows ~stage rows ~exact =
-    Row.reset_transient ();
     let rows =
       List.map rows ~f:(function
         | `Open (beg, dims) -> open_row ~beg ~dims

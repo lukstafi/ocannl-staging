@@ -82,9 +82,7 @@ let check_solved label ~v ~expect_v ~vars f =
 let total_3 : Row.row_constraint =
   Total_elems { numerator = Num_elems 3; divided_by = []; keep_axis = false }
 
-let fresh () =
-  Row.reset_transient ();
-  Row.get_row_var ()
+let fresh () = Row.get_row_var ()
 
 let solver_cases stage =
   let at = " at " ^ stage_name stage in

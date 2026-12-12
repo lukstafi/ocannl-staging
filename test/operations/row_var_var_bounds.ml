@@ -67,7 +67,6 @@ let close_row env a =
 let param_cases stage =
   let at = " at " ^ stage_name stage in
   List.iter [ `Fresh; `Bounded ] ~f:(fun order ->
-      Row.reset_transient ();
       let a = Row.get_var () and p = Row.get_var () and q = Row.get_var () in
       let setup = [ Row.Terminal_dim (true, Var p, origin) ] in
       let first, second = (ineq (Var a) (Var p), ineq (Var a) (Var q)) in
@@ -89,7 +88,6 @@ let param_cases stage =
         (match closed with Refused _ -> true | Closed | Other _ -> false));
   (* The control: an operand bounding a parameter takes nothing from it. *)
   List.iter [ `Fresh; `Bounded ] ~f:(fun order ->
-      Row.reset_transient ();
       let a = Row.get_var () and p = Row.get_var () and q = Row.get_var () in
       let setup = [ Row.Terminal_dim (true, Var p, origin) ] in
       let label =
@@ -110,7 +108,6 @@ let param_cases stage =
   let both_orders label ~orders ~check =
     let verdicts =
       List.map orders ~f:(fun (order_label, run) ->
-          Row.reset_transient ();
           check (label ^ ", " ^ order_label ^ at) (run ()))
     in
     Stdio.printf "%s%s: Stage7 verdicts: %s\n" label at (String.concat ~sep:"; " verdicts);
@@ -206,7 +203,6 @@ let param_cases stage =
 let mark_cases stage =
   let at = " at " ^ stage_name stage in
   let case label build =
-    Row.reset_transient ();
     let m = Row.get_var () and u = Row.get_var () in
     let total : Row.row_constraint =
       Total_elems

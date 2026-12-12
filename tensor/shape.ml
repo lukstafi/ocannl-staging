@@ -3336,7 +3336,6 @@ module Checkpoint = struct
     if not (skip "refs") then List.iter ck.refs ~f:Delayed_ref.restore;
     if not (skip "shape globals") then restore_globals ck.globals;
     if not (skip "row globals") then Row.restore_globals ck.row_globals;
-    Row.reset_transient ();
     checkpoint_lineage := ck.lineage;
     taint := None
 
@@ -4151,7 +4150,6 @@ let unsafe_reinitialize () =
   construction_depth := 0;
   taint := None;
   row_numbered_refs := [];
-  Row.reset_transient ();
   Row.drop_symbol_roles ();
   close_session ()
 [@@mutation_serial.boundary "the session reset: it discards all state and clears the taint"]
