@@ -58,7 +58,9 @@ let writes_of ~tn llc =
     | LL.Set { tn = t; llsc = LL.Constant v; _ } when Tn.equal t tn ->
         Some (if Float.equal v 0. then `Init else `Margin)
     | LL.Set { tn = t; llsc; _ } when Tn.equal t tn ->
-        Some (if LL.scalar_touches_tn tn llsc then `Read_add_write else `Plain_store)
+        Some
+          (if LL.scalar_mentions_tn ~merge_buffer:false tn llsc then `Read_add_write
+           else `Plain_store)
     | _ -> None
   in
   let count kind =
@@ -297,7 +299,7 @@ let alias_case () =
     (label ^ ": the initializing scatter accumulates into the shared parent, with no plain store")
     (wr.read_add_writes > 0 && wr.plain_stores = 0);
   p_none (label ^ ": no statement of the scatter touches an alias view itself")
-    (Array.to_list views) ~f:(fun view -> LL.code_touches_tn view llc);
+    (Array.to_list views) ~f:(fun view -> LL.code_mentions_tn ~merge_buffer:false view llc);
   List.iter [ parent; gcat ] ~f:Ll_test.materialize;
   let name = "alias_unscheduled" in
   let ctx, routine =

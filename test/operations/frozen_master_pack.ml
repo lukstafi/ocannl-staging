@@ -119,7 +119,7 @@ let () =
           ~check:(fun opt ->
             p
               (name ^ ": no per-invocation master access remains")
-              (not (LL.code_touches_tn m.Tensor.value opt.LL.llc)))
+              (not (LL.code_mentions_tn ~merge_buffer:false m.Tensor.value opt.LL.llc)))
           ~schedule:(fun opt ->
             let axis =
               match

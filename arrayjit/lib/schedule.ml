@@ -1318,7 +1318,7 @@ let collect_source_accesses ~source (llc : Low_level.t) :
         (* gh-ocannl-696: this walk covers the whole routine, so a scan is refused only when it
            touches the source -- staging its reads is out of scope for v1, and a write is refused
            like any other; a scan elsewhere in the routine is none of the op's business. *)
-        if code_touches_tn source llc then
+        if code_mentions_tn ~merge_buffer:false source llc then
           refuse
             ("Schedule.Stage: a Scan_loop accesses the source " ^ Tn.debug_name source
            ^ ", which is unsupported")
@@ -3626,7 +3626,7 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
   (* [target] accesses confined to the axis subtree: the rest of the statement (checked here on the
      statement with the subtree excised) must not touch it. *)
   if
-    code_touches_tn target
+    code_mentions_tn ~merge_buffer:false target
       (rewrite_loop ~what:"Schedule.Split_reduce" ~sym:axis stmt ~f:(fun _ -> Noop))
   then
     refuse
@@ -4024,18 +4024,19 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
     | For_loop { body; _ } | If { body; _ } -> matching_tiles acc body
     | _ -> acc
   in
-  let rec touches_outside_tile target = function
-    | Tile_mma { d = tn, _; lane = l; fallback; _ } ->
-        (not (Tn.equal tn target && same_lane l)) && touches_outside_tile target fallback
-    | llc ->
-        Option.exists (direct_write llc) ~f:(Tn.equal target)
-        || exists_stmt_children ~stmt:(touches_outside_tile target) ~scalar:(scalar_touches target)
-             llc
-  (* A gather of another node still reads [target] if its [dyn_value] does (gh-ocannl-2721). *)
-  and scalar_touches target llsc =
-    Option.exists (direct_read llsc) ~f:(fun (tn, _, _) -> Tn.equal tn target)
-    || exists_scalar_children ~stmt:(touches_outside_tile target) ~scalar:(scalar_touches target)
-         llsc
+  (* Whether anything but the contracted tile itself (a same-lane [Tile_mma] into [target]) mentions
+     [target]: [code_mentions_tn] over the body with that tile erased. Scope purity keeps [Tile_mma]
+     out of scope bodies, so the erase leaves scalars alone. A merge-buffer read of [target] counts
+     (gh-ocannl-2827): it reads a [Copy]-filled staging buffer the held fragment cannot change, so
+     not counting it would be sound today, but refusing keeps contraction sound should the merge
+     buffer ever alias the node's storage again, and agrees with [Fuse_epilogue]'s sole-consumer
+     check. *)
+  let touches_outside_tile target body =
+    let rec erase = function
+      | Tile_mma { d = tn, _; lane = l; _ } when Tn.equal tn target && same_lane l -> Noop
+      | llc -> map_stmt_bodies ~stmt:erase llc
+    in
+    code_mentions_tn ~merge_buffer:true target (erase body)
   in
   let rec lane_extent = function
     | For_loop { index; from_; to_; axis = Workgroup; _ } when same_lane index ->
@@ -4548,7 +4549,7 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
   let tail_stmt = List.nth_exn stmts t_idx in
   List.iteri stmts ~f:(fun i s ->
       (* Fusion also counts merge-buffer reads, which name the node but access a separate buffer. *)
-      if i > t_idx && code_mentions_tn target s then
+      if i > t_idx && code_mentions_tn ~merge_buffer:true target s then
         fail
           ("the tail is not the sole consumer: a later statement mentions " ^ Tn.debug_name target));
   (* --- Parse and vet the tail: a perfect Serial nest over [target]'s dims, leaf assigning [out] at
@@ -4601,7 +4602,7 @@ let apply_fuse_epilogue ~target ~shared (opt : Low_level.optimized) : Low_level.
   in
   vet_scalar tail_llsc;
   if not !saw_target then fail "the tail does not read the reduction output";
-  if code_mentions_tn out red_stmt then
+  if code_mentions_tn ~merge_buffer:true out red_stmt then
     fail "the reduction statement already mentions the tail output";
   List.iter !operands ~f:(fun tn ->
       if writes_tn tn red_stmt then
@@ -5653,7 +5654,8 @@ let privatized_tile_split ~tile (llc : Low_level.t) : (Indexing.symbol * Low_lev
   let rec stores_back (llc : t) =
     match llc with
     | Tile_mma _ -> false
-    | Set { tn; llsc; _ } -> (not (Tn.equal tn tile)) && scalar_touches_tn tile llsc
+    | Set { tn; llsc; _ } ->
+        (not (Tn.equal tn tile)) && scalar_mentions_tn ~merge_buffer:false tile llsc
     | _ -> exists_stmt_children ~stmt:stores_back ~scalar:(Fn.const false) llc
   in
   let rec find acc (llc : t) =
@@ -5820,7 +5822,7 @@ let privatized_tile_widens ~tile (llc : Low_level.t) =
     | Indexed_write (tn, _) when Tn.equal tn tile -> (
         match llc with
         | Set { llsc; _ } -> (
-            scalar_touches_tn tile llsc
+            scalar_mentions_tn ~merge_buffer:false tile llsc
             &&
             match peel_accum_nest ~loop_ranges:Affine.Loop_ranges.empty ~free_of:[] llc with
             | Some (_, idcs, base, _, _) -> not (accum_base_widens ~tn:tile ~idcs base)

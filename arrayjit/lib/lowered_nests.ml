@@ -60,14 +60,16 @@ let reduction (n : nest) : (Ops.binop * LL.scalar_t) option =
     | LL.Get (tn, idcs) -> Tn.equal tn n.tn && [%equal: Idx.axis_index array] idcs n.idcs
     | _ -> false
   in
-  let plain op rhs = if LL.scalar_mentions_tn n.tn rhs then None else Some (op, rhs) in
+  let plain op rhs =
+    if LL.scalar_mentions_tn ~merge_buffer:true n.tn rhs then None else Some (op, rhs)
+  in
   match n.llsc with
   | LL.Binop (op, (acc, _), (rhs, _)) when self acc -> plain op rhs
   | LL.Binop (((Ops.Add | Ops.Max) as op), (rhs, _), (acc, _)) when self acc -> plain op rhs
   | _ -> None
 
 (* An elementwise definition: the value reads no cell of its own target. *)
-let pointwise (n : nest) = not (LL.scalar_mentions_tn n.tn n.llsc)
+let pointwise (n : nest) = not (LL.scalar_mentions_tn ~merge_buffer:true n.tn n.llsc)
 
 (* [s] with every index rewritten by [idx], every read [get] answers replaced, and every local read
    [local] answers replaced, and whether any read was replaced. Only plain arithmetic moves: a
