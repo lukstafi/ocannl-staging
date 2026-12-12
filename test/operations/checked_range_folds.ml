@@ -167,10 +167,9 @@ let () =
   p "control: to_ = max_int - 1: the loop chains at extent max_int"
     (Option.equal (List.equal (List.equal Int.equal)) below_max (Some [ [ Int.max_value ] ]))
 
-(* The executed legs below run on cc with 64-bit indices (the stanza's command line): their index
-   values reach [2^62], which int32 indices cannot hold, while the defects they pin are host-side
-   arithmetic, the same on every backend. Every value a leg reads back is a small integer, exact in
-   single precision. *)
+(* The executed legs below run on the selected backend with 64-bit indices (the stanza's command
+   line): their index values reach [2^62], which int32 indices cannot hold. Every value a leg reads
+   back is a small integer, exact in single precision. *)
 let read1 ~name o ~seed tn = List.hd_exn (execute ~name o ~seed ~read:[ tn ])
 let nodes = node_factory ~first_id:280_100_000 ~dims:[| 1 |] ()
 

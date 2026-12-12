@@ -5495,18 +5495,19 @@
   (pps ppx_here ppx_ocannl)))
 
 ; gh-ocannl-2800: the overflow-checked integer kit, the checked affine range fold's three outcomes
-; on the wrapped fixtures the unchecked fold answered with a range, and a chain loop whose extent is
-; not representable. Only the optimizer and the chain analysis run; nothing is compiled.
+; on the wrapped fixtures the unchecked fold answered with a range, a chain loop whose extent is not
+; representable, and executed legs (a colliding scatter, inliner guard bounds, guard narrowing)
+; compiled and run on the selected backend. 64-bit indices: the executed index values reach 2^62.
 
 (test
- ; ocannl-backend: cc -- the command line pins `--ocannl_backend=cc`: the defects pinned are host-side
- ; index arithmetic, and the executed legs need 64-bit indices (values near 2^62).
  (name checked_range_folds)
  (package neural_nets_lib)
- (deps ocannl_config)
+ (deps
+  ocannl_config
+  (env_var OCANNL_BACKEND))
  (modules checked_range_folds)
  (action
-  (run %{test} --ocannl_backend=cc --ocannl_large_models=true))
+  (run %{test} --ocannl_large_models=true))
  (libraries base stdio arrayjit.ir arrayjit.verdict ll_test))
 
 ; gh-ocannl-903: explicit checkpoints over the open inference session -- a seeded soak of open
