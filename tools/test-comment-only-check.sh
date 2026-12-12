@@ -46,9 +46,12 @@ eval "$(credential_env_scrub_text)" ||
   harness_abandon_run "cannot remove credential variables:$credential_env_left"
 # The engine the subject builds, built here first: a host that cannot build it (no project
 # dependencies, as on CI's toolchain job) skips every leg, and a dune holding the lock is no verdict.
+# The build goes to a directory of this run's own, which the subject inherits through
+# DUNE_BUILD_DIR: a dune busy in the checkout's _build (another harness, the caller's build) holds
+# that directory's lock, and the engine is then restored from the dune cache rather than shared.
 root=$(CDPATH= cd -- "$script_dir/.." && pwd)
-engine_dir=${DUNE_BUILD_DIR:-_build}
-case $engine_dir in /*) ;; *) engine_dir=$root/$engine_dir ;; esac
+export DUNE_BUILD_DIR="$TMP/engine-build-dir"
+engine_dir=$DUNE_BUILD_DIR
 engine=$engine_dir/default/tools/comment_only_check.exe
 if ! dune build --root "$root" tools/comment_only_check.exe >"$TMP/engine-build" 2>&1; then
   if grep -qE 'Another Dune instance is currently running|instance has locked the (_build|build) directory|Build requests require a watch-mode server' "$TMP/engine-build"; then
