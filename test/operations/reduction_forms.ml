@@ -201,11 +201,12 @@ let per_step_ref ~terms ~from prec =
 
 let precs = [ ("f32", Ops.single); ("bf16", Ops.bfloat16); ("f16", Ops.half) ]
 
-(* Whether an op is a pure LOOP REWRITE, hence safe to apply a second time as a probe. The ops
-   [apply_op] handles rewrite the nest and mint nothing; the ones [apply_opt_op] handles need the
-   whole [optimized] record and can MINT NODES — [Split_reduce] creates a partials node, so probing
-   it and then applying it for real produced two nodes with one name and a C function with a
-   duplicated parameter. Exhaustive, so a new constructor has to answer the question. *)
+(* Whether an op is a pure LOOP REWRITE, hence safe to apply a second time as a probe. The ops whose
+   transform takes only the code ([Schedule.apply_split] and its siblings) rewrite the nest and mint
+   nothing; the ones whose transform takes the whole [optimized] record can MINT NODES —
+   [Split_reduce] creates a partials node, so probing it and then applying it for real produced two
+   nodes with one name and a C function with a duplicated parameter. Exhaustive, so a new
+   constructor has to answer the question. *)
 let is_loop_rewrite (op : Sched.optop) =
   match op with
   | Sched.Split _ | Sched.Swap _ | Sched.Retype _ | Sched.Unroll _ | Sched.Partition _ | Sched.Pad _

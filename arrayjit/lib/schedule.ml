@@ -909,308 +909,315 @@ let coalesce_body ~outer ~inner ~merged ~p ~q (body : Low_level.t) : Low_level.t
    segment seams into narrowing points, so on narrow storage the candidate stops agreeing with the
    serial baseline, which is the very invariant they exist to keep (gh-ocannl-693 review rounds
    6-7). *)
-let apply_op (llc : Low_level.t) (op : optop) : Low_level.t =
+(* gh-ocannl-639's scope-local form, shared by materializing [Unroll] and [Partition]: when [fc]'s
+   body is (a nest ending in) a single accumulation statement, one [Local_scope] holds the running
+   value across the copies [replicate] lays out, each copy one update, and one store closes it;
+   otherwise the copies are plain copies of the body. [replicate] receives a thunk building one
+   copy's body and calls it per copy, so the copies mint their scopes in [replicate]'s order. *)
+let accumulate_in_scope ~program_ranges ~guards ~axis (fc : floop) ~replicate =
+  let open Low_level in
+  let mint =
+    (* Under routine logging the per-iteration [Set] copies ARE the trace: each logs the source
+       assignment and the node's cell it writes. A minted scope's updates log too (gh-ocannl-2111),
+       but against a codegen-minted local, naming the cell only at the closing store. The serial
+       baseline's widening declines under logging for the same reason
+       (C_syntax.try_localize_serial_reduce), so within a logged regime the unrolled and serial
+       candidates still agree — both per-step. *)
+    if Utils.debug_log_from_routines () then None
+    else
+      Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges) ~dominating_guards:guards
+        ~free_of:[ axis ] fc.body
+  in
+  match mint with
+  | Some (tn, idcs, base, debug, rebuild) ->
+      let id, update_code =
+        match base with
+        | `Update llsc ->
+            let id = Low_level.get_scope tn in
+            (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
+        | `Scope (id, rest) ->
+            (* A previous materializing unroll (of a deeper reduction axis) already minted the scope
+               form: reuse its accumulator across this axis's copies too, or the whole-nest
+               residency is lost — the enclosing loop is about to disappear, so codegen's scope-base
+               hoist could not recover it. *)
+            (id, unflat_lines rest)
+      in
+      let copies = replicate (fun () -> rebuild update_code) in
+      Low_level.Set
+        {
+          tn;
+          idcs;
+          llsc =
+            Local_scope
+              {
+                id;
+                body = unflat_lines (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: copies);
+                orig_indices = idcs;
+                mint = Low_level.Schedule_minted;
+              };
+          debug;
+        }
+  | None -> unflat_lines (replicate (fun () -> fc.body))
+
+let apply_split ~axis ~factor ~outer ~inner ~outer_index ~inner_index (llc : Low_level.t) :
+    Low_level.t =
+  let open Low_level in
+  rewrite_loop ~what:"Schedule.Split" ~sym:axis llc ~f:(fun fc ->
+      if factor <= 0 then refuse "Schedule.Split: factor must be positive";
+      if fc.from_ <> 0 then
+        refuse
+          ("Schedule.Split: loop " ^ Indexing.symbol_ident axis
+         ^ " must start at 0 (lowering guarantees this)");
+      let n = fc.to_ + 1 in
+      let terms = [ (factor, outer_index); (1, inner_index) ] in
+      let by = { terms; offset = 0 } in
+      let body = map_code ~fidx:(subst_axis_index ~sym:axis ~by) fc.body in
+      let body =
+        if n % factor = 0 then body
+        else
+          (* Remainder guard, construct-then-fold: [apply]'s trailing [simplify_llc] erases it when
+             the loop extents prove it (i.e. exactly when [factor] divides [n]; here it does not, so
+             the guard survives interval folding — but a later transform of an enclosing loop can
+             still change the environment, so we keep the uniform discipline of always folding
+             rather than special-casing). *)
+          let iprec = Ops.index_prec () in
+          let cond = range_guard ~iprec (Indexing.affine ~symbols:terms ~offset:0) n in
+          If { cond = (cond, iprec); body }
+      in
+      For_loop
+        {
+          index = outer_index;
+          from_ = 0;
+          to_ = ((n + factor - 1) / factor) - 1;
+          axis = outer;
+          body = For_loop { index = inner_index; from_ = 0; to_ = factor - 1; axis = inner; body };
+        })
+
+let apply_swap ~outer ~inner (llc : Low_level.t) : Low_level.t =
+  let open Low_level in
+  rewrite_loop ~what:"Schedule.Swap" ~sym:outer llc ~f:(fun ofc ->
+      match ofc.body with
+      | For_loop { index; from_; to_; body; axis } when Indexing.equal_symbol index inner ->
+          for_loop { index; from_; to_; axis; body = for_loop { ofc with body } }
+      | _ ->
+          refuse
+            ("Schedule.Swap: loops " ^ Indexing.symbol_ident outer ^ " and "
+           ^ Indexing.symbol_ident inner
+           ^ " are not perfectly nested (the outer body must be exactly the inner loop)"))
+
+let apply_retype ~axis ~ty (llc : Low_level.t) : Low_level.t =
+  let open Low_level in
+  rewrite_loop ~what:"Schedule.Retype" ~sym:axis llc ~f:(fun fc ->
+      (match ty with
+      | Grid | Workgroup | Workgroup_reduce ->
+          if fc.from_ <> 0 then
+            refuse
+              ("Schedule.Retype: hardware-annotated loop " ^ Indexing.symbol_ident axis
+             ^ " must start at 0")
+      | Serial | Unrolled | Vectorized -> ());
+      for_loop { fc with axis = ty })
+
+let apply_unroll ~axis ~materialize (llc : Low_level.t) : Low_level.t =
   let program_ranges = lazy (Low_level.loop_ranges llc) in
   let open Low_level in
-  (* gh-ocannl-639's scope-local form, shared by materializing [Unroll] and [Partition]: when [fc]'s
-     body is (a nest ending in) a single accumulation statement, one [Local_scope] holds the running
-     value across the copies [replicate] lays out, each copy one update, and one store closes it;
-     otherwise the copies are plain copies of the body. [replicate] receives a thunk building one
-     copy's body and calls it per copy, so the copies mint their scopes in [replicate]'s order. *)
-  let accumulate_in_scope ~guards ~axis (fc : floop) ~replicate =
-    let mint =
-      (* Under routine logging the per-iteration [Set] copies ARE the trace: each logs the source
-         assignment and the node's cell it writes. A minted scope's updates log too
-         (gh-ocannl-2111), but against a codegen-minted local, naming the cell only at the closing
-         store. The serial baseline's widening declines under logging for the same reason
-         (C_syntax.try_localize_serial_reduce), so within a logged regime the unrolled and serial
-         candidates still agree — both per-step. *)
-      if Utils.debug_log_from_routines () then None
-      else
-        Low_level.peel_accum_nest ~loop_ranges:(Lazy.force program_ranges) ~dominating_guards:guards
-          ~free_of:[ axis ] fc.body
-    in
-    match mint with
-    | Some (tn, idcs, base, debug, rebuild) ->
-        let id, update_code =
-          match base with
-          | `Update llsc ->
-              let id = Low_level.get_scope tn in
-              (id, Low_level.Set_local (id, Low_level.subst_accum_read ~tn ~idcs ~id llsc))
-          | `Scope (id, rest) ->
-              (* A previous materializing unroll (of a deeper reduction axis) already minted the
-                 scope form: reuse its accumulator across this axis's copies too, or the whole-nest
-                 residency is lost — the enclosing loop is about to disappear, so codegen's
-                 scope-base hoist could not recover it. *)
-              (id, unflat_lines rest)
-        in
-        let copies = replicate (fun () -> rebuild update_code) in
-        Low_level.Set
-          {
-            tn;
-            idcs;
-            llsc =
-              Local_scope
-                {
-                  id;
-                  body = unflat_lines (Low_level.Set_local (id, Low_level.Get (tn, idcs)) :: copies);
-                  orig_indices = idcs;
-                  mint = Low_level.Schedule_minted;
-                };
-            debug;
-          }
-    | None -> unflat_lines (replicate (fun () -> fc.body))
-  in
-  match op with
-  | Stage _ | Privatize _ | Fuse_epilogue _ | Tensorize _ | Split_reduce _ | Fold_mma _ ->
-      assert false (* Handled by [apply_opt_op]: they need the whole [optimized]. *)
-  | Split { axis; factor; outer; inner; outer_index; inner_index } ->
-      rewrite_loop ~what:"Schedule.Split" ~sym:axis llc ~f:(fun fc ->
-          if factor <= 0 then refuse "Schedule.Split: factor must be positive";
-          if fc.from_ <> 0 then
-            refuse
-              ("Schedule.Split: loop " ^ Indexing.symbol_ident axis
-             ^ " must start at 0 (lowering guarantees this)");
-          let n = fc.to_ + 1 in
-          let terms = [ (factor, outer_index); (1, inner_index) ] in
-          let by = { terms; offset = 0 } in
-          let body = map_code ~fidx:(subst_axis_index ~sym:axis ~by) fc.body in
-          let body =
-            if n % factor = 0 then body
-            else
-              (* Remainder guard, construct-then-fold: [apply]'s trailing [simplify_llc] erases it
-                 when the loop extents prove it (i.e. exactly when [factor] divides [n]; here it
-                 does not, so the guard survives interval folding — but a later transform of an
-                 enclosing loop can still change the environment, so we keep the uniform discipline
-                 of always folding rather than special-casing). *)
-              let iprec = Ops.index_prec () in
-              let cond = range_guard ~iprec (Indexing.affine ~symbols:terms ~offset:0) n in
-              If { cond = (cond, iprec); body }
-          in
-          For_loop
-            {
-              index = outer_index;
-              from_ = 0;
-              to_ = ((n + factor - 1) / factor) - 1;
-              axis = outer;
-              body =
-                For_loop { index = inner_index; from_ = 0; to_ = factor - 1; axis = inner; body };
-            })
-  | Swap { outer; inner } ->
-      rewrite_loop ~what:"Schedule.Swap" ~sym:outer llc ~f:(fun ofc ->
-          match ofc.body with
-          | For_loop { index; from_; to_; body; axis } when Indexing.equal_symbol index inner ->
-              for_loop { index; from_; to_; axis; body = for_loop { ofc with body } }
-          | _ ->
-              refuse
-                ("Schedule.Swap: loops " ^ Indexing.symbol_ident outer ^ " and "
-               ^ Indexing.symbol_ident inner
-               ^ " are not perfectly nested (the outer body must be exactly the inner loop)"))
-  | Retype { axis; ty } ->
-      rewrite_loop ~what:"Schedule.Retype" ~sym:axis llc ~f:(fun fc ->
-          (match ty with
-          | Grid | Workgroup | Workgroup_reduce ->
-              if fc.from_ <> 0 then
-                refuse
-                  ("Schedule.Retype: hardware-annotated loop " ^ Indexing.symbol_ident axis
-                 ^ " must start at 0")
-          | Serial | Unrolled | Vectorized -> ());
-          for_loop { fc with axis = ty })
-  | Unroll { axis; materialize = false } ->
-      rewrite_loop ~what:"Schedule.Unroll" ~sym:axis llc ~f:(fun fc ->
-          for_loop { fc with axis = Unrolled })
-  | Unroll { axis; materialize = true } ->
-      rewrite_loop_with_guards ~what:"Schedule.Unroll" ~sym:axis llc ~f:(fun guards fc ->
-          (* A dead loop has no effects: do not mint an accumulator load/store for it. Compare
-             bounds before subtracting, so even extreme dead ranges stay empty. *)
-          if fc.to_ < fc.from_ then Noop
-          else
-            let span = fc.to_ - fc.from_ in
-            if span < 0 then refuse "Schedule.Unroll: trip count exceeds the integer range";
-            (* gh-ocannl-2099: bound the copies before building any of them. [span] is below
-               [max_int] here, so [span + 1] cannot wrap. *)
-            if span >= max_unroll_copies then
-              refuse
-                (Printf.sprintf
-                   "Schedule.Unroll: trip count %s exceeds the materialization budget of %d copies"
-                   (if span = Int.max_value then "beyond max_int" else Int.to_string (span + 1))
-                   max_unroll_copies);
-            let count = span + 1 in
-            let copy k body =
-              refresh_scopes
-              @@ map_code
-                   ~fidx:(subst_axis_index ~sym:axis ~by:{ terms = []; offset = fc.from_ + k })
-                   body
-            in
-            (* gh-ocannl-639: when the unrolled loop is (a nest ending in) a single accumulation
-               statement, unroll into the scope-local form virtualization gives virtual accumulators
-               — one [Local_scope] holding the running value, one copy of the update per iteration,
-               one store — instead of one read-modify-write [Set] per copy. This is where the
-               provenance lives: only genuine unrolled copies of ONE source assignment may share an
-               accumulator residency (a codegen pass looking at adjacent same-cell [Set]s cannot
-               tell them apart from two user-authored assignments, whose separate stores are their
-               semantics). The rewrite is numerics-neutral relative to the not-unrolled loop under
-               every compute-precision policy: the scope renders at the same precision the policy
-               gives a serial reduction's accumulator ([C_syntax.scope_prec_of], including the
-               rng-census and storage=compute cases where that is the storage precision), so the
-               unrolled candidate computes exactly what the serial baseline computes — which is the
-               invariant autotune's menu depends on (candidates compete on speed, never
-               numerics). *)
-            accumulate_in_scope ~guards ~axis fc ~replicate:(fun body ->
-                init_last_first count ~f:(fun k -> copy k (body ()))))
-  | Pad { axis; to_multiple_of } ->
-      (* gh-ocannl-485 (PADTO): extend the loop extent to the next multiple of [to_multiple_of] and
-         guard each effectful leaf statement of the body with [If (axis < N)] — the pad iterations
-         are no-ops, so the op is unconditionally semantics-preserving. Guards go on the leaves, not
-         around the whole body, so barriers inserted later (shared [Stage]) stay under uniform
-         control flow, and downstream [Split]s of the padded loop divide cleanly (no remainder
-         guard). [apply]'s trailing simplify interval-folds the guards wherever the narrowed
-         environment proves them (e.g. after a [Partition] of a block loop at the last fully valid
-         block); [Tensorize] recognizes them as pad masks (see {!optop}). *)
-      rewrite_loop ~what:"Schedule.Pad" ~sym:axis llc ~f:(fun fc ->
-          if to_multiple_of <= 0 then refuse "Schedule.Pad: to_multiple_of must be positive";
-          if not (equal_axis_type fc.axis Serial) then
-            refuse ("Schedule.Pad: loop " ^ Indexing.symbol_ident axis ^ " must be Serial");
-          if fc.from_ <> 0 then
-            refuse
-              ("Schedule.Pad: loop " ^ Indexing.symbol_ident axis
-             ^ " must start at 0 (lowering guarantees this)");
-          let n = fc.to_ + 1 in
-          let m = (n + to_multiple_of - 1) / to_multiple_of * to_multiple_of in
-          if m = n then for_loop fc
-          else
-            let iprec = Ops.index_prec () in
-            let cond = range_guard ~iprec (Indexing.Iterator axis) n in
-            let guard body = If { cond = (cond, iprec); body } in
-            let rec mask stmt =
-              match stmt with
-              | Seq (a, b) ->
-                  (* The second statement first, as the refusals below have always been reached: of
-                     two refused statements, the later one is reported. *)
-                  let b = mask b in
-                  let a = mask a in
-                  Seq (a, b)
-              (* A guard's condition is kept; only its body is masked. *)
-              | For_loop _ | If _ | Noop | Comment _ | Declare_local _ ->
-                  map_stmt_bodies ~stmt:mask stmt
-              (* gh-ocannl-696: guarded whole -- a padded iteration runs none of the scan, and a
-                 guard inside its body would make the carried update conditional, which the
-                 construct forbids. *)
-              | (Set _ | Set_dynamic _ | Set_from_vec _ | Set_local _ | Zero_out _ | Scan_loop _) as
-                stmt ->
-                  guard stmt
-              | Workgroup_barrier ->
-                  (* Uniformly reached with or without the guard (the padded loop is Serial), and
-                     must stay so: never guard a barrier. *)
-                  stmt
-              | Staged_compilation _ ->
-                  refuse
-                    ("Schedule.Pad: opaque Staged_compilation in the body of "
-                   ^ Indexing.symbol_ident axis)
-              | Tile_mma _ ->
-                  refuse
-                    ("Schedule.Pad: apply Pad before Tensorize (Tile_mma in the body of "
-                   ^ Indexing.symbol_ident axis ^ ")")
-            in
-            for_loop { fc with to_ = m - 1; body = mask fc.body })
-  | Coalesce { outer; inner; merged } ->
-      rewrite_loop ~what:"Schedule.Coalesce" ~sym:outer llc ~f:(fun ofc ->
-          match ofc.body with
-          | For_loop ({ index; _ } as ifc) when Indexing.equal_symbol index inner ->
-              if not (equal_axis_type ofc.axis Serial && equal_axis_type ifc.axis Serial) then
-                refuse "Schedule.Coalesce: both loops must be Serial";
-              if ofc.from_ <> 0 || ifc.from_ <> 0 then
-                refuse "Schedule.Coalesce: both loops must start at 0";
-              let p = ofc.to_ + 1 and q = ifc.to_ + 1 in
-              For_loop
-                {
-                  index = merged;
-                  from_ = 0;
-                  to_ = (p * q) - 1;
-                  axis = Serial;
-                  body = coalesce_body ~outer ~inner ~merged ~p ~q ifc.body;
-                }
-          | _ ->
-              refuse
-                ("Schedule.Coalesce: loops " ^ Indexing.symbol_ident outer ^ " and "
-               ^ Indexing.symbol_ident inner
-               ^ " are not perfectly nested (the outer body must be exactly the inner loop)"))
-  | Partition { axis; breakpoints; segment_indices } ->
-      (* gh-ocannl-508: index-set splitting. Segment ranges stay absolute (no rebasing to 0), so the
-         substitution is a pure rename of the loop symbol and no index arithmetic changes; each
-         segment's narrowed range then lets [apply]'s trailing [simplify_llc] interval-fold the
-         guards it decides — statement [If]s and scalar [Where] range guards alike — giving
-         guard-free specialized segment nests without any specialization logic here. *)
-      rewrite_loop_with_guards ~what:"Schedule.Partition" ~sym:axis llc ~f:(fun guards fc ->
-          if not (equal_axis_type fc.axis Serial) then
-            refuse ("Schedule.Partition: loop " ^ Indexing.symbol_ident axis ^ " must be Serial");
-          if List.is_empty breakpoints then
-            refuse "Schedule.Partition: breakpoints must be non-empty";
-          if List.length segment_indices <> List.length breakpoints + 1 then
-            refuse "Schedule.Partition: needs one segment index per segment (see {!partition})";
-          let starts = fc.from_ :: breakpoints in
-          let stops = List.map breakpoints ~f:(fun b -> b - 1) @ [ fc.to_ ] in
-          if not (List.for_all2_exn starts stops ~f:(fun lo hi -> lo <= hi)) then
+  if not materialize then
+    rewrite_loop ~what:"Schedule.Unroll" ~sym:axis llc ~f:(fun fc ->
+        for_loop { fc with axis = Unrolled })
+  else
+    rewrite_loop_with_guards ~what:"Schedule.Unroll" ~sym:axis llc ~f:(fun guards fc ->
+        (* A dead loop has no effects: do not mint an accumulator load/store for it. Compare bounds
+           before subtracting, so even extreme dead ranges stay empty. *)
+        if fc.to_ < fc.from_ then Noop
+        else
+          let span = fc.to_ - fc.from_ in
+          if span < 0 then refuse "Schedule.Unroll: trip count exceeds the integer range";
+          (* gh-ocannl-2099: bound the copies before building any of them. [span] is below [max_int]
+             here, so [span + 1] cannot wrap. *)
+          if span >= max_unroll_copies then
             refuse
               (Printf.sprintf
-                 "Schedule.Partition: breakpoints must be strictly increasing and strictly inside \
-                  the loop range [%d, %d]"
-                 fc.from_ fc.to_);
-          let segment s lo hi body =
-            (* Sibling segments duplicate the body: refresh scalar-local scope ids exactly as
-               materializing [Unroll] does, so copies do not redeclare the same scope id. *)
-            let body =
-              refresh_scopes
-              @@ map_code
-                   ~fidx:(subst_axis_index ~sym:axis ~by:{ terms = [ (1, s) ]; offset = 0 })
-                   body
-            in
-            For_loop { index = s; from_ = lo; to_ = hi; body; axis = Serial }
+                 "Schedule.Unroll: trip count %s exceeds the materialization budget of %d copies"
+                 (if span = Int.max_value then "beyond max_int" else Int.to_string (span + 1))
+                 max_unroll_copies);
+          let count = span + 1 in
+          let copy k body =
+            refresh_scopes
+            @@ map_code
+                 ~fidx:(subst_axis_index ~sym:axis ~by:{ terms = []; offset = fc.from_ + k })
+                 body
           in
-          (* gh-ocannl-639: partitioning a recognized accumulation nest carries ONE accumulator
-             scope across all the segments — Partition is an index-set specialization, not a
-             partial-reduction boundary, so the segment seams must not become narrowing points
-             (unlike a Split, whose halves stay one nest the widening covers whole). *)
-          accumulate_in_scope ~guards ~axis fc ~replicate:(fun body ->
-              List.map3_exn segment_indices starts stops ~f:(fun s lo hi ->
-                  segment s lo hi (body ()))))
-  | Expand_zero { tn; indices } ->
-      (* Whole-node [Zero_out] is never distributed across hardware threads ([validate_parallel]
-         rejects it in multi-threaded kernels); expand it into an ordinary loop nest — over the
-         caller-supplied symbols, so subsequent ops in the schedule can split and annotate the
-         zeroing with the same geometry as the computation. *)
-      let dims = Lazy.force tn.Tn.dims in
-      if Array.length dims <> List.length indices then
+          (* gh-ocannl-639: when the unrolled loop is (a nest ending in) a single accumulation
+             statement, unroll into the scope-local form virtualization gives virtual accumulators —
+             one [Local_scope] holding the running value, one copy of the update per iteration, one
+             store — instead of one read-modify-write [Set] per copy. This is where the provenance
+             lives: only genuine unrolled copies of ONE source assignment may share an accumulator
+             residency (a codegen pass looking at adjacent same-cell [Set]s cannot tell them apart
+             from two user-authored assignments, whose separate stores are their semantics). The
+             rewrite is numerics-neutral relative to the not-unrolled loop under every
+             compute-precision policy: the scope renders at the same precision the policy gives a
+             serial reduction's accumulator ([C_syntax.scope_prec_of], including the rng-census and
+             storage=compute cases where that is the storage precision), so the unrolled candidate
+             computes exactly what the serial baseline computes — which is the invariant autotune's
+             menu depends on (candidates compete on speed, never numerics). *)
+          accumulate_in_scope ~program_ranges ~guards ~axis fc ~replicate:(fun body ->
+              init_last_first count ~f:(fun k -> copy k (body ()))))
+
+let apply_pad ~axis ~to_multiple_of (llc : Low_level.t) : Low_level.t =
+  let open Low_level in
+  (* gh-ocannl-485 (PADTO): extend the loop extent to the next multiple of [to_multiple_of] and
+     guard each effectful leaf statement of the body with [If (axis < N)] — the pad iterations are
+     no-ops, so the op is unconditionally semantics-preserving. Guards go on the leaves, not around
+     the whole body, so barriers inserted later (shared [Stage]) stay under uniform control flow,
+     and downstream [Split]s of the padded loop divide cleanly (no remainder guard). [apply]'s
+     trailing simplify interval-folds the guards wherever the narrowed environment proves them (e.g.
+     after a [Partition] of a block loop at the last fully valid block); [Tensorize] recognizes them
+     as pad masks (see {!optop}). *)
+  rewrite_loop ~what:"Schedule.Pad" ~sym:axis llc ~f:(fun fc ->
+      if to_multiple_of <= 0 then refuse "Schedule.Pad: to_multiple_of must be positive";
+      if not (equal_axis_type fc.axis Serial) then
+        refuse ("Schedule.Pad: loop " ^ Indexing.symbol_ident axis ^ " must be Serial");
+      if fc.from_ <> 0 then
         refuse
-          ("Schedule.Expand_zero: "
-          ^ Int.to_string (List.length indices)
-          ^ " indices for a rank-"
-          ^ Int.to_string (Array.length dims)
-          ^ " node");
-      let idcs = Array.of_list_map indices ~f:(fun s -> Indexing.Iterator s) in
-      let nest =
-        List.fold_right
-          (List.zip_exn indices (Array.to_list dims))
-          ~init:(Set { tn; idcs; llsc = Constant 0.; debug = "" })
-          ~f:(fun (s, d) body ->
-            For_loop { index = s; from_ = 0; to_ = d - 1; body; axis = Serial })
+          ("Schedule.Pad: loop " ^ Indexing.symbol_ident axis
+         ^ " must start at 0 (lowering guarantees this)");
+      let n = fc.to_ + 1 in
+      let m = (n + to_multiple_of - 1) / to_multiple_of * to_multiple_of in
+      if m = n then for_loop fc
+      else
+        let iprec = Ops.index_prec () in
+        let cond = range_guard ~iprec (Indexing.Iterator axis) n in
+        let guard body = If { cond = (cond, iprec); body } in
+        let rec mask stmt =
+          match stmt with
+          | Seq (a, b) ->
+              (* The second statement first, as the refusals below have always been reached: of two
+                 refused statements, the later one is reported. *)
+              let b = mask b in
+              let a = mask a in
+              Seq (a, b)
+          (* A guard's condition is kept; only its body is masked. *)
+          | For_loop _ | If _ | Noop | Comment _ | Declare_local _ ->
+              map_stmt_bodies ~stmt:mask stmt
+          (* gh-ocannl-696: guarded whole -- a padded iteration runs none of the scan, and a guard
+             inside its body would make the carried update conditional, which the construct
+             forbids. *)
+          | (Set _ | Set_dynamic _ | Set_from_vec _ | Set_local _ | Zero_out _ | Scan_loop _) as
+            stmt ->
+              guard stmt
+          | Workgroup_barrier ->
+              (* Uniformly reached with or without the guard (the padded loop is Serial), and must
+                 stay so: never guard a barrier. *)
+              stmt
+          | Staged_compilation _ ->
+              refuse
+                ("Schedule.Pad: opaque Staged_compilation in the body of "
+               ^ Indexing.symbol_ident axis)
+          | Tile_mma _ ->
+              refuse
+                ("Schedule.Pad: apply Pad before Tensorize (Tile_mma in the body of "
+               ^ Indexing.symbol_ident axis ^ ")")
+        in
+        for_loop { fc with to_ = m - 1; body = mask fc.body })
+
+let apply_coalesce ~outer ~inner ~merged (llc : Low_level.t) : Low_level.t =
+  let open Low_level in
+  rewrite_loop ~what:"Schedule.Coalesce" ~sym:outer llc ~f:(fun ofc ->
+      match ofc.body with
+      | For_loop ({ index; _ } as ifc) when Indexing.equal_symbol index inner ->
+          if not (equal_axis_type ofc.axis Serial && equal_axis_type ifc.axis Serial) then
+            refuse "Schedule.Coalesce: both loops must be Serial";
+          if ofc.from_ <> 0 || ifc.from_ <> 0 then
+            refuse "Schedule.Coalesce: both loops must start at 0";
+          let p = ofc.to_ + 1 and q = ifc.to_ + 1 in
+          For_loop
+            {
+              index = merged;
+              from_ = 0;
+              to_ = (p * q) - 1;
+              axis = Serial;
+              body = coalesce_body ~outer ~inner ~merged ~p ~q ifc.body;
+            }
+      | _ ->
+          refuse
+            ("Schedule.Coalesce: loops " ^ Indexing.symbol_ident outer ^ " and "
+           ^ Indexing.symbol_ident inner
+           ^ " are not perfectly nested (the outer body must be exactly the inner loop)"))
+
+let apply_partition ~axis ~breakpoints ~segment_indices (llc : Low_level.t) : Low_level.t =
+  let program_ranges = lazy (Low_level.loop_ranges llc) in
+  let open Low_level in
+  (* gh-ocannl-508: index-set splitting. Segment ranges stay absolute (no rebasing to 0), so the
+     substitution is a pure rename of the loop symbol and no index arithmetic changes; each
+     segment's narrowed range then lets [apply]'s trailing [simplify_llc] interval-fold the guards
+     it decides — statement [If]s and scalar [Where] range guards alike — giving guard-free
+     specialized segment nests without any specialization logic here. *)
+  rewrite_loop_with_guards ~what:"Schedule.Partition" ~sym:axis llc ~f:(fun guards fc ->
+      if not (equal_axis_type fc.axis Serial) then
+        refuse ("Schedule.Partition: loop " ^ Indexing.symbol_ident axis ^ " must be Serial");
+      if List.is_empty breakpoints then refuse "Schedule.Partition: breakpoints must be non-empty";
+      if List.length segment_indices <> List.length breakpoints + 1 then
+        refuse "Schedule.Partition: needs one segment index per segment (see {!partition})";
+      let starts = fc.from_ :: breakpoints in
+      let stops = List.map breakpoints ~f:(fun b -> b - 1) @ [ fc.to_ ] in
+      if not (List.for_all2_exn starts stops ~f:(fun lo hi -> lo <= hi)) then
+        refuse
+          (Printf.sprintf
+             "Schedule.Partition: breakpoints must be strictly increasing and strictly inside the \
+              loop range [%d, %d]"
+             fc.from_ fc.to_);
+      let segment s lo hi body =
+        (* Sibling segments duplicate the body: refresh scalar-local scope ids exactly as
+           materializing [Unroll] does, so copies do not redeclare the same scope id. *)
+        let body =
+          refresh_scopes
+          @@ map_code ~fidx:(subst_axis_index ~sym:axis ~by:{ terms = [ (1, s) ]; offset = 0 }) body
+        in
+        For_loop { index = s; from_ = lo; to_ = hi; body; axis = Serial }
       in
-      let found = ref false in
-      let rec go llc =
-        match llc with
-        | Zero_out tn' when Tn.equal tn tn' ->
-            if !found then
-              refuse ("Schedule.Expand_zero: multiple Zero_out statements for " ^ Tn.debug_name tn);
-            found := true;
-            nest
-        | Seq (a, b) -> Seq (go a, go b)
-        | For_loop fc -> For_loop { fc with body = go fc.body }
-        | If { cond; body } -> If { cond; body = go body }
-        | other -> other
-      in
-      let result = go llc in
-      if not !found then refuse ("Schedule.Expand_zero: no Zero_out of " ^ Tn.debug_name tn);
-      result
+      (* gh-ocannl-639: partitioning a recognized accumulation nest carries ONE accumulator scope
+         across all the segments — Partition is an index-set specialization, not a partial-reduction
+         boundary, so the segment seams must not become narrowing points (unlike a Split, whose
+         halves stay one nest the widening covers whole). *)
+      accumulate_in_scope ~program_ranges ~guards ~axis fc ~replicate:(fun body ->
+          List.map3_exn segment_indices starts stops ~f:(fun s lo hi -> segment s lo hi (body ()))))
+
+let apply_expand_zero ~tn ~indices (llc : Low_level.t) : Low_level.t =
+  let open Low_level in
+  (* Whole-node [Zero_out] is never distributed across hardware threads ([validate_parallel] rejects
+     it in multi-threaded kernels); expand it into an ordinary loop nest — over the caller-supplied
+     symbols, so subsequent ops in the schedule can split and annotate the zeroing with the same
+     geometry as the computation. *)
+  let dims = Lazy.force tn.Tn.dims in
+  if Array.length dims <> List.length indices then
+    refuse
+      ("Schedule.Expand_zero: "
+      ^ Int.to_string (List.length indices)
+      ^ " indices for a rank-"
+      ^ Int.to_string (Array.length dims)
+      ^ " node");
+  let idcs = Array.of_list_map indices ~f:(fun s -> Indexing.Iterator s) in
+  let nest =
+    List.fold_right
+      (List.zip_exn indices (Array.to_list dims))
+      ~init:(Set { tn; idcs; llsc = Constant 0.; debug = "" })
+      ~f:(fun (s, d) body -> For_loop { index = s; from_ = 0; to_ = d - 1; body; axis = Serial })
+  in
+  let found = ref false in
+  let rec go llc =
+    match llc with
+    | Zero_out tn' when Tn.equal tn tn' ->
+        if !found then
+          refuse ("Schedule.Expand_zero: multiple Zero_out statements for " ^ Tn.debug_name tn);
+        found := true;
+        nest
+    | Seq (a, b) -> Seq (go a, go b)
+    | For_loop fc -> For_loop { fc with body = go fc.body }
+    | If { cond; body } -> If { cond; body = go body }
+    | other -> other
+  in
+  let result = go llc in
+  if not !found then refuse ("Schedule.Expand_zero: no Zero_out of " ^ Tn.debug_name tn);
+  result
 
 (** {2 [Stage]: tile staging (schedule-ir-optops §5)}
 
@@ -3982,8 +3989,6 @@ let apply_split_reduce ~axis ~target ~num_blocks ~block_index ~inner_index ~comb
     to persistent simdgroup fragments; unsupported backend calls keep the local-array fallback. *)
 let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_level.optimized) :
     Low_level.optimized =
-  (* Bound before [let open Low_level], whose [apply_op : Ops.op -> ...] shadows this module's. *)
-  let apply_loop_op = apply_op in
   let open Low_level in
   (* [Tensorize] currently identifies one micro-kernel site per scheduled routine. Keep contraction
      single-shot to avoid conflating independent accumulator lifetimes if multi-site tensorization
@@ -4230,10 +4235,10 @@ let contract_tensorized_accumulator ~lane ~(masks : pad_mask list) (opt : Low_le
           | Some _ ->
               (* Split also guards the final partial chunk, including a tile narrower than the
                  workgroup. Its substitution covers the target, scratch and pad masks. *)
-              let columns, _, _ =
-                split ~axis:fj ~factor:simd_width ~outer:Serial ~inner:Workgroup
-              in
-              apply_loop_op init columns
+              let outer_index = Indexing.get_symbol () in
+              let inner_index = Indexing.get_symbol () in
+              apply_split ~axis:fj ~factor:simd_width ~outer:Serial ~inner:Workgroup ~outer_index
+                ~inner_index init
         in
         Some
           (unflat_lines
@@ -5527,20 +5532,28 @@ let apply_opt_op_unchecked ~app (opt : Low_level.optimized) (op : optop) : Low_l
           ^ String.concat ~sep:", " (List.map syms ~f:Indexing.symbol_ident)
           ^ ", which is not bound by a loop enclosing the reduction loop in this statement — Swap \
              it outside " ^ Indexing.symbol_ident axis ^ " first"))
-  | Split { axis; outer_index; inner_index; _ } ->
-      let llc = apply_op opt.Low_level.llc op in
+  | Split { axis; factor; outer; inner; outer_index; inner_index } ->
+      let llc =
+        apply_split ~axis ~factor ~outer ~inner ~outer_index ~inner_index opt.Low_level.llc
+      in
       record_split app ~axis ~outer_index ~inner_index;
       { opt with llc }
-  | Coalesce { outer; merged; _ } ->
-      let llc = apply_op opt.Low_level.llc op in
+  | Coalesce { outer; inner; merged } ->
+      let llc = apply_coalesce ~outer ~inner ~merged opt.Low_level.llc in
       record_coalesce app ~outer ~merged;
       { opt with llc }
-  | Partition { axis; segment_indices; _ } ->
-      let llc = apply_op opt.Low_level.llc op in
+  | Partition { axis; breakpoints; segment_indices } ->
+      let llc = apply_partition ~axis ~breakpoints ~segment_indices opt.Low_level.llc in
       record_partition app ~axis ~segment_indices;
       { opt with llc }
-  | (Swap _ | Retype _ | Unroll _ | Pad _ | Expand_zero _) as op ->
-      { opt with llc = apply_op opt.Low_level.llc op }
+  | Swap { outer; inner } -> { opt with llc = apply_swap ~outer ~inner opt.Low_level.llc }
+  | Retype { axis; ty } -> { opt with llc = apply_retype ~axis ~ty opt.Low_level.llc }
+  | Unroll { axis; materialize } ->
+      { opt with llc = apply_unroll ~axis ~materialize opt.Low_level.llc }
+  | Pad { axis; to_multiple_of } ->
+      { opt with llc = apply_pad ~axis ~to_multiple_of opt.Low_level.llc }
+  | Expand_zero { tn; indices } ->
+      { opt with llc = apply_expand_zero ~tn ~indices opt.Low_level.llc }
 
 (* gh-ocannl-1467: the scope grammar. A [Local_scope] body is hoisted out of the position it is
    written in, so it may hold neither a hardware-annotated loop (no kernel's hardware-axis table

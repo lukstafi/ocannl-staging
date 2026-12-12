@@ -3185,7 +3185,7 @@ let conv_aligned_grid (site : conv_site) (opt : LL.optimized) : Sched.schedule o
 
 (* The current nest order after a [Split] of the GEMM row into [row_o { row_i }] (in place, as
    [rewrite_loop] produces it), for feeding [reorder_swaps]. A dividing block factor keeps the split
-   guard-free (see [Schedule.apply_op]'s [Split]), so the nest stays a perfect serial nest and the
+   guard-free (see [Schedule.apply_split]), so the nest stays a perfect serial nest and the
    subsequent [Swap]s are well-formed. *)
 let conv_split_row_current (site : conv_site) ~row_o ~row_i : Idx.symbol list =
   List.concat_map site.c_loops ~f:(fun s ->
