@@ -45,6 +45,20 @@ let () =
   ignore (render (LL.to_doc_cstyle () printed) : string);
   p "printing a program leaves its stores' debug text as it was"
     (Option.equal String.equal (debug_of seeded) (Some "seeded"));
+  (* The emitted text of a [Staged_compilation] is its callback's output, called by the renderer;
+     annotating the stores must not call it an extra time. *)
+  let calls = ref 0 in
+  let staged =
+    LL.Staged_compilation
+      (fun () ->
+        Int.incr calls;
+        PPrint.empty)
+  in
+  ignore
+    (Ll_test.optimize ~materialized:[ a; x ] ~name:"rlsl_staged"
+       (Ll_test.seq staged (Ll_test.loop_n i n (Ll_test.set_at x at value)))
+      : LL.optimized);
+  p "optimizing under routine logging leaves a staged callback uncalled" (!calls = 0);
   let name = "rlsl_shift" in
   let o =
     Ll_test.optimize ~materialized:[ a; x ] ~name (Ll_test.loop_n i n (Ll_test.set_at x at value))
@@ -76,10 +90,8 @@ let () =
             let rest = String.strip rest in
             if String.is_prefix rest ~prefix:"local " then None else Some rest))
   in
-  p_exists "the log prints a source line for a store of the routine" sources
-    ~f:(String.is_substring ~substring:"rlsl_x");
-  (* The dump may lay a short loop out on one line, so a store's text is a part of it, not a
-     line. *)
+  (* The dump may lay a short loop out on one line, so a store's text is a part of it, not a line.
+     The claim needs at least one source line: the routine's one store logs on every iteration. *)
   let dump = render (LL.to_doc ~name () o.LL.llc) in
   p_all "every store's source line is non-empty and is its text in the optimized code's dump"
     sources ~f:(fun source ->

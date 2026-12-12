@@ -15646,8 +15646,9 @@ let to_doc_cstyle ?name ?static_indices () llc =
 (* The [%cd]-syntax printer behind {!to_doc}, spelling nodes through [ident_label]. [on_store] sees
    every store ([Set], [Set_dynamic], [Set_from_vec]) the printer reaches -- in loop, [If] and
    [Tile_mma] fallback bodies and inside [Local_scope]s -- with the document printed for that store
-   alone, so {!annotate_store_sources} reads the dump's own text rather than a second rendering. *)
-let cd_doc_of_code ~(ident_label : Tn.t -> string) ~on_store =
+   alone, so {!annotate_store_sources} reads the dump's own text rather than a second rendering.
+   [staged] prints a [Staged_compilation] from its callback. *)
+let cd_doc_of_code ~(ident_label : Tn.t -> string) ~on_store ~staged =
   let open PPrint in
   let doc_ident la =
     let base = string (ident_label la) in
@@ -15742,7 +15743,7 @@ let cd_doc_of_code ~(ident_label : Tn.t -> string) ~on_store =
         on_store c result;
         result
     | Comment message -> string ("/* " ^ message ^ " */")
-    | Staged_compilation callback -> callback ()
+    | Staged_compilation callback -> staged callback
     | Set_local (id, llsc) ->
         group (doc_local id ^^ string " := " ^^ doc_of_float llsc ^^ string ";")
     | Declare_local { id; _ } -> group (string "declare " ^^ doc_local id ^^ string ";")
@@ -15794,7 +15795,9 @@ let cd_doc_of_code ~(ident_label : Tn.t -> string) ~on_store =
 
 let to_doc ?name ?static_indices () llc =
   let doc_of_code =
-    cd_doc_of_code ~ident_label:(get_ident_within_code [| llc |]) ~on_store:(fun _ _ -> ())
+    cd_doc_of_code ~ident_label:(get_ident_within_code [| llc |])
+      ~on_store:(fun _ _ -> ())
+      ~staged:(fun callback -> callback ())
   in
   PPrint.(hardline ^^ nest 2 (function_header_doc ?name ?static_indices () ^^ doc_of_code llc))
 
@@ -15815,7 +15818,12 @@ let annotate_store_sources llc =
     | Set_from_vec p -> p.debug <- text doc
     | _ -> ()
   in
-  ignore (cd_doc_of_code ~ident_label:(mint_idents [| llc |]) ~on_store llc : PPrint.document)
+  (* A [Staged_compilation] holds no store, and its callback is the renderer's to call: the emitted
+     text is the callback's output, so calling it here too would run it an extra time per
+     compile. *)
+  let staged _ = PPrint.empty in
+  ignore
+    (cd_doc_of_code ~ident_label:(mint_idents [| llc |]) ~on_store ~staged llc : PPrint.document)
 
 let%diagn2_sexp optimize ?(blends_value_selects = false) ?(accum_prec = Fn.id)
     (input_ctx : optimize_ctx) ~unoptim_ll_source ~ll_source ~(name : string)
