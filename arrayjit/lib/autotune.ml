@@ -10150,11 +10150,8 @@ module Make (D : Driver) = struct
                     plain_default_or_raise ()
                 | Error (Outcome.Fatal fatal) -> emit_partial_and_raise fatal)
           in
-          (* The search's failure boundary: an exception escaping the search, or the compile of what
-             it ships, ends the call with a partial report unless one was already emitted. A
-             {!tune_deferred} ship compiles after [deliver] sealed the report, so there the boundary
-             only sweeps -- nothing: the sweep before that compile emptied it, and [release] is
-             idempotent -- and re-raises.
+          (* The search's failure boundary: an exception escaping the search, or {!tune}'s compile
+             of what it ships, ends the call with a partial report unless one was already emitted.
 
              A raise that carries its phase keeps it: the lineage-wide pre-dispatch validation is
              deliberately raised outside the candidate loop's failure boundary (gh-ocannl-569), so
@@ -12448,8 +12445,12 @@ module Make (D : Driver) = struct
               if budget_fallback then clear_crown completed_report Searched_budget_fallback
               else completed_report
             in
+            (* Inside the boundary only while the report is undelivered, i.e. under {!tune}. A
+               {!tune_deferred} compile runs after [deliver] sealed it, so its exception propagates
+               as it was raised -- a [Raised_at] wrapper included -- with no second sweep. *)
             let ship () =
-              try ship () with exn -> escaped exn (Stdlib.Printexc.get_raw_backtrace ())
+              try ship ()
+              with exn when not !sealed -> escaped exn (Stdlib.Printexc.get_raw_backtrace ())
             in
             { report = completed_report; ship = Compile ship; deliver }
           in
