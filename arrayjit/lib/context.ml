@@ -1982,14 +1982,11 @@ let fill_fresh_outputs ctx routine =
             Backend.await c.BI.device);
       }
 
-let run ?(timing = false) ctx routine =
-  check_runnable ctx routine;
+(* After [check_runnable]: the launch and its ledger records, which every run makes, refused or not
+   by the run history. *)
+let launch_and_record ctx routine =
   let grad_buffers = Hashtbl.find routine.context.ledger.grad_buffers routine.routine_id in
-  (* The autotuner's timing loop dispatches one routine repeatedly by design (and restores the
-     lineage's state around its windows, gh-ocannl-1621): its runs count, but are not refused. *)
-  if not timing then Option.iter grad_buffers ~f:(check_accumulation_resets ctx routine);
   let persist_roles = Hashtbl.find routine.context.ledger.persist_roles routine.routine_id in
-  if not timing then Option.iter persist_roles ~f:(check_persisted_writes ctx routine);
   if Lazy.force debug_fill_fresh_outputs then fill_fresh_outputs ctx routine;
 
   Ir.Resource_fault_injection.hit ~artifact:(Routine { name = routine.name }) Run_before_launch;
@@ -2025,6 +2022,20 @@ let run ?(timing = false) ctx routine =
   (* Mark outputs as initialized and return updated context *)
   let initialized_nodes = Set.union ctx.initialized_nodes routine.outputs in
   { ctx with initialized_nodes }
+
+let dispatch ctx routine =
+  check_runnable ctx routine;
+  launch_and_record ctx routine
+
+let run ctx routine =
+  check_runnable ctx routine;
+  Option.iter
+    (Hashtbl.find routine.context.ledger.grad_buffers routine.routine_id)
+    ~f:(check_accumulation_resets ctx routine);
+  Option.iter
+    (Hashtbl.find routine.context.ledger.persist_roles routine.routine_id)
+    ~f:(check_persisted_writes ctx routine);
+  launch_and_record ctx routine
 
 let sync ctx =
   check_live ~fn:"sync" ctx;

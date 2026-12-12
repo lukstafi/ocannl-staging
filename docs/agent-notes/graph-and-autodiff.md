@@ -109,9 +109,9 @@ files.
   `accumulation_runs` (default 1; `grad_update ~accum_steps:k` states k), naming any lineage zeroer
   that did not run. A static "no zeroer in the lineage" rule would miss the usual bug (a reset
   compiled and skipped) and refuse a `set_values` reset. Per routine, so `Z; A1; A2` cycles stay
-  legal; the autotuner's `time_routine` passes `run ~timing:true` (its repeats count, are not
-  refused), and its gh-1621 state restore puts back the history saved with the snapshot
-  (`save_accumulation_history`), since restoring uploads are no reset; a hand-written `%cd` zeroing
+  legal; the autotuner's `time_routine` calls `dispatch`, `run` without its run-history refusals
+  (its repeats count, are not refused), and its gh-1621 state restore puts back the history saved
+  with the snapshot (`save_accumulation_history`), since restoring uploads are no reset; a hand-written `%cd` zeroing
   is no reset (`never_zeroed_grad.ml`).
 - Within ONE comp, `owned` is a set, so a fragment carried twice merged unseen while `asgns` ran
   it twice: `Asgns.sequence` refuses members sharing a fragment, naming it (gh-ocannl-1746,

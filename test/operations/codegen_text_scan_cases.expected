@@ -313,6 +313,9 @@ ok: executing -- a support module including Context then a pure module exporting
 ok: executing -- an unshadowed compiler entry after a pure include still qualifies staged
 ok: executing -- opening a pure support module after Autotune.Context_driver shadows compile
 ok: executing -- opening Autotune.Context_driver after a pure support module restores compile
+ok: executing -- opening Autotune.Context_driver does not make a test's own run an entry
+ok: executing -- opening Autotune.Context_driver keeps an opened support module's run
+ok: executing -- Autotune.Context_driver.dispatch under an open qualifies a staged callback
 ok: executing -- a support helper capturing an earlier compiler binding before rebinding keeps reach
 ok: executing -- the rebound pure helper in that support module does not qualify a dummy staged callback
 ok: executing -- a support module rebinding a staged helper through another binding converges and stays pure alone

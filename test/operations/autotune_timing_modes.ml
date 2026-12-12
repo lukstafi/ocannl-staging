@@ -2406,9 +2406,9 @@ let () =
       await ();
       Some sample_probe
 
-    let run ?timing ctx routine =
+    let dispatch ctx routine =
       record `Run;
-      Context.run ?timing ctx routine
+      Context.dispatch ctx routine
 
     let await_within ctx ~seconds =
       record `Await;

@@ -475,7 +475,7 @@ val decision_surface :
     specialization replay. Used by [Train.tune_placements]' flip refinement to read the decision
     surface. *)
 
-val run : ?timing:bool -> t -> routine -> t
+val run : t -> routine -> t
 (** Execute a compiled routine. Mutates buffers in-place. Returns updated context with newly
     initialized nodes tracked. Raises [Failure] if execution dependencies are not satisfied, and
     {!Ir.Utils.User_error} if [t] was {!release}d (or a lifecycle ancestor of it was), or the
@@ -532,8 +532,6 @@ val run : ?timing:bool -> t -> routine -> t
     further run would add another step's gradient to the sum of the previous ones. Counted per
     routine and per concrete buffer, so routines contributing once each per reset stay legal; the
     opt-in for deliberate accumulation over [k] micro-steps is [Train.grad_update ~accum_steps:k].
-    [~timing:true] (the autotuner's repeated timing dispatches) waives the refusal; its runs still
-    count.
 
     And a write meant to last (gh-ocannl-2027, {!Ir.Assignments.field-persists}: an optimizer step).
     A routine whose forward code re-establishes a node's buffer without reading it
@@ -545,8 +543,16 @@ val run : ?timing:bool -> t -> routine -> t
     write meant to last, {!set_values} [~persist:true] (gh-ocannl-2155), is refused over the same
     way. Only a non-persisting write from outside a run ({!from_host}, {!set_values}, {!copy})
     replaces the value deliberately: whether another routine's write covers the whole buffer is not
-    asked. Keyed by concrete buffer, a slice alias by its parent's. [~timing:true] waives this
-    refusal too. *)
+    asked. Keyed by concrete buffer, a slice alias by its parent's.
+
+    These last two refusals are {!run}'s own; {!dispatch} is the rest of it. *)
+
+val dispatch : t -> routine -> t
+(** {!run} without its two run-history refusals, the gradient reset (gh-ocannl-1781) and the
+    persisting write (gh-ocannl-2027): the same validation as {!check_runnable}, the same launch,
+    and the same records, so its runs count towards a later {!run}'s refusals. For the autotuner's
+    timing loop, which dispatches one routine repeatedly by design and restores the lineage's state
+    around its windows ({!save_accumulation_history}, gh-ocannl-1621). *)
 
 val save_accumulation_history : t -> unit -> unit
 (** [save_accumulation_history ctx] captures the gradient-accumulation history {!run} keeps for
