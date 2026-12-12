@@ -1556,6 +1556,18 @@ val validate_lane_bounds : ?site:string -> ?comp_prec:(Ops.prec -> Ops.prec) -> 
     the node, the modulus, the rendered precision and its lane count. Applied at the shared
     [Raise_backend.compile] site before rendering, on every backend and with no config key. *)
 
+val parallel_violation :
+  ?warp_size:int ->
+  ?reassociable:(Tnode.t -> bool) ->
+  ?fork_join:bool ->
+  Tnode.Placements.t ->
+  t ->
+  string option
+(** The predicate form of {!validate_parallel}: [None] when the code passes every rule listed there,
+    else a description of the first violation found. Only a violation is returned: an exception
+    raised beneath the check (a broken internal invariant, a Base [_exn] in an analysis it calls)
+    propagates. *)
+
 val validate_parallel :
   ?warp_size:int ->
   ?reassociable:(Tnode.t -> bool) ->
@@ -1564,29 +1576,30 @@ val validate_parallel :
   t ->
   unit
 (** Backend-independent well-formedness of hardware annotations (axis-types proposal §2); a no-op
-    for all-[Serial] code. Raises [Invalid_argument] on structural violations: nonzero [from_], more
-    than 3 [Workgroup] slots (any number of [Grid] slots is legal: slots [>= 2] fold onto [.z], see
-    the hardware-axis section), annotated loops inside [Local_scope] bodies, a kernel containing a
-    barrier anywhere whose [Workgroup] loops sharing a slot differ in extent (wherever the barrier
-    sits relative to them: a barrier under divergent control flow is UB), a barrier under an [If]
-    guard, a [Tile_mma] whose [lane] is not an enclosing [Workgroup] loop or whose base indices
-    mention it, writes to materialized nodes not nested under annotated loops covering {e every}
-    active (non-unit) hardware dimension — launch dimensions are global to the kernel, so an
-    uncovered dimension executes the write once per hardware index — and whole-node [Zero_out] of
-    materialized nodes in multi-threaded kernels (nesting never distributes it). With [warp_size]
-    (and the lane all-reduce's [reassociable], [Online_softmax.reassociable_local]) it also refuses
-    a lane collective the renderer inserts ({!inserted_collectives}) under control flow that is not
-    uniform across the lanes it spans (gh-ocannl-1238 for barriers, gh-ocannl-1334 for warp
-    shuffles); the default [warp_size] of 0 is a backend rendering no warp shuffles. [fork_join]
-    (default [false], hardware-thread semantics) states the C backends' execution model
-    (gh-ocannl-1458): each pool-parallel [Grid] loop is one synchronous dispatch joined before the
-    next statement, and code outside every [Grid] loop runs once, on the calling thread. Every other
-    annotated loop renders serially, so no write can execute once per index of an uncovered
-    dimension: the coverage rule counts nothing for any write, and of the write rules only a
-    whole-node [Zero_out] of a materialized node under a [Grid] loop stays refused (every iteration
-    zeroes the whole node). Does not prove iteration independence: an annotating pass proves it for
-    the annotations it mints, and the renderer asks {!unseparated_thread_write} of every binding it
-    actually emits. *)
+    for all-[Serial] code. Raises [Invalid_argument], prefixed [Low_level.validate_parallel: ], on
+    the first violation {!parallel_violation} finds: nonzero [from_], more than 3 [Workgroup] slots
+    (any number of [Grid] slots is legal: slots [>= 2] fold onto [.z], see the hardware-axis
+    section), annotated loops inside [Local_scope] bodies, a kernel containing a barrier anywhere (a
+    [Workgroup_barrier], or a [Tile_mma], which is barrier-strength) whose [Workgroup] loops sharing
+    a slot differ in extent (wherever the barrier sits relative to them: a barrier under divergent
+    control flow is UB), a barrier under an [If] guard, a [Tile_mma] whose [lane] is not an
+    enclosing [Workgroup] loop or whose base indices mention it, writes to materialized nodes not
+    nested under annotated loops covering {e every} active (non-unit) hardware dimension — launch
+    dimensions are global to the kernel, so an uncovered dimension executes the write once per
+    hardware index — and whole-node [Zero_out] of materialized nodes in multi-threaded kernels
+    (nesting never distributes it). With [warp_size] (and the lane all-reduce's [reassociable],
+    [Online_softmax.reassociable_local]) it also refuses a lane collective the renderer inserts
+    ({!inserted_collectives}) under control flow that is not uniform across the lanes it spans
+    (gh-ocannl-1238 for barriers, gh-ocannl-1334 for warp shuffles); the default [warp_size] of 0 is
+    a backend rendering no warp shuffles. [fork_join] (default [false], hardware-thread semantics)
+    states the C backends' execution model (gh-ocannl-1458): each pool-parallel [Grid] loop is one
+    synchronous dispatch joined before the next statement, and code outside every [Grid] loop runs
+    once, on the calling thread. Every other annotated loop renders serially, so no write can
+    execute once per index of an uncovered dimension: the coverage rule counts nothing for any
+    write, and of the write rules only a whole-node [Zero_out] of a materialized node under a [Grid]
+    loop stays refused (every iteration zeroes the whole node). Does not prove iteration
+    independence: an annotating pass proves it for the annotations it mints, and the renderer asks
+    {!unseparated_thread_write} of every binding it actually emits. *)
 
 val validate_parallel_classified :
   warp_size:int ->
@@ -1595,10 +1608,12 @@ val validate_parallel_classified :
   Tnode.Placements.t ->
   t ->
   unit
-(** Internal backend-facing variant of {!validate_parallel}; transports a validation
-    [Invalid_argument] as a typed {!Schedule_outcome.Illegal_schedule}. [warp_size] and
-    [reassociable] are required here: the callers are the ones about to render, or to rank
-    candidates for a backend, and know its shuffle width. *)
+(** Internal backend-facing variant of {!validate_parallel}: raises the violation
+    {!parallel_violation} finds as a typed {!Schedule_outcome.Illegal_schedule} under
+    [Backend_codegen]. Any other exception from beneath the check, an [Invalid_argument] included,
+    propagates unclassified: it is a bug, not a schedule to decline. [warp_size] and [reassociable]
+    are required here: the callers are the ones about to render, or to rank candidates for a
+    backend, and know its shuffle width. *)
 
 val guard_annotated_extents : should_guard:([ `Grid | `Workgroup ] -> bool) -> t -> t
 (** Wraps bodies of annotated loops whose extent is below their slot's launch dimension in

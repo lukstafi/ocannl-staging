@@ -13800,6 +13800,14 @@
   (pps ppx_here ppx_ocannl)))
 
 (test
+ ; ocannl-backend: none -- pure Low_level validation of hand-built IR, no execution.
+ (name parallel_violation)
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules parallel_violation)
+ (libraries base arrayjit.ir arrayjit.ll_builders arrayjit.verdict))
+
+(test
  (name peel_census)
  (package neural_nets_lib)
  (deps

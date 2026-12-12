@@ -11139,42 +11139,45 @@ let warp_reduce_cell_sites ~(reassociable : Tn.t -> bool) (llc : t) : warp_reduc
           Some { wrc_index = site.wr_index; wrc_extent = site.wr_extent; wrc_cell }
       | Wr_scope_local _ -> None)
 
-let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_join = false) plc
-    (llc : t) : unit =
+(* The walk of {!parallel_violation}. It raises [Parallel_violation] for a program the
+   hardware-annotation rules refuse, and for nothing else, so that a failure beneath it -- a Base
+   [_exn] in an analysis it calls, the internal-invariant [invalid_arg] below -- propagates as the
+   bug it is instead of reading as a refused schedule. *)
+exception Parallel_violation of string
+
+let check_parallel ~warp_size ~reassociable ~fork_join plc (llc : t) : unit =
+  let violation msg = raise (Parallel_violation msg) in
   let axes = hardware_axes llc in
   if not (List.is_empty axes) then (
     List.iter axes ~f:(fun a ->
         if a.ha_from_ <> 0 then
-          invalid_arg
-            ("Low_level.validate_parallel: annotated loop " ^ Indexing.symbol_ident a.ha_index
-           ^ " must start at 0, starts at " ^ Int.to_string a.ha_from_);
+          violation
+            ("annotated loop " ^ Indexing.symbol_ident a.ha_index ^ " must start at 0, starts at "
+           ^ Int.to_string a.ha_from_);
         (* Grid slots [>= 2] fold onto the hardware [.z] dimension (see the hardware-axis section
            comment), so any number of grid axes is renderable; workgroup slots stay capped at the
            three threadgroup dimensions. *)
         if a.ha_slot > 2 && Poly.equal a.ha_kind `Workgroup then
-          invalid_arg
-            ("Low_level.validate_parallel: more than 3 " ^ hardware_kind_label a.ha_kind
-           ^ " axes in one kernel (loop " ^ Indexing.symbol_ident a.ha_index ^ " needs slot "
-           ^ Int.to_string a.ha_slot ^ ")"));
+          violation
+            ("more than 3 " ^ hardware_kind_label a.ha_kind ^ " axes in one kernel (loop "
+           ^ Indexing.symbol_ident a.ha_index ^ " needs slot " ^ Int.to_string a.ha_slot ^ ")"));
     if scalar_scopes_have_annotated llc then
-      invalid_arg "Low_level.validate_parallel: hardware-annotated loop inside a Local_scope body";
+      violation "hardware-annotated loop inside a Local_scope body";
     if contains_barrier llc then (
       List.iter axes ~f:(fun a ->
           match a.ha_kind with
           | `Workgroup ->
               let m = slot_max_extent axes `Workgroup a.ha_slot in
               if a.ha_extent <> m then
-                invalid_arg
-                  ("Low_level.validate_parallel: kernel contains barriers but workgroup extents \
-                    differ at slot " ^ Int.to_string a.ha_slot
-                 ^ " (a barrier under divergent control flow is UB): " ^ Int.to_string a.ha_extent
-                 ^ " vs " ^ Int.to_string m)
+                violation
+                  ("kernel contains barriers but workgroup extents differ at slot "
+                 ^ Int.to_string a.ha_slot ^ " (a barrier under divergent control flow is UB): "
+                 ^ Int.to_string a.ha_extent ^ " vs " ^ Int.to_string m)
           | `Grid -> ());
       fold_statement_positions ~init:() llc ~statement:(fun _ () stmt ->
           match stmt with
           | If { body; _ } ->
-              if contains_barrier body then
-                invalid_arg "Low_level.validate_parallel: barrier under an If guard is divergent";
+              if contains_barrier body then violation "barrier under an If guard is divergent";
               Access_fold.Prune ()
           | _ -> Access_fold.Continue ()));
     (* gh-ocannl-1238 / gh-ocannl-1334: the guarded-barrier rule for the lane collectives the IR
@@ -11196,8 +11199,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
             | Warp_reduce_shuffle -> "the single-warp warp-shuffle reduction into a cell"
             | Lane_all_reduce_butterfly -> "the single-simdgroup lane butterfly"
           in
-          invalid_arg
-            (Printf.sprintf "Low_level.validate_parallel: Workgroup_reduce loop %s renders as %s "
+          violation
+            (Printf.sprintf "Workgroup_reduce loop %s renders as %s "
                (Indexing.symbol_ident ic.ic_index)
                renders
             ^
@@ -11235,8 +11238,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
         (not (List.is_empty missing))
         && Tn.Placements.is_materialized_force plc tn (Site "160:parallel-validation")
       then
-        invalid_arg
-          ("Low_level.validate_parallel: write to materialized node " ^ Tn.debug_name tn
+        violation
+          ("write to materialized node " ^ Tn.debug_name tn
          ^ " is not nested under annotated loops covering all active hardware dimensions (missing: "
           ^ String.concat ~sep:", " (List.map missing ~f:describe_pair)
           ^ "): every hardware index of an uncovered dimension executes it, racing or repeating \
@@ -11300,8 +11303,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                 && (not (List.is_empty active))
                 && Tn.Placements.is_materialized_force plc tn (Site "160:parallel-validation")
               then
-                invalid_arg
-                  ("Low_level.validate_parallel: Zero_out of materialized node " ^ Tn.debug_name tn
+                violation
+                  ("Zero_out of materialized node " ^ Tn.debug_name tn
                  ^ " in a multi-threaded kernel: whole-node zeroing is not distributed across \
                     hardware threads; zero via per-element writes under the annotated loops \
                     instead (Schedule.Expand_zero expands the init into a loop nest the same \
@@ -11323,8 +11326,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                              Indexing.equal_symbol b.index lane) ->
                       ()
                   | _ ->
-                      invalid_arg
-                        ("Low_level.validate_parallel: Tile_mma lane " ^ Indexing.symbol_ident lane
+                      violation
+                        ("Tile_mma lane " ^ Indexing.symbol_ident lane
                        ^ " must be bound by an enclosing Workgroup-typed loop"));
                   (* The tile is jointly owned by the simdgroup: per-lane element ownership is
                      architecture-opaque, so no base index may mention the lane. *)
@@ -11332,10 +11335,9 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                     (Array.concat [ d_idcs; a_idcs; b_idcs ])
                     ~f:(fun idx ->
                       if axis_index_mentions_symbol lane idx then
-                        invalid_arg
-                          ("Low_level.validate_parallel: Tile_mma base indices must not mention \
-                            the lane axis " ^ Indexing.symbol_ident lane
-                         ^ " (the tile is jointly owned)"));
+                        violation
+                          ("Tile_mma base indices must not mention the lane axis "
+                         ^ Indexing.symbol_ident lane ^ " (the tile is jointly owned)"));
                   (* The tile store covers the lane slot by decree (the statement is nested under
                      the lane loop, adding its slot to [covered]); under hardware-thread mode the
                      other active slots follow the ordinary rule, and under [fork_join] none is
@@ -11343,7 +11345,8 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
                   if gpu_coverage_rule then
                     check_covered_write ~covered:(covered_for ctx.loops) d_tn
               | _ ->
-                  (* [classify_statement] maps only [Tile_mma] to [Cooperative_write]. *)
+                  (* [classify_statement] maps only [Tile_mma] to [Cooperative_write]: reaching this
+                     arm is a bug in that classification, not a violation of the program. *)
                   invalid_arg
                     "Low_level.validate_parallel: unexpected non-Tile_mma Cooperative_write");
               Access_fold.Prune ()
@@ -11353,14 +11356,26 @@ let validate_parallel ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_j
     in
     check_writes ())
 
+let parallel_violation ?(warp_size = 0) ?(reassociable = fun _ -> false) ?(fork_join = false) plc
+    (llc : t) : string option =
+  match check_parallel ~warp_size ~reassociable ~fork_join plc llc with
+  | () -> None
+  | exception Parallel_violation msg -> Some msg
+
+let validate_parallel ?warp_size ?reassociable ?fork_join plc (llc : t) : unit =
+  Option.iter (parallel_violation ?warp_size ?reassociable ?fork_join plc llc) ~f:(fun msg ->
+      invalid_arg ("Low_level.validate_parallel: " ^ msg))
+
 let validate_parallel_classified ~warp_size ~reassociable ~fork_join plc llc =
-  match validate_parallel ~warp_size ~reassociable ~fork_join plc llc with
-  | () -> ()
-  | exception Invalid_argument detail ->
+  Option.iter (parallel_violation ~warp_size ~reassociable ~fork_join plc llc) ~f:(fun msg ->
       raise
         (Schedule_outcome.Cause_at
            ( Schedule_outcome.Backend_codegen,
-             Schedule_outcome.Illegal_schedule { check = "Low_level.validate_parallel"; detail } ))
+             Schedule_outcome.Illegal_schedule
+               {
+                 check = "Low_level.validate_parallel";
+                 detail = "Low_level.validate_parallel: " ^ msg;
+               } )))
 
 (* Whether [body] contains an effect whose buffer accesses or ordering are deliberately opaque to
    the affine access list. A zero store may not move through either one. [Tile_mma] is rejected as a
