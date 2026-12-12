@@ -454,11 +454,13 @@ files.
   `routine_releases` — one copy per release unit, copied into an upload fork's fresh ref, moved
   into the shared `release_hooks` (skipping one a sibling's failed release left queued) by the
   unit's first release, so a fork that recaptures after its sibling's release drops that capture at
-  its own, while a repeated release contributes no routine release of its own and drains whatever
-  the shared queue holds now — a hook a failure of any unit left queued, or one a live sibling
-  registered since — which may drop a survivor's captures; only an empty queue makes it a no-op
-  (the failed-hook case pinned three-fork by scenario 11f of `release_hooks_concurrent_retry`,
-  gh-ocannl-2727) — and
+  its own, while a repeated release contributes no routine release of its own and drains the
+  routine releases a failure of any unit left queued, which may drop a survivor's captures
+  (pinned three-fork by scenario 11f of `release_hooks_concurrent_retry`, gh-ocannl-2727). A
+  `Context.add_release_hook` registration never enters that shared queue: it waits in its own
+  release unit's queue (`Context.t.user_release_hooks`, minted with `context_id`), runs at that
+  unit's release and, if it raises, goes back there, so neither a sibling's release nor that of a
+  fork taken later runs it (gh-ocannl-2807, scenario 12) — and
   `Backends.finalize` runs the hooks once the pools are freed, outside the
   retryable cleanup: a failing hook neither keeps the pools rooted nor resets the `finalized` flag
   over freed pools. Hooks are idempotent and leave the routine able to recapture, since an upload

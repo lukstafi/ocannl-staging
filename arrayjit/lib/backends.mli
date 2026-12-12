@@ -76,6 +76,7 @@ type retired_location = Pool of int | Location of Ir.Backend_intf.buffer_loc
 val finalize :
   'dev 'runner 'event.
   ?on_retire:(retired_location -> unit) ->
+  ?user_hooks:(unit -> unit) list ref ->
   (module Ir.Backend_intf.Backend
      with type dev = 'dev
       and type event = 'event
@@ -93,12 +94,15 @@ val finalize :
     after pool cleanup succeeds, serialized by {!Ir.Backend_intf.field-release_hooks.hooks_mutex} so
     concurrent releases or upload-fork retries neither drop a failed hook nor return while a hook is
     in flight; only hooks that raise remain queued for subsequent retries. The routine releases a
-    link left on this release unit ({!Ir.Backend_intf.field-routine_releases}) join the hooks on its
-    first release that reaches them, so each upload fork drops what it recaptured after a sibling's
-    release. A repeated release of a released unit contributes no routine release of its own and
-    drains everything the group's queue holds now: a hook a failure of any unit left queued, or one
-    a live sibling registered since ([Context.add_release_hook]). That drain may drop a surviving
-    fork's captures (the fork rebuilds them on its next run); only an empty queue makes it a no-op.
+    link left on this release unit ({!Ir.Backend_intf.field-routine_releases}) join the group's
+    queue on its first release that reaches them, so each upload fork drops what it recaptured after
+    a sibling's release. A repeated release of a released unit contributes no routine release of its
+    own and drains the routine releases a failure of any unit left queued, which may drop a
+    surviving fork's captures (the fork rebuilds them on its next run). [user_hooks] is the
+    releasing unit's own queue of [Context.add_release_hook] registrations (gh-ocannl-2807): it is
+    drained beside the group's queue, and a hook of it that raises goes back to it, not to the
+    group's, so no release runs a hook a sibling registered. A repeated release is a no-op once both
+    queues are empty.
 
     This is NOT optional if the memory matters (gh-ocannl-550, correcting the note that used to
     stand here). A pool's backend buffer is never garbage-collected, because the backend's private
