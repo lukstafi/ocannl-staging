@@ -148,7 +148,9 @@ let strict_failure_classification =
    and [Fun.protect] raises [Fun.Finally_raised e'] when [~finally] does, so a failure that must
    propagate can arrive as either half of a wrapper; matched only at the top level, it would be
    contained as recoverable. The [is_*] predicates below see through both, and [classify_raw]'s
-   fatal arm is [must_propagate]. *)
+   fatal arm is [must_propagate]. gh-ocannl-2821: a tagged body's failure travels as [Raised_at],
+   which [protect] unwraps only at the top level, so inside a wrapper it would hide its payload: the
+   predicates see through it too. *)
 let rec through_finally_wrappers is_member exn =
   is_member exn
   ||
@@ -156,6 +158,7 @@ let rec through_finally_wrappers is_member exn =
   | Exn.Finally (e, e') ->
       through_finally_wrappers is_member e || through_finally_wrappers is_member e'
   | Stdlib.Fun.Finally_raised e -> through_finally_wrappers is_member e
+  | Raised_at (_, e, _) -> through_finally_wrappers is_member e
   | _ -> false
 
 let is_oom_or_interrupt =
@@ -174,6 +177,13 @@ let is_process_fatal exn =
   is_oom_or_interrupt exn || is_assert_or_stack exn || is_link_floor_violation exn
 
 let must_propagate exn = is_process_fatal exn || is_invalid_config exn
+
+(* [protect] makes a bare uncontainable [Cause_at] fatal; one beside a cleanup failure is fatal too
+   (gh-ocannl-2821), or the generic path would contain it as [Unclassified]. *)
+let holds_uncontainable_cause =
+  through_finally_wrappers (function
+    | Cause_at (phase, cause) -> uncontainable phase cause
+    | _ -> false)
 
 let is_compile_side = function
   | Lowering | Transform | Hardware_limits | Backend_codegen | Backend_compile | Backend_link ->
@@ -212,6 +222,11 @@ let classify_raw ~strict ~classify_backend ~provenance ~phase ~candidate exn bac
      compile-side branch below would -- the search runs on, crowning candidates that never read the
      key, as though the setting had been honored. *)
   | _ when must_propagate exn && not bare_replay_assert_or_stack -> fatal ()
+  | _ when holds_uncontainable_cause exn -> fatal ()
+  (* The two typed arms match a bare exception only (gh-ocannl-2821). Inside [Exn.Finally] or
+     [Fun.Finally_raised] the typed cause explains one failure and leaves the cleanup's unexplained,
+     so the wrapper takes the generic path below, [Fatal] wherever an unrecognized failure is (a
+     launch-side or strict phase), as the wrapped cache-replay assertion does. *)
   (* gh-ocannl-1326: typed at the allocator, so no backend classifier is consulted (HIP has none),
      and an allocation the device refused precedes any dispatch whatever the phase. *)
   | Device_memory_exhausted { requested; free; _ } ->

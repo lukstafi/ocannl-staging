@@ -142,8 +142,9 @@ val toolchain_stage : string
 
 val uncontainable : phase -> cause -> bool
 (** Whether a typed cause must end a search rather than decline one candidate: {!protect} makes it
-    {!Fatal} although it is typed. Exactly three post-compile host-boundary stages at [Backend_link]
-    are uncontainable: {!artifact_missing_stage} violates the successful compiler's output contract;
+    {!Fatal} although it is typed, also when its {!Cause_at} arrives inside a cleanup wrapper
+    (gh-ocannl-2821). Exactly three post-compile host-boundary stages at [Backend_link] are
+    uncontainable: {!artifact_missing_stage} violates the successful compiler's output contract;
     {!codesign_stage} rejects a host/toolchain prerequisite; {!dlopen_stage} refuses a library the
     compiler built. The first two provide no evidence against a candidate's schedule
     (gh-ocannl-1142). The third can correlate with candidates: gh-ocannl-1045's missing [-lm] broke
@@ -197,8 +198,10 @@ exception
     compile's delta, a transfer's destination — reports it in one backend-independent shape.
     {!protect} classifies it as a contained {!Resource_exceeded} [Device_memory] decline with
     [No_device_writes], whatever the backend's own classifier says (an allocation precedes any
-    dispatch); {!Autotune.tune} refuses a whole search when its baseline compile, one candidate's
-    footprint, meets it. *)
+    dispatch) -- when it arrives bare: inside [Base.Exn.Finally] or [Stdlib.Fun.Finally_raised] the
+    cleanup's failure is unexplained, and the wrapper is classified as any other exception
+    (gh-ocannl-2821); {!Autotune.tune} refuses a whole search when its baseline compile, one
+    candidate's footprint, meets it. *)
 
 val wait_bound_stage : string
 (** The stage of a {!Wait_bound_expired} rejection (gh-ocannl-2134). *)
@@ -216,8 +219,9 @@ exception
     which macOS 27.2 does not kill). {!protect} classifies it itself, before the backend's
     classifier, as an [Expected] {!Backend_rejected} decline at {!wait_bound_stage} with
     [Writes_may_have_occurred]: the abandoned work may still be writing the lineage's buffers, so a
-    search counts the decline once and then ends. Not a GPU hang: elapsed time proves only that the
-    wait exceeded its policy. *)
+    search counts the decline once and then ends. Like {!Device_memory_exhausted}, only when it
+    arrives bare (gh-ocannl-2821). Not a GPU hang: elapsed time proves only that the wait exceeded
+    its policy. *)
 
 type provenance = Candidate | Cache_replay | Advisory | User_schedule
 [@@deriving sexp_of, compare, equal]
@@ -226,13 +230,13 @@ val is_process_fatal : exn -> bool
 (** Interrupt, host OOM, assertion, stack overflow or link-floor invariant: failures best-effort
     reporting must preserve. Also seen through the cleanup wrappers (gh-ocannl-2760):
     [Base.Exn.Finally (e, e')] is fatal when either half is, [Stdlib.Fun.Finally_raised e] when [e]
-    is. *)
+    is; and through the {!tag} transport (gh-ocannl-2821): [Raised_at (_, e, _)] when [e] is. *)
 
 val must_propagate : exn -> bool
 (** {!is_process_fatal}, plus an invalid registered setting. Cleanup and placement-arm containment
     preserve configuration failures too: unlike a reporting callback's failure, an invalid setting
     belongs to the whole call, not to the schedule that happened to read it first. Seen through the
-    same cleanup wrappers as {!is_process_fatal}. *)
+    same cleanup wrappers and transport as {!is_process_fatal}. *)
 
 val protect :
   ?strict:bool ->

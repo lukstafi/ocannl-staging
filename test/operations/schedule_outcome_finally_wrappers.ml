@@ -133,3 +133,171 @@ let () =
         (is_fatal (replay (exn_protect ~f:assertion ~finally:ordinary_cleanup)));
       pf "protect %s cache replay: Fun.Finally_raised assertion is fatal" mode
         (is_fatal (replay (fun_protect ~f:ordinary ~finally:assertion))))
+
+(* gh-ocannl-2821, the transports: [Outcome.tag] re-raises a phase's failure as [Raised_at (phase,
+   exn, bt)], which [Outcome.protect] unwraps only at the top level. A tagged body under an
+   [Exn.protect] whose cleanup also raises reaches [protect] as [Exn.Finally (Raised_at _, _)], and
+   a fatal payload inside it must still be fatal. No library cleanup wrapping a tagged body raises
+   today (each restores a reference or adds a span), so these build the shape with the real [tag]
+   and the real wrappers. The ordinary payload in each wrapper is the control: still recoverable,
+   still contained. *)
+let tagged phase exn () = Outcome.tag phase (fun () -> raise exn)
+
+let () =
+  let tag_in_body =
+    raised (fun () ->
+        Exn.protect ~f:(tagged Outcome.Launch Stdlib.Sys.Break) ~finally:(fun () ->
+            raise ordinary_cleanup))
+  in
+  p "Exn.protect over a tagged Sys.Break raises Exn.Finally (Raised_at (Launch, Sys.Break), _)"
+    (match tag_in_body with
+    | Some (Exn.Finally (Outcome.Raised_at (Outcome.Launch, Stdlib.Sys.Break, _), _)) -> true
+    | _ -> false);
+  p "Exn.Finally (Raised_at Sys.Break, ordinary) is process-fatal"
+    (holds Outcome.is_process_fatal tag_in_body);
+  p "Exn.Finally (Raised_at Sys.Break, ordinary) must propagate"
+    (holds Outcome.must_propagate tag_in_body);
+  let tag_in_cleanup =
+    raised (fun () ->
+        Stdlib.Fun.protect ~finally:(tagged Outcome.Sync Out_of_memory) (fun () -> ()))
+  in
+  p "Fun.protect over a tagged cleanup raises Fun.Finally_raised (Raised_at (Sync, Out_of_memory))"
+    (match tag_in_cleanup with
+    | Some (Stdlib.Fun.Finally_raised (Outcome.Raised_at (Outcome.Sync, Out_of_memory, _))) -> true
+    | _ -> false);
+  p "Fun.Finally_raised (Raised_at Out_of_memory) is process-fatal"
+    (holds Outcome.is_process_fatal tag_in_cleanup);
+  let config_tagged =
+    raised (fun () ->
+        Exn.protect ~f:(fun () -> raise ordinary) ~finally:(tagged Outcome.Transform invalid_config))
+  in
+  p "Exn.Finally (ordinary, Raised_at Invalid_config_value) must propagate"
+    (holds Outcome.must_propagate config_tagged);
+  p "Exn.Finally (ordinary, Raised_at Invalid_config_value) is not process-fatal"
+    (is_exn_finally config_tagged && not (holds Outcome.is_process_fatal config_tagged));
+  (* A transport with no wrapper around it: the same predicates, for a handler between [tag] and the
+     [protect] that would unwrap it. *)
+  let bare_transport = raised (tagged Outcome.Preflight Stdlib.Sys.Break) in
+  p "a bare Raised_at Sys.Break is process-fatal" (holds Outcome.is_process_fatal bare_transport);
+  let ordinary_tagged =
+    raised (fun () ->
+        Exn.protect ~f:(tagged Outcome.Launch ordinary) ~finally:(fun () -> raise ordinary_cleanup))
+  in
+  p "control: Exn.Finally (Raised_at ordinary, ordinary) is an Exn.Finally"
+    (is_exn_finally ordinary_tagged);
+  p "control: Exn.Finally (Raised_at ordinary, ordinary) is recoverable"
+    (not
+       (holds Outcome.is_process_fatal ordinary_tagged
+       || holds Outcome.must_propagate ordinary_tagged));
+  let is_fatal outcome = String.equal outcome "fatal" in
+  p "protect: Exn.Finally (Raised_at Sys.Break, ordinary) is fatal"
+    (is_fatal
+       (through_protect (fun () ->
+            Exn.protect ~f:(tagged Outcome.Launch Stdlib.Sys.Break) ~finally:(fun () ->
+                raise ordinary_cleanup))));
+  p "protect: Fun.Finally_raised (Raised_at Invalid_config_value) is fatal"
+    (is_fatal
+       (through_protect (fun () ->
+            Stdlib.Fun.protect ~finally:(tagged Outcome.Sync invalid_config) (fun () -> ()))));
+  p "protect control: Exn.Finally (Raised_at ordinary, ordinary) is contained"
+    (String.equal "contained"
+       (through_protect (fun () ->
+            Exn.protect ~f:(tagged Outcome.Transform ordinary) ~finally:(fun () ->
+                raise ordinary_cleanup))))
+
+(* gh-ocannl-2821, [Cause_at]: it carries a cause rather than an exception, so the fatal predicates
+   have nothing to look into; but an uncontainable cause is fatal at [protect], and it stays fatal
+   with a cleanup failure beside it. Permissive [Backend_link], where an ordinary wrapper is
+   contained, so only the uncontainable arm can answer [Fatal]; the containable cause is the
+   control. *)
+let () =
+  let link_rejected stage =
+    Outcome.Backend_rejected
+      { backend = "test"; stage; severity = Outcome.Environment; detail = "refused" }
+  in
+  let uncontainable_cause = link_rejected Outcome.dlopen_stage in
+  let containable_cause = link_rejected "test_stage" in
+  let at_link body =
+    match
+      Outcome.protect ~strict:false
+        ~classify_backend:(fun _ _ -> None)
+        ~provenance:Outcome.Candidate ~phase:Backend_link body
+    with
+    | Ok () -> "completed"
+    | Error (Outcome.Fatal _) -> "fatal"
+    | Error (Outcome.Classified _) -> "contained"
+  in
+  let wrapped cause () =
+    Exn.protect
+      ~f:(fun () -> raise (Outcome.Cause_at (Backend_link, cause)))
+      ~finally:(fun () -> raise ordinary_cleanup)
+  in
+  p "control: the dlopen rejection is uncontainable at Backend_link"
+    (Outcome.uncontainable Backend_link uncontainable_cause
+    && not (Outcome.uncontainable Backend_link containable_cause));
+  p "protect: a bare uncontainable Cause_at is fatal"
+    (String.equal "fatal"
+       (at_link (fun () -> raise (Outcome.Cause_at (Backend_link, uncontainable_cause)))));
+  p "protect: Exn.Finally (uncontainable Cause_at, ordinary) is fatal"
+    (String.equal "fatal" (at_link (wrapped uncontainable_cause)));
+  p "protect control: Exn.Finally (containable Cause_at, ordinary) is contained"
+    (String.equal "contained" (at_link (wrapped containable_cause)))
+
+(* gh-ocannl-2821, the typed declines: [Device_memory_exhausted] and [Wait_bound_expired] are
+   classified by their own arms, before the backend's classifier, only when they arrive bare. A
+   wrapper is two failures, and the typed cause explains one of them: the cleanup failure beside it
+   is unexplained, so a wrapped typed decline takes the generic path, as a wrapped cache-replay
+   assertion does above. Where an ordinary failure would be fatal -- at [Launch], with no backend
+   classifier, and in a strict compile-side phase -- so is the wrapper; the bare exception is the
+   control showing the typed arm applies. *)
+let () =
+  let exhausted =
+    Outcome.Device_memory_exhausted
+      { backend = "test"; requested = 1024; free = Some 512; detail = "refused" }
+  in
+  let expired =
+    Outcome.Wait_bound_expired { backend = "test"; bound_s = 1.0; depth = 1; reference_ms = None }
+  in
+  let classify ~strict ~phase body =
+    match
+      Outcome.protect ~strict
+        ~classify_backend:(fun _ _ -> None)
+        ~provenance:Outcome.Candidate ~phase body
+    with
+    | Ok () -> "completed"
+    | Error (Outcome.Fatal _) -> "fatal"
+    | Error
+        (Outcome.Classified
+           { cause = Outcome.Resource_exceeded { resource = Outcome.Device_memory; _ }; _ }) ->
+        "device memory decline"
+    | Error (Outcome.Classified { cause = Outcome.Backend_rejected { stage; _ }; _ })
+      when String.equal stage Outcome.wait_bound_stage ->
+        "wait bound decline"
+    | Error (Outcome.Classified _) -> "other decline"
+  in
+  List.iter
+    [
+      ("Device_memory_exhausted", exhausted, "device memory decline");
+      ("Wait_bound_expired", expired, "wait bound decline");
+    ]
+    ~f:(fun (name, typed, decline) ->
+      List.iter
+        [ ("Launch", false, Outcome.Launch); ("strict Transform", true, Outcome.Transform) ]
+        ~f:(fun (setting, strict, phase) ->
+          let classify = classify ~strict ~phase in
+          pf "%s: a bare %s is its typed decline" setting name
+            (String.equal decline (classify (fun () -> raise typed)));
+          pf "%s: Exn.Finally (%s, ordinary) is fatal" setting name
+            (String.equal "fatal"
+               (classify (fun () ->
+                    Exn.protect
+                      ~f:(fun () -> raise typed)
+                      ~finally:(fun () -> raise ordinary_cleanup))));
+          pf "%s: Exn.Finally (ordinary, %s) is fatal" setting name
+            (String.equal "fatal"
+               (classify (fun () ->
+                    Exn.protect ~f:(fun () -> raise ordinary) ~finally:(fun () -> raise typed))));
+          pf "%s: Fun.Finally_raised %s is fatal" setting name
+            (String.equal "fatal"
+               (classify (fun () ->
+                    Stdlib.Fun.protect ~finally:(fun () -> raise typed) (fun () -> ()))))))
