@@ -94,7 +94,7 @@ let () =
     ([ (max, "s") ], 0)
     (Idx.Bounded (0, max));
   range_is "unknown u: u + 1" ~ranges:[] ([ (1, "u") ], 1) Idx.Unbounded;
-  (* Overflow outranks an unknown range whatever the term order: [Unbounded] leaves an access
+  (* Overflow outranks an unknown range wherever the unknown term sits: [Unbounded] leaves an access
      unguarded where [Overflow] keeps both guards. *)
   range_is "u + max * s, u unknown first"
     ~ranges:[ ("s", (0, 2)) ]
@@ -103,6 +103,15 @@ let () =
   range_is "max * s + u, u unknown last"
     ~ranges:[ ("s", (0, 2)) ]
     ([ (max, "s"); (1, "u") ], 0)
+    Idx.Overflow;
+  (* A partial SUM overflowing past an unknown term: the offset [max] plus [s = 1]. *)
+  range_is "max + u + s, s in [1, 1], u unknown first"
+    ~ranges:[ ("s", (1, 1)) ]
+    ([ (1, "u"); (1, "s") ], max)
+    Idx.Overflow;
+  range_is "max + s + u, s in [1, 1], u unknown last"
+    ~ranges:[ ("s", (1, 1)) ]
+    ([ (1, "s"); (1, "u") ], max)
     Idx.Overflow;
   range_is "offset only: max" ~ranges:[] ([], max) (Idx.Bounded (max, max));
   range_is "bounds [-10, 10]: 3s, s in [0, 3]" ~lo:(-10) ~hi:10

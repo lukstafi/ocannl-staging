@@ -50,6 +50,10 @@ u + max * s, u unknown first                                 Overflow
 u + max * s, u unknown first: Overflow: true
 max * s + u, u unknown last                                  Overflow
 max * s + u, u unknown last: Overflow: true
+max + u + s, s in [1, 1], u unknown first                    Overflow
+max + u + s, s in [1, 1], u unknown first: Overflow: true
+max + s + u, s in [1, 1], u unknown last                     Overflow
+max + s + u, s in [1, 1], u unknown last: Overflow: true
 offset only: max                                             Bounded (4611686018427387903, 4611686018427387903)
 offset only: max: Bounded (4611686018427387903, 4611686018427387903): true
 bounds [-10, 10]: 3s, s in [0, 3]                            Bounded (0, 9)

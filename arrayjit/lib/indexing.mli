@@ -231,9 +231,9 @@ val affine_range :
   ?lo:int -> ?hi:int -> range:('s -> (int * int) option) -> (int * 's) list * int -> affine_range
 (** The inclusive integer range of [Σ c * s + offset] when each [s] ranges over the inclusive
     [range s], computed with {!Checked.Int} under the bounds [lo]/[hi] (default: the whole [int]
-    range). [Overflow] outranks [Unbounded] whatever the term order. Polymorphic in the symbol type
-    so a caller may range over its own variables or over pre-resolved ranges ([~range:Option.some]).
-*)
+    range). The partial sums run left to right over the terms with a known range, so [Overflow]
+    outranks [Unbounded] wherever the unknown terms sit. Polymorphic in the symbol type so a caller
+    may range over its own variables or over pre-resolved ranges ([~range:Option.some]). *)
 
 val statics_set : static_symbol list -> Set.M(Symbol).t
 (** The symbols of [statics]. *)

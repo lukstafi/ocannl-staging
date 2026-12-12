@@ -5499,11 +5499,10 @@
 ; not representable. Only the optimizer and the chain analysis run; nothing is compiled.
 
 (test
+ ; ocannl-backend: none -- hand-built IR is optimized and its chains analyzed, never linked or executed.
  (name checked_range_folds)
  (package neural_nets_lib)
- (deps
-  ocannl_config
-  (env_var OCANNL_BACKEND))
+ (deps ocannl_config)
  (modules checked_range_folds)
  (libraries base stdio arrayjit.ir arrayjit.verdict ll_test))
 

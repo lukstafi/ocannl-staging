@@ -467,26 +467,26 @@ type affine_range = Bounded of (int * int) | Unbounded | Overflow
 
 let affine_range ?lo ?hi ~range (terms, offset) =
   let open Checked.Int in
-  (* Every term is visited even past an unknown range: a detected overflow outranks [Unbounded], so
-     term order cannot turn a known overflow into the answer that drops guards. *)
-  List.fold terms
-    ~init:(match in_range ?lo ?hi offset with Some o -> Bounded (o, o) | None -> Overflow)
-    ~f:(fun acc (c, s) ->
-      match acc with
-      | Overflow -> Overflow
-      | Bounded _ | Unbounded -> (
-          match range s with
-          | None -> ( match acc with Bounded _ -> Unbounded | _ -> acc)
-          | Some (slo, shi) -> (
-              match (mul ?lo ?hi c slo, mul ?lo ?hi c shi) with
-              | Some a, Some b -> (
-                  match acc with
-                  | Bounded (lo', hi') -> (
-                      match (add ?lo ?hi lo' (min a b), add ?lo ?hi hi' (max a b)) with
-                      | Some l, Some h -> Bounded (l, h)
-                      | _ -> Overflow)
-                  | _ -> acc)
-              | _ -> Overflow)))
+  (* The known terms' subtotal is kept past an unknown range, and checked like any other: a detected
+     overflow outranks [Unbounded], so where an unknown term sits cannot hide one. *)
+  let step acc (c, s) =
+    Option.bind acc ~f:(fun (l, h, known) ->
+        match range s with
+        | None -> Some (l, h, false)
+        | Some (slo, shi) ->
+            Option.bind
+              (Option.both (mul ?lo ?hi c slo) (mul ?lo ?hi c shi))
+              ~f:(fun (a, b) ->
+                Option.map
+                  (Option.both (add ?lo ?hi l (min a b)) (add ?lo ?hi h (max a b)))
+                  ~f:(fun (l, h) -> (l, h, known))))
+  in
+  match
+    List.fold terms ~init:(Option.map (in_range ?lo ?hi offset) ~f:(fun o -> (o, o, true))) ~f:step
+  with
+  | None -> Overflow
+  | Some (l, h, true) -> Bounded (l, h)
+  | Some (_, _, false) -> Unbounded
 
 let statics_set (statics : static_symbol list) : Set.M(Symbol).t =
   Set.of_list (module Symbol) (List.map statics ~f:(fun s -> s.static_symbol))
