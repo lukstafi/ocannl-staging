@@ -3577,7 +3577,7 @@ let privatize_rewrite ~app ~target ~over ~(acc_site : Tn.provenance) ~(touched_s
 
 let apply_privatize ~app ~target ~over ~acc_prec (opt : Low_level.optimized) : Low_level.optimized =
   privatize_plan ~app ~target ~over ~acc_prec opt
-  |> privatize_rewrite ~app ~target ~over ~acc_site:(Site "176:tensorize-acc-tile")
+  |> privatize_rewrite ~app ~target ~over ~acc_site:(Site "185:privatize-acc-tile")
        ~touched_site:(Site "2546:privatize-acc-touched") opt
 
 (** {2 [Split_reduce]: deterministic two-pass split reduction (gh-ocannl-484)}
