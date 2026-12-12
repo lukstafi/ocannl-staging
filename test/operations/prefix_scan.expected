@@ -141,6 +141,8 @@ ps_narrow_f16_undecided (a computed f32 source nobody placed): rewritten equals 
 ps_narrow_f16_undecided (a computed f32 source nobody placed): rewritten equals the host oracle: true
 ps_narrow_f16_undecided (a computed f32 source nobody placed): the unrounded payloads' sum is more than half an ulp off somewhere: true
 ps_narrow_f16_undecided (a computed f32 source nobody placed): the rewrite is idempotent: true
+ps_narrow_f16_bf16_virtual (a computed, virtual bf16 source): the rewrite emits one scan: true
+ps_narrow_f16_bf16_virtual (a computed, virtual bf16 source): rewritten equals the composed execution bitwise: true
 --- leg 4: near misses are left alone ---
 a shifted triangle (r <= q + 1): left alone: true
 a band (r <= q and q - r < 3): left alone: true

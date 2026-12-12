@@ -345,8 +345,8 @@ let next_base = ref 175800
 let build ?(nr = n) ?(nq = n) ?(rws = 2) ?(range_prec = Ir.Ops.single) ?(order = `Row_q_r)
     ?(mask_reads_row = false) ?(payload_reads_q = false) ?(two_reduced = false)
     ?(second_mask_writer = false) ?(y_prec = Ir.Ops.single) ?(payload_shift = 0) ?(prelude = [])
-    ?(v_prec = Ir.Ops.single) ?stored_at ?(copies = 0) ?doubled_source ?(materialize_stored = true)
-    ~mask ~op ~fill ~operand () =
+    ?(v_prec = Ir.Ops.single) ?stored_at ?(copies = 0) ?doubled_source
+    ?(source_prec = Ir.Ops.single) ?(materialize_stored = true) ~mask ~op ~fill ~operand () =
   let base = !next_base in
   next_base := base + 20;
   let mk = B.node_factory ~first_id:base ~dims:[| 1 |] () in
@@ -416,7 +416,8 @@ let build ?(nr = n) ?(nq = n) ?(rws = 2) ?(range_prec = Ir.Ops.single) ?(order =
           | None -> ([], v_read)
           | Some mode ->
               let u =
-                B.node_factory ~first_id:(base + 18) ~dims:(Lazy.force v.Tn.dims) () "u_doubled"
+                B.node_factory ~prec:source_prec ~first_id:(base + 18) ~dims:(Lazy.force v.Tn.dims)
+                  () "u_doubled"
               in
               (match mode with
               | `Virtual -> B.virtualize u
@@ -640,7 +641,46 @@ let () =
   narrow_unfolded ~name:"ps_narrow_f16_virtual (a computed, virtual f32 source)" ~prec:Ir.Ops.half
     ~doubled_source:`Virtual ~materialize_stored:false ();
   narrow_unfolded ~name:"ps_narrow_f16_undecided (a computed f32 source nobody placed)"
-    ~prec:Ir.Ops.half ~doubled_source:`Undecided ~materialize_stored:false ()
+    ~prec:Ir.Ops.half ~doubled_source:`Undecided ~materialize_stored:false ();
+  (* A virtual source NARROWER than its scope's rendering: a bf16 [u = v + v] holding [c + 2^-9],
+     [c] the alternating wholes above. Materialized, bf16 storage would round it to [c]; virtual, it
+     is computed where it is read, under the backend's narrow-compute policy (gh-ocannl-517: cc
+     computes narrow arithmetic at f32, so [c + 2^-9] survives), in the composed program as in the
+     scan. The rewrite owes the composed program, and every partial sum is exact in f16 and f32. *)
+  let rws = 1 in
+  let llc, v, y =
+    build ~rws ~y_prec:Ir.Ops.half ~stored_at:Ir.Ops.half ~doubled_source:`Virtual
+      ~source_prec:Ir.Ops.bfloat16 ~materialize_stored:false ~mask:le ~op:Ir.Ops.Add ~fill:0.
+      ~operand:(fun mask v -> B.where_own mask v (B.c 0.))
+      ()
+  in
+  let wholes =
+    Array.init n ~f:(fun k ->
+        if k = 0 then 1.
+        else (4. *. Ll_test.cycle_flat ~dims:[| n |] ~modulus:2 ~offset:0. ~stride:1. k) -. 2.)
+  in
+  let v_seed = Array.map wholes ~f:(fun c -> (c +. Float.ldexp 1. (-9)) /. 2.) in
+  let seed = [ (v, v_seed); (y, B.blank (rws * n)) ] in
+  let stored =
+    LL.affine_accesses llc
+    |> List.filter_map ~f:(fun (a : Tn.t Ir.Affine.access) ->
+        Option.some_if
+          (a.a_write
+          && Ir.Ops.equal_prec (Lazy.force a.a_tn.Tn.storage_prec) Ir.Ops.half
+          && not (Tn.equal a.a_tn y))
+          a.a_tn)
+    |> List.dedup_and_sort ~compare:Tn.compare
+  in
+  let rewritten = Prefix_scan.rewrite llc in
+  let _, composed =
+    B.optimize_and_execute ~materialized:stored ~name:"ps_bf16_src_comp" llc ~seed ~read:[ y ]
+  in
+  let _, scanned = B.optimize_and_execute ~name:"ps_bf16_src_scan" rewritten ~seed ~read:[ y ] in
+  let label = "ps_narrow_f16_bf16_virtual (a computed, virtual bf16 source)" in
+  report (label ^ ", rewritten") (List.hd_exn scanned);
+  pf "%s: the rewrite emits one scan" label (scans rewritten = 1);
+  pf_all2 "%s: rewritten equals the composed execution bitwise" label (List.hd_exn scanned)
+    (List.hd_exn composed) ~f:Float.equal
 
 (* {1 Leg 4: what the recognizer leaves alone} *)
 

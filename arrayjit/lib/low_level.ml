@@ -7109,6 +7109,25 @@ let narrowing_read ~scope_prec (llsc : scalar_t) =
   in
   Ops.is_narrow_float scope_prec && read llsc
 
+(* gh-ocannl-2809: what a [Round_prec] may hold -- a stored value, which it converts: a tensor's or
+   a merge buffer's load, a local's read, the scope computing a local (which holds its value at its
+   node's precision whatever slot reads it), a literal, or another rounding. Over arithmetic its
+   annotation would also set the precision the arithmetic computes at. *)
+let rounds_stored_value = function
+  | Get _ | Get_dynamic _ | Get_merge_buffer _ | Get_local _ | Local_scope _ | Constant _
+  | Unop (Round_prec, _) ->
+      true
+  | _ -> false
+
+(* Whether [llsc] rounds a read of the local [id] ([Round_prec] over [Get_local id]), anywhere. *)
+let rec rounds_local id (llsc : scalar_t) =
+  match llsc with
+  | Unop (Round_prec, (Get_local id', _)) when equal_scope_id id id' -> true
+  | _ -> exists_scalar_children ~stmt:(stmt_rounds_local id) ~scalar:(rounds_local id) llsc
+
+and stmt_rounds_local id (c : t) =
+  exists_stmt_children ~stmt:(stmt_rounds_local id) ~scalar:(rounds_local id) c
+
 let fold_read_roundings llc ~init ~f =
   let open Access_fold in
   let policy =
@@ -7557,6 +7576,9 @@ let simplify_llc static_indices llc =
       when equal_scope_id id id1 && equal_scope_id id id2 && unreferenced_externally id
            && collapsible id v1
            && collapsible id (substitute_float ~var:(Get_local id) ~value:v1 v2)
+           (* gh-ocannl-2809: a rounded read of the first value would round it from its own
+              precision, not from the scope's it was stored at, and over arithmetic not at all. *)
+           && (not (rounds_local id v2))
            && rng_collapsible id v1 && rng_collapsible id v2 ->
         ignore (Lazy.force id.tn.Tn.dims);
         let result = substitute_float ~var:(Get_local id) ~value:v1 v2 in
@@ -7724,7 +7746,16 @@ let simplify_llc static_indices llc =
        [Ops.interpret_unop] has no precision to round to. *)
     | Unop (Round_prec, (v, t)) ->
         let ps = operand_eval_precisions ~eval (Ops.Unop Round_prec) [| t |] in
-        (Unop (Round_prec, (fst (own (v, ps.(0))), t)), prec)
+        let v' = fst (own (v, ps.(0))) in
+        (* gh-ocannl-2809: a collapse the slot's precision permits (rounding to the scope's own
+           precision, say) would leave arithmetic under the rounding: keep the scope. *)
+        let v' =
+          match v with
+          | Local_scope opts when not (rounds_stored_value v') ->
+              Local_scope { opts with body = loop_proc opts.body }
+          | _ -> v'
+        in
+        (Unop (Round_prec, (v', t)), prec)
     (* gh-ocannl-1785: at an integer evaluation precision a real-valued operator yields a float the
        renderer carries in float to its conversion point, where a folded [Constant] would be
        converted wherever it is read -- [2 * sin(1)] would fold its sine to 0.84 and render [2 *
@@ -13557,15 +13588,9 @@ let walk_operand_precisions ~(mode : [ `Refuse | `Describe ]) (llc : t) : t =
     | Binop (op, a, b) ->
         let a = own ~dest a in
         Binop (op, a, own ~dest b)
-    (* gh-ocannl-2809: a local's read, or the scope computing it, is a read too: the local holds its
-       value at its node's precision, whatever slot reads it, so the rounding still converts a
-       stored value. The inliner leaves a virtual node's scope here, and a setter's self-read of an
-       inlined node becomes a local's read. *)
-    | Unop
-        ( Ops.Round_prec,
-          (( ( Get _ | Get_dynamic _ | Get_local _ | Local_scope _ | Constant _
-             | Unop (Ops.Round_prec, _) ),
-             _ ) as a) ) ->
+    (* gh-ocannl-2809: the inliner leaves a virtual node's scope here, and a setter's self-read of
+       an inlined node becomes a local's read. *)
+    | Unop (Ops.Round_prec, ((v, _) as a)) when rounds_stored_value v ->
         Unop (Ops.Round_prec, own ~dest a)
     | Unop (Ops.Round_prec, _) ->
         raise
