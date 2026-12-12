@@ -49,9 +49,22 @@ rrp_selection (declared virtual): the result equals the materialized twin bitwis
 rrp_selection: the inlined selection of f32 reads is rounded once: true
 rrp_selection: a selection over arithmetic is not rounded (gh-ocannl-1965): true
 rrp_selection: a selection of reads that do not narrow is not rounded: true
-rrp_selection_elided: the materialized twin equals the host's arithmetic bitwise: true
-rrp_selection_elided: a misplaced rounding would differ in every cell: true
-rrp_selection_elided (undecided): the node is inlined, not materialized: true
-rrp_selection_elided (undecided): the result equals the materialized twin bitwise: true
-rrp_selection_elided (declared virtual): the node is inlined, not materialized: true
-rrp_selection_elided (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_dead_arithmetic: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_dead_arithmetic: a misplaced rounding would differ in every cell: true
+rrp_selection_dead_arithmetic (undecided): the node is inlined, not materialized: true
+rrp_selection_dead_arithmetic (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_dead_arithmetic (declared virtual): the node is inlined, not materialized: true
+rrp_selection_dead_arithmetic (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_scattered: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_scattered: a misplaced rounding would differ in every cell: true
+rrp_selection_scattered (undecided): the node is inlined, not materialized: true
+rrp_selection_scattered (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_scattered (declared virtual): the node is inlined, not materialized: true
+rrp_selection_scattered (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection_integer_literal: the materialized twin equals the host's arithmetic bitwise: true
+rrp_selection_integer_literal: a misplaced rounding would differ in every cell: true
+rrp_selection_integer_literal (undecided): the node is inlined, not materialized: true
+rrp_selection_integer_literal (undecided): the result equals the materialized twin bitwise: true
+rrp_selection_integer_literal (declared virtual): the node is inlined, not materialized: true
+rrp_selection_integer_literal (declared virtual): the result equals the materialized twin bitwise: true
+rrp_selection: a selection whose narrowing arm is never taken is not rounded (gh-ocannl-1965): true

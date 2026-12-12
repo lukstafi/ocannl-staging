@@ -1788,17 +1788,22 @@ files.
   `Operation.cast` is an identity, so it rounds nothing.
   The contract does not explain a difference at f32, or one between schedules of one placement: a
   k-blocked schedule's stored partials are the schedule's (`numerics.mli`).
-  **A selection is a read** (gh-ocannl-2811): a virtual narrow node assigned once with a `where`
-  among reads and literals, one of them narrowing, rounds in either placement, since rounding
-  commutes with selection. The inliner decides it (`Low_level.selection_rounding`) on the body as
-  instantiated, before `close_replay` elides an arm a decided condition never takes, and
+  **A selection is a read** (gh-ocannl-2811): a virtual narrow node every write of whose local
+  selects with `where` among reads (its own previous value included) and literals, one a read that
+  narrows or an integer literal the format cannot hold, rounds in either placement, since rounding
+  commutes with selection. `Low_level.selection_rounding` judges the replayed body, after
+  `close_replay` and the capture have elided the arms a decided condition never takes, so it reads
+  the arms that can be selected: a selected narrowing read always rounds, and a node whose only
+  narrowing arm is never taken yields virtual arithmetic and stays under the contract above.
   `replay_scope` wraps the scope in a `Round_prec`, so the selection still renders at
-  `compute_prec` as the store's does (an f64 arm rounds through f32 under wide compute) and neither
-  elision nor arm simplification can erase the decision. `narrowing_read` stays reads-only: its C_syntax pin would
-  render the selection at storage width. Arithmetic in an arm (`max`, `relu` included) and a node
-  assigned more than once stay under the contract above; rounding them is ahrefs/ocannl#2849's
-  question. Pinned by `narrow_placement_contract`'s selection forms and `rounded_read_placement`'s
-  leg 8.
+  `compute_prec` as the store's does, and simplifying the arms cannot erase the decision.
+  `narrowing_read` stays reads-only (it shares `stored_read_prec`/`narrows_into`): its C_syntax
+  pin would render a selection at storage width. Arithmetic in an arm (`max`, `relu` included) and
+  an accumulation stay under the contract above; rounding them is ahrefs/ocannl#2849's question. A
+  selection over an f64 arm still rounds f64→f32→f16 in a store under wide compute but directly
+  where `simplify_llc` folds it to a read (a fixed-index reader of `where(k < 4, v_f64, 0)`), at
+  base as here. Pinned by `narrow_placement_contract`'s selection forms and
+  `rounded_read_placement`'s leg 8.
 - **HIP's wide-f16/bf16 d boundary reads coordinates from the accumulator type, not from a
   second fragment type** (gh-ocannl-789, rewired by gh-ocannl-1064; `arrayjit/lib/hip_backend.ml`'s
   `mma_d_boundary_lines`). Under `Fp16_wide`/`Bf16_wide` the uniform arm pairs a `float` accumulator
