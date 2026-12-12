@@ -2160,10 +2160,11 @@ val optimize :
     add-scatters in an [accum_prec] accumulator buffer when it strictly widens the destination's
     storage. Default [Fn.id] (no widening).
 
-    Under [Utils.debug_log_from_routines ()], the predicate the renderer logs under, a last stage
-    fills every store's [debug] field in the optimized code with the line {!to_doc} prints for it:
-    the source line a routine log prints above the store's values, whether or not [.ll] dumps are
-    requested (gh-ocannl-2660). The [.ll] dumps leave [debug] alone. *)
+    Under [Utils.debug_log_from_routines ()], the predicate the renderer logs under, or when the
+    [ll_source] dump is requested, a last stage fills every store's [debug] field in the optimized
+    code with the line {!to_doc} prints for it: the source line a routine log prints above the
+    store's values (gh-ocannl-2660). A store a later transform builds, and a lowering without dumps
+    rendered after logging is switched on, still log an empty source line. *)
 
 type analysis
 (** Decision-independent analysis of a lowered routine (gh-555 step 1): the structural per-node
@@ -2682,14 +2683,16 @@ val get_ident_within_code :
 
 val to_doc_cstyle :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
-(** Adheres more to the C syntax, outputs implicit type casts. Like {!to_doc}, leaves the code's
-    [debug] fields as it found them. *)
+(** Adheres more to the C syntax, outputs implicit type casts. Pure, like {!to_doc}. *)
 
 val to_doc :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
-(** Adheres to the %cd syntax. Printing writes nothing to the code: the [debug] text a routine log
-    prints above each store is {!optimize}'s annotation, not a side effect of a dump. Like every
-    {!get_ident_within_code} caller it does register the code names it mints. *)
+(** Adheres to the %cd syntax. Pure: printing writes no [debug] field (the text a routine log prints
+    above each store is {!optimize}'s annotation), registers no code name (nodes are spelled as
+    {!get_ident_within_code} spells them, without its registration), and calls no
+    [Staged_compilation] callback, printing [/* staged compilation */] in its place. The [.ll] dumps
+    {!optimize} writes show the same text, except that there a callback's output is printed and the
+    minted names are registered. *)
 
 val fragment_transfer :
   into_fragment:bool ->

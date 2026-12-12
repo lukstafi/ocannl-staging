@@ -15505,8 +15505,12 @@ let get_ident_within_code ?no_dots ?blacklist ?reserved_prefixes ?reserved llcs 
     Tn.update_code_name tn ident;
     ident
 
+(* How the public printers show a [Staged_compilation]: its text is its callback's output, and a
+   printer that called the callback would run code the renderer calls for the emitted text. *)
+let opaque_staged _callback = PPrint.string "/* staged compilation */"
+
 let to_doc_cstyle ?name ?static_indices () llc =
-  let ident_label = get_ident_within_code [| llc |] in
+  let ident_label = mint_idents [| llc |] in
   let open PPrint in
   let doc_ident la =
     let base = string (ident_label la) in
@@ -15595,7 +15599,7 @@ let to_doc_cstyle ?name ?static_indices () llc =
           ^^ brackets (pp_indices p.idcs)
           ^^ length_doc ^^ string " := " ^^ vec_result ^^ string ";")
     | Comment message -> string ("/* " ^ message ^ " */")
-    | Staged_compilation callback -> callback ()
+    | Staged_compilation callback -> opaque_staged callback
     | Set_local (id, llsc) ->
         let prec = Lazy.force id.tn.storage_prec in
         group (doc_local id ^^ string " := " ^^ doc_of_float prec llsc ^^ string ";")
@@ -15795,16 +15799,25 @@ let cd_doc_of_code ~(ident_label : Tn.t -> string) ~on_store ~staged =
 
 let to_doc ?name ?static_indices () llc =
   let doc_of_code =
+    cd_doc_of_code ~ident_label:(mint_idents [| llc |])
+      ~on_store:(fun _ _ -> ())
+      ~staged:opaque_staged
+  in
+  PPrint.(hardline ^^ nest 2 (function_header_doc ?name ?static_indices () ^^ doc_of_code llc))
+
+(* The [.ll] dumps [optimize] writes: {!to_doc}'s text, except that a [Staged_compilation] prints
+   its callback's output and the dump registers the code names it mints, so that in a run with dumps
+   [Tn.debug_name] names nodes as the dump does -- what the dumps have always done. *)
+let ll_dump_doc ~name ~static_indices llc =
+  let doc_of_code =
     cd_doc_of_code ~ident_label:(get_ident_within_code [| llc |])
       ~on_store:(fun _ _ -> ())
       ~staged:(fun callback -> callback ())
   in
-  PPrint.(hardline ^^ nest 2 (function_header_doc ?name ?static_indices () ^^ doc_of_code llc))
+  PPrint.(hardline ^^ nest 2 (function_header_doc ~name ~static_indices () ^^ doc_of_code llc))
 
 (* The source text a routine log prints above each store ([C_syntax]'s [# <debug>] line): every
-   store [llc] holds gets the line {!to_doc} prints for it. Nodes are spelled by {!mint_idents},
-   which registers no code name, so annotating leaves [Tn.debug_name] as the unannotated compile
-   leaves it. *)
+   store [llc] holds gets the line {!to_doc} prints for it. *)
 let annotate_store_sources llc =
   let text doc =
     let b = Buffer.create 100 in
@@ -15818,22 +15831,23 @@ let annotate_store_sources llc =
     | Set_from_vec p -> p.debug <- text doc
     | _ -> ()
   in
-  (* A [Staged_compilation] holds no store, and its callback is the renderer's to call: the emitted
-     text is the callback's output, so calling it here too would run it an extra time per
-     compile. *)
-  let staged _ = PPrint.empty in
   ignore
-    (cd_doc_of_code ~ident_label:(mint_idents [| llc |]) ~on_store ~staged llc : PPrint.document)
+    (cd_doc_of_code ~ident_label:(mint_idents [| llc |]) ~on_store ~staged:opaque_staged llc
+      : PPrint.document)
 
 let%diagn2_sexp optimize ?(blends_value_selects = false) ?(accum_prec = Fn.id)
     (input_ctx : optimize_ctx) ~unoptim_ll_source ~ll_source ~(name : string)
     (static_indices : Indexing.static_symbol list) (llc : t) : optimized =
-  Option.iter unoptim_ll_source ~f:(fun callback -> callback (to_doc ~name ~static_indices () llc));
+  Option.iter unoptim_ll_source ~f:(fun callback ->
+      callback (ll_dump_doc ~name ~static_indices llc));
   let result = optimize_proc ~blends_value_selects ~accum_prec input_ctx static_indices llc in
-  (* The routine log is the [debug] text's only reader, and it prints the text under the predicate
-     the renderer reads (gh-ocannl-2660: the text used to come from the [.ll] dump alone). *)
-  if Utils.debug_log_from_routines () then annotate_store_sources result.llc;
-  Option.iter ll_source ~f:(fun callback -> callback (to_doc ~name ~static_indices () result.llc));
+  (* The routine log is the [debug] text's only reader, and it prints the text under
+     [Utils.debug_log_from_routines ()] (gh-ocannl-2660: the text used to come from the [.ll] dump
+     alone). A run with dumps annotates too, as the dump always did: its lowering may be rendered
+     with logging switched on afterwards ([Context.lower] then [compile_lowered]). *)
+  if Utils.debug_log_from_routines () || Option.is_some ll_source then
+    annotate_store_sources result.llc;
+  Option.iter ll_source ~f:(fun callback -> callback (ll_dump_doc ~name ~static_indices result.llc));
   result
 
 let unroll_dims dims ~body =

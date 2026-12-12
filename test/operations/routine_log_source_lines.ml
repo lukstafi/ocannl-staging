@@ -5,13 +5,14 @@
    [Low_level.to_doc] as a side effect of printing, and [optimize] printed only for a requested
    [.ll] dump, so a logged run without dumps printed a bare [# ] above every store. [optimize] now
    annotates the stores in a stage of its own under the predicate the renderer logs under, and the
-   printers write nothing. The rule runs this with routine logging to stream files on and [.ll]
-   dumps off. The claims hold the same on every backend; the backend that ran is printed on
+   printers are pure. The rule runs this with routine logging to freshly cleaned stream files on and
+   [.ll] dumps off. The claims hold the same on every backend; the backend that ran is printed on
    stderr. *)
 
 open Base
 open Verdict.Claims
 module LL = Ir.Low_level
+module Tn = Ir.Tnode
 
 let backend_name = String.lowercase (Utils.get_global_arg ~arg_name:"backend" ~default:"")
 let n = 4
@@ -25,6 +26,20 @@ let debug_of = function
   | LL.Set { debug; _ } | LL.Set_dynamic { debug; _ } | LL.Set_from_vec { debug; _ } -> Some debug
   | _ -> None
 
+let stores llc =
+  let found = ref [] in
+  Ll_test.walk llc ~on_stmt:(fun s -> if Option.is_some (debug_of s) then found := s :: !found);
+  List.rev !found
+
+(* A [Staged_compilation] counting the calls of its callback. *)
+let counting_staged () =
+  let calls = ref 0 in
+  ( calls,
+    LL.Staged_compilation
+      (fun () ->
+        Int.incr calls;
+        PPrint.empty) )
+
 let () =
   Stdio.eprintf "routine_log_source_lines: backend %s (not part of the golden)\n%!" backend_name;
   p "the run logs its routines to stream files and requests no .ll dumps"
@@ -37,28 +52,29 @@ let () =
   let i = Ll_test.sym () in
   let at = Ll_test.iter i in
   let value = Ll_test.add (Ll_test.get a [| at |]) (Ll_test.c 1.) in
-  (* Both printers once overwrote a store's [debug] text: [to_doc] always, [to_doc_cstyle] where it
-     was non-empty. A seeded text survives neither unless printing writes nothing. *)
-  let seeded = Ll_test.set ~debug:"seeded" x [| at |] value in
-  let printed = Ll_test.loop_n i n seeded in
+  (* Both printers once wrote the code they printed: [to_doc] overwrote a store's [debug] text
+     always, [to_doc_cstyle] where it was non-empty, and both registered the code names they minted
+     and called [Staged_compilation] callbacks. Two nodes sharing a label mint disambiguated names;
+     registering one sets the node's [code_name], which [Tn.debug_name] then shows. *)
+  let twin_in = mk "rlsl_twin" and twin_out = mk "rlsl_twin" in
+  let seeded = Ll_test.set ~debug:"seeded" twin_out [| at |] (Ll_test.get twin_in [| at |]) in
+  let printed_calls, printed_staged = counting_staged () in
+  let printed = Ll_test.seq printed_staged (Ll_test.loop_n i n seeded) in
   ignore (render (LL.to_doc () printed) : string);
   ignore (render (LL.to_doc_cstyle () printed) : string);
   p "printing a program leaves its stores' debug text as it was"
     (Option.equal String.equal (debug_of seeded) (Some "seeded"));
+  p_none "printing a program registers a code name for neither twin" [ twin_in; twin_out ]
+    ~f:(fun tn -> Option.is_some tn.Tn.code_name);
+  p "printing a program calls no staged callback" (!printed_calls = 0);
   (* The emitted text of a [Staged_compilation] is its callback's output, called by the renderer;
      annotating the stores must not call it an extra time. *)
-  let calls = ref 0 in
-  let staged =
-    LL.Staged_compilation
-      (fun () ->
-        Int.incr calls;
-        PPrint.empty)
-  in
+  let optimized_calls, optimized_staged = counting_staged () in
   ignore
     (Ll_test.optimize ~materialized:[ a; x ] ~name:"rlsl_staged"
-       (Ll_test.seq staged (Ll_test.loop_n i n (Ll_test.set_at x at value)))
+       (Ll_test.seq optimized_staged (Ll_test.loop_n i n (Ll_test.set_at x at value)))
       : LL.optimized);
-  p "optimizing under routine logging leaves a staged callback uncalled" (!calls = 0);
+  p "optimizing under routine logging leaves a staged callback uncalled" (!optimized_calls = 0);
   let name = "rlsl_shift" in
   let o =
     Ll_test.optimize ~materialized:[ a; x ] ~name (Ll_test.loop_n i n (Ll_test.set_at x at value))
@@ -71,8 +87,8 @@ let () =
   p_all2 "the logged routine computes its values" values
     (Array.map av ~f:(fun v -> v +. 1.))
     ~f:Float.equal;
-  (* The stream files are named after the stream that ran the routine:
-     [<backend>-<ordinal>-<id>]. *)
+  (* The stream files are named after the stream that ran the routine: [<backend>-<ordinal>-<id>].
+     The rule cleans the log directory on startup, so they hold this run's lines alone. *)
   let dir = Utils.log_files_dir () in
   let stream_lines =
     Stdlib.Sys.readdir dir |> Array.to_list
@@ -90,9 +106,12 @@ let () =
             let rest = String.strip rest in
             if String.is_prefix rest ~prefix:"local " then None else Some rest))
   in
-  (* The dump may lay a short loop out on one line, so a store's text is a part of it, not a line.
-     The claim needs at least one source line: the routine's one store logs on every iteration. *)
-  let dump = render (LL.to_doc ~name () o.LL.llc) in
-  p_all "every store's source line is non-empty and is its text in the optimized code's dump"
-    sources ~f:(fun source ->
-      (not (String.is_empty source)) && String.is_substring dump ~substring:source)
+  (* The optimized routine keeps its one store, which runs once per iteration; its source line is
+     the whole statement the dump prints for it. *)
+  let statements =
+    List.map (stores o.LL.llc) ~f:(fun store -> String.strip (render (LL.to_doc () store)))
+  in
+  p "the log prints one source line per iteration of the routine's one store"
+    (List.length statements = 1 && List.length sources = n);
+  p_all "every store's source line is the statement the optimized code's dump prints" sources
+    ~f:(fun source -> List.mem statements source ~equal:String.equal)

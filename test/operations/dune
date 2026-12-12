@@ -15742,6 +15742,7 @@
     "--ocannl_debug_log_to_stream_files=true"
     "--ocannl_output_debug_files_in_build_directory=false"
     "--ocannl_log_main_domain_to_stdout=false"
+    "--ocannl_clean_up_log_files_on_startup=true"
     "--ocannl_log_file_stem=routine_log_source_lines"
     "--ocannl_build_files_prefix=routine_log_source_lines"))))
 
