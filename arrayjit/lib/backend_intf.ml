@@ -335,12 +335,13 @@ type mp_residency_limits = {
 (** Physical per-multiprocessor (SM / WGP / CU) workgroup-residency geometry (gh-ocannl-2518): the
     multiprocessor count, resident thread slots per multiprocessor, optional hardware
     blocks-per-multiprocessor cap, optional physical warp/wavefront width (falling back to
-    [simdgroup_width] when omitted), shared-memory capacity per multiprocessor in bytes, and
-    per-block driver/hardware shared-memory reservation in bytes (CUDA
-    [reserved_shared_memory_per_block], 0 on HIP), all in the same hardware unit (SM on CUDA, WGP on
-    RDNA3/4 wave32 HIP, CU on CDNA wave64 HIP). Distinct from the [Untimed] cost-model advisories
-    ([multiprocessors], [max_resident_threads], [workgroup_bytes_per_multiprocessor]), which may be
-    unset or overridden for ranking calibration without altering the seed space. *)
+    [simdgroup_width] when omitted; also the lane group the ranking score's memory-transaction count
+    takes, gh-ocannl-2567), shared-memory capacity per multiprocessor in bytes, and per-block
+    driver/hardware shared-memory reservation in bytes (CUDA [reserved_shared_memory_per_block], 0
+    on HIP), all in the same hardware unit (SM on CUDA, WGP on RDNA3/4 wave32 HIP, CU on CDNA wave64
+    HIP). Distinct from the [Untimed] cost-model advisories ([multiprocessors],
+    [max_resident_threads], [workgroup_bytes_per_multiprocessor]), which may be unset or overridden
+    for ranking calibration without altering the seed space. *)
 
 type hip_device_residency_query = {
   hip_gcn_arch_name : string;
@@ -641,14 +642,14 @@ type hardware_limits = {
   transaction_rate : float option; [@sexp.option]
       (** [Untimed]: how many excess 32-byte memory sectors a device serves per second -- the rate
           of the ranking score's memory-transaction term (gh-ocannl-1600,
-          {!Ir.Cost_model.memory_transactions}): per launch block (its lane groups of
-          {!field-simdgroup_width} lanes sharing what L1 serves), the sectors a global access
-          touches beyond the compact count for the same distinct bytes, at the access's own context
-          fill, added to the compute leg. What orders a layout whose lanes read contiguous cells
-          against a twin whose lanes stride. A FITTED constant ([benchmarks/gh1600_txn_fit.py]), per
-          device class. Overridable by config [model_transaction_rate]; [None] where unmeasured,
-          which adds no term and keeps the coalesced layouts out of [model_default]'s candidate set.
-          Same readers and same cache identity as {!field-cache_capacity_bytes}. *)
+          {!Ir.Cost_model.memory_transactions}): per launch block (its lane groups of wavefront
+          lanes, gh-ocannl-2567, sharing what L1 serves), the sectors a global access touches beyond
+          the compact count for the same distinct bytes, at the access's own context fill, added to
+          the compute leg. What orders a layout whose lanes read contiguous cells against a twin
+          whose lanes stride. A FITTED constant ([benchmarks/gh1600_txn_fit.py]), per device class.
+          Overridable by config [model_transaction_rate]; [None] where unmeasured, which adds no
+          term and keeps the coalesced layouts out of [model_default]'s candidate set. Same readers
+          and same cache identity as {!field-cache_capacity_bytes}. *)
   workgroup_bytes_per_multiprocessor : int option; [@sexp.option]
       (** [Untimed]: the workgroup-shared memory one multiprocessor (SM / WGP) holds for all its
           resident blocks -- the capacity of the ranking score's occupancy factor (gh-ocannl-1600,
@@ -773,12 +774,13 @@ type hardware_limits = {
   simdgroup_width : int option;
       (** The SIMD-group (warp) width the backend's warp-shuffle renderings assume -- its [C_syntax]
           configuration's [warp_size]: 32 on Metal, CUDA and HIP (whose shuffles pass an explicit
-          width of 32). [None] where kernels render no shuffles (the C backends). The default GPU
-          schedule retypes a cooperative lane reduction only at a multiple of this width, at most
-          [lane_all_reduce_simdgroups] of them (gh-ocannl-1124, gh-ocannl-1168). Where a
-          {!field-transaction_rate} is set, also the execution width the memory-transaction count
-          groups lanes by (gh-ocannl-1600): a backend sets that rate only on parts that execute this
-          width (HIP: the RDNA wave32 parts). *)
+          width of 32, wave64 CDNA parts included). [None] where kernels render no shuffles (the C
+          backends). The default GPU schedule retypes a cooperative lane reduction only at a
+          multiple of this width, at most [lane_all_reduce_simdgroups] of them (gh-ocannl-1124,
+          gh-ocannl-1168). Not the hardware wavefront: the memory-transaction count
+          ({!field-transaction_rate}) groups lanes by {!field-workgroup_residency}'s per-device
+          [mp_warp_size] where its entries agree, by this width otherwise (gh-ocannl-2567,
+          [Autotune.pricing_wavefront]), and counts nothing where this is [None]. *)
   lane_scalar_recompute_cheap : bool;
       (** Device economics (gh-ocannl-1124): whether scalar work every lane of a lane geometry
           recomputes redundantly -- the per-pair preamble a lane nest repeats in each of its lanes

@@ -2492,7 +2492,10 @@ extern "C" __global__ void ocannl_timing_phase(unsigned int* ids) {
                H.Device.get_attributes (H.Device.get ~ordinal))
          in
          let min_over f = Array.map attrs ~f |> Array.min_elt ~compare:Int.compare in
-         (* The wavefront the shuffles assume: 32 lanes. *)
+         (* The lane group the shuffles assume: 32 lanes, wave64 CDNA parts included (their shuffles
+            pass an explicit width of 32), so [simdgroup_width] and the rates fitted on wave32 parts
+            read it. The hardware wavefront the ranking score's residency and transaction count read
+            is per device: [workgroup_residency]'s [mp_warp_size] (gh-ocannl-2567). *)
          let wave = 32 in
          let rates =
            Hip_limits.ranking_rates ~wave

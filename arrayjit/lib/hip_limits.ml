@@ -71,12 +71,12 @@ let ranking_rates ~wave devices =
        (benchmarks/gh1600_txn_fit.py) on the gh-ocannl-1479 cells on the unified gfx1151 (minix,
        2026-10-26, 630016bd): the qkv and outproj kernels carry no excess (a lane's innermost run is
        one footprint), the weight gradient's agreement rises 50 -> 75% at rates up to 2e11 and falls
-       back above. Only under all_rdna_wave32 (the count groups lanes by the 32-wide simdgroup,
-       which a CDNA wave64 part does not execute). Since the count takes a block's lane groups
-       together, no candidate at the gh-ocannl-1479 cells on discrete RX 7700S (tuf) carries excess,
-       so 1e11 is inert there while opening model_default's coalesced menu beside the occupancy
-       capacity and copy rate below. Mixed integrated+discrete hosts stay None alongside the staging
-       rates below. Overridable by model_transaction_rate. *)
+       back above. Only under all_rdna_wave32 (the fit is the 32-lane wavefront's; a CDNA wave64
+       part's count groups its 64-lane wavefront, gh-ocannl-2567, unmeasured). Since the count takes
+       a block's lane groups together, no candidate at the gh-ocannl-1479 cells on discrete RX 7700S
+       (tuf) carries excess, so 1e11 is inert there while opening model_default's coalesced menu
+       beside the occupancy capacity and copy rate below. Mixed integrated+discrete hosts stay None
+       alongside the staging rates below. Overridable by model_transaction_rate. *)
     sector_rate = (if (all_integrated || all_discrete) && rdna_wave32 then Some 1.0e11 else None);
     (* gh-ocannl-1600: the occupancy factor's capacity, physical: 128 KiB of LDS per WGP (the unit
        multiprocessor_count counts) on the RDNA wave32 parts. With it the deep-K coalesced leaves
