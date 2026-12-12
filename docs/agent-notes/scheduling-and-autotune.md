@@ -2381,13 +2381,14 @@ files.
   pass `--ocannl_tune_inline_flips=N`, which `benchmarks/orchestrate.py` does per cell with
   `--cell-flag tune_inline_flips=N`. **The fingerprint compares values, against the built-in
   default** (gh-ocannl-1272): a `Search_shaping` key renders only when its resolved value, parsed
-  as its read sites parse it (`Utils.config_key_defaults` registers each default with its kind),
+  as its read sites parse it (the registry records each default with its kind),
   differs from that default, so `autotune_keep_fraction=1` against the read site's `"1."` keys
   nothing, while a profile's non-default value renders exactly as a statement of it would. An
   `auto` lane mode is resolved per device (`Schedule.resolve_search_shaping_value`, passed by
   `tune` once `limits` is known), so an explicit mode equal to `auto`'s pick is also the default.
-  A new `Search_shaping` key needs a `config_key_defaults` row (the `config_class_fingerprint`
-  test fails without one) and is read only through its kind's typed getter (`Utils.registered_int`
+  A new `Search_shaping` key is registered with its kind and default (the `Search_shaping_keys`
+  group of `Utils.config_key_registry` takes no key without one) and is read only through its
+  kind's typed getter (`Utils.registered_int`
   and siblings, gh-ocannl-1332): the getter owns the default and refuses text the kind does not
   parse with `Utils.Invalid_config_value` naming the key (`autotune_rounds=two` used to run as 2),
   `test_config_consistency` fails any other read, and a keyword's modes are its read site's
@@ -3217,7 +3218,7 @@ files.
   to the submission's own variation or to outside stalls would require a separate control.
   `Bench_harness.kernel_timing_legend` marks the Metal isolated table as screening-grade.
   **The objective is a cache-key component** (`Schedule_cache.key_components`' `timing`, classified
-  `Keyed "timing"`), which is the one place this differs from its `autotune_*` neighbours: those
+  `Keyed Timing`), which is the one place this differs from its `autotune_*` neighbours: those
   change how carefully the SAME quantity is measured, so either process's winner answers the
   other's question, whereas an isolated-crowned entry answers a question a queued search did not
   ask — and, left unkeyed, a warm cache would replay isolated winners forever and defeat the

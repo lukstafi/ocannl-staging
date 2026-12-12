@@ -809,7 +809,7 @@
 # backends (gh-ocannl-530). Runs under different regimes therefore keep separate entries and can
 # share one directory; flipping any of those knobs re-tunes rather than replaying a winner
 # crowned elsewhere. Which key belongs to which component is recorded key by key in
-# `Utils.config_key_classification` and checked by `test/operations/digest_completeness`.
+# `Utils.config_key_registry`, whose groups are typed by their class.
 # Relative paths resolve against the working directory.
 # The same directory holds `Train.tune_placements`' placement-decision store (gh-ocannl-786):
 # which arm shipped and which inline flips the refinement accepted, keyed by the decision
