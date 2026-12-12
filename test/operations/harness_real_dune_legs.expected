@@ -16,6 +16,7 @@ tools/test-ci-shard.sh
 tools/test-ci-times.sh
 tools/test-compare-bounded-outcomes.sh
 tools/test-device-memory-load.sh
+tools/test-draw-pins-diff.sh
 tools/test-fmt-check.sh
 tools/test-harness-legs-alone.sh
 tools/test-isolated-apt.sh

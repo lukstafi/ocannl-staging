@@ -165,6 +165,11 @@ tools/test-device-memory-load.sh	tools/device-memory-load.py	declares	-
 tools/test-device-memory-load.sh	tools/device-memory-load.sh
 tools/test-device-memory-load.sh	tools/opam-env.sh
 tools/test-device-memory-load.sh	tools/test-device-memory-load.sh
+tools/test-draw-pins-diff.sh	scripts/harness-support.sh
+tools/test-draw-pins-diff.sh	tools/credential-env.sh
+tools/test-draw-pins-diff.sh	tools/draw-pins-diff.sh
+tools/test-draw-pins-diff.sh	tools/opam-env.sh
+tools/test-draw-pins-diff.sh	tools/test-draw-pins-diff.sh
 tools/test-fmt-check.sh	.ocamlformat
 tools/test-fmt-check.sh	scripts/harness-support.sh
 tools/test-fmt-check.sh	tools/credential-env.sh

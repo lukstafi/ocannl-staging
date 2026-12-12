@@ -2389,7 +2389,7 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   environment is applied, since a switch's environment updates could set one too:
   `tools/test-run.sh` scrubs at startup and again in `select_dune` after sourcing
   `tools/opam-env.sh`; `tools/promote.sh` and `tools/dune-quiet.sh` after their own opam-env
-  fallback; `tools/api-drift.sh` and `tools/ppx-output-diff.sh` at startup; `tools/ci-shard.sh` in the subshells of its `dune show`
+  fallback; `tools/api-drift.sh`, `tools/ppx-output-diff.sh` and `tools/draw-pins-diff.sh` at startup; `tools/ci-shard.sh` in the subshells of its `dune show`
   calls; `tools/fmt-check.sh` at startup and inside each `opam exec` of its default command (the
   formatter, then the scans); `tools/sweep.sh` starts
   every leg's dune as `opam exec -- sh -c <scrub; exec "$@"> dune ...` (`switch_dune_cmd`), in the
