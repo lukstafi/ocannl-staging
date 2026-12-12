@@ -690,7 +690,6 @@ let raw_entries =
         "[scanner-refusal:fc3ef3788212f2d1f5a9d9a46be3ca38] keys classified more";
         "[scanner-refusal:dc9995a5d5b80370dc90971d3fd019df] no cache-identity classification";
         "[scanner-refusal:a385ae718c8af3ab39a45701b75fda4d] Utils.known_config_keys";
-        "[scanner-refusal:14b02d2180d3814d6746acd827aecbc3] classifications claim cache-key";
         "[scanner-refusal:8109160f59717560ff5e6f7251a6a2b2] cache-key components no";
         "[scanner-refusal:1825a277ba0eda3313fbe079e465c15d] but classified code-borne";
         "[scanner-refusal:3a04e06161978f8255007c739f6806a5] Autotune.tune's";
@@ -1543,9 +1542,6 @@ let raw_catalogue_only : (string * string) list =
     ( "digest_completeness.ml:a385ae718c8af3ab39a45701b75fda4d",
       "decided by two library constants, `Utils.config_key_classification` against \
        `Utils.known_config_keys`" );
-    ( "digest_completeness.ml:14b02d2180d3814d6746acd827aecbc3",
-      "decided by two library constants, `Utils.config_key_classification` against \
-       `Schedule_cache.key_components`" );
     ( "digest_completeness.ml:8109160f59717560ff5e6f7251a6a2b2",
       "decided by two library constants, `Schedule_cache.key_components` against \
        `Utils.config_key_classification`" );

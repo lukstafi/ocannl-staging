@@ -53,6 +53,14 @@ val accessed_global_args : String.t Hash_set.t
 val known_config_keys : (String.t, String.comparator_witness) Set.t
 (** Every recognized configuration key; a source naming any other key is warned about. *)
 
+(** The named components of a schedule-cache key, declared in the order [Ir.Schedule_cache]
+    concatenates them. *)
+type key_component = Digest | Backend | Numerics | Codegen | Pool | Device | Timing
+[@@deriving equal, sexp_of, enumerate]
+
+val key_component_name : key_component -> string
+(** The component's name as reports print it, such as ["codegen"]. *)
+
 (** What a configuration key does to the identity a compilation cache keys on. *)
 type config_key_class =
   | Aggregate
@@ -62,10 +70,9 @@ type config_key_class =
       (** Changes the lowered code or its placements, hence the canonical digest
           ([Ir.Schedule_cache.digest], the ["digest"] key component) that every cache key starts
           with. Nothing to add: the code {e is} the identity. *)
-  | Keyed of string
-      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this named
-          component of [Ir.Schedule_cache.key_components]. This is the class gh-ocannl-568 was an
-          omission from. *)
+  | Keyed of key_component
+      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this
+          component of the cache key. This is the class gh-ocannl-568 was an omission from. *)
   | Search_shaping
       (** Shapes which schedule a search proposes, times or crowns, but not what a crowned one means
           or how fast it then runs: a saved schedule carries its own ops and replay re-derives

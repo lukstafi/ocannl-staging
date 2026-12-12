@@ -440,12 +440,11 @@ val objective_tag : unit -> string
     rather than restating a default that could drift. An unknown spelling passes through: the
     setting is validated where it is acted on, and this only has to keep unlike regimes apart. *)
 
-val key_components : string list
-(** The named components a {!cache_key} is built from, in order: ["digest"], ["backend"],
-    ["numerics"], ["codegen"], ["pool"], ["device"], ["timing"]. The list drives {!cache_key} rather
-    than describing it, so it is a complete and current enumeration of the cache's identity — which
-    is what the digest-completeness registry classifies configuration keys against (gh-ocannl-572,
-    [test/operations/digest_completeness]). *)
+val key_components : Utils.key_component list
+(** The components a {!cache_key} is built from, in order: [Utils.all_of_key_component] -- [Digest],
+    [Backend], [Numerics], [Codegen], [Pool], [Device], [Timing]. {!cache_key} renders each by an
+    exhaustive match, so a configuration key's [Utils.Keyed] class names a component that exists by
+    construction (gh-ocannl-572). *)
 
 val cache_key :
   ?objective:string ->
@@ -488,10 +487,10 @@ val cache_key_components :
   facts:Backend_intf.backend_facts ->
   canonical ->
   backend:string ->
-  (string * string) list option
-(** {!cache_key}'s components, each under its {!key_components} name and in that order, an empty
-    rendering (the [pool] component on a GPU backend) included: what {!cache_key} joins. For a check
-    that a configuration flip moves the component its classification names
+  (Utils.key_component * string) list option
+(** {!cache_key}'s components, each under its {!key_components} constructor and in that order, an
+    empty rendering (the [pool] component on a GPU backend) included: what {!cache_key} joins. For a
+    check that a configuration flip moves the component its classification names
     ([test/operations/cache_key_agreement], gh-ocannl-596). *)
 
 val cache_regime_version : int

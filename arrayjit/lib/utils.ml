@@ -278,6 +278,12 @@ let known_config_keys =
 
 (** {2 Cache-identity classification of the configuration keys (gh-ocannl-572)} *)
 
+(* The order is the cache key's: [Ir.Schedule_cache.key_components] is [all_of_key_component]. *)
+type key_component = Digest | Backend | Numerics | Codegen | Pool | Device | Timing
+[@@deriving equal, sexp_of, enumerate]
+
+let key_component_name c = String.lowercase (Sexp.to_string (sexp_of_key_component c))
+
 (** What a configuration key does to the identity a compilation cache keys on. A cache replays a
     schedule crowned by an earlier process onto freshly lowered code, and the only thing between
     "replay" and "replay from another regime" is that identity: gh-ocannl-568 measured a
@@ -293,10 +299,9 @@ type config_key_class =
       (** Changes the lowered code or its placements, hence the canonical digest
           ([Ir.Schedule_cache.digest], the ["digest"] key component) that every cache key starts
           with. Nothing to add: the code {e is} the identity. *)
-  | Keyed of string
-      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this named
-          component of [Ir.Schedule_cache.key_components]. This is the class gh-ocannl-568 was an
-          omission from. *)
+  | Keyed of key_component
+      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this
+          component of the cache key. This is the class gh-ocannl-568 was an omission from. *)
   | Search_shaping
       (** Shapes which schedule a search proposes, times or crowns, but not what a crowned one means
           or how fast it then runs: a saved schedule carries its own ops and replay re-derives
@@ -363,18 +368,18 @@ let config_key_classification : (config_key_class * string * string list) list =
       "it decides a tensor node's placement class, which the canonical digest carries: identical \
        code over [Local] scratch and over an [On_device] buffer generates different kernels",
       [ "stack_threshold_in_bytes" ] );
-    ( Keyed "backend",
+    ( Keyed Backend,
       "it decides which backend compiles, and the backend name is that component",
       [ "backend" ] );
-    ( Keyed "numerics",
+    ( Keyed Numerics,
       "the numerics policy is consulted at codegen and by the autotune tile-shape choice, never in \
        the lowered code (gh-ocannl-568)",
       [ "tf32_matmuls"; "narrow_compute_f32"; "fp16_arithmetic"; "bf16_arithmetic" ] );
-    ( Keyed "pool",
+    ( Keyed Pool,
       "it decides the worker pool timings execute on, and CPU crowns do not transfer across pools \
        (gh-ocannl-530)",
       [ "cc_pool_core_class" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a cc-backend codegen knob: rendering or compiling a kernel reads it, after the lowered code \
        the digest names",
       [
@@ -393,7 +398,7 @@ let config_key_classification : (config_key_class * string * string list) list =
         "cc_grid_private_bytes_cap";
         "cc_grid_min_updates";
       ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a codegen knob whose effect is not a property of the lowered code. The two debug gates bite \
        only at log_level > 1, so what the tag hashes is the effective predicates -- \
        [Utils.debug_log_from_routines], which rewrites the kernel and disables the parallel-grid, \
@@ -414,44 +419,44 @@ let config_key_classification : (config_key_class * string * string list) list =
         "output_debug_files_in_build_directory";
         "prefer_backend_uniformity";
       ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a cc-backend debug check rendered into the kernel (gh-ocannl-1867): the lane operand of a \
        packed-uniform lane extract is bound-checked at run time, aborting past the block, so the \
        kernel's text and its cost change after the lowered code the digest names; cc's tag carries \
        it as a component when on. The GPU backends render no check, and their compile only says so \
        once on stderr (gh-ocannl-1990), which changes no kernel and so moves no GPU tag",
       [ "debug_check_lane_bounds" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a GPU compile knob (gh-ocannl-1710, gh-ocannl-1779): it picks nvrtc's or hiprtc's math \
        switches -- and on CUDA the f32 tanh and half function spellings -- when a kernel is \
        rendered and compiled, after the lowered code the digest names; the backend's tag carries \
        the math regime as a component derived from those switches",
       [ "cuda_fast_math"; "hip_fast_math" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a HIP diagnostic compile knob (gh-ocannl-2344): whitespace-separated flags appended to \
        every hiprtc compile after the backend's math, target and debug switches, so compiler-flag \
        A/B experiments need no source edit; the HIP tag carries the parsed options (and any \
        contraction pin they flip) as components",
       [ "hip_extra_compile_options" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a Metal compile knob (gh-ocannl-2406): when off, the Metal kernel header emits [#pragma \
        STDC FP_CONTRACT OFF], pinning floating-point contraction off and rendering a [Tile_mma] \
        fallback unfused, after the lowered code the digest names; Metal's tag carries the \
        contraction regime and [mma-fallback-unfused] as components derived from the pin",
       [ "metal_fp_contract" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a CUDA compile knob (gh-ocannl-1705): it picks the nvrtc target arch, the floor that ships \
        or the device's own, when a kernel is compiled, after the lowered code the digest names; \
        the CUDA tag carries the native target as a component",
       [ "cuda_ptx_target" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "it changes the emitted code or the mechanics a search measures in, without being a property \
        of the lowered code: an aliasing candidate's kernel parameter drops its [restrict] \
        qualifier (the liveness planner may overlap its bytes, gh-ocannl-489), and GPU graph \
        capture fires only for multi-segment routines, so it moves a fissioned candidate's launch \
        overhead relative to a whole-routine one",
       [ "buffer_aliasing"; "gpu_graph_capture" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "it rewrites a GPU routine's kernel list after the transform that produced it -- the zeros \
        it launches and the accumulations they fed (gh-ocannl-1257) -- so it is not a property of \
        the lowered code the digest names, and a search times every candidate in the form it ships \
@@ -491,14 +496,14 @@ let config_key_classification : (config_key_class * string * string list) list =
         "gpu_default_split_reduce_min_serial";
         "gpu_default_reduction_sink";
       ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a numerics gate on the seeded untuned plan (gh-ocannl-1405): it admits narrow-storage \
        sites, and a sunk narrow reduction rounds to storage once where the default rounds every \
        step, so a winner crowned from that plan is not the default regime's answer and must not \
        replay under it; AGENTS.md's numerics-gate rule. Hashed into the codegen tag on CUDA and \
        HIP, where the plan runs, when on",
       [ "gpu_default_seed_narrow_storage" ] );
-    ( Keyed "codegen",
+    ( Keyed Codegen,
       "a numerics gate on the untimed seeded model's tensorized matmul candidates \
        (gh-ocannl-1663), whose reduction can round differently from the scalar seed. The policy \
        enters the CUDA/HIP cache identity when off, preserving existing keys at the default",
@@ -535,7 +540,7 @@ let config_key_classification : (config_key_class * string * string list) list =
        incomplete measurement set must not become every later call's answer, the rule that keeps a \
        contended search out of the cache",
       [ "autotune_budget_seconds" ] );
-    ( Keyed "timing",
+    ( Keyed Timing,
       "it picks the OBJECTIVE a candidate is timed against -- the latency of a lone dispatch, or \
        what the kernel sustains under queue depth -- and the two crown different candidates, \
        measured (gh-ocannl-755). Not Search_shaping, which is where it started and where the \

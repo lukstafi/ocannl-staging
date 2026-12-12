@@ -9,13 +9,12 @@
    does for documentation and registration:
 
    - every known config key is classified in [Utils.config_key_classification] (a new key with no
-   classification fails here, which is the forcing function), - a classification that claims a
-   cache-key component names one that exists — the components are enumerated by
-   [Schedule_cache.key_components], which drives [cache_key] itself, so the enumeration cannot go
-   stale, - every component other than the digest is claimed by at least one key, so a component
-   cannot quietly become vestigial, - and no key READ AT CODEGEN is classified as code-borne: those
-   reads happen after the lowered code the digest names, so they cannot reach it — which is exactly
-   how gh-ocannl-568 happened.
+   classification fails here, which is the forcing function), - every component of
+   [Schedule_cache.key_components] other than the digest and the device is claimed by at least one
+   key, so a component cannot quietly become vestigial (that a claimed component exists is the type
+   of [Utils.Keyed]), - and no key READ AT CODEGEN is classified as code-borne: those reads happen
+   after the lowered code the digest names, so they cannot reach it — which is exactly how
+   gh-ocannl-568 happened.
 
    The exemptions (search-shaping, placement-shaping, untimed-model and execution-neutral) are
    deliberately not machine-checkable: they are the reviewable text the issue asks for, printed
@@ -138,7 +137,7 @@ let reached_unread_exemptions =
 let class_name : Utils.config_key_class -> string = function
   | Utils.Aggregate -> "aggregate"
   | Utils.Code_borne -> "code-borne (digest)"
-  | Utils.Keyed component -> "keyed: " ^ component
+  | Utils.Keyed component -> "keyed: " ^ Utils.key_component_name component
   | Utils.Search_shaping -> "search-shaping"
   | Utils.Placement_shaping -> "placement-shaping"
   | Utils.Untimed_model -> "untimed-model"
@@ -185,27 +184,26 @@ let () =
     fail
       (Printf.sprintf "classified keys that are not in Utils.known_config_keys: %s"
          (listing unknown));
-  (* 2. Claimed components exist. The lowered digest and concrete device/toolchain identity are
-     facts, not config keys; every other component must be claimed by configuration. *)
-  let components = Set.of_list (module String) SC.key_components in
+  (* 2. Every component is claimed. That a claimed component exists is [Utils.Keyed]'s type; that
+     each is claimed is not, since a variant does not force its constructors to be used. The lowered
+     digest and concrete device/toolchain identity are facts, not config keys; every other component
+     must be claimed by configuration. *)
   let claimed =
     List.filter_map Utils.config_key_classification ~f:(function
       | Utils.Keyed component, _, _ -> Some component
       | _ -> None)
-    |> Set.of_list (module String)
   in
-  let missing_components = Set.diff claimed components in
-  if not (Set.is_empty missing_components) then
-    fail
-      (Printf.sprintf "classifications claim cache-key components that do not exist: %s"
-         (listing missing_components));
-  let unclaimed = Set.diff (Set.remove (Set.remove components "digest") "device") claimed in
-  if not (Set.is_empty unclaimed) then
+  let unclaimed =
+    List.filter SC.key_components ~f:(fun c ->
+        (not (List.mem [ Utils.Digest; Utils.Device ] c ~equal:Utils.equal_key_component))
+        && not (List.mem claimed c ~equal:Utils.equal_key_component))
+  in
+  if not (List.is_empty unclaimed) then
     fail
       (Printf.sprintf
          "cache-key components no key is classified against: %s -- either a key belongs there or \
           the component is dead weight"
-         (listing unclaimed));
+         (String.concat ~sep:", " (List.map unclaimed ~f:Utils.key_component_name)));
   (* 3. A key read at codegen cannot be code-borne. *)
   let codegen_read =
     List.filter_map by_file ~f:(fun (basename, keys) ->
@@ -285,7 +283,7 @@ let () =
      census counts both spellings of a read, [get_global_arg] call sites and [Utils.settings]
      fields, so a settings-borne key cannot slip past check 3 (Codex P2 on PR #337). *)
   printf "Cache-key components (Schedule_cache.key_components): %s\n"
-    (String.concat ~sep:", " SC.key_components);
+    (String.concat ~sep:", " (List.map SC.key_components ~f:Utils.key_component_name));
   (* Which keys, not how many: the tags below are the census, and its size is a tally every PR
      adding a codegen-read key moved (gh-ocannl-1046). The count goes to stderr, and the floor under
      it is asserted with check 3 below. *)
