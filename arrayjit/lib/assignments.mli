@@ -266,7 +266,26 @@ val limit_constant_fill_size : unit -> int
     and a longer literal is host data. Raises [Utils.Invalid_config_value] when the setting is not
     an integer. *)
 
+type aliases_marked
+(** Code that {!mark_aliases} has passed over: the input {!lower_marked} requires, so lowering
+    cannot run on code whose slices were not marked. *)
+
+val mark_aliases : t -> aliases_marked
+(** The alias-marking stage of lowering (gh-ocannl-293): for each [Fetch] of a [Slice] that
+    {!slice_alias_eligible} admits, marks the fetched node as an alias of the sliced parent
+    ([Tn.set_alias_of]) and declares the parent's [On_device] intent. Both marks are global on the
+    nodes, not scoped to a lineage, and idempotent across re-lowerings. Eligibility forces the
+    nodes' shapes, so shape inference must be complete. *)
+
+val lower_marked : ?static_indices:Indexing.static_symbol list -> aliases_marked -> Low_level.t
+(** The lowering stage after {!mark_aliases}: an access to a node marked as an alias reads or writes
+    its parent at the slice's index, and the [Slice] fetch defining it lowers to no code; an
+    unmarked [Slice] fetch lowers to a copy loop. *)
+
 val to_low_level : ?static_indices:Indexing.static_symbol list -> t -> Low_level.t
+(** [lower_marked ?static_indices (mark_aliases code)]: the two stages {!lower} runs, so a caller
+    that only renders the result (as [Tensor.to_doc ~with_low_level:true] does) still commits the
+    alias marks. *)
 
 val to_doc :
   ?name:string -> ?static_indices:Indexing.static_symbol list -> unit -> t -> PPrint.document
