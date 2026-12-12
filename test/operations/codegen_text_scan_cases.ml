@@ -2105,6 +2105,7 @@ module Pure = struct
 end|}
       );
       ("Pure", {|let delta ctx o = Context.link_delta ~as_written:true ctx o [ o ]|});
+      ("Run_kit", {|let run routines = Bench_harness.time_shipped_kernels routines|});
       ( "Asm_kit",
         {|let compile ~src = Sys.command (Context.Cc_backend.compiler_command () ^ " " ^ src)|} );
     ]
@@ -2125,7 +2126,8 @@ let exec_frontier_expected =
    Ll_wrap.run [through Ll_test.run]; Mod_harness_alias.Saved.execute [through Ll_test.execute]; \
    Mod_harness_alias.Saved.link [through Ll_test.link]; Mod_harness_alias.Saved.run [through \
    Ll_test.run]; Mod_internal_capture.execute [staged callback]; Mod_nested_capture.execute \
-   [staged callback]; Rebind_cycle.a [through Rebind_cycle.b]; Rebind_cycle.b [staged callback]"
+   [staged callback]; Rebind_cycle.a [through Rebind_cycle.b]; Rebind_cycle.b [staged callback]; \
+   Run_kit.run [through Bench_harness.time_shipped_kernels]"
 
 let exec_cases =
   [
@@ -2454,6 +2456,20 @@ let _ = compile (LL.Staged_compilation (fun () -> assert false))|},
 open Autotune.Context_driver
 let llc = LL.Staged_compilation (fun () -> PPrint.string "sk_staged[0] = 2.0f;")
 let _ = compile ~lowered_transform:(fun o -> [ { o with llc } ]) ctx comp bindings|},
+      "staged callback" );
+    (* The sealed driver executes through [dispatch]: it has no [run] to supply or to shadow. *)
+    ( "opening Autotune.Context_driver does not make a test's own run an entry",
+      {|let run _ = ()
+let _ = run (LL.Staged_compilation (fun () -> assert false))
+let _ = let open Autotune.Context_driver in run (routine_id r)|},
+      "none" );
+    ( "opening Autotune.Context_driver keeps an opened support module's run",
+      {|let kernels = let open Run_kit in let open Autotune.Context_driver in run routines|},
+      "through Run_kit.run" );
+    ( "Autotune.Context_driver.dispatch under an open qualifies a staged callback",
+      {|open Autotune.Context_driver
+let llc = LL.Staged_compilation (fun () -> PPrint.string "sk_staged[0] = 2.0f;")
+let _ = dispatch ctx routine|},
       "staged callback" );
     ( "a support helper capturing an earlier compiler binding before rebinding keeps reach",
       {|let llc = LL.Staged_compilation (fun () -> PPrint.string "sk_staged[0] = 2.0f;")
