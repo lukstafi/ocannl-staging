@@ -1016,6 +1016,12 @@ type link_delta = Ir.Backend_intf.link_delta = {
   ld_liveness_planned : bool;
 }
 [@@deriving sexp_of, equal]
+(** {!type:Ir.Backend_intf.link_delta}, restated with its fields so the [ld_*] labels are
+    [Context]'s own: a caller of {!val:link_delta} reads, builds and matches the record without
+    naming [Ir.Backend_intf] (e.g. [d.Context.ld_working_bytes]). A bare abbreviation would drop
+    those labels; keeping them outweighs de-duplicating the field list (gh-ocannl-2828). [equal] is
+    derived here, not at the definition, because only [Context]'s callers compare these records.
+    {!type:link_floor} is restated the same way. *)
 
 val link_delta :
   ?name:string ->
