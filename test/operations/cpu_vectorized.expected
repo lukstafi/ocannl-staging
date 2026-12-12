@@ -25,6 +25,7 @@ staged code in the loop leaves its Workgroup retype unproven: true
 staged code beside the loop leaves its Grid retype unproven: true
 staged code beside the loop keeps its Vectorized retype proven: true
 staged code keeps a proven same-cell collision illegal: true
+staged code keeps the pragma query's same-cell collision illegal: true
 serial loop carries the outer local into the next iteration: true
 serial loop leaves the outer local at its last write: true
 outer scope local: y matches the materialized serial loop: true

@@ -920,9 +920,10 @@ val loop_iterations_independent : plc:Tnode.Placements.t -> Low_level.t -> op_ve
     [Op_legal] is a proof; [Op_unknown] (a dynamic or uninterpretable access, an unproven pair, or
     an effect the access rows do not enumerate: staged code, or a write of a scope local the loop
     body does not bind, which carries its value across iterations) is not. Those are
-    {!op_legality}'s grounds too (gh-ocannl-2822); a barrier or a tile MMA construct in the loop is
-    this query's alone, a construct the pragma's assertion cannot hold. A proven collision stays
-    [Op_illegal] beside any of them. Raises [Invalid_argument] on any other statement. *)
+    {!op_legality}'s grounds too (gh-ocannl-2822), and a proven collision stays [Op_illegal] beside
+    them. A barrier or a tile MMA construct in the loop is this query's alone, a construct the
+    pragma's assertion cannot hold: it answers [Op_unknown] before the access proof runs. Raises
+    [Invalid_argument] on any other statement. *)
 
 val op_legality : Low_level.optimized -> optop -> op_verdict
 (** gh-494 waypoint 3: the op-legality oracle. A schedule op is a thread-pairing transform over the
