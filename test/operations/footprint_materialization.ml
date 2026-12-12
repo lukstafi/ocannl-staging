@@ -75,20 +75,12 @@ let default_of (o : LL.optimized) tn =
 
 let defaults_to o tn r = Option.exists (default_of o tn) ~f:(LL.equal_reading r)
 
-let with_setting ~set ~restore f =
-  set ();
-  Exn.protect ~f ~finally:restore
-
 let reduction_cap_off f =
-  with_setting
-    ~set:(fun () -> LL.virtualize_settings.max_inline_reduction <- -1)
-    ~restore:(fun () -> LL.virtualize_settings.max_inline_reduction <- 16)
-    f
+  with_virtualize_settings { (virtualize_settings_snapshot ()) with max_inline_reduction = -1 } f
 
 let footprint_off f =
-  with_setting
-    ~set:(fun () -> LL.virtualize_settings.footprint_materialization <- false)
-    ~restore:(fun () -> LL.virtualize_settings.footprint_materialization <- true)
+  with_virtualize_settings
+    { (virtualize_settings_snapshot ()) with footprint_materialization = false }
     f
 
 let is_cap o tn cap = Option.exists (rejection_code o tn) ~f:(Tn.equal_provenance cap)

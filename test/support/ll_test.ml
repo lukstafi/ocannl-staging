@@ -472,6 +472,62 @@ let cuda_arm_leg leg arm =
 
 (** {1 Optimization} *)
 
+(** [Ir.Low_level.virtualize_settings] as it stands, copied. Construction and destructuring name
+    every field, so a field added to the record fails to compile here until it is copied and
+    installed too. *)
+let virtualize_settings_snapshot () : Ir.Low_level.virtualize_settings =
+  let {
+    Ir.Low_level.max_visits;
+    max_inline_reduction;
+    max_inline_fanin;
+    inline_scalar_constexprs;
+    inline_simple_computations;
+    inline_complex_computations;
+    footprint_materialization;
+  } =
+    Ir.Low_level.virtualize_settings
+  in
+  {
+    max_visits;
+    max_inline_reduction;
+    max_inline_fanin;
+    inline_scalar_constexprs;
+    inline_simple_computations;
+    inline_complex_computations;
+    footprint_materialization;
+  }
+
+let install_virtualize_settings (src : Ir.Low_level.virtualize_settings) =
+  let {
+    Ir.Low_level.max_visits;
+    max_inline_reduction;
+    max_inline_fanin;
+    inline_scalar_constexprs;
+    inline_simple_computations;
+    inline_complex_computations;
+    footprint_materialization;
+  } =
+    src
+  in
+  let dst = Ir.Low_level.virtualize_settings in
+  dst.max_visits <- max_visits;
+  dst.max_inline_reduction <- max_inline_reduction;
+  dst.max_inline_fanin <- max_inline_fanin;
+  dst.inline_scalar_constexprs <- inline_scalar_constexprs;
+  dst.inline_simple_computations <- inline_simple_computations;
+  dst.inline_complex_computations <- inline_complex_computations;
+  dst.footprint_materialization <- footprint_materialization
+
+(** [with_virtualize_settings settings f] runs [f] with [settings] installed in the process-wide
+    [Ir.Low_level.virtualize_settings], restoring the values it found on every exit. A fixture
+    overriding a few fields passes [{ (virtualize_settings_snapshot ()) with ... }]; one that pins
+    every field writes the whole record, so a new field makes it choose a value; one that writes
+    fields itself as it goes passes [virtualize_settings_snapshot ()], scoping those writes. *)
+let with_virtualize_settings settings f =
+  let saved = virtualize_settings_snapshot () in
+  install_virtualize_settings settings;
+  Exn.protect ~f ~finally:(fun () -> install_virtualize_settings saved)
+
 (** [optimize_in ctx ~name llc] runs the backends' own pipeline ([analyze_proc] ->
     [specialize_proc]: structural facts -> placements -> [virtual_llc] -> cleanup -> simplify -> CSE
     -> hoist) over hand-built code, retaining its decisions and stored computations in [ctx] for a

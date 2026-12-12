@@ -5,17 +5,15 @@
    a default-flags run replayed a tf32-tuned winner at 5.9x slower than not tuning at all. That is
    one instance of a general hazard: any knob that changes emitted code, schedule semantics or
    placement decisions and does NOT reach the identity a cache keys on produces silent cross-regime
-   replay. This test turns the class into a standing invariant, the way [test_config_consistency]
-   does for documentation and registration:
+   replay. A key is registered only into a class ([Utils.config_key_registry]: a group's constructor
+   is its class, and a [Keyed] group names a component that exists), so adding a knob forces the
+   question; this test holds what the types do not, the way [test_config_consistency] does for
+   documentation and registration:
 
-   - every known config key is classified in [Utils.config_key_classification] (a new key with no
-   classification fails here, which is the forcing function), - a classification that claims a
-   cache-key component names one that exists — the components are enumerated by
-   [Schedule_cache.key_components], which drives [cache_key] itself, so the enumeration cannot go
-   stale, - every component other than the digest is claimed by at least one key, so a component
-   cannot quietly become vestigial, - and no key READ AT CODEGEN is classified as code-borne: those
-   reads happen after the lowered code the digest names, so they cannot reach it — which is exactly
-   how gh-ocannl-568 happened.
+   - every component of [Schedule_cache.key_components] other than the digest and the device is
+   claimed by at least one key, so a component cannot quietly become vestigial, - and no key READ AT
+   CODEGEN is classified as code-borne: those reads happen after the lowered code the digest names,
+   so they cannot reach it — which is exactly how gh-ocannl-568 happened.
 
    The exemptions (search-shaping, placement-shaping, untimed-model and execution-neutral) are
    deliberately not machine-checkable: they are the reviewable text the issue asks for, printed
@@ -50,10 +48,8 @@ module Config_key_scan = Test_scan.Config_key_scan
    (gh-ocannl-2440). *)
 let codegen_stage_modules = Test_scan.Codegen_stage_modules.modules
 
-(* Lower bounds on the classified keys and on the keys the codegen-stage modules read: floors, not
-   counts, so that adding a key moves nothing (gh-ocannl-1046). There were 120 and 30 on 2026-09-25;
-   leave them well below that. *)
-let known_key_floor = 60
+(* A lower bound on the keys the codegen-stage modules read: a floor, not a count, so that adding a
+   key moves nothing (gh-ocannl-1046). There were 30 on 2026-09-25; leave it well below that. *)
 let codegen_read_floor = 15
 
 (* gh-ocannl-1331: the search whose trajectory the [Search_shaping] class keys, as a path into the
@@ -138,7 +134,7 @@ let reached_unread_exemptions =
 let class_name : Utils.config_key_class -> string = function
   | Utils.Aggregate -> "aggregate"
   | Utils.Code_borne -> "code-borne (digest)"
-  | Utils.Keyed component -> "keyed: " ^ component
+  | Utils.Keyed component -> "keyed: " ^ Utils.key_component_name component
   | Utils.Search_shaping -> "search-shaping"
   | Utils.Placement_shaping -> "placement-shaping"
   | Utils.Untimed_model -> "untimed-model"
@@ -165,47 +161,28 @@ let () =
          "scanned files share a basename, which the codegen-stage list is keyed by -- rename one \
           or key the list by path: %s"
          (String.concat ~sep:", " duplicate_basenames));
-  (* 1. The classification covers exactly the known keys, once each. *)
-  let classified = List.concat_map Utils.config_key_classification ~f:(fun (_, _, keys) -> keys) in
-  let duplicates =
-    List.find_all_dups classified ~compare:String.compare |> Set.of_list (module String)
-  in
-  if not (Set.is_empty duplicates) then
-    fail (Printf.sprintf "keys classified more than once: %s" (listing duplicates));
-  let classified = Set.of_list (module String) classified in
-  let unclassified = Set.diff Utils.known_config_keys classified in
-  if not (Set.is_empty unclassified) then
-    fail
-      (Printf.sprintf
-         "config keys with no cache-identity classification: %s -- classify them in \
-          Utils.config_key_classification (see gh-ocannl-572)"
-         (listing unclassified));
-  let unknown = Set.diff classified Utils.known_config_keys in
-  if not (Set.is_empty unknown) then
-    fail
-      (Printf.sprintf "classified keys that are not in Utils.known_config_keys: %s"
-         (listing unknown));
-  (* 2. Claimed components exist. The lowered digest and concrete device/toolchain identity are
-     facts, not config keys; every other component must be claimed by configuration. *)
-  let components = Set.of_list (module String) SC.key_components in
+  (* 2. Every component is claimed. That a claimed component exists is [Utils.Keyed]'s type; that
+     each is claimed is not, since a variant does not force its constructors to be used. The lowered
+     digest and concrete device/toolchain identity are facts, not config keys; every other component
+     must be claimed by configuration. *)
+  (* A component is claimed by a key, not by a group: a [Keyed] group left with no keys claims
+     nothing. *)
   let claimed =
     List.filter_map Utils.config_key_classification ~f:(function
-      | Utils.Keyed component, _, _ -> Some component
+      | Utils.Keyed component, _, _ :: _ -> Some component
       | _ -> None)
-    |> Set.of_list (module String)
   in
-  let missing_components = Set.diff claimed components in
-  if not (Set.is_empty missing_components) then
-    fail
-      (Printf.sprintf "classifications claim cache-key components that do not exist: %s"
-         (listing missing_components));
-  let unclaimed = Set.diff (Set.remove (Set.remove components "digest") "device") claimed in
-  if not (Set.is_empty unclaimed) then
+  let unclaimed =
+    List.filter SC.key_components ~f:(fun c ->
+        (not (List.mem [ Utils.Digest; Utils.Device ] c ~equal:Utils.equal_key_component))
+        && not (List.mem claimed c ~equal:Utils.equal_key_component))
+  in
+  if not (List.is_empty unclaimed) then
     fail
       (Printf.sprintf
          "cache-key components no key is classified against: %s -- either a key belongs there or \
           the component is dead weight"
-         (listing unclaimed));
+         (String.concat ~sep:", " (List.map unclaimed ~f:Utils.key_component_name)));
   (* 3. A key read at codegen cannot be code-borne. *)
   let codegen_read =
     List.filter_map by_file ~f:(fun (basename, keys) ->
@@ -285,7 +262,7 @@ let () =
      census counts both spellings of a read, [get_global_arg] call sites and [Utils.settings]
      fields, so a settings-borne key cannot slip past check 3 (Codex P2 on PR #337). *)
   printf "Cache-key components (Schedule_cache.key_components): %s\n"
-    (String.concat ~sep:", " SC.key_components);
+    (String.concat ~sep:", " (List.map SC.key_components ~f:Utils.key_component_name));
   (* Which keys, not how many: the tags below are the census, and its size is a tally every PR
      adding a codegen-read key moved (gh-ocannl-1046). The count goes to stderr, and the floor under
      it is asserted with check 3 below. *)
@@ -299,16 +276,10 @@ let () =
   printf "\n";
   Verdict.p_empty "every scanned root meets its source-count floor" ~over:source_files
     floor_violations;
-  (* Checks 1 and 3 as claims with floors under them, where this golden used to pin how many keys
-     were classified: a tally every PR adding a key moved, and two such PRs merged cleanly to a
-     wrong total (gh-ocannl-1046). The numbers go to stderr. The codegen census is the scanned
-     population that can go blind, and check 3 holds over an empty one. *)
-  eprintf "Config keys classified: %d, against %d cache-key components (not part of the golden).\n"
-    (Set.length classified) (List.length SC.key_components);
-  p_empty ~min:known_key_floor
-    "every known config key is classified exactly once, and every classified key is known"
-    ~over:(Set.to_list Utils.known_config_keys)
-    (Set.to_list (Set.union_list (module String) [ duplicates; unclassified; unknown ]));
+  (* Check 3 as a claim with a floor under it, where this golden used to pin a count: a tally every
+     PR adding a key moved, and two such PRs merged cleanly to a wrong total (gh-ocannl-1046). The
+     number goes to stderr. The codegen census is the scanned population that can go blind, and
+     check 3 holds over an empty one. *)
   p_none ~min:codegen_read_floor "no config key read at codegen is classified code-borne"
     (Set.to_list codegen_read) ~f:(Set.mem miscl);
   Test_scan.Refusal_control_manifest.print "digest_completeness.ml"

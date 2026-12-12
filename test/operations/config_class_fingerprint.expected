@@ -1,6 +1,5 @@
 Without a profile:
-every Search_shaping key has a registered default, spelled so its own kind parses it: true
-the registry names no key outside the Search_shaping class: true
+every registered default is spelled so its own kind parses it: true
 with every Search_shaping key unset or at its default, the identity is empty: true
 each Search_shaping key stated at its default, spelled otherwise, leaves the identity alone: true
 each Search_shaping key stated off its default renders, canonically spelled: true

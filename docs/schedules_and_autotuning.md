@@ -382,13 +382,13 @@ the retained procedural analyses alongside the affine engine and raises on diver
   targeting different microarchitectures, or one target through two compiler versions, would
   otherwise share a key. Backends hand
   their components to `cache_key` as the whole `hardware_limits` record, so a component added
-  there reaches every call site. Every config key is classified against these components in
-  `Utils.config_key_classification` — code-borne (it reaches the digest through the code), keyed
+  there reaches every call site. Every config key is registered against these components in
+  `Utils.config_key_registry`, in a group whose constructor is its class — code-borne (it reaches the digest through the code), keyed
   (it must be carried), search-shaping, placement-shaping (it steers `Train.tune_placements`
   above any single search and no `Autotune.tune` call reads it directly, so not even a search's
   trajectory identity carries it), or
   execution-neutral, each with its reason —
-  and `test/operations/digest_completeness` fails on a key that is not classified, with
+  and `test/operations/digest_completeness` fails on a component no key claims, with
   `digest_identity_flips` calibrating one representative of each class against a real compile
   (`flip_abandonment` pins placement-shaping's exclusion from the search-trajectory identity).
   **Schedule identity pins

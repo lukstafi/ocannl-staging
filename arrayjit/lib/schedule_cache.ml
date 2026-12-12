@@ -669,7 +669,7 @@ let codegen_tag ~(facts : Backend_intf.backend_facts) ~(limits : Backend_intf.ha
        existing keys stay put at the built-in default. *)
     @ (if
          facts.Backend_intf.seeds_untuned_default
-         && not (Utils.get_global_flag ~default:true ~arg_name:"model_default_tensorize")
+         && not (Utils.registered_flag ~arg_name:"model_default_tensorize")
        then [ "no-model-default-tensorize" ]
        else [])
     (* gh-ocannl-1308: the test-only forced Tile_mma decline renders every tensorized candidate as
@@ -796,11 +796,10 @@ let objective_tag () =
     (String.lowercase
        (String.strip (Utils.get_global_arg ~arg_name:"autotune_timing" ~default:"queued")))
 
-(* The named components of a cache key, in the order they are concatenated. This list DRIVES
-   {!cache_key} (each name dispatches to an arm below, and an unknown name raises), so the
-   enumeration cannot go stale against the implementation — which is what makes it usable as the
-   thing the digest-completeness registry classifies config keys against (gh-ocannl-572). *)
-let key_components = [ "digest"; "backend"; "numerics"; "codegen"; "pool"; "device"; "timing" ]
+(* The components of a cache key, in the order they are concatenated. [cache_key_components] renders
+   each by an exhaustive match, so a component with no rendering does not compile, and a
+   configuration key's [Utils.Keyed] class can only name one that exists (gh-ocannl-572). *)
+let key_components = Utils.all_of_key_component
 
 (* The generation of the CUDA/HIP queued timing policy, which {!cache_key} spells into the [timing]
    component as [queued-v<N>] so an old winner cannot bypass its repaired calibration. The public
@@ -815,9 +814,9 @@ let key_components = [ "digest"; "backend"; "numerics"; "codegen"; "pool"; "devi
 *)
 let queued_objective_version = 3
 
-(* Each component of the key under its name, in [key_components] order, an empty rendering kept:
-   what [cache_key] concatenates, and what a check comparing two keys component by component reads
-   (gh-ocannl-596: a flip has to move the component its classification names, not merely the
+(* Each component of the key under its constructor, in [key_components] order, an empty rendering
+   kept: what [cache_key] concatenates, and what a check comparing two keys component by component
+   reads (gh-ocannl-596: a flip has to move the component its classification names, not merely the
    key). *)
 let cache_key_components ?objective ~timing_identity ~(limits : Backend_intf.hardware_limits)
     ~capabilities ~(facts : Backend_intf.backend_facts) canonical ~backend =
@@ -828,16 +827,15 @@ let cache_key_components ?objective ~timing_identity ~(limits : Backend_intf.har
         | Queued_deep, "queued" -> "queued-v" ^ Int.to_string queued_objective_version
         | (Queued_deep | Queued_legacy), _ -> objective
       in
-      let component = function
-        | "digest" -> canonical.digest
-        | "backend" -> sanitize backend
-        | "numerics" -> "n" ^ numerics_tag ()
-        | "codegen" -> "c" ^ codegen_tag ~facts ~limits ~capabilities ()
+      let component : Utils.key_component -> string = function
+        | Digest -> canonical.digest
+        | Backend -> sanitize backend
+        | Numerics -> "n" ^ numerics_tag ()
+        | Codegen -> "c" ^ codegen_tag ~facts ~limits ~capabilities ()
         (* The worker-pool signature (gh-ocannl-530): CPU crowns do not transfer across pools, so a
            pool change re-tunes instead of replaying. [None] (GPU backends) contributes nothing. *)
-        | "pool" -> (
-            match limits.worker_pool_tag with None -> "" | Some tag -> "p" ^ sanitize tag)
-        | "device" ->
+        | Pool -> ( match limits.worker_pool_tag with None -> "" | Some tag -> "p" ^ sanitize tag)
+        | Device ->
             "d"
             ^ Stdlib.Digest.to_hex
                 (Stdlib.Digest.string
@@ -848,10 +846,9 @@ let cache_key_components ?objective ~timing_identity ~(limits : Backend_intf.har
            readings of a different quantity. Unlike the pool component this never contributes
            nothing: a key that omitted the objective on some path would let the two regimes share a
            file. *)
-        | "timing" -> "t" ^ objective
-        | other -> invalid_arg ("Schedule_cache.cache_key: unhandled key component " ^ other)
+        | Timing -> "t" ^ objective
       in
-      List.map key_components ~f:(fun name -> (name, component name)))
+      List.map key_components ~f:(fun c -> (c, component c)))
 
 let cache_key ?objective ~timing_identity ~limits ~capabilities ~facts canonical ~backend =
   Option.map

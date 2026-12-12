@@ -51,7 +51,16 @@ val accessed_global_args : String.t Hash_set.t
     edit -- happens while no other domain reads configuration. *)
 
 val known_config_keys : (String.t, String.comparator_witness) Set.t
-(** Every recognized configuration key; a source naming any other key is warned about. *)
+(** Every registered configuration key, each in one group of {!config_key_classification}; a source
+    naming any other key is warned about. *)
+
+(** The named components of a schedule-cache key, declared in the order [Ir.Schedule_cache]
+    concatenates them. *)
+type key_component = Digest | Backend | Numerics | Codegen | Pool | Device | Timing
+[@@deriving equal, sexp_of, enumerate]
+
+val key_component_name : key_component -> string
+(** The component's name as reports print it, such as ["codegen"]. *)
 
 (** What a configuration key does to the identity a compilation cache keys on. *)
 type config_key_class =
@@ -62,10 +71,9 @@ type config_key_class =
       (** Changes the lowered code or its placements, hence the canonical digest
           ([Ir.Schedule_cache.digest], the ["digest"] key component) that every cache key starts
           with. Nothing to add: the code {e is} the identity. *)
-  | Keyed of string
-      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this named
-          component of [Ir.Schedule_cache.key_components]. This is the class gh-ocannl-568 was an
-          omission from. *)
+  | Keyed of key_component
+      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this
+          component of the cache key. This is the class gh-ocannl-568 was an omission from. *)
   | Search_shaping
       (** Shapes which schedule a search proposes, times or crowns, but not what a crowned one means
           or how fast it then runs: a saved schedule carries its own ops and replay re-derives
@@ -91,7 +99,9 @@ type config_key_class =
           reporting, allocation layout, launch mechanics. Nothing a kernel does depends on it. *)
 
 val config_key_classification : (config_key_class * string * string list) list
-(** The class of every known key, as [(class, reason, keys)] groups. *)
+(** The registry of configuration keys as [(class, reason, keys)] groups, in its order. The
+    registry's groups are typed by their class: a key is registered only into a class, and a
+    [Search_shaping] key only with its default. *)
 
 val classify_config_key : string -> (config_key_class * string) option
 (** The class and reason recorded for a key, or [None] when it is unclassified. *)
@@ -105,6 +115,9 @@ val bool_of_config_string : arg_name:String.t -> String.t -> bool
 type config_value_kind =
   | Flag  (** {!bool_of_config_string}: [true]/[1] and [false]/[0], any case, stripped *)
   | Integer  (** [Int.of_string] of the stripped text *)
+  | Exact_integer
+      (** [Int.of_string] of the text as stated, unstripped: a key whose reader refuses surrounding
+          whitespace rather than reading past it ([Assignments.limit_constant_fill_size]) *)
   | Float_number  (** [Float.of_string] of the stripped text, NaN excluded *)
   | Keyword
       (** a mode name, stripped and lowercased, such as [auto]; which names are modes is the read
@@ -122,7 +135,9 @@ val canonical_config_value : config_value_kind -> String.t -> String.t Option.t
 (** The value's canonical spelling under the kind, or [None] when it does not parse as one. *)
 
 val config_key_defaults : (string * (config_value_kind * string)) list
-(** The built-in default and value kind of each key whose resolved value an identity renders. *)
+(** The built-in default and value kind of every key registered with one: every [Search_shaping]
+    key, whose resolved value {!config_class_fingerprint} renders, and any other key whose reads go
+    through its kind's typed getter. *)
 
 val registered_config_default : string -> (config_value_kind * string) option
 (** The key's {!config_key_defaults} row, if it has one. *)

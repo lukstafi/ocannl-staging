@@ -175,54 +175,9 @@ let () =
    load-bearing. Pinning at runtime is also what keeps this test independent of the configuration it
    runs under: no [OCANNL_VIRTUALIZE_*] override can change its reading, so the stanza has no
    virtualization env keys to declare. *)
-(* Exhaustive record construction and destructuring keep save, pin and restore coupled to
-   [LL.virtualize_settings]: adding a field to the record breaks compilation here until it is
-   saved, pinned and restored too. *)
-let copy_virtualize_settings (src : LL.virtualize_settings) : LL.virtualize_settings =
-  let {
-    LL.max_visits;
-    max_inline_reduction;
-    max_inline_fanin;
-    inline_scalar_constexprs;
-    inline_simple_computations;
-    inline_complex_computations;
-    footprint_materialization;
-  } =
-    src
-  in
-  {
-    LL.max_visits;
-    max_inline_reduction;
-    max_inline_fanin;
-    inline_scalar_constexprs;
-    inline_simple_computations;
-    inline_complex_computations;
-    footprint_materialization;
-  }
-
-let apply_virtualize_settings ~(dst : LL.virtualize_settings) (src : LL.virtualize_settings) =
-  let {
-    LL.max_visits;
-    max_inline_reduction;
-    max_inline_fanin;
-    inline_scalar_constexprs;
-    inline_simple_computations;
-    inline_complex_computations;
-    footprint_materialization;
-  } =
-    src
-  in
-  dst.max_visits <- max_visits;
-  dst.max_inline_reduction <- max_inline_reduction;
-  dst.max_inline_fanin <- max_inline_fanin;
-  dst.inline_scalar_constexprs <- inline_scalar_constexprs;
-  dst.inline_simple_computations <- inline_simple_computations;
-  dst.inline_complex_computations <- inline_complex_computations;
-  dst.footprint_materialization <- footprint_materialization
-
+(* The whole record, never an update of the ambient one: a field added to it fails to compile here
+   until this test chooses its value. *)
 let with_virtualize_settings ~max_visits f =
-  let s = LL.virtualize_settings in
-  let saved = copy_virtualize_settings s in
   let pinned : LL.virtualize_settings =
     {
       max_visits;
@@ -240,8 +195,7 @@ let with_virtualize_settings ~max_visits f =
       footprint_materialization = false;
     }
   in
-  apply_virtualize_settings ~dst:s pinned;
-  Exn.protect ~f ~finally:(fun () -> apply_virtualize_settings ~dst:s saved)
+  Ll_test.with_virtualize_settings pinned f
 
 let () =
   (* Witness 1, store time. [v] is produced, read, and only THEN conditionally overwritten. The

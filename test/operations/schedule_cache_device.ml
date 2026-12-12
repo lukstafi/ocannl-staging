@@ -676,7 +676,7 @@ let () =
              ~timing_identity:
                (Some { fixture with toolchain_signature = Some (signature (Some procfs_build)) })
              ~limits ~capabilities canon ~backend)
-          ~f:(fun components -> List.Assoc.find components ~equal:String.equal "device"))
+          ~f:(fun components -> List.Assoc.find components ~equal:Utils.equal_key_component Device))
        (Some "d7c06bf93eb70f4e91b713aa22825f9fb"));
   p_pairwise_distinct
     "device, driver, compiler, runtime and header changes independently separate schedule keys"

@@ -8,10 +8,10 @@
    -- moved the identity and cost a warm flip chain its records. [flip_abandonment] shows that end
    to end; this pins the semantics key by key, without a search:
 
-   - every [Search_shaping] key has a registered default its kind parses, and the registry names no
-   other key; - each key stated at its default in another spelling leaves the identity alone, and
-   each stated off it renders, canonically spelled; - a default the device resolves ([auto] lane
-   modes, the block-size clamp) is compared as resolved
+   - every registered default is text its kind parses (that every [Search_shaping] key has one is
+   the registry's type); - each key stated at its default in another spelling leaves the identity
+   alone, and each stated off it renders, canonically spelled; - a default the device resolves
+   ([auto] lane modes, the block-size clamp) is compared as resolved
    ([Ir.Schedule.resolve_search_shaping_value]), on synthetic limits on either side of the
    economics; - a key the process does not read renders nothing, whatever it is set to
    (gh-ocannl-1331); - under a commandline-picked profile (the second invocation in the dune rule),
@@ -53,7 +53,7 @@ let fingerprint ?resolve ?reads () =
 let respelled (kind : Utils.config_value_kind) default =
   match kind with
   | Flag -> if String.equal (String.lowercase default) "true" then " TRUE" else "0"
-  | Integer -> "0" ^ default
+  | Integer | Exact_integer -> "0" ^ default
   (* Exponent notation at round-trip precision: a default already written with three decimals
      ([autotune_composite_playoff_margin]'s 0.005) is its own [%.3f] spelling. *)
   | Float_number | Float_at_least _ -> Printf.sprintf "%.17e" (Float.of_string default)
@@ -64,7 +64,7 @@ let respelled (kind : Utils.config_value_kind) default =
 let off_default (kind : Utils.config_value_kind) default =
   match kind with
   | Flag -> if String.equal (String.lowercase default) "true" then "false" else "true"
-  | Integer -> Int.to_string (Int.of_string default + 1)
+  | Integer | Exact_integer -> Int.to_string (Int.of_string default + 1)
   | Float_number -> Float.to_string (Float.of_string default /. 2.)
   (* Above the floor, so the clamp does not fold it back onto another value. *)
   | Float_at_least { floor } ->
@@ -81,7 +81,7 @@ let off_default (kind : Utils.config_value_kind) default =
 let read_as (kind : Utils.config_value_kind) ~arg_name =
   match kind with
   | Flag -> ignore (Utils.registered_flag ~arg_name : bool)
-  | Integer -> ignore (Utils.registered_int ~arg_name : int)
+  | Integer | Exact_integer -> ignore (Utils.registered_int ~arg_name : int)
   | Float_number -> ignore (Utils.registered_float ~arg_name : float)
   | Keyword ->
       ignore (Utils.registered_keyword ~arg_name ~expected:"anything" ~parse:Option.some : string)
@@ -96,9 +96,22 @@ let unparsable (kind : Utils.config_value_kind) =
   match kind with
   | Flag -> Some "maybe"
   | Integer -> Some "two"
+  (* An integer its kind does not strip: [Integer] would read it as 2. *)
+  | Exact_integer -> Some "2 "
   | Float_number | Float_at_least _ -> Some "nan"
   | Positive_float_or_unset -> Some "fast"
   | Keyword | Text -> None
+
+(* Which parse a kind is, as a name to tell kinds apart by. *)
+let parse_name : Utils.config_value_kind -> string = function
+  | Flag -> "flag"
+  | Integer -> "integer"
+  | Exact_integer -> "exact integer"
+  | Float_number -> "float"
+  | Keyword -> "keyword"
+  | Text -> "text"
+  | Positive_float_or_unset -> "positive float or unset"
+  | Float_at_least _ -> "float at least"
 
 let refused_naming key f =
   match f () with
@@ -122,14 +135,15 @@ let typed_getters defaults =
   in
   p "autotune_rounds=two is refused, by an error naming the key" (took_effect && refused);
   (* One key of every kind that can refuse a value, derived from the registry: a kind given to a key
-     later is covered with no list to extend here. *)
+     later is covered with no list to extend here. By parse, not by getter: [Integer] and
+     [Exact_integer] share [registered_int] and refuse different text. *)
   let examples =
     List.filter_map defaults ~f:(fun (key, kind, _) ->
         Option.map (unparsable kind) ~f:(fun spelling -> (key, kind, spelling)))
     |> List.dedup_and_sort ~compare:(fun (_, a, _) (_, b, _) ->
-        String.compare (Utils.registered_getter_of_kind a) (Utils.registered_getter_of_kind b))
+        String.compare (parse_name a) (parse_name b))
   in
-  p_all ~min:5 "one key of each kind that can refuse, stated unparsable, is refused naming the key"
+  p_all ~min:6 "one key of each kind that can refuse, stated unparsable, is refused naming the key"
     examples ~f:(fun (key, kind, spelling) ->
       Option.is_none (Utils.canonical_config_value kind spelling)
       &&
@@ -187,14 +201,11 @@ let without_profile () =
   let registered =
     List.map search_keys ~f:(fun key -> (key, Utils.registered_config_default key))
   in
-  p_all ~min:20
-    "every Search_shaping key has a registered default, spelled so its own kind parses it"
-    registered ~f:(fun (_, entry) ->
-      match entry with
-      | Some (kind, default) -> Option.is_some (Utils.canonical_config_value kind default)
-      | None -> false);
-  p_all ~min:20 "the registry names no key outside the Search_shaping class"
-    Utils.config_key_defaults ~f:(fun (key, _) -> List.mem search_keys key ~equal:String.equal);
+  (* That every [Search_shaping] key has a default is the registry's type; that the default is text
+     its own kind parses is not. *)
+  p_all ~min:20 "every registered default is spelled so its own kind parses it"
+    Utils.config_key_defaults ~f:(fun (_, (kind, default)) ->
+      Option.is_some (Utils.canonical_config_value kind default));
   let defaults =
     List.filter_map registered ~f:(fun (key, entry) ->
         Option.map entry ~f:(fun (kind, default) -> (key, kind, default)))
@@ -293,7 +304,10 @@ let without_profile () =
        with_stated [ ("gpu_lane_preamble_reduction", " Refused") ] (fingerprint ~resolve)
      in
      took_effect && String.equal shape "gpu_lane_preamble_reduction=refused;");
-  typed_getters defaults
+  (* The getters serve every registered default, not only the [Search_shaping] class the identity
+     renders. *)
+  typed_getters
+    (List.map Utils.config_key_defaults ~f:(fun (key, (kind, default)) -> (key, kind, default)))
 
 (* Run by the dune rule with --ocannl_profile=performance --ocannl_autotune_rounds=2. The payload
    sets autotune_search=true (the default), autotune_beam_width=4 and autotune_rounds=4. *)

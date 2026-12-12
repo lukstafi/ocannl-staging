@@ -95,11 +95,11 @@ type hip_results = {
   tag_contract_off : string;
   tag_approx : string;
   tag_approx_ws : string;
-  comp_default : (string * string) list;
-  comp_ws : (string * string) list;
-  comp_contract_off : (string * string) list;
-  comp_approx : (string * string) list;
-  comp_approx_ws : (string * string) list;
+  comp_default : (Utils.key_component * string) list;
+  comp_ws : (Utils.key_component * string) list;
+  comp_contract_off : (Utils.key_component * string) list;
+  comp_approx : (Utils.key_component * string) list;
+  comp_approx_ws : (Utils.key_component * string) list;
   cost_default_cold : Ir.Compile_cost.t;
   cost_default_hit : Ir.Compile_cost.t;
   cost_contract_off_miss : Ir.Compile_cost.t;
@@ -369,7 +369,7 @@ let results =
      })
 
 let equal_components =
-  List.equal (fun (k1, v1) (k2, v2) -> String.equal k1 k2 && String.equal v1 v2)
+  List.equal (fun (k1, v1) (k2, v2) -> Utils.equal_key_component k1 k2 && String.equal v1 v2)
 
 let moved a b =
   List.filter_map (List.zip_exn a b) ~f:(fun ((name, x), (_, y)) ->
@@ -400,9 +400,13 @@ let () =
       let r = Lazy.force results in
       p label
         (equal_components r.comp_default r.comp_ws
-        && List.equal String.equal (moved r.comp_default r.comp_contract_off) [ "codegen" ]
-        && List.equal String.equal (moved r.comp_default r.comp_approx) [ "codegen" ]
-        && List.equal String.equal (moved r.comp_contract_off r.comp_approx) [ "codegen" ]
+        && List.equal Utils.equal_key_component
+             (moved r.comp_default r.comp_contract_off)
+             [ Codegen ]
+        && List.equal Utils.equal_key_component (moved r.comp_default r.comp_approx) [ Codegen ]
+        && List.equal Utils.equal_key_component
+             (moved r.comp_contract_off r.comp_approx)
+             [ Codegen ]
         && equal_components r.comp_approx r.comp_approx_ws));
   in_leg ~leg:hip_cache_leg
     "kernel code cache hits on matching or whitespace-equivalent extra options and misses on \

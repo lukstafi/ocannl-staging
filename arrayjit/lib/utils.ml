@@ -54,229 +54,13 @@ let accessed_global_args = Hash_set.create (module String)
 let str_nonempty ~f s = if String.is_empty s then None else Some (f s)
 let pair a b = (a, b)
 
-let known_config_keys =
-  Set.of_list
-    (module String)
-    [
-      (* Bootstrap keys (resolved without profiles, before ordinary per-key tracing) *)
-      "suppress_welcome_message";
-      "no_config_file";
-      "log_config_sourcing";
-      "log_config_json";
-      (* The preset-bundle picker (gh-ocannl-559); resolved before any ordinary key *)
-      "profile";
-      (* Utils.settings *)
-      "log_level";
-      "debug_log_from_routines";
-      "output_debug_files_in_build_directory";
-      "fixed_state_for_init";
-      "print_decimals_precision";
-      "check_half_prec_constants_cutoff";
-      "default_prng_variant";
-      "large_models";
-      "big_models" (* deprecated alias for large_models *);
-      (* Cleanup / startup *)
-      "build_files_prefix";
-      "clean_up_build_files_on_startup";
-      "force_clean_up_artifacts_on_startup";
-      "clean_up_log_files_on_startup";
-      "never_capture_stdout";
-      "detach_c_stderr";
-      "collapse_foreign_stderr_noise";
-      (* ppx_minidebug *)
-      "snapshot_every_sec";
-      "time_tagged";
-      "elapsed_times";
-      "location_format";
-      "debug_backend";
-      "hyperlink_prefix";
-      "logs_print_scope_ids";
-      "logs_verbose_scope_ids";
-      "log_main_domain_to_stdout";
-      "log_file_stem";
-      "prev_run_prefix";
-      "toc_entry_minimal_depth";
-      "toc_entry_minimal_size";
-      "toc_entry_minimal_span";
-      "debug_highlights";
-      "debug_highlight_pcre";
-      "diff_ignore_pattern_pcre";
-      "diff_max_distance_factor";
-      "debug_scope_id_pairs";
-      "debug_log_truncate_children";
-      "debug_log_prune_upto";
-      "debug_log_to_stream_files";
-      (* Backends *)
-      "backend";
-      "prefer_backend_uniformity";
-      "cc_backend_optimization_level";
-      "cc_backend_compiler_command";
-      "cc_backend_arch_flags";
-      "cc_backend_simd_flags";
-      "cc_backend_fp_contract";
-      "cc_backend_probe_cache";
-      "cc_backend_fast_math";
-      "cc_backend_post_compile_timeout";
-      "cc_backend_verify_codesign";
-      "output_dlls_in_build_directory";
-      "cuda_printf_fifo_size";
-      "hip_printf_fifo_size";
-      "exit_stream_teardown_timeout";
-      "device_init_deadline";
-      "hip_scratch_validation";
-      "hip_kernel_cache_mib";
-      "cuda_kernel_cache_mib";
-      "cuda_host_register_min_bytes";
-      "cuda_compile_programs";
-      "cuda_compile_program_min_kernels";
-      "cuda_fast_math";
-      "hip_fast_math";
-      "hip_extra_compile_options";
-      "metal_fp_contract";
-      "cuda_ptx_target";
-      "cc_kernel_cache_mib";
-      "cc_kernel_part_weight";
-      "cc_compile_jobs";
-      "cc_compile_unit_min_bytes";
-      "metal_kernel_cache_mib";
-      "gpu_graph_capture";
-      "multidev_num_devices";
-      "buffer_aliasing";
-      "log_buffer_aliasing";
-      "memory_budget";
-      "log_memory_budget";
-      (* Low-level / optimization *)
-      "virtualize_max_visits";
-      "virtualize_max_inline_reduction";
-      "virtualize_max_inline_fanin";
-      "virtualize_footprint_materialization";
-      "inline_scalar_constexprs";
-      "inline_simple_computations";
-      "inline_complex_computations";
-      "output_prec_in_ll_files";
-      "stack_threshold_in_bytes";
-      (* Schedule layer (docs/design/schedule-ir-optops.md §6) *)
-      "automatic_gpu_schedule";
-      "gpu_schedule_block_size";
-      "gpu_schedule_min_parallel";
-      "gpu_schedule_workgroup_fill";
-      "gpu_lane_preamble_reduction";
-      "gpu_lane_all_reduce_simdgroups";
-      "gpu_serial_lanes";
-      "automatic_cpu_schedule";
-      "cpu_schedule_min_work";
-      "cpu_schedule_channel_vectors";
-      "schedule_fission";
-      "gpu_fission_keep_mapping";
-      "gpu_elide_covered_zeros";
-      "gpu_default_sketch_min_reduction";
-      "gpu_default_split_reduce_min_serial";
-      "gpu_default_reduction_sink";
-      "gpu_default_seed_narrow_storage";
-      "schedule_log_launches";
-      "schedule_log_declines";
-      "legality_crosscheck";
-      "debug_check_upload_arenas";
-      "debug_check_lane_bounds";
-      "debug_check_forward_root_owners";
-      "debug_gc_backprop_roots";
-      "debug_check_retired_solver_vars";
-      "debug_fill_fresh_outputs";
-      "cc_parallel_grid";
-      "cc_parallel_chunks";
-      "cc_pool_core_class";
-      "cc_grid_private_bytes_cap";
-      "cc_grid_min_updates";
-      "cc_vector_bytes";
-      "cc_vector_registers";
-      "cc_fp16_arithmetic";
-      (* Autotuning (Autotune.tune) *)
-      "autotune_search";
-      "autotune_beam_width";
-      "autotune_rounds";
-      "autotune_repeats";
-      "autotune_timing";
-      "autotune_cache_dir";
-      "autotune_split_reduce_max_sites";
-      "autotune_register_tile_rm_twin";
-      "autotune_pad_waste_max";
-      "autotune_composite_playoff_width";
-      "autotune_composite_playoff_margin";
-      "autotune_finals_margin";
-      "autotune_staffed_singles";
-      "autotune_seeded_singles";
-      "autotune_round_expansion";
-      "autotune_budget_seconds";
-      "autotune_log";
-      "autotune_progress";
-      "autotune_log_seeding";
-      "autotune_log_host_load";
-      "autotune_strict_replay";
-      "tune_inline_flips";
-      "tune_call_budget_seconds";
-      "tune_flip_ordering";
-      "tune_flip_profit_margin";
-      "tune_ship_arm";
-      "tune_placement_store";
-      "strict_failure_classification";
-      (* Analytic cost model (gh-ocannl-491) *)
-      "autotune_keep_fraction";
-      "autotune_bound_pruning";
-      "autotune_calibration_file";
-      "model_default_schedule";
-      "model_default_tensorize";
-      "model_default_placements";
-      "model_default_geometry_lattice";
-      "model_peak_flops";
-      "model_peak_memory_bandwidth";
-      "model_peak_mma_f16";
-      "model_peak_mma_bf16";
-      "model_peak_mma_tf32";
-      "model_peak_mma_fp8";
-      "model_cache_capacity";
-      "model_cache_bandwidth";
-      "model_issue_rate";
-      "model_dram_bandwidth";
-      "model_mma_rate";
-      "model_device_gather_rate";
-      "model_multiprocessors";
-      "model_fill_threads";
-      "model_fill_chains";
-      "model_transaction_rate";
-      "model_workgroup_bytes_per_multiprocessor";
-      "model_staged_copy_rate";
-      "model_staged_idle_rate";
-      "model_shared_load_rate";
-      "model_fill_lane_width";
-      "model_barrier_rate";
-      (* Numerics policy (gh-ocannl-478) *)
-      "tf32_matmuls";
-      "narrow_compute_f32";
-      "fp16_arithmetic";
-      "bf16_arithmetic";
-      (* Licences of the floating-point algebra over lowered code (gh-ocannl-998) *)
-      "fp_contract";
-      "fp_reassociate";
-      "fp_finite_math";
-      (* Algebraic rewrites over lowered code *)
-      "online_softmax";
-      "online_softmax_backward";
-      "online_softmax_block";
-      "winograd_conv";
-      "prefix_scan";
-      (* Identifiers and other *)
-      "ll_ident_style";
-      "cd_ident_style";
-      "default_prec";
-      "limit_constant_fill_size";
-      "max_shape_error_origins";
-      "shape_error_full_sexp";
-      "shape_substitution_cross_check";
-      "op_shape_schemes";
-      "checkpoint_load_mmap";
-    ]
-
 (** {2 Cache-identity classification of the configuration keys (gh-ocannl-572)} *)
+
+(* The order is the cache key's: [Ir.Schedule_cache.key_components] is [all_of_key_component]. *)
+type key_component = Digest | Backend | Numerics | Codegen | Pool | Device | Timing
+[@@deriving equal, sexp_of, enumerate]
+
+let key_component_name c = String.lowercase (Sexp.to_string (sexp_of_key_component c))
 
 (** What a configuration key does to the identity a compilation cache keys on. A cache replays a
     schedule crowned by an earlier process onto freshly lowered code, and the only thing between
@@ -293,10 +77,9 @@ type config_key_class =
       (** Changes the lowered code or its placements, hence the canonical digest
           ([Ir.Schedule_cache.digest], the ["digest"] key component) that every cache key starts
           with. Nothing to add: the code {e is} the identity. *)
-  | Keyed of string
-      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this named
-          component of [Ir.Schedule_cache.key_components]. This is the class gh-ocannl-568 was an
-          omission from. *)
+  | Keyed of key_component
+      (** Not fully captured by the lowered code, so it has to be carried explicitly — by this
+          component of the cache key. This is the class gh-ocannl-568 was an omission from. *)
   | Search_shaping
       (** Shapes which schedule a search proposes, times or crowns, but not what a crowned one means
           or how fast it then runs: a saved schedule carries its own ops and replay re-derives
@@ -321,437 +104,691 @@ type config_key_class =
       (** Host-side behavior only: logging, debug artifacts, directories, validation and error
           reporting, allocation layout, launch mechanics. Nothing a kernel does depends on it. *)
 
-(** The classification of every key in {!known_config_keys}, grouped by class and by reason. The
-    reason is the reviewable part: the class alone does not say why, and why is what a reviewer has
-    to check when a key is added to a group or moved between two. *)
-let config_key_classification : (config_key_class * string * string list) list =
+(** How a configuration key's value parses, for telling two spellings of one value apart from two
+    values (gh-ocannl-1272) and a value from text that is none (gh-ocannl-1332). Each kind is THE
+    parse of its keys: {!canonical_config_value} is both what the trajectory identity compares and
+    what the typed getters ({!registered_int} and its siblings) read, so two spellings a kind calls
+    equal are two the program cannot tell apart either, and text a kind does not parse is refused at
+    every read. *)
+type config_value_kind =
+  | Flag  (** {!bool_of_config_string}: [true]/[1] and [false]/[0], any case, stripped *)
+  | Integer  (** [Int.of_string] of the stripped text *)
+  | Exact_integer
+      (** [Int.of_string] of the text as stated, unstripped: a key whose reader refuses surrounding
+          whitespace rather than reading past it ([Assignments.limit_constant_fill_size]) *)
+  | Float_number  (** [Float.of_string] of the stripped text, NaN excluded *)
+  | Keyword
+      (** a mode name, stripped and lowercased, such as [auto]; which names are modes is the read
+          site's [~parse] ({!registered_keyword}), so the kind itself refuses nothing *)
+  | Text  (** stripped text, such as a path *)
+  | Positive_float_or_unset
+      (** an override that only a positive float sets: empty and non-positive numbers mean "not
+          overridden", as [Autotune.peak_override] reads it *)
+  | Float_at_least of { floor : float }
+      (** a float clamped up to [floor], NaN excluded: every spelling the read site cannot tell
+          apart from another canonicalizes alike, so the read ([Sketch_families.pad_waste_max]) and
+          the fingerprint share one owner of the clamp *)
+
+type config_key = { key : string; default : (config_value_kind * string) option }
+(** A registered key, with the built-in default its kind's typed getter reads ({!registered_int} and
+    its siblings), if it has one. *)
+
+(* Keys registered without a default: their read sites state their [~default:]. *)
+let plain = List.map ~f:(fun key -> { key; default = None })
+
+(* A key registered with its default, read through its kind's typed getter. *)
+let with_default key kind default = { key; default = Some (kind, default) }
+
+(** One group of the registry: keys of one class, for one reason. The constructor is the class, and
+    each takes what its class needs: a [Keyed_keys] group names the cache-key component that carries
+    it, and a [Search_shaping_keys] group gives every key's kind and default, which
+    {!config_class_fingerprint} compares the key's resolved value against (gh-ocannl-1272). *)
+type config_key_group =
+  | Aggregate_keys of { why : string; keys : config_key list }
+  | Code_borne_keys of { why : string; keys : config_key list }
+  | Keyed_keys of { component : key_component; why : string; keys : config_key list }
+  | Search_shaping_keys of { why : string; keys : (string * config_value_kind * string) list }
+  | Placement_shaping_keys of { why : string; keys : config_key list }
+  | Untimed_model_keys of { why : string; keys : config_key list }
+  | Execution_neutral_keys of { why : string; keys : config_key list }
+
+(** The registry of configuration keys: every key the library reads, once, grouped by its class and
+    by the reason for it. The reason is the reviewable part: the class alone does not say why, and
+    why is what a reviewer has to check when a key is added to a group or moved between two.
+    {!known_config_keys}, {!config_key_classification} and {!config_key_defaults} are its views. *)
+let config_key_registry : config_key_group list =
   [
-    ( Aggregate,
-      "picks the values other keys take; each of those carries its own classification",
-      [ "profile"; "no_config_file" ] );
-    ( Code_borne,
-      "an optimizer decision: it changes the code that comes out of lowering",
-      [
-        "virtualize_max_visits";
-        "virtualize_max_inline_reduction";
-        "virtualize_max_inline_fanin";
-        "virtualize_footprint_materialization";
-        "inline_scalar_constexprs";
-        "inline_simple_computations";
-        "inline_complex_computations";
-        "memory_budget";
-        "online_softmax";
-        "online_softmax_backward";
-        "online_softmax_block";
-        "winograd_conv";
-        "prefix_scan";
-      ] );
-    ( Code_borne,
-      "a licence of the floating-point algebra, applied once by the rewrite tier on the raw \
-       lowering (gh-ocannl-998): the rewritten code carries it, and the post-scheduling \
-       simplification is exact, so no transform consults it",
-      [ "fp_contract"; "fp_reassociate"; "fp_finite_math" ] );
-    ( Code_borne,
-      "it changes the assignments the front end builds, hence the code they lower to",
-      [
-        "default_prec";
-        "default_prng_variant";
-        "limit_constant_fill_size";
-        "debug_gc_backprop_roots";
-      ] );
-    ( Code_borne,
-      "it decides a tensor node's placement class, which the canonical digest carries: identical \
-       code over [Local] scratch and over an [On_device] buffer generates different kernels",
-      [ "stack_threshold_in_bytes" ] );
-    ( Keyed "backend",
-      "it decides which backend compiles, and the backend name is that component",
-      [ "backend" ] );
-    ( Keyed "numerics",
-      "the numerics policy is consulted at codegen and by the autotune tile-shape choice, never in \
-       the lowered code (gh-ocannl-568)",
-      [ "tf32_matmuls"; "narrow_compute_f32"; "fp16_arithmetic"; "bf16_arithmetic" ] );
-    ( Keyed "pool",
-      "it decides the worker pool timings execute on, and CPU crowns do not transfer across pools \
-       (gh-ocannl-530)",
-      [ "cc_pool_core_class" ] );
-    ( Keyed "codegen",
-      "a cc-backend codegen knob: rendering or compiling a kernel reads it, after the lowered code \
-       the digest names",
-      [
-        "cc_backend_optimization_level";
-        "cc_backend_compiler_command";
-        "cc_backend_arch_flags";
-        "cc_backend_simd_flags";
-        "cc_backend_fp_contract";
-        "cc_backend_fast_math";
-        "cc_kernel_part_weight";
-        "cc_vector_bytes";
-        "cc_vector_registers";
-        "cc_fp16_arithmetic";
-        "cc_parallel_grid";
-        "cc_parallel_chunks";
-        "cc_grid_private_bytes_cap";
-        "cc_grid_min_updates";
-      ] );
-    ( Keyed "codegen",
-      "a codegen knob whose effect is not a property of the lowered code. The two debug gates bite \
-       only at log_level > 1, so what the tag hashes is the effective predicates -- \
-       [Utils.debug_log_from_routines], which rewrites the kernel and disables the parallel-grid, \
-       vectorized and mma renderings, for every backend; [Utils.with_runtime_debug], which \
-       switches the CUDA and HIP compilers to debug compilation, in those two backends' own tags, \
-       since no other compiler reads it. That is also why log_level belongs here, without an \
-       ordinary verbosity bump churning cache keys. prefer_backend_uniformity does not pick a \
-       backend: it picks how the C-family backends spell their logging expressions, so it is \
-       hashed here only once logging actually reaches the kernel -- that is its only effect on \
-       emitted code, since gh-ocannl-647 made HIP's guarded float-to-fp8 conversion unconditional \
-       rather than a thing this flag chooses",
-      [
-        "large_models";
-        "big_models";
-        "log_level";
-        "debug_log_from_routines";
-        "debug_log_to_stream_files";
-        "output_debug_files_in_build_directory";
-        "prefer_backend_uniformity";
-      ] );
-    ( Keyed "codegen",
-      "a cc-backend debug check rendered into the kernel (gh-ocannl-1867): the lane operand of a \
-       packed-uniform lane extract is bound-checked at run time, aborting past the block, so the \
-       kernel's text and its cost change after the lowered code the digest names; cc's tag carries \
-       it as a component when on. The GPU backends render no check, and their compile only says so \
-       once on stderr (gh-ocannl-1990), which changes no kernel and so moves no GPU tag",
-      [ "debug_check_lane_bounds" ] );
-    ( Keyed "codegen",
-      "a GPU compile knob (gh-ocannl-1710, gh-ocannl-1779): it picks nvrtc's or hiprtc's math \
-       switches -- and on CUDA the f32 tanh and half function spellings -- when a kernel is \
-       rendered and compiled, after the lowered code the digest names; the backend's tag carries \
-       the math regime as a component derived from those switches",
-      [ "cuda_fast_math"; "hip_fast_math" ] );
-    ( Keyed "codegen",
-      "a HIP diagnostic compile knob (gh-ocannl-2344): whitespace-separated flags appended to \
-       every hiprtc compile after the backend's math, target and debug switches, so compiler-flag \
-       A/B experiments need no source edit; the HIP tag carries the parsed options (and any \
-       contraction pin they flip) as components",
-      [ "hip_extra_compile_options" ] );
-    ( Keyed "codegen",
-      "a Metal compile knob (gh-ocannl-2406): when off, the Metal kernel header emits [#pragma \
-       STDC FP_CONTRACT OFF], pinning floating-point contraction off and rendering a [Tile_mma] \
-       fallback unfused, after the lowered code the digest names; Metal's tag carries the \
-       contraction regime and [mma-fallback-unfused] as components derived from the pin",
-      [ "metal_fp_contract" ] );
-    ( Keyed "codegen",
-      "a CUDA compile knob (gh-ocannl-1705): it picks the nvrtc target arch, the floor that ships \
-       or the device's own, when a kernel is compiled, after the lowered code the digest names; \
-       the CUDA tag carries the native target as a component",
-      [ "cuda_ptx_target" ] );
-    ( Keyed "codegen",
-      "it changes the emitted code or the mechanics a search measures in, without being a property \
-       of the lowered code: an aliasing candidate's kernel parameter drops its [restrict] \
-       qualifier (the liveness planner may overlap its bytes, gh-ocannl-489), and GPU graph \
-       capture fires only for multi-segment routines, so it moves a fissioned candidate's launch \
-       overhead relative to a whole-routine one",
-      [ "buffer_aliasing"; "gpu_graph_capture" ] );
-    ( Keyed "codegen",
-      "it rewrites a GPU routine's kernel list after the transform that produced it -- the zeros \
-       it launches and the accumulations they fed (gh-ocannl-1257) -- so it is not a property of \
-       the lowered code the digest names, and a search times every candidate in the form it ships \
-       in",
-      [ "gpu_elide_covered_zeros" ] );
-    ( Search_shaping,
-      "it defines the untuned default pipeline -- its schedules and, on GPU backends, its fission \
-       segmentation (since gh-ocannl-1126 the merge decision compares the default GPU schedule's \
-       per-statement mappings) -- which a search seeds from and reports against; a cached winner \
-       carries its own ops, and a fissioned one its segmentation and every segment's schedule, \
-       zero expansions included, so it replays without consulting these (gh-ocannl-1164; \
-       [Schedule.default_schedule_fingerprint] records them for the [default_ms] diagnostic)",
-      [
-        "automatic_gpu_schedule";
-        "automatic_cpu_schedule";
-        "cpu_schedule_min_work";
-        "cpu_schedule_channel_vectors";
-        "schedule_fission";
-        "gpu_fission_keep_mapping";
-        "gpu_schedule_block_size";
-        "gpu_schedule_min_parallel";
-        "gpu_schedule_workgroup_fill";
-        "gpu_lane_preamble_reduction";
-        "gpu_lane_all_reduce_simdgroups";
-        "gpu_serial_lanes";
-      ] );
-    ( Search_shaping,
-      "they define the seeded untuned plan -- which large CUDA/HIP contractions the recipes' \
-       untuned compile seeds with the matmul family's sketch (Autotune.seeded_default, \
-       gh-ocannl-1324), which long reductions it splits before segmenting (gh-ocannl-1325), \
-       whether it sinks the reduction loops of the segments it does not seed (gh-ocannl-1348) -- \
-       which a search seeds as its FIRST candidate and floor (gh-ocannl-1388), so they decide what \
-       it times first; a cached winner carries its own ops and segmentation and replays without \
-       consulting them",
-      [
-        "gpu_default_sketch_min_reduction";
-        "gpu_default_split_reduce_min_serial";
-        "gpu_default_reduction_sink";
-      ] );
-    ( Keyed "codegen",
-      "a numerics gate on the seeded untuned plan (gh-ocannl-1405): it admits narrow-storage \
-       sites, and a sunk narrow reduction rounds to storage once where the default rounds every \
-       step, so a winner crowned from that plan is not the default regime's answer and must not \
-       replay under it; AGENTS.md's numerics-gate rule. Hashed into the codegen tag on CUDA and \
-       HIP, where the plan runs, when on",
-      [ "gpu_default_seed_narrow_storage" ] );
-    ( Keyed "codegen",
-      "a numerics gate on the untimed seeded model's tensorized matmul candidates \
-       (gh-ocannl-1663), whose reduction can round differently from the scalar seed. The policy \
-       enters the CUDA/HIP cache identity when off, preserving existing keys at the default",
-      [ "model_default_tensorize" ] );
-    ( Search_shaping,
-      "it steers the search: how wide, how long, what is proposed, what is pruned, how candidates \
-       are ranked, and when a candidate's failure ends the search",
-      [
-        "autotune_search";
-        "autotune_beam_width";
-        "autotune_rounds";
-        "autotune_repeats";
-        "autotune_split_reduce_max_sites";
-        "autotune_register_tile_rm_twin";
-        "autotune_pad_waste_max";
-        "autotune_composite_playoff_width";
-        "autotune_composite_playoff_margin";
-        "autotune_finals_margin";
-        "autotune_staffed_singles";
-        "autotune_seeded_singles";
-        "autotune_round_expansion";
-        "autotune_keep_fraction";
-        "autotune_bound_pruning";
-        "autotune_calibration_file";
-        "model_peak_flops";
-        "model_peak_memory_bandwidth";
-        "strict_failure_classification";
-      ] );
-    ( Search_shaping,
-      "a wall-clock budget on the search (gh-ocannl-1409): it decides how many candidates are \
-       attempted before the search crowns its incumbent, never what a crowned schedule means or \
-       how fast it runs. The crown of a search it cut is stored marked as cut \
-       (Schedule_cache.entry's budget_cut), so only a call that also has a budget replays it -- an \
-       incomplete measurement set must not become every later call's answer, the rule that keeps a \
-       contended search out of the cache",
-      [ "autotune_budget_seconds" ] );
-    ( Keyed "timing",
-      "it picks the OBJECTIVE a candidate is timed against -- the latency of a lone dispatch, or \
-       what the kernel sustains under queue depth -- and the two crown different candidates, \
-       measured (gh-ocannl-755). Not Search_shaping, which is where it started and where the \
-       neighbouring autotune_* knobs correctly sit: those change how carefully the SAME quantity \
-       is measured, so either process's winner answers the other's question, whereas an entry \
-       crowned under isolated timing is the answer to a question a queued search did not ask -- \
-       and its stored best_ms, baseline_ms and mma_best_ms are readings of a different quantity, \
-       which a replay copies into the reading process's report under that process's label. Left \
-       unkeyed, a warm cache would also defeat the new default outright, replaying \
-       isolated-crowned winners forever (Codex P1 on PR #512)",
-      [ "autotune_timing" ] );
-    ( Placement_shaping,
-      "it makes the tuner try alternative inlining decisions; each alternative is a different \
-       program and keys on its own digest",
-      [ "tune_inline_flips"; "tune_flip_ordering"; "tune_flip_profit_margin" ] );
-    ( Placement_shaping,
-      "a wall-clock budget on the whole Train.tune_placements call (gh-ocannl-1440), split among \
-       its searches: no Autotune.tune reads the key -- a search receives only its share \
-       (Autotune.call_budget), which cuts it by autotune_budget_seconds' rule and marks a cut \
-       crown budget_cut, so only a budgeted call replays it. Out of the trajectory identity \
-       because the share changes with the wall clock, and a cut trajectory is a prefix of the same \
-       candidate order, which early stopping reads conservatively (a slower incumbent abandons \
-       fewer flips)",
-      [ "tune_call_budget_seconds" ] );
-    ( Placement_shaping,
-      "it decides which of the two searched placement arms ships, overriding the measured \
-       comparison rather than changing either arm: each arm is a different program keyed on its \
-       own digest, each arm's crown is cached under that digest either way, and a schedule crowned \
-       under one setting is a valid crown under the other (gh-ocannl-638)",
-      [ "tune_ship_arm" ] );
-    ( Placement_shaping,
-      "it decides whether the placement decision is replayed from the placement-decision store or \
-       re-derived by comparing the two arms (gh-ocannl-1020): each arm and each flip is a \
-       different program keyed on its own digest and cached either way, the store holds only which \
-       of them shipped, and a decision re-derived from the arms is as valid a winner as a replayed \
-       one",
-      [ "tune_placement_store" ] );
-    ( Untimed_model,
-      "it steers Autotune.model_default -- whether the recipes' untuned compiles route through it, \
-       how many placement levels it branch-and-bounds, whether its family search lifts the \
-       tile-size lattice -- which picks by the analytic model without timing anything and never \
-       reads or writes the schedule cache; Autotune.tune reads none of them. The envelope keys \
-       (model_peak_flops, model_peak_memory_bandwidth) stay search-shaping: tune's keep-fraction \
-       ranking and bound pruning read them too",
-      [ "model_default_schedule"; "model_default_placements"; "model_default_geometry_lattice" ] );
-    ( Untimed_model,
-      "they are the cache capacity, cache bandwidth, scalar issue rate, DRAM rate, tile-MMA rate, \
-       device-gather rate, launch-fill constants, memory-transaction rate, occupancy capacity, \
-       staged-copy rate, staged-idle rate and shared-load rate of the analytic model's ranking \
-       score (gh-ocannl-1253, gh-ocannl-1442, gh-ocannl-1479, gh-ocannl-1495, gh-ocannl-1600, \
-       gh-ocannl-1821, gh-ocannl-1639, gh-ocannl-2262, gh-ocannl-2280), which only the untimed \
-       choosers read (Autotune.model_default's pick and candidate set, and the auto seeding gate \
-       of Autotune.seeded_default; the staged-idle rate, shared-load rate and the fill's lane \
-       group by the leaf ranking only, gh-ocannl-2262, gh-ocannl-2280) -- like the backends' \
-       advisory cache_capacity_bytes, cache_bandwidth, issue_rate, dram_bandwidth, mma_rate, \
-       device_gather_rate, multiprocessors, fill_threads, fill_chains, transaction_rate, \
-       workgroup_bytes_per_multiprocessor, staged_copy_rate, staged_idle_rate, shared_load_rate \
-       and fill_lane_width they override, Untimed fields of the device description and outside the \
-       cache key for the same reason: a stored winner is a measured schedule, which they change \
-       neither the compilation nor the speed of. Autotune.tune's bound pruning and keep-fraction \
-       ranking read the distinct-cell roofline; the search reaches them only through the seeded \
-       plan it seeds first, which joins the trajectory identity as its content digest and, for a \
-       staffed start, as a gate tag naming these readings",
-      [
-        "model_cache_capacity";
-        "model_cache_bandwidth";
-        "model_issue_rate";
-        "model_dram_bandwidth";
-        "model_mma_rate";
-        "model_device_gather_rate";
-        "model_multiprocessors";
-        "model_fill_threads";
-        "model_fill_chains";
-        "model_transaction_rate";
-        "model_workgroup_bytes_per_multiprocessor";
-        "model_staged_copy_rate";
-        "model_staged_idle_rate";
-        "model_shared_load_rate";
-        "model_fill_lane_width";
-        "model_barrier_rate";
-      ] );
-    ( Execution_neutral,
-      "advisory reporting-only per-format matrix-unit peak ceilings for the benchmark report's \
-       kernel %peak column (gh-ocannl-1092): never consulted by compilation, scheduling, autotune \
-       ranking, bound pruning or the schedule cache",
-      [ "model_peak_mma_f16"; "model_peak_mma_bf16"; "model_peak_mma_tf32"; "model_peak_mma_fp8" ]
-    );
-    ( Execution_neutral,
-      "startup and configuration-sourcing chatter, which descriptor foreign C-library chatter \
-       follows, and whether its known per-event noise is collapsed into a count",
-      [
-        "suppress_welcome_message";
-        "log_config_sourcing";
-        "log_config_json";
-        "never_capture_stdout";
-        "detach_c_stderr";
-        "collapse_foreign_stderr_noise";
-      ] );
-    ( Execution_neutral,
-      "debug artifacts and where they go: the files are written beside the run, the kernels are \
-       what they would have been",
-      [
-        "output_dlls_in_build_directory";
-        "build_files_prefix";
-        "clean_up_build_files_on_startup";
-        "force_clean_up_artifacts_on_startup";
-        "clean_up_log_files_on_startup";
-        "output_prec_in_ll_files";
-        "autotune_cache_dir";
-        "autotune_log";
-        "autotune_progress";
-        "autotune_log_seeding";
-        "autotune_log_host_load";
-        "log_buffer_aliasing";
-        "log_memory_budget";
-        "schedule_log_launches";
-        "schedule_log_declines";
-      ] );
-    ( Execution_neutral,
-      "ppx_minidebug logging of the library's own execution",
-      [
-        "snapshot_every_sec";
-        "time_tagged";
-        "elapsed_times";
-        "location_format";
-        "debug_backend";
-        "hyperlink_prefix";
-        "logs_print_scope_ids";
-        "logs_verbose_scope_ids";
-        "log_main_domain_to_stdout";
-        "log_file_stem";
-        "prev_run_prefix";
-        "toc_entry_minimal_depth";
-        "toc_entry_minimal_size";
-        "toc_entry_minimal_span";
-        "debug_highlights";
-        "debug_highlight_pcre";
-        "diff_ignore_pattern_pcre";
-        "diff_max_distance_factor";
-        "debug_scope_id_pairs";
-        "debug_log_truncate_children";
-        "debug_log_prune_upto";
-      ] );
-    ( Execution_neutral,
-      "a check that can refuse or report, but never changes what is emitted",
-      [
-        "check_half_prec_constants_cutoff";
-        "legality_crosscheck";
-        "autotune_strict_replay";
-        "debug_check_upload_arenas";
-        "debug_check_forward_root_owners";
-        "debug_check_retired_solver_vars";
-        "hip_scratch_validation";
-        "cc_backend_verify_codesign";
-        "cc_backend_post_compile_timeout";
-        "max_shape_error_origins";
-        "shape_error_full_sexp";
-        "shape_substitution_cross_check";
-        "device_init_deadline";
-      ] );
-    ( Execution_neutral,
-      "a host-side write ahead of a run, into buffers a correct routine overwrites before reading \
-       them (gh-ocannl-1873): nothing it emits differs, and a routine's results depend on it only \
-       where the routine is wrong",
-      [ "debug_fill_fresh_outputs" ] );
-    ( Execution_neutral,
-      "shape-only checking at graph construction (gh-ocannl-1751): a scheme check is rewound and \
-       its traces allocate no session id, so the graph, its tensor ids and the code it lowers to \
-       are the same either way; only where a shape error is reported, and the construction's cost, \
-       change",
-      [ "op_shape_schemes" ] );
-    ( Execution_neutral,
-      "reuse of compiled kernel code within a process, keyed by the kernel's exact source and \
-       compiler options, so a reused kernel was compiled from the same text under the same \
-       options: only the compile's cost changes",
-      [
-        "hip_kernel_cache_mib";
-        "cuda_kernel_cache_mib";
-        "cc_kernel_cache_mib";
-        "metal_kernel_cache_mib";
-      ] );
-    ( Execution_neutral,
-      "how a cc batch is split into translation units and how many compiler processes build them \
-       at once (gh-ocannl-1603): every function is compiled alone, never inlined across units, so \
-       only the compile's cost changes",
-      [ "cc_compile_jobs"; "cc_compile_unit_min_bytes" ] );
-    ( Execution_neutral,
-      "how many nvrtc programs a CUDA batch's kernel cache misses are compiled as, at once \
-       (gh-ocannl-1603): a kernel's code does not depend on the companions its program compiles \
-       beside it, so only the compile's cost changes",
-      [ "cuda_compile_programs"; "cuda_compile_program_min_kernels" ] );
-    ( Execution_neutral,
-      "identifier spelling in generated code and in printouts",
-      [ "ll_ident_style"; "cd_ident_style"; "print_decimals_precision" ] );
-    ( Execution_neutral,
-      "host-side execution mechanics: where buffers sit, how many devices a scheduler opens, how \
-       launches are issued, how initialization is seeded, how checkpoint payloads reach host \
-       memory. The kernels are unchanged, and every candidate of a search meets the same mechanics \
-       as every other",
-      [
-        "multidev_num_devices";
-        "cuda_printf_fifo_size";
-        "cuda_host_register_min_bytes";
-        "hip_printf_fifo_size";
-        "exit_stream_teardown_timeout";
-        "fixed_state_for_init";
-        "checkpoint_load_mmap";
-      ] );
-    ( Execution_neutral,
-      "memoization of toolchain probes: it changes how long resolving a setting takes, not what it \
-       resolves to -- and the resolved values are what the codegen tag records",
-      [ "cc_backend_probe_cache" ] );
+    Aggregate_keys
+      {
+        why = "picks the values other keys take; each of those carries its own classification";
+        keys = plain [ "profile"; "no_config_file" ];
+      };
+    Code_borne_keys
+      {
+        why = "an optimizer decision: it changes the code that comes out of lowering";
+        keys =
+          plain
+            [
+              "virtualize_max_visits";
+              "virtualize_max_inline_reduction";
+              "virtualize_max_inline_fanin";
+              "virtualize_footprint_materialization";
+              "inline_scalar_constexprs";
+              "inline_simple_computations";
+              "inline_complex_computations";
+              "memory_budget";
+              "online_softmax";
+              "online_softmax_backward";
+              "online_softmax_block";
+              "winograd_conv";
+              "prefix_scan";
+            ];
+      };
+    Code_borne_keys
+      {
+        why =
+          "a licence of the floating-point algebra, applied once by the rewrite tier on the raw \
+           lowering (gh-ocannl-998): the rewritten code carries it, and the post-scheduling \
+           simplification is exact, so no transform consults it";
+        keys = plain [ "fp_contract"; "fp_reassociate"; "fp_finite_math" ];
+      };
+    Code_borne_keys
+      {
+        why = "it changes the assignments the front end builds, hence the code they lower to";
+        keys =
+          plain [ "default_prec"; "default_prng_variant" ]
+          @ [ with_default "limit_constant_fill_size" Exact_integer "16" ]
+          @ plain [ "debug_gc_backprop_roots" ];
+      };
+    Code_borne_keys
+      {
+        why =
+          "it decides a tensor node's placement class, which the canonical digest carries: \
+           identical code over [Local] scratch and over an [On_device] buffer generates different \
+           kernels";
+        keys = plain [ "stack_threshold_in_bytes" ];
+      };
+    Keyed_keys
+      {
+        component = Backend;
+        why = "it decides which backend compiles, and the backend name is that component";
+        keys = plain [ "backend" ];
+      };
+    Keyed_keys
+      {
+        component = Numerics;
+        why =
+          "the numerics policy is consulted at codegen and by the autotune tile-shape choice, \
+           never in the lowered code (gh-ocannl-568)";
+        keys = plain [ "tf32_matmuls"; "narrow_compute_f32"; "fp16_arithmetic"; "bf16_arithmetic" ];
+      };
+    Keyed_keys
+      {
+        component = Pool;
+        why =
+          "it decides the worker pool timings execute on, and CPU crowns do not transfer across \
+           pools (gh-ocannl-530)";
+        keys = plain [ "cc_pool_core_class" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a cc-backend codegen knob: rendering or compiling a kernel reads it, after the lowered \
+           code the digest names";
+        keys =
+          plain
+            [
+              "cc_backend_optimization_level";
+              "cc_backend_compiler_command";
+              "cc_backend_arch_flags";
+              "cc_backend_simd_flags";
+              "cc_backend_fp_contract";
+              "cc_backend_fast_math";
+              "cc_kernel_part_weight";
+              "cc_vector_bytes";
+              "cc_vector_registers";
+              "cc_fp16_arithmetic";
+              "cc_parallel_grid";
+              "cc_parallel_chunks";
+              "cc_grid_private_bytes_cap";
+              "cc_grid_min_updates";
+            ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a codegen knob whose effect is not a property of the lowered code. The two debug gates \
+           bite only at log_level > 1, so what the tag hashes is the effective predicates -- \
+           [Utils.debug_log_from_routines], which rewrites the kernel and disables the \
+           parallel-grid, vectorized and mma renderings, for every backend; \
+           [Utils.with_runtime_debug], which switches the CUDA and HIP compilers to debug \
+           compilation, in those two backends' own tags, since no other compiler reads it. That is \
+           also why log_level belongs here, without an ordinary verbosity bump churning cache \
+           keys. prefer_backend_uniformity does not pick a backend: it picks how the C-family \
+           backends spell their logging expressions, so it is hashed here only once logging \
+           actually reaches the kernel -- that is its only effect on emitted code, since \
+           gh-ocannl-647 made HIP's guarded float-to-fp8 conversion unconditional rather than a \
+           thing this flag chooses";
+        keys =
+          plain
+            [
+              "large_models";
+              "big_models";
+              "log_level";
+              "debug_log_from_routines";
+              "debug_log_to_stream_files";
+              "output_debug_files_in_build_directory";
+              "prefer_backend_uniformity";
+            ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a cc-backend debug check rendered into the kernel (gh-ocannl-1867): the lane operand of \
+           a packed-uniform lane extract is bound-checked at run time, aborting past the block, so \
+           the kernel's text and its cost change after the lowered code the digest names; cc's tag \
+           carries it as a component when on. The GPU backends render no check, and their compile \
+           only says so once on stderr (gh-ocannl-1990), which changes no kernel and so moves no \
+           GPU tag";
+        keys = plain [ "debug_check_lane_bounds" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a GPU compile knob (gh-ocannl-1710, gh-ocannl-1779): it picks nvrtc's or hiprtc's math \
+           switches -- and on CUDA the f32 tanh and half function spellings -- when a kernel is \
+           rendered and compiled, after the lowered code the digest names; the backend's tag \
+           carries the math regime as a component derived from those switches";
+        keys = plain [ "cuda_fast_math"; "hip_fast_math" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a HIP diagnostic compile knob (gh-ocannl-2344): whitespace-separated flags appended to \
+           every hiprtc compile after the backend's math, target and debug switches, so \
+           compiler-flag A/B experiments need no source edit; the HIP tag carries the parsed \
+           options (and any contraction pin they flip) as components";
+        keys = plain [ "hip_extra_compile_options" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a Metal compile knob (gh-ocannl-2406): when off, the Metal kernel header emits [#pragma \
+           STDC FP_CONTRACT OFF], pinning floating-point contraction off and rendering a \
+           [Tile_mma] fallback unfused, after the lowered code the digest names; Metal's tag \
+           carries the contraction regime and [mma-fallback-unfused] as components derived from \
+           the pin";
+        keys = plain [ "metal_fp_contract" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a CUDA compile knob (gh-ocannl-1705): it picks the nvrtc target arch, the floor that \
+           ships or the device's own, when a kernel is compiled, after the lowered code the digest \
+           names; the CUDA tag carries the native target as a component";
+        keys = plain [ "cuda_ptx_target" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "it changes the emitted code or the mechanics a search measures in, without being a \
+           property of the lowered code: an aliasing candidate's kernel parameter drops its \
+           [restrict] qualifier (the liveness planner may overlap its bytes, gh-ocannl-489), and \
+           GPU graph capture fires only for multi-segment routines, so it moves a fissioned \
+           candidate's launch overhead relative to a whole-routine one";
+        keys = plain [ "buffer_aliasing"; "gpu_graph_capture" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "it rewrites a GPU routine's kernel list after the transform that produced it -- the \
+           zeros it launches and the accumulations they fed (gh-ocannl-1257) -- so it is not a \
+           property of the lowered code the digest names, and a search times every candidate in \
+           the form it ships in";
+        keys = plain [ "gpu_elide_covered_zeros" ];
+      };
+    Search_shaping_keys
+      {
+        why =
+          "it defines the untuned default pipeline -- its schedules and, on GPU backends, its \
+           fission segmentation (since gh-ocannl-1126 the merge decision compares the default GPU \
+           schedule's per-statement mappings) -- which a search seeds from and reports against; a \
+           cached winner carries its own ops, and a fissioned one its segmentation and every \
+           segment's schedule, zero expansions included, so it replays without consulting these \
+           (gh-ocannl-1164; [Schedule.default_schedule_fingerprint] records them for the \
+           [default_ms] diagnostic)";
+        keys =
+          [
+            ("automatic_gpu_schedule", Flag, "true");
+            ("automatic_cpu_schedule", Flag, "true");
+            ("cpu_schedule_min_work", Integer, "16384");
+            ("cpu_schedule_channel_vectors", Flag, "true");
+            ("schedule_fission", Flag, "true");
+            ("gpu_fission_keep_mapping", Flag, "true");
+            ("gpu_schedule_block_size", Integer, "256");
+            ("gpu_schedule_min_parallel", Integer, "64");
+            ("gpu_schedule_workgroup_fill", Integer, "256");
+            ("gpu_lane_preamble_reduction", Keyword, "auto");
+            ("gpu_lane_all_reduce_simdgroups", Keyword, "auto");
+            ("gpu_serial_lanes", Keyword, "auto");
+          ];
+      };
+    Search_shaping_keys
+      {
+        why =
+          "they define the seeded untuned plan -- which large CUDA/HIP contractions the recipes' \
+           untuned compile seeds with the matmul family's sketch (Autotune.seeded_default, \
+           gh-ocannl-1324), which long reductions it splits before segmenting (gh-ocannl-1325), \
+           whether it sinks the reduction loops of the segments it does not seed (gh-ocannl-1348) \
+           -- which a search seeds as its FIRST candidate and floor (gh-ocannl-1388), so they \
+           decide what it times first; a cached winner carries its own ops and segmentation and \
+           replays without consulting them";
+        keys =
+          [
+            ("gpu_default_sketch_min_reduction", Keyword, "auto");
+            ("gpu_default_split_reduce_min_serial", Integer, "1024");
+            ("gpu_default_reduction_sink", Flag, "true");
+          ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a numerics gate on the seeded untuned plan (gh-ocannl-1405): it admits narrow-storage \
+           sites, and a sunk narrow reduction rounds to storage once where the default rounds \
+           every step, so a winner crowned from that plan is not the default regime's answer and \
+           must not replay under it; AGENTS.md's numerics-gate rule. Hashed into the codegen tag \
+           on CUDA and HIP, where the plan runs, when on";
+        keys = plain [ "gpu_default_seed_narrow_storage" ];
+      };
+    Keyed_keys
+      {
+        component = Codegen;
+        why =
+          "a numerics gate on the untimed seeded model's tensorized matmul candidates \
+           (gh-ocannl-1663), whose reduction can round differently from the scalar seed. The \
+           policy enters the CUDA/HIP cache identity when off, preserving existing keys at the \
+           default";
+        keys = [ with_default "model_default_tensorize" Flag "true" ];
+      };
+    Search_shaping_keys
+      {
+        why =
+          "it steers the search: how wide, how long, what is proposed, what is pruned, how \
+           candidates are ranked, and when a candidate's failure ends the search";
+        keys =
+          [
+            ("autotune_search", Flag, "true");
+            ("autotune_beam_width", Integer, "2");
+            ("autotune_rounds", Integer, "2");
+            ("autotune_repeats", Integer, "3");
+            ("autotune_split_reduce_max_sites", Integer, "8");
+            ("autotune_register_tile_rm_twin", Flag, "false");
+            ("autotune_pad_waste_max", Float_at_least { floor = 1. }, "2.");
+            ("autotune_composite_playoff_width", Integer, "2");
+            ("autotune_composite_playoff_margin", Float_number, "0.005");
+            ("autotune_finals_margin", Float_number, "0.1");
+            ("autotune_staffed_singles", Flag, "false");
+            ("autotune_seeded_singles", Flag, "true");
+            ("autotune_round_expansion", Keyword, "differing");
+            ("autotune_keep_fraction", Float_number, "1.");
+            ("autotune_bound_pruning", Flag, "false");
+            ("autotune_calibration_file", Text, "");
+            ("model_peak_flops", Positive_float_or_unset, "");
+            ("model_peak_memory_bandwidth", Positive_float_or_unset, "");
+            ("strict_failure_classification", Flag, "true");
+          ];
+      };
+    Search_shaping_keys
+      {
+        why =
+          "a wall-clock budget on the search (gh-ocannl-1409): it decides how many candidates are \
+           attempted before the search crowns its incumbent, never what a crowned schedule means \
+           or how fast it runs. The crown of a search it cut is stored marked as cut \
+           (Schedule_cache.entry's budget_cut), so only a call that also has a budget replays it \
+           -- an incomplete measurement set must not become every later call's answer, the rule \
+           that keeps a contended search out of the cache";
+        keys = [ ("autotune_budget_seconds", Positive_float_or_unset, "") ];
+      };
+    Keyed_keys
+      {
+        component = Timing;
+        why =
+          "it picks the OBJECTIVE a candidate is timed against -- the latency of a lone dispatch, \
+           or what the kernel sustains under queue depth -- and the two crown different \
+           candidates, measured (gh-ocannl-755). Not Search_shaping, which is where it started and \
+           where the neighbouring autotune_* knobs correctly sit: those change how carefully the \
+           SAME quantity is measured, so either process's winner answers the other's question, \
+           whereas an entry crowned under isolated timing is the answer to a question a queued \
+           search did not ask -- and its stored best_ms, baseline_ms and mma_best_ms are readings \
+           of a different quantity, which a replay copies into the reading process's report under \
+           that process's label. Left unkeyed, a warm cache would also defeat the new default \
+           outright, replaying isolated-crowned winners forever (Codex P1 on PR #512)";
+        keys = plain [ "autotune_timing" ];
+      };
+    Placement_shaping_keys
+      {
+        why =
+          "it makes the tuner try alternative inlining decisions; each alternative is a different \
+           program and keys on its own digest";
+        keys = plain [ "tune_inline_flips"; "tune_flip_ordering"; "tune_flip_profit_margin" ];
+      };
+    Placement_shaping_keys
+      {
+        why =
+          "a wall-clock budget on the whole Train.tune_placements call (gh-ocannl-1440), split \
+           among its searches: no Autotune.tune reads the key -- a search receives only its share \
+           (Autotune.call_budget), which cuts it by autotune_budget_seconds' rule and marks a cut \
+           crown budget_cut, so only a budgeted call replays it. Out of the trajectory identity \
+           because the share changes with the wall clock, and a cut trajectory is a prefix of the \
+           same candidate order, which early stopping reads conservatively (a slower incumbent \
+           abandons fewer flips)";
+        keys = plain [ "tune_call_budget_seconds" ];
+      };
+    Placement_shaping_keys
+      {
+        why =
+          "it decides which of the two searched placement arms ships, overriding the measured \
+           comparison rather than changing either arm: each arm is a different program keyed on \
+           its own digest, each arm's crown is cached under that digest either way, and a schedule \
+           crowned under one setting is a valid crown under the other (gh-ocannl-638)";
+        keys = plain [ "tune_ship_arm" ];
+      };
+    Placement_shaping_keys
+      {
+        why =
+          "it decides whether the placement decision is replayed from the placement-decision store \
+           or re-derived by comparing the two arms (gh-ocannl-1020): each arm and each flip is a \
+           different program keyed on its own digest and cached either way, the store holds only \
+           which of them shipped, and a decision re-derived from the arms is as valid a winner as \
+           a replayed one";
+        keys = plain [ "tune_placement_store" ];
+      };
+    Untimed_model_keys
+      {
+        why =
+          "it steers Autotune.model_default -- whether the recipes' untuned compiles route through \
+           it, how many placement levels it branch-and-bounds, whether its family search lifts the \
+           tile-size lattice -- which picks by the analytic model without timing anything and \
+           never reads or writes the schedule cache; Autotune.tune reads none of them. The \
+           envelope keys (model_peak_flops, model_peak_memory_bandwidth) stay search-shaping: \
+           tune's keep-fraction ranking and bound pruning read them too";
+        keys =
+          plain
+            [
+              "model_default_schedule"; "model_default_placements"; "model_default_geometry_lattice";
+            ];
+      };
+    Untimed_model_keys
+      {
+        why =
+          "they are the cache capacity, cache bandwidth, scalar issue rate, DRAM rate, tile-MMA \
+           rate, device-gather rate, launch-fill constants, memory-transaction rate, occupancy \
+           capacity, staged-copy rate, staged-idle rate and shared-load rate of the analytic \
+           model's ranking score (gh-ocannl-1253, gh-ocannl-1442, gh-ocannl-1479, gh-ocannl-1495, \
+           gh-ocannl-1600, gh-ocannl-1821, gh-ocannl-1639, gh-ocannl-2262, gh-ocannl-2280), which \
+           only the untimed choosers read (Autotune.model_default's pick and candidate set, and \
+           the auto seeding gate of Autotune.seeded_default; the staged-idle rate, shared-load \
+           rate and the fill's lane group by the leaf ranking only, gh-ocannl-2262, \
+           gh-ocannl-2280) -- like the backends' advisory cache_capacity_bytes, cache_bandwidth, \
+           issue_rate, dram_bandwidth, mma_rate, device_gather_rate, multiprocessors, \
+           fill_threads, fill_chains, transaction_rate, workgroup_bytes_per_multiprocessor, \
+           staged_copy_rate, staged_idle_rate, shared_load_rate and fill_lane_width they override, \
+           Untimed fields of the device description and outside the cache key for the same reason: \
+           a stored winner is a measured schedule, which they change neither the compilation nor \
+           the speed of. Autotune.tune's bound pruning and keep-fraction ranking read the \
+           distinct-cell roofline; the search reaches them only through the seeded plan it seeds \
+           first, which joins the trajectory identity as its content digest and, for a staffed \
+           start, as a gate tag naming these readings";
+        keys =
+          plain
+            [
+              "model_cache_capacity";
+              "model_cache_bandwidth";
+              "model_issue_rate";
+              "model_dram_bandwidth";
+              "model_mma_rate";
+              "model_device_gather_rate";
+              "model_multiprocessors";
+              "model_fill_threads";
+              "model_fill_chains";
+              "model_transaction_rate";
+              "model_workgroup_bytes_per_multiprocessor";
+              "model_staged_copy_rate";
+              "model_staged_idle_rate";
+              "model_shared_load_rate";
+              "model_fill_lane_width";
+              "model_barrier_rate";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "advisory reporting-only per-format matrix-unit peak ceilings for the benchmark report's \
+           kernel %peak column (gh-ocannl-1092): never consulted by compilation, scheduling, \
+           autotune ranking, bound pruning or the schedule cache";
+        keys =
+          plain
+            [
+              "model_peak_mma_f16";
+              "model_peak_mma_bf16";
+              "model_peak_mma_tf32";
+              "model_peak_mma_fp8";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "startup and configuration-sourcing chatter, which descriptor foreign C-library chatter \
+           follows, and whether its known per-event noise is collapsed into a count";
+        keys =
+          plain
+            [
+              "suppress_welcome_message";
+              "log_config_sourcing";
+              "log_config_json";
+              "never_capture_stdout";
+              "detach_c_stderr";
+              "collapse_foreign_stderr_noise";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "debug artifacts and where they go: the files are written beside the run, the kernels \
+           are what they would have been";
+        keys =
+          plain
+            [
+              "output_dlls_in_build_directory";
+              "build_files_prefix";
+              "clean_up_build_files_on_startup";
+              "force_clean_up_artifacts_on_startup";
+              "clean_up_log_files_on_startup";
+              "output_prec_in_ll_files";
+              "autotune_cache_dir";
+              "autotune_log";
+              "autotune_progress";
+              "autotune_log_seeding";
+              "autotune_log_host_load";
+              "log_buffer_aliasing";
+              "log_memory_budget";
+              "schedule_log_launches";
+              "schedule_log_declines";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why = "ppx_minidebug logging of the library's own execution";
+        keys =
+          plain
+            [
+              "snapshot_every_sec";
+              "time_tagged";
+              "elapsed_times";
+              "location_format";
+              "debug_backend";
+              "hyperlink_prefix";
+              "logs_print_scope_ids";
+              "logs_verbose_scope_ids";
+              "log_main_domain_to_stdout";
+              "log_file_stem";
+              "prev_run_prefix";
+              "toc_entry_minimal_depth";
+              "toc_entry_minimal_size";
+              "toc_entry_minimal_span";
+              "debug_highlights";
+              "debug_highlight_pcre";
+              "diff_ignore_pattern_pcre";
+              "diff_max_distance_factor";
+              "debug_scope_id_pairs";
+              "debug_log_truncate_children";
+              "debug_log_prune_upto";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why = "a check that can refuse or report, but never changes what is emitted";
+        keys =
+          plain
+            [
+              "check_half_prec_constants_cutoff";
+              "legality_crosscheck";
+              "autotune_strict_replay";
+              "debug_check_upload_arenas";
+              "debug_check_forward_root_owners";
+              "debug_check_retired_solver_vars";
+              "hip_scratch_validation";
+              "cc_backend_verify_codesign";
+              "cc_backend_post_compile_timeout";
+              "max_shape_error_origins";
+              "shape_error_full_sexp";
+              "shape_substitution_cross_check";
+              "device_init_deadline";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "a host-side write ahead of a run, into buffers a correct routine overwrites before \
+           reading them (gh-ocannl-1873): nothing it emits differs, and a routine's results depend \
+           on it only where the routine is wrong";
+        keys = plain [ "debug_fill_fresh_outputs" ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "shape-only checking at graph construction (gh-ocannl-1751): a scheme check is rewound \
+           and its traces allocate no session id, so the graph, its tensor ids and the code it \
+           lowers to are the same either way; only where a shape error is reported, and the \
+           construction's cost, change";
+        keys = plain [ "op_shape_schemes" ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "reuse of compiled kernel code within a process, keyed by the kernel's exact source and \
+           compiler options, so a reused kernel was compiled from the same text under the same \
+           options: only the compile's cost changes";
+        keys =
+          plain
+            [
+              "hip_kernel_cache_mib";
+              "cuda_kernel_cache_mib";
+              "cc_kernel_cache_mib";
+              "metal_kernel_cache_mib";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "how a cc batch is split into translation units and how many compiler processes build \
+           them at once (gh-ocannl-1603): every function is compiled alone, never inlined across \
+           units, so only the compile's cost changes";
+        keys = plain [ "cc_compile_jobs"; "cc_compile_unit_min_bytes" ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "how many nvrtc programs a CUDA batch's kernel cache misses are compiled as, at once \
+           (gh-ocannl-1603): a kernel's code does not depend on the companions its program \
+           compiles beside it, so only the compile's cost changes";
+        keys = plain [ "cuda_compile_programs"; "cuda_compile_program_min_kernels" ];
+      };
+    Execution_neutral_keys
+      {
+        why = "identifier spelling in generated code and in printouts";
+        keys = plain [ "ll_ident_style"; "cd_ident_style"; "print_decimals_precision" ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "host-side execution mechanics: where buffers sit, how many devices a scheduler opens, \
+           how launches are issued, how initialization is seeded, how checkpoint payloads reach \
+           host memory. The kernels are unchanged, and every candidate of a search meets the same \
+           mechanics as every other";
+        keys =
+          plain
+            [
+              "multidev_num_devices";
+              "cuda_printf_fifo_size";
+              "cuda_host_register_min_bytes";
+              "hip_printf_fifo_size";
+              "exit_stream_teardown_timeout";
+              "fixed_state_for_init";
+              "checkpoint_load_mmap";
+            ];
+      };
+    Execution_neutral_keys
+      {
+        why =
+          "memoization of toolchain probes: it changes how long resolving a setting takes, not \
+           what it resolves to -- and the resolved values are what the codegen tag records";
+        keys = plain [ "cc_backend_probe_cache" ];
+      };
   ]
 
-(** The class and the reason recorded for [key], or [None] when it is unclassified (which
-    [test/operations/digest_completeness] rejects for every known key). *)
+let group_view = function
+  | Aggregate_keys { why; keys } -> (Aggregate, why, keys)
+  | Code_borne_keys { why; keys } -> (Code_borne, why, keys)
+  | Keyed_keys { component; why; keys } -> (Keyed component, why, keys)
+  | Search_shaping_keys { why; keys } ->
+      ( Search_shaping,
+        why,
+        List.map keys ~f:(fun (key, kind, default) -> { key; default = Some (kind, default) }) )
+  | Placement_shaping_keys { why; keys } -> (Placement_shaping, why, keys)
+  | Untimed_model_keys { why; keys } -> (Untimed_model, why, keys)
+  | Execution_neutral_keys { why; keys } -> (Execution_neutral, why, keys)
+
+let registered_keys =
+  List.concat_map config_key_registry ~f:(fun group ->
+      let _, _, keys = group_view group in
+      keys)
+
+let known_config_keys =
+  let names = List.map registered_keys ~f:(fun k -> k.key) in
+  (* Once each: a second registration would give one key two classes, or two defaults. Every process
+     initializes this module, so a duplicate fails the first run of anything. *)
+  Option.iter (List.find_a_dup names ~compare:String.compare) ~f:(fun key ->
+      failwith ("OCANNL: Utils.config_key_registry registers " ^ key ^ " twice"));
+  Set.of_list (module String) names
+
+(** The registry as [(class, reason, keys)] groups, in its order. *)
+let config_key_classification : (config_key_class * string * string list) list =
+  List.map config_key_registry ~f:(fun group ->
+      let cls, why, keys = group_view group in
+      (cls, why, List.map keys ~f:(fun k -> k.key)))
+
+(** The class and the reason recorded for [key], or [None] when it is not registered. *)
 let classify_config_key key =
   List.find_map config_key_classification ~f:(fun (cls, why, keys) ->
       if List.mem keys key ~equal:String.equal then Some (cls, why) else None)
@@ -768,36 +805,15 @@ let bool_of_config_string ~arg_name s =
   | Some b -> b
   | None -> invalid_arg @@ "ocannl_" ^ arg_name ^ " setting should be a boolean; found: " ^ s
 
-(** How a configuration key's value parses, for telling two spellings of one value apart from two
-    values (gh-ocannl-1272) and a value from text that is none (gh-ocannl-1332). Each kind is THE
-    parse of its keys: {!canonical_config_value} is both what the trajectory identity compares and
-    what the typed getters ({!registered_int} and its siblings) read, so two spellings a kind calls
-    equal are two the program cannot tell apart either, and text a kind does not parse is refused at
-    every read. *)
-type config_value_kind =
-  | Flag  (** {!bool_of_config_string}: [true]/[1] and [false]/[0], any case, stripped *)
-  | Integer  (** [Int.of_string] of the stripped text *)
-  | Float_number  (** [Float.of_string] of the stripped text, NaN excluded *)
-  | Keyword
-      (** a mode name, stripped and lowercased, such as [auto]; which names are modes is the read
-          site's [~parse] ({!registered_keyword}), so the kind itself refuses nothing *)
-  | Text  (** stripped text, such as a path *)
-  | Positive_float_or_unset
-      (** an override that only a positive float sets: empty and non-positive numbers mean "not
-          overridden", as [Autotune.peak_override] reads it *)
-  | Float_at_least of { floor : float }
-      (** a float clamped up to [floor], NaN excluded: every spelling the read site cannot tell
-          apart from another canonicalizes alike, so the read ([Sketch_families.pad_waste_max]) and
-          the fingerprint share one owner of the clamp *)
-
 (** The value [s] has under [kind], spelled canonically, or [None] when [s] does not parse as one.
 *)
-let canonical_config_value kind s =
-  let s = String.strip s in
+let canonical_config_value kind stated =
+  let s = String.strip stated in
   let number s = Option.filter (Float.of_string_opt s) ~f:(fun f -> not (Float.is_nan f)) in
   match kind with
   | Flag -> Option.map (config_flag_of_string s) ~f:Bool.to_string
   | Integer -> Option.map (Int.of_string_opt s) ~f:Int.to_string
+  | Exact_integer -> Option.map (Int.of_string_opt stated) ~f:Int.to_string
   | Float_number -> Option.map (number s) ~f:Float.to_string
   | Keyword -> Some (String.lowercase s)
   | Text -> Some s
@@ -811,54 +827,16 @@ let canonical_config_value kind s =
   | Float_at_least { floor } ->
       Option.map (number s) ~f:(fun f -> Float.to_string (Float.max floor f))
 
-(** The built-in default of every key whose RESOLVED value an identity renders -- today the
-    [Search_shaping] class, which {!config_class_fingerprint} renders into [Autotune.tune]'s search
-    trajectory identity -- with the kind its value parses as. The fingerprint has to know the
-    default to leave out a key stated at it (gh-ocannl-1272), and this row is the default's only
-    copy: a key listed here is read through the typed getter of its kind ({!registered_int} and its
-    siblings, gh-ocannl-1332), which takes no [~default:] and refuses a value its kind does not
-    parse, and {!get_global_arg_with_source} refuses any other read of it.
-    [test/operations/config_class_fingerprint] holds the [Search_shaping] class equal to this list's
-    keys, and [test/operations/test_config_consistency] every read of a listed key to its kind's
+(** Every registered default, with the kind its value parses as: the default's only copy. A key with
+    a row here is read through the typed getter of its kind ({!registered_int} and its siblings,
+    gh-ocannl-1332), which takes no [~default:] and refuses a value its kind does not parse, and
+    {!get_global_arg_with_source} refuses any other read of it. Every [Search_shaping] key has a row
+    -- {!config_class_fingerprint} renders that class's RESOLVED values, so it has to know the
+    default to leave out a key stated at it (gh-ocannl-1272) -- and a key of another class may have
+    one. [test/operations/test_config_consistency] holds every read of a listed key to its kind's
     getter. *)
 let config_key_defaults : (string * (config_value_kind * string)) list =
-  [
-    ("automatic_gpu_schedule", (Flag, "true"));
-    ("automatic_cpu_schedule", (Flag, "true"));
-    ("cpu_schedule_min_work", (Integer, "16384"));
-    ("cpu_schedule_channel_vectors", (Flag, "true"));
-    ("schedule_fission", (Flag, "true"));
-    ("gpu_fission_keep_mapping", (Flag, "true"));
-    ("gpu_schedule_block_size", (Integer, "256"));
-    ("gpu_schedule_min_parallel", (Integer, "64"));
-    ("gpu_schedule_workgroup_fill", (Integer, "256"));
-    ("gpu_lane_preamble_reduction", (Keyword, "auto"));
-    ("gpu_lane_all_reduce_simdgroups", (Keyword, "auto"));
-    ("gpu_serial_lanes", (Keyword, "auto"));
-    ("gpu_default_sketch_min_reduction", (Keyword, "auto"));
-    ("gpu_default_split_reduce_min_serial", (Integer, "1024"));
-    ("gpu_default_reduction_sink", (Flag, "true"));
-    ("autotune_search", (Flag, "true"));
-    ("autotune_beam_width", (Integer, "2"));
-    ("autotune_rounds", (Integer, "2"));
-    ("autotune_repeats", (Integer, "3"));
-    ("autotune_split_reduce_max_sites", (Integer, "8"));
-    ("autotune_register_tile_rm_twin", (Flag, "false"));
-    ("autotune_pad_waste_max", (Float_at_least { floor = 1. }, "2."));
-    ("autotune_composite_playoff_width", (Integer, "2"));
-    ("autotune_composite_playoff_margin", (Float_number, "0.005"));
-    ("autotune_finals_margin", (Float_number, "0.1"));
-    ("autotune_staffed_singles", (Flag, "false"));
-    ("autotune_seeded_singles", (Flag, "true"));
-    ("autotune_round_expansion", (Keyword, "differing"));
-    ("autotune_budget_seconds", (Positive_float_or_unset, ""));
-    ("autotune_keep_fraction", (Float_number, "1."));
-    ("autotune_bound_pruning", (Flag, "false"));
-    ("autotune_calibration_file", (Text, ""));
-    ("model_peak_flops", (Positive_float_or_unset, ""));
-    ("model_peak_memory_bandwidth", (Positive_float_or_unset, ""));
-    ("strict_failure_classification", (Flag, "true"));
-  ]
+  List.filter_map registered_keys ~f:(fun k -> Option.map k.default ~f:(fun d -> (k.key, d)))
 
 let registered_config_default key = List.Assoc.find config_key_defaults key ~equal:String.equal
 
@@ -1994,7 +1972,7 @@ let unchecked_global_arg_with_source ~default ~arg_name:n =
 
 let registered_getter_of_kind = function
   | Flag -> "registered_flag"
-  | Integer -> "registered_int"
+  | Integer | Exact_integer -> "registered_int"
   | Float_number -> "registered_float"
   | Keyword -> "registered_keyword"
   | Text -> "registered_text"
@@ -2056,7 +2034,7 @@ let registered_canonical ~getter ~arg_name =
           let expected =
             match kind with
             | Flag -> "a boolean: true, false, 1 or 0"
-            | Integer -> "an integer"
+            | Integer | Exact_integer -> "an integer"
             | Float_number -> "a number"
             | Keyword -> "a mode name"
             | Text -> "text"

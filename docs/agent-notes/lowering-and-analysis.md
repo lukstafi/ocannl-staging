@@ -254,11 +254,13 @@ files.
   program text). The acceptance pins are `test/operations/virtual_chain_fanin.ml` phases 3–5.
 - **A knob read after lowering cannot reach a digest over lowered code** — it must be carried by a
   cache-key component or the cache replays across regimes (gh-ocannl-568: 5.9x). So every config
-  key is classified in `Utils.config_key_classification` as code-borne / `Keyed <component>` /
-  search-shaping / placement-shaping / execution-neutral, with the reason, and `test/operations/digest_completeness`
-  fails on an unclassified key, on a claimed component that does not exist in
-  `Schedule_cache.key_components` (that list DRIVES `cache_key`, so it cannot go stale), and on a
-  key read in a codegen-stage module yet classified code-borne. When adding a config key, classify
+  key is registered in `Utils.config_key_registry` into a group whose constructor is its class --
+  code-borne / `Keyed <component>` / search-shaping / placement-shaping / untimed-model /
+  execution-neutral -- with the reason: a key cannot be registered unclassified, a `Keyed` group
+  names a `Utils.key_component` that `Schedule_cache.cache_key_components` renders by an exhaustive
+  match, and a search-shaping key cannot be registered without its default (gh-ocannl-2845).
+  `test/operations/digest_completeness` holds what the types do not: every configured component
+  is claimed by some key, and no key read in a codegen-stage module is classified code-borne. When adding a config key, classify
   it; when adding a backend knob consulted at codegen, put it in the backend's
   `hardware_limits.codegen_tag` — `cache_key` takes the whole limits record precisely so a new
   component reaches every call site. What a numerics mode resolves to needs no such component: the

@@ -390,7 +390,9 @@ let keyed_defaults : (string * keyed_entry) list =
 
 let keyed_classification () =
   List.concat_map Utils.config_key_classification ~f:(fun (c, _, keys) ->
-      match c with Utils.Keyed component -> List.map keys ~f:(fun k -> (k, component)) | _ -> [])
+      match c with
+      | Utils.Keyed component -> List.map keys ~f:(fun k -> (k, Utils.key_component_name component))
+      | _ -> [])
 
 let synthetic_canon () = SC.canonicalize_code ~node_tag:(fun _ -> "") Ir.Low_level.Noop
 
@@ -518,6 +520,7 @@ let snapshot_of ?(map_limits = fun _ l -> l) canon (p : synthetic_profile) =
     Option.value_exn ~here:[%here]
       (SC.cache_key_components ~facts:p.facts ~timing_identity:synthetic_timing_identity ~limits
          ~capabilities:BI.no_codegen_capabilities canon ~backend:p.backend)
+    |> List.map ~f:(fun (c, v) -> (Utils.key_component_name c, v))
   in
   let full_key =
     Option.value_exn ~here:[%here]
@@ -947,6 +950,7 @@ let run_child_live () =
       Option.value_exn ~here:[%here]
         (SC.cache_key_components ~facts ~timing_identity:synthetic_timing_identity ~limits
            ~capabilities canon ~backend)
+      |> List.map ~f:(fun (c, v) -> (Utils.key_component_name c, v))
     in
     let key =
       Option.value_exn ~here:[%here]

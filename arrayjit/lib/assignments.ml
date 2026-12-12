@@ -548,14 +548,7 @@ let collect_neutral_elem (asgns : t) : float option =
   in
   match folded with None -> None | Some v -> v
 
-let limit_constant_fill_size () =
-  let value = Utils.get_global_arg ~default:"16" ~arg_name:"limit_constant_fill_size" in
-  match Int.of_string_opt value with
-  | Some limit -> limit
-  | None ->
-      raise
-        (Utils.Invalid_config_value
-           { key = "limit_constant_fill_size"; value; expected = "an integer" })
+let limit_constant_fill_size () = Utils.registered_int ~arg_name:"limit_constant_fill_size"
 
 (* The assignment named by [to_low_level]'s slice-alias refusal (gh-ocannl-1485). *)
 let describe_leaf : leaf -> string = function

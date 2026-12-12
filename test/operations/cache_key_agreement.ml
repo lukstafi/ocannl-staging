@@ -311,7 +311,7 @@ let off_default (kind : Utils.config_value_kind) default =
   @@
   match kind with
   | Flag -> if String.equal default "true" then [ "false" ] else [ "true" ]
-  | Integer -> [ Int.to_string (Int.of_string default + 1) ]
+  | Integer | Exact_integer -> [ Int.to_string (Int.of_string default + 1) ]
   | Float_number -> [ Float.to_string ((Float.of_string default *. 2.) +. 1.) ]
   | Keyword -> [ "flipped-mode" ]
   | Text -> [ "flipped-text" ]
@@ -507,6 +507,7 @@ let components_of ?(facts_of = Context.backend_facts_of_name) ctx canon ~backend
        ~limits:(Context.hardware_limits ctx)
        ~capabilities:(Context.codegen_capabilities ctx)
        canon ~backend)
+  |> List.map ~f:(fun (c, v) -> (Utils.key_component_name c, v))
 
 let () =
   if Array.mem Stdlib.Sys.argv child_flag ~equal:String.equal then (
@@ -601,7 +602,10 @@ let () =
   in
   let keyed =
     List.concat_map Utils.config_key_classification ~f:(fun (c, _, keys) ->
-        match c with Utils.Keyed component -> List.map keys ~f:(fun k -> (k, component)) | _ -> [])
+        match c with
+        | Utils.Keyed component ->
+            List.map keys ~f:(fun k -> (k, Utils.key_component_name component))
+        | _ -> [])
   in
   let keyed_names = Set.of_list (module String) (List.map keyed ~f:fst) in
   let tabled =
