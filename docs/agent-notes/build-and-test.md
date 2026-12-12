@@ -4418,15 +4418,19 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   `build_files/` sources out before the next alias runs, since variants of one executable share
   `build_files/<exe>/` and `Generated.init` sweeps it. Then it compares the two corpora file by
   file. A file equal after the minted counters (`i<N>`, `i<N>_chunk/_lo/_hi`, `v<N>_`) are
-  renamed by first appearance is `RENUMBERED`, which still exits 0. `DIFFERS`, `ADDED`, `REMOVED`
-  and a per-alias `STATUS` mismatch exit 1. `--logged` adds a routine-logging build (the
-  emitters' logging paths), and `--out DIR` keeps both trees. The search is off because a timed
+  renamed by first appearance is `RENUMBERED`, which still exits 0. Only a counter the code itself
+  names is renamed: digits found only in a string literal or a comment are kept. `DIFFERS`,
+  `ADDED`, `REMOVED` and a per-alias `STATUS` mismatch exit 1. A requested mode whose corpus is
+  empty on either side exits 2. `--logged` adds a routine-logging build (the emitters' logging
+  paths), and `--out DIR` keeps both trees. The search is off because a timed
   search's winner moves the text from run to run; what only a search emits is outside the corpus.
   A test's own verdict is not read. Run it as a slot batch with the backend pinned
   (`env OCANNL_BACKEND=cc`). The cc corpus is about 16,200 files per side, about 19 minutes per
   side on macbook-pro, with `--logged` doubling that. A file named after its process
   (`Utils.owned_artifact_name`'s `_pid<N>_n<nonce>_`) is paired across runs by that name with the
-  pid and nonce masked.
+  pid and nonce masked. Several such files with one name are named by their canonical content.
+  It drives dune directly, with no device-health probe and no per-test cap: on a GPU backend a
+  hung device stalls it.
   Harness: `tools/test-codegen-corpus-diff.sh`.
 - **A comment-only or doc-only change proves it with `tools/comment-only-check.sh BASE [HEAD]
   [-- PATHSPEC...]`** (gh-ocannl-2798). Each changed `.ml`/`.mli` is parsed at both revisions by
@@ -4437,7 +4441,7 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   such as `[%here]` and `%op`, whose `~here` goldens can still shift), `PROSE` (`.md`), and the
   failing `CODE` (with the first differing line on each side), `ADDED`, `DELETED`, `MODE`,
   `UNPARSED` and `UNCHECKED`. `UNCHECKED` is every other file: a dune comment can be a marker a
-  scan reads. Over staging#2696 (a doc-only row) it reports four `MOVED` files and exits 0. Over
+  scan reads. A symlink, even one named `.md`, is also `UNCHECKED`. Over staging#2696 (a doc-only row) it reports four `MOVED` files and exits 0. Over
   staging#2697 it exits 1 and names `ops.ml`'s first `open struct` line as the difference.
   Harness: `tools/test-comment-only-check.sh`.
 - **Inline `%expect` tests get a per-MODULE alias too** (gh-ocannl-1037): the alias dune generates

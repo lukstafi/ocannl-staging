@@ -12,11 +12,12 @@
 # after a character literal holding a double quote. Leg 2 holds the negative controls, each a code
 # edit a hand-rolled stripper can take for a comment or for whitespace, each exiting 1 with the
 # file named CODE: a renamed identifier, an edit inside a string that reads like a comment, an
-# edit inside a quoted string, two tokens merged by deleting the space between them. Leg 3 is the fail-closed allowlist: a dune file's comment,
-# an added source, a mode change and a source that no longer parses are not comment-only. Leg 4
-# narrows the diff with a pathspec and defaults HEAD to the checked-out commit. Leg 5 refuses what
-# is no verdict, exit 2: an empty diff and the usage errors. Leg 6 calls the engine itself with
-# arguments it refuses, exit 2. Every leg checks the planted
+# edit inside a quoted string, two tokens merged by deleting the space between them. Leg 3 is the
+# fail-closed allowlist: a dune file's comment, an added source, a mode change, a Markdown file's
+# mode change or replacement by a symlink, and a source that no longer parses are not
+# comment-only. Leg 4 narrows the diff with a pathspec and defaults HEAD to the checked-out
+# commit. Leg 5 refuses what is no verdict, exit 2: an empty diff and the usage errors. Leg 6
+# calls the engine itself with arguments it refuses, exit 2. Every leg checks the planted
 # repository is left as it was and the subject's scratch directory removed.
 #
 # It needs git and the OCaml toplevel with compiler-libs; without them every leg is a counted skip.
@@ -96,6 +97,10 @@ from_comments dune_comment 'a dune comment' src/dune '; a dune comment' '; ocann
 { git -C "$R" checkout -q comments && printf 'let b = 1\n' >"$R/src/b.ml" && commit added 'a source added'; } ||
   fixture_ok=0
 { git -C "$R" checkout -q comments && chmod +x "$R/src/a.ml" && commit mode 'a mode change'; } || fixture_ok=0
+{ git -C "$R" checkout -q comments && chmod +x "$R/notes.md" && commit md_mode 'a Markdown mode change'; } ||
+  fixture_ok=0
+{ git -C "$R" checkout -q comments && rm "$R/notes.md" && ln -s src/a.ml "$R/notes.md" &&
+  commit md_link 'Markdown replaced by a symlink'; } || fixture_ok=0
 from_comments unparsed 'a source that does not parse' src/a.ml 'let apply f' 'let apply f (' || fixture_ok=0
 git -C "$R" checkout -q comments || fixture_ok=0
 snapshot() {
@@ -186,6 +191,12 @@ leg3() {
   run comments mode
   expect_rc "a mode change" 1
   has "is MODE" "$out" 'MODE      src/a.ml'
+  run comments md_mode
+  expect_rc "a Markdown file's mode change" 1
+  has "is MODE, not PROSE" "$out" 'MODE      notes.md'
+  run comments md_link
+  expect_rc "a Markdown file replaced by a symlink" 1
+  has "is UNCHECKED, not PROSE" "$out" 'UNCHECKED notes.md'
   run comments unparsed
   expect_rc "a source that no longer parses" 1
   if grep -q '^UNPARSED  src/a.ml  (head: ' "$out"; then report 0 "is UNPARSED, its side named"
