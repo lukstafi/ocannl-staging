@@ -20,6 +20,7 @@
     - [Name from binding](#name-from-binding)
     - [Label from function argument](#label-from-function-argument)
     - [The `label` parameter](#the-label-parameter)
+    - [The `binding_label` parameter: a core shared by several functions](#the-binding_label-parameter-a-core-shared-by-several-functions)
     - [Parameters that need a unit parameter, or a label](#parameters-that-need-a-unit-parameter-or-a-label)
     - [Configuring inline declarations: inline output dimensions, initial values](#configuring-inline-declarations-inline-output-dimensions-initial-values)
     - [Need to lift the applications of configuration arguments (up to the unit parameter)](#need-to-lift-the-applications-of-configuration-arguments-up-to-the-unit-parameter)
@@ -849,6 +850,20 @@ A parameter with the label `label` -- `~label`, `?label` or `?(label = [ ... ])`
 - Without a unit parameter, as in `let%op scaled ~label x = { gamma } *. x`, the inline declarations are created once, when the function is defined, where `label` is not bound; instead it enriches the result's label, at its position among the label sources of the previous section: the binding's name, then `label` and the tensor parameters' labels in parameter order. An omitted `?label` contributes nothing.
 
 `label` is not otherwise reserved: a `~label` that is a tensor by the evidence of the previous section (an operand use, a `Tensor.t` annotation) is a tensor, and an optional one with that evidence (`?(label = fallback)` used as an operand) is left alone like any other optional parameter.
+
+### The `binding_label` parameter: a core shared by several functions
+
+The binding's name heads the result's label, so moving the body of two `%op` functions into one shared `%op` function would relabel their results with the shared function's name. A parameter labelled `binding_label` (a `string list`, `~binding_label` or `~(binding_label : string list)`) stands for the binding's name: the result's label is `binding_label` followed by the `label` parameter, where the binding's name would have been. Each caller passes its own name, so its results keep the labels they had (gh-ocannl-2802):
+
+```ocaml
+let%op pool_core ~binding_label ~stride () x = ... [@@ocannl.no_scheme]
+
+let%op max_pool ~stride () =
+  let pool = pool_core ~binding_label:[ "max_pool" ] ~stride () in
+  fun x -> pool x
+```
+
+Only the result's label changes. Inline declarations never take the binding's name, so a core's `{ w }` is labelled by its `label` parameter alone, as in the function it came from. With a unit parameter, `binding_label` must come before `()`, where the result's label is fixed; after it (in the function the unit stage returns, too), `%op` refuses it, as it refuses a later parameter rebinding its name. Like `label`, it is not otherwise reserved: a `~binding_label` that is a tensor by the evidence of [Label from function argument](#label-from-function-argument) stays a tensor. Without a unit parameter, it heads the label sources of [Label from function argument](#label-from-function-argument) in the binding name's place. Mark such a core `[@@ocannl.no_scheme]` (see [Automatic shape schemes](#automatic-shape-schemes)): each caller's scheme already traces it, and its own would be a second trace of the same body. `Nn_blocks`' attention and max-pool blocks share their cores this way.
 
 ### Parameters that need a unit parameter, or a label
 

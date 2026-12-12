@@ -286,3 +286,40 @@ let%op number_guard_case_param () x =
 let%op number_guard_free_param () x =
   let n = [%oc 3] in
   ({ w = !..(match Some 2 with Some m when n > 0 -> m | _ -> 1) } * x) + !..n
+
+(* gh-ocannl-2802: the result's label is fixed at [()], so a [~binding_label] after it is refused
+   rather than read as an ordinary parameter. *)
+let%op binding_label_after_unit () ~binding_label x = relu x
+
+(* gh-ocannl-2802: the result's label reads the [~binding_label] once the parameters up to its
+   capture are bound, so a later one rebinding its name is refused; one after [()] is not read
+   there. *)
+let%op binding_label_rebound ~binding_label ?(binding_label = [ "late" ]) () x = relu x
+let%op binding_label_rebound_no_unit ~binding_label ?(binding_label = [ "late" ]) x = relu x
+
+(* A body operand reading a later binder of the name is no tensor evidence for the [~binding_label]:
+   each of these is refused, before [()], without one, and after it. *)
+let%op binding_label_operand_rebound ~binding_label:p ?(_saved = (p : string list)) ~operand:p () x
+    =
+  p + x
+
+let%op binding_label_operand_rebound_no_unit ~binding_label:p ?(_saved = (p : string list))
+    ~operand:p x =
+  p + x
+
+let%op binding_label_operand_rebound_late () ~binding_label:p ?(_saved = (p : string list))
+    ~operand:p x =
+  p + x
+
+(* The function a unit stage returns is after [()] too, behind a [let] as well. *)
+let%op binding_label_returned () =
+  let apply = Fun.id in
+  fun ~(binding_label : string list) x ->
+    ignore binding_label;
+    relu (apply x)
+
+let%op binding_label_returned_cases () =
+ fun ~(binding_label : string list) -> function
+  | x ->
+      ignore binding_label;
+      relu x

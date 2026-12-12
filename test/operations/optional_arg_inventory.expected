@@ -52,6 +52,8 @@ non-discard use; `unimplemented` must therefore be visible to callers as an unde
   lib/mixed_prec.ml:scaled_sgd_update ?weight_decay -- implemented
   lib/mixed_prec.ml:with_master_weights ?master_prec -- implemented
   lib/mixed_prec.ml:with_master_weights ?placement -- implemented
+  lib/nn_blocks.ml:attention ?mask -- implemented
+  lib/nn_blocks.ml:attention ?temperature -- implemented
   lib/nn_blocks.ml:avg_pool2d ?stride -- implemented
   lib/nn_blocks.ml:avg_pool2d ?window_size -- implemented
   lib/nn_blocks.ml:batch_norm1d ?epsilon -- implemented

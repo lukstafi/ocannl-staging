@@ -13008,6 +13008,19 @@
  (preprocess
   (pps ppx_here ppx_ocannl)))
 
+;; gh-ocannl-2802: the tensors the attention and max-pool blocks build, labels and creation
+;; order, which their shared private cores must leave unchanged.
+
+(test
+ ; ocannl-backend: none -- builds tensors and reads their labels; no context, no routine.
+ (name nn_block_cores)
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules nn_block_cores)
+ (libraries base ocannl stdio arrayjit.verdict)
+ (preprocess
+  (pps ppx_ocannl)))
+
 ;; gh-ocannl-1751: Tensor.Scheme.check_definition over every schemed nn_blocks block, with an
 ;; inconsistent definition as the control.
 
