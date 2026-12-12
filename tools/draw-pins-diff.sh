@@ -2,7 +2,7 @@
 # Diff the draw-variation pins and the shape-program sweep's listing between two revisions: the
 # evidence docs/agent-notes/shape-inference.md ("Solver deletion experiments") asks of every solver
 # change, as one command (gh-ocannl-2799).
-# Usage: tools/draw-pins-diff.sh [-C REPO] [-j N] [--backend NAME] [--out DIR] --base REV [--head REV]
+# Usage: tools/draw-pins-diff.sh [-C REPO] [-j N] [--out DIR] --base REV [--head REV]
 #
 # Each revision is checked out in ONE throwaway `git worktree add --detach` (no checkout of REPO
 # moves, and no hook runs): the base first, then the head checked out over it, so the head's build
@@ -19,13 +19,14 @@
 #
 # The configuration is pinned on both sides alike (gh-ocannl-2799: one hand-rolled base side found
 # no `ocannl_config` and `Context.auto` picked CUDA while the head ran cc): every ambient `OCANNL_*`
-# variable, in any letter case, is removed (each but `OCANNL_BACKEND` named on stderr), `OCANNL_BACKEND`
-# is set to --backend (default cc),
-# a side whose build leaves no `test/operations/ocannl_config` is refused, and so is one whose
-# configuration reader (`test/config/ocannl_read_config.exe --read=backend`, run where the pins
-# run, under the same environment) resolves another backend. The pins hold the backend's device
-# for their run, so a GPU --backend needs the fleet's GPU slot; with cc they hold none (on a fleet
-# box run the tool under `fleet-worker.sh execution slot --cpu --`). -j N is passed to dune. Both
+# variable, in any letter case, is removed (each but `OCANNL_BACKEND` named on stderr),
+# `OCANNL_BACKEND=cc` is set, a side whose build leaves no `test/operations/ocannl_config` is
+# refused, and so is one whose configuration reader (`test/config/ocannl_read_config.exe
+# --read=backend`, run where the pins run, under the same environment) resolves another backend.
+# The backend is cc and nothing else because the sweep executes its sample on `Context.cpu ()`
+# whatever is configured: a GPU setting would reach two of the three pins, and a verdict naming it
+# would claim coverage the sweep never had. The pins hold no device, so on a fleet box run the
+# tool under `fleet-worker.sh execution slot --cpu --`. -j N is passed to dune. Both
 # sides together take about 2.5 minutes on tuf-amd-linux with a warm dune cache, most of it the
 # sweep.
 #
@@ -41,7 +42,7 @@
 #
 # Boundary: the three pins are the draw-variation evidence the recipe names, nothing more. They do
 # not see forcing-order or memo side effects (the recipe's own caveat), the rest of the suite, or
-# any configuration but the test directory's own with the backend pinned.
+# any configuration but the test directory's own with the cc backend pinned.
 #
 # Exit status: 0 every pin's output is identical, 1 some differ, 2 a usage error, an unresolvable
 # revision, a dirty checkout without --head, or a side that does not build, lacks its
@@ -51,7 +52,7 @@ set -u
 [ -n "${LANG:-}" ] || [ -n "${LC_ALL:-}" ] || export LANG=C
 me=draw-pins-diff
 die() { echo "$me: $*" >&2; exit 2; }
-usage="usage: tools/draw-pins-diff.sh [-C REPO] [-j N] [--backend NAME] [--out DIR] --base REV [--head REV]"
+usage="usage: tools/draw-pins-diff.sh [-C REPO] [-j N] [--out DIR] --base REV [--head REV]"
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 2
 jobs= out= base_rev= head_rev= backend=cc
 while [ $# -gt 0 ]; do
@@ -60,9 +61,6 @@ while [ $# -gt 0 ]; do
     -j) [ $# -ge 2 ] || die "-j needs a count"
         case $2 in '' | *[!0-9]* | 0) die "-j needs a positive count, not '$2'" ;; esac
         jobs=$2; shift ;;
-    --backend) [ $# -ge 2 ] || die "--backend needs a name"
-        case $2 in '' | *[!a-z0-9_]*) die "--backend needs a backend name, not '$2'" ;; esac
-        backend=$2; shift ;;
     --out) [ $# -ge 2 ] && [ -n "$2" ] || die "--out needs a directory"; out=$2; shift ;;
     --base) [ $# -ge 2 ] && [ -n "$2" ] || die "--base needs a revision"; base_rev=$2; shift ;;
     --head) [ $# -ge 2 ] && [ -n "$2" ] || die "--head needs a revision"; head_rev=$2; shift ;;
@@ -96,6 +94,8 @@ head=$(git -C "$repo" rev-parse --verify --quiet "${head_rev}^{commit}") || die 
 if [ -n "$out" ]; then
   [ ! -e "$out" ] || die "--out $out already exists"
   mkdir -p "$out" || die "cannot create $out"
+  # The pins run from inside the build tree, where a relative --out would name another directory.
+  out=$(CDPATH= cd -- "$out" && pwd) || die "cannot resolve $out"
 fi
 
 # The pinned configuration: no ambient OCANNL_* setting, in any spelling, reaches either side.

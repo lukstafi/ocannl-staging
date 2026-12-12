@@ -20,7 +20,8 @@
 # alone. Legs 3 and 4: a listing line and an exit status are differences too. Leg 5: the backend
 # is pinned and the ambient settings removed on both sides, and a mutant that does not pin is
 # refused by the reader check. Leg 6 refuses what is no verdict, exit 2. Leg 7: a dirty checkout
-# is refused unless --head names the commit. Leg 8 is the usage errors. Every leg checks the
+# is refused unless --head names the commit. Leg 8 is the usage errors. Leg 9: a relative --out
+# names a directory under the caller's, although the pins run elsewhere. Every leg checks the
 # planted repository is left as it was -- HEAD, status and worktree list -- and the subject's
 # scratch directory removed, refusals included.
 #
@@ -269,12 +270,6 @@ leg5() {
     "$TMP/kept5/base/dropout_mask_varies.stdout" 'backend cc; config true; ambient unset'
   has "and the head's" "$TMP/kept5/head/dropout_mask_varies.stdout" 'backend cc; config true; ambient unset'
   untouched
-  run --base base --head same --backend multidev_cc --out "$TMP/kept5b"
-  expect_rc "a comparison pinned to another backend" 0
-  has "its pins ran on it" "$TMP/kept5b/head/dropout_mask_varies.stdout" 'backend multidev_cc; config true; ambient unset'
-  has "the verdict names it" "$err" \
-    "draw-pins-diff: no difference between $(short base) and $(short same) over 3 pins (backend multidev_cc)"
-  untouched
   local m
   m=$(mutated nopin 'export OCANNL_BACKEND=$backend' ':') ||
     { harness_abandon "cannot write the mutant that pins no backend"; return; }
@@ -328,8 +323,9 @@ leg8() {
   expect_rc "an unresolvable head" 2 'draw-pins-diff: --head does not resolve to a commit: no-such-revision'
   run -j 0 --base base
   expect_rc "a zero job count" 2 "draw-pins-diff: -j needs a positive count, not '0'"
-  run --backend 'cuda;x' --base base
-  expect_rc "a backend that is no name" 2 "draw-pins-diff: --backend needs a backend name, not 'cuda;x'"
+  run --backend cuda --base base
+  expect_rc "a backend option: the sweep runs on the CPU whatever is set, so cc is the only pin" 2 \
+    "draw-pins-diff: unexpected argument '--backend'"
   run base same
   expect_rc "a bare revision" 2 "draw-pins-diff: unexpected argument 'base'"
   mkdir -p "$TMP/exists"
@@ -338,5 +334,34 @@ leg8() {
   untouched
 }
 harness_leg_run '8: usage errors exit 2 before anything is built' leg8
+
+leg9() {
+  fixture || return
+  mkdir -p "$TMP/caller"
+  rc=0
+  (cd "$TMP/caller" && TMPDIR="$TMP/subject-tmp" "$subject" -C "$R" --base base --head constant --out kept) \
+    >"$out" 2>"$err" || rc=$?
+  expect_rc "a comparison keeping its files under a relative --out" 1
+  has "the base's pin output is kept under the caller's directory" \
+    "$TMP/caller/kept/base/dropout_mask_varies.stdout" 'backend cc; config true; ambient unset'
+  has "and the head's" "$TMP/caller/kept/head/dropout_mask_varies.stderr" \
+    'seed 7: 1 distinct of 16 (not part of the golden)'
+  if cmp -s "$TMP/caller/kept/pins.diff" "$out"; then report 0 "the kept diff is the one printed"
+  else report 1 "the kept diff is the one printed" "$(diff "$TMP/caller/kept/pins.diff" "$out" | head -n 8 | tr '\n' '|')"
+  fi
+  untouched
+  local m
+  m=$(mutated relout '  out=$(CDPATH= cd -- "$out" && pwd) || die "cannot resolve $out"' '  :') ||
+    { harness_abandon "cannot write the mutant that keeps --out relative"; return; }
+  rc=0
+  (cd "$TMP/caller" && TMPDIR="$TMP/subject-tmp" "$m" -C "$R" --base base --head constant --out kept-rel) \
+    >"$out" 2>"$err" || rc=$?
+  if grep -qxF 'backend cc; config true; ambient unset' "$TMP/caller/kept-rel/base/dropout_mask_varies.stdout" 2>/dev/null; then
+    report 1 "the mutant that keeps --out relative loses the pins' output" "it kept: $(cat "$TMP/caller/kept-rel/base/dropout_mask_varies.stdout")"
+  else report 0 "the mutant that keeps --out relative loses the pins' output"
+  fi
+  untouched
+}
+harness_leg_run '9: a relative --out keeps both sides and the diff under the caller, the pins running elsewhere' leg9
 
 finish
