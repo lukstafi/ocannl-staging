@@ -8,10 +8,10 @@ open Verdict.Claims
 
 let batch_idx () = fst (Ir.Indexing.get_static_symbol ~static_range:1 Ir.Indexing.Empty)
 
-let slice_of ?batch_dims ?input_dims ?output_dims sliced =
+let slice_of ?batch_dims ?input_dims ?output_dims ?output_axes sliced =
   Tensor.term
     ~fetch_op:(Slice { sliced; batch_idx = batch_idx () })
-    ?batch_dims ?input_dims ?output_dims ~grad_spec:Prohibit_grad ()
+    ?batch_dims ?input_dims ?output_dims ?output_axes ~grad_spec:Prohibit_grad ()
 
 let dims_lazy t = not (Lazy.is_val t.Tensor.value.Ir.Tnode.dims)
 let refused case msg = Stdio.printf "%s: Shape_error: %s\n%!" case msg
@@ -85,12 +85,13 @@ let () =
   Stdio.printf "ranked: slice dims [%s]\n"
     (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
 
-(* A lazy source with a leading axis and a slice stating no shape: the slice takes the source's rows
-   kind by kind, the leading axis dropped (gh-ocannl-2823). Checked by value: the slice becomes a
-   view of its source, which a host read does not reach, so a materialized copy of it is read back;
-   each launch must give the block of the materialized source its index selects, and the source's
-   two blocks differ, so a launch reading the wrong block cannot pass. *)
-let unspecified case ~batch_dims ~output_dims ~input_dims =
+(* A lazy source with a leading axis and a slice leaving its rows unstated, or stating only rows the
+   source's split agrees with: the unstated rows take the source's rows kind by kind, the leading
+   axis dropped (gh-ocannl-2823). Checked by value: the slice becomes a view of its source, which a
+   host read does not reach, so a materialized copy of it is read back; each launch must give the
+   block of the materialized source its index selects, and the source's two blocks differ, so a
+   launch reading the wrong block cannot pass. *)
+let unspecified ?stated_input_dims case ~batch_dims ~output_dims ~input_dims =
   let source =
     Ocannl.Operation.range_of_shape
       ~label:[ case ^ "_source" ]
@@ -101,7 +102,7 @@ let unspecified case ~batch_dims ~output_dims ~input_dims =
     Tensor.term
       ~label:[ case ^ "_slice" ]
       ~fetch_op:(Slice { sliced = source.Tensor.value; batch_idx = idx })
-      ~grad_spec:Prohibit_grad ()
+      ?input_dims:stated_input_dims ~grad_spec:Prohibit_grad ()
   in
   p (case ^ ": the source's dims were still unforced at the slice") (dims_lazy source);
   let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
@@ -126,23 +127,89 @@ let unspecified case ~batch_dims ~output_dims ~input_dims =
 let () =
   unspecified "unspecified" ~batch_dims:[ 2 ] ~output_dims:[ 3 ] ~input_dims:[];
   unspecified "rank3" ~batch_dims:[ 2 ] ~output_dims:[ 3; 4 ] ~input_dims:[];
-  unspecified "input_kept" ~batch_dims:[] ~output_dims:[ 2 ] ~input_dims:[ 3 ]
+  unspecified "input_kept" ~batch_dims:[] ~output_dims:[ 2 ] ~input_dims:[ 3 ];
+  unspecified "rank3_input_stated" ~stated_input_dims:[] ~batch_dims:[ 2 ] ~output_dims:[ 3; 4 ]
+    ~input_dims:[]
 
 (* A slice stating its shape is held to its source's sizes alone, whether the source's dims were
-   forced before the slice or not: a default-basis axis slices a named one. *)
+   forced before the slice or not: a default-basis axis slices a named one, and so does an axis
+   naming the same basis. *)
 let () =
   List.iter
-    [ ("lazy", false); ("forced", true) ]
-    ~f:(fun (state, force) ->
-      let source =
-        Tensor.term ~label:[ "named_source" ] ~batch_dims:[ 2 ] ~input_dims:[]
-          ~output_axes:[ ("rgb", 3) ]
+    [ ("default", None); ("rgb", Some [ ("rgb", 3) ]) ]
+    ~f:(fun (slice_basis, output_axes) ->
+      List.iter
+        [ ("lazy", false); ("forced", true) ]
+        ~f:(fun (state, force) ->
+          let source =
+            Tensor.term ~label:[ "named_source" ] ~batch_dims:[ 2 ] ~input_dims:[]
+              ~output_axes:[ ("rgb", 3) ]
+              ~grad_spec:Prohibit_grad ()
+          in
+          if force then ignore (Lazy.force source.Tensor.value.Ir.Tnode.dims : int array);
+          let output_dims = Option.some_if (Option.is_none output_axes) [ 3 ] in
+          let slice =
+            slice_of ~batch_dims:[] ~input_dims:[] ?output_dims ?output_axes source.Tensor.value
+          in
+          let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+          Stdio.printf "named, %s slice, %s source: slice dims [%s]\n" slice_basis state
+            (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))))
+
+(* A source whose tail is a symbolic extent of maximum 6, its dims forced: a slice stating [6] is
+   judged by the extent's materialized size. *)
+let () =
+  let t_ref = Shape.get_variable_ref "t" and s_ref = Shape.get_variable_ref "s" in
+  let operand =
+    Tensor.term ~label:[ "sym_operand" ] ~batch_dims:[] ~input_dims:[] ~grad_spec:Prohibit_grad ()
+  in
+  let source =
+    NTDSL.O.einsum1 ~label:[ "sym_source" ] ~capture_dims:[ t_ref; s_ref ] "ts => |->ts" operand
+  in
+  let sym, _ = Ir.Indexing.get_static_symbol ~static_range:6 Ir.Indexing.Empty in
+  Shape.set_dim t_ref 2;
+  Shape.set_sym_dim s_ref sym;
+  let source_dims = Lazy.force source.Tensor.value.Ir.Tnode.dims in
+  let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 6 ] source.Tensor.value in
+  let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
+  Stdio.printf "symbolic: source dims [%s], slice dims [%s]\n"
+    (String.concat ~sep:"; " (Array.to_list (Array.map source_dims ~f:Int.to_string)))
+    (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string)))
+
+(* A source with closed rows whose tail axis is still unresolved, which a later einsum names [rgb]:
+   a default-basis slice stating [3] binds no basis onto that axis, so the order of the slice and
+   the naming does not decide the verdict. *)
+let () =
+  List.iter [ "slice first"; "naming first" ] ~f:(fun order ->
+      let t_ref = Shape.get_variable_ref "t" and s_ref = Shape.get_variable_ref "s" in
+      let operand =
+        Tensor.term ~label:[ "late_basis_operand" ] ~batch_dims:[] ~input_dims:[]
           ~grad_spec:Prohibit_grad ()
       in
-      if force then ignore (Lazy.force source.Tensor.value.Ir.Tnode.dims : int array);
-      let slice = slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 3 ] source.Tensor.value in
+      let source =
+        NTDSL.O.einsum1 ~label:[ "late_basis_source" ] ~capture_dims:[ t_ref; s_ref ] "ts => |->ts"
+          operand
+      in
+      Shape.set_dim t_ref 2;
+      let partner =
+        Tensor.term ~label:[ "rgb_partner" ] ~batch_dims:[] ~input_dims:[]
+          ~output_axes:[ ("rows", 2); ("rgb", 3) ]
+          ~grad_spec:Prohibit_grad ()
+      in
+      let name () = ignore (NTDSL.O.einsum "|->ts; |->ts => |->ts" source partner : Tensor.t) in
+      let slice () =
+        slice_of ~batch_dims:[] ~input_dims:[] ~output_dims:[ 3 ] source.Tensor.value
+      in
+      let slice =
+        if String.equal order "slice first" then (
+          let slice = slice () in
+          name ();
+          slice)
+        else (
+          name ();
+          slice ())
+      in
       let dims = Lazy.force slice.Tensor.value.Ir.Tnode.dims in
-      Stdio.printf "named, %s source: slice dims [%s]\n" state
+      Stdio.printf "late basis, %s: slice dims [%s]\n" order
         (String.concat ~sep:"; " (Array.to_list (Array.map dims ~f:Int.to_string))))
 
 (* A padded hand-made node no frontend shape describes, its dims forced only after the slice is

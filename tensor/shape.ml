@@ -1965,58 +1965,65 @@ let slice_source_forced_dims (tn : Tn.t) : int array option =
 
 let row_axes (row : Row.t) = row.beg_dims @ row.dims
 
-(* The constraints relating a slice's rows to its source's axes after the leading one: none while
-   the source's rank is open, which [derive_projections] then judges. A slice stating no shape takes
-   the source's rows kind by kind, the leading axis dropped from the first row having one; a slice
-   stating its shape is held to the source's sizes alone, the default basis standing in for a size,
-   as forced dims always held it. *)
+(* The source's axes after the leading one, split into the slice's batch, output and input rows: the
+   source's own rows with the leading axis dropped from the first row having one, or, for a source
+   known only by its dims, all in the output row. [None] while the source's rank is open; a 0-D
+   source is refused. *)
+let slice_split (tn : Tn.t) : (Row.dim list * Row.dim list * Row.dim list) option =
+  match slice_source_rows tn with
+  | Some (b, o, i) -> (
+      match (row_axes b, row_axes o, row_axes i) with
+      | _ :: b, o, i -> Some (b, o, i)
+      | [], _ :: o, i -> Some ([], o, i)
+      | [], [], _ :: i -> Some ([], [], i)
+      | [], [], [] -> raise @@ rank_zero_slice_error tn)
+  | None -> (
+      match Option.map (slice_source_forced_dims tn) ~f:Array.to_list with
+      | None -> None
+      | Some [] -> raise @@ rank_zero_slice_error tn
+      | Some (_ :: dims) -> Some ([], List.map dims ~f:(fun d -> Row.get_default_dim ~d ()), []))
+
+(* The construction's side of the slice-source relation (gh-ocannl-2823). A row the slice leaves
+   unstated takes the source's split row, axes and all, when the split fits every row the slice does
+   state; a stated row is never equated with the source's axes, only judged by its sizes at closure
+   ({!refuse_unrelated_slice}), so a stated axis need not repeat the source's basis and binds no
+   basis onto an unresolved source axis. *)
 let slice_constraints (sh : t) (tn : Tn.t) : Row.constraint_ list =
-  let origin =
-    [
-      Row.
-        {
-          lhs_name = sh.debug_name;
-          lhs_kind = `Batch;
-          rhs_name = Tn.label_name tn;
-          rhs_kind = `Output;
-          operation = Some "Slice";
-        };
-    ]
-  in
-  let exact axes =
-    Row.Rows_constr { r = Three_rows (sh.batch, sh.output, sh.input); constr = Exact axes; origin }
-  in
   let unstated : Row.t -> bool = function
     | { beg_dims = []; dims = []; bcast = Row_var _; _ } -> true
     | _ -> false
   in
-  match slice_source_rows tn with
+  let fits (row : Row.t) split =
+    match row.bcast with
+    | Broadcastable -> List.length (row_axes row) = List.length split
+    | Row_var _ -> List.length (row_axes row) <= List.length split
+  in
+  match slice_split tn with
+  | None -> []
   | Some (b, o, i) ->
-      let b, o, i =
-        match (row_axes b, row_axes o, row_axes i) with
-        | _ :: b, o, i -> (b, o, i)
-        | [], _ :: o, i -> ([], o, i)
-        | [], [], _ :: i -> ([], [], i)
-        | [], [], [] -> raise @@ rank_zero_slice_error tn
-      in
-      if unstated sh.batch && unstated sh.output && unstated sh.input then
-        let row_eq (r1 : Row.t) dims =
-          Row.Row_eq
-            { r1; r2 = { beg_dims = []; dims; bcast = Broadcastable; prov = r1.prov }; origin }
-        in
-        [ row_eq sh.batch b; row_eq sh.output o; row_eq sh.input i ]
+      let rows = [ (sh.batch, b); (sh.output, o); (sh.input, i) ] in
+      if not (List.for_all rows ~f:(fun (row, split) -> fits row split)) then []
       else
-        [
-          exact
-            (List.map
-               (b @ o @ i)
-               ~f:(function Row.Dim { d; _ } -> Row.get_default_dim ~d () | dim -> dim));
-        ]
-  | None -> (
-      match Option.map (slice_source_forced_dims tn) ~f:Array.to_list with
-      | None -> []
-      | Some [] -> raise @@ rank_zero_slice_error tn
-      | Some (_ :: dims) -> [ exact (List.map dims ~f:(fun d -> Row.get_default_dim ~d ())) ])
+        let origin =
+          [
+            Row.
+              {
+                lhs_name = sh.debug_name;
+                lhs_kind = `Batch;
+                rhs_name = Tn.label_name tn;
+                rhs_kind = `Output;
+                operation = Some "Slice";
+              };
+          ]
+        in
+        List.filter_map rows ~f:(fun ((row : Row.t), dims) ->
+            Option.some_if (unstated row)
+            @@ Row.Row_eq
+                 {
+                   r1 = row;
+                   r2 = { beg_dims = []; dims; bcast = Broadcastable; prov = row.prov };
+                   origin;
+                 })
 
 (* [projection_sizing]: given by {!derive_projections} only, the one way to ask for its constraints;
    the step's capture sizes are added there and are absent from the result
@@ -4273,24 +4280,21 @@ let slice_source_sizes (tn : Tn.t) : int array option =
   | Some (b, o, i) -> Some (Array.concat_map [| b; o; i |] ~f:row_to_dims)
   | None -> slice_source_forced_dims tn
 
-(* A slice fetch whose source is 0-D (gh-ocannl-2763), judged without forcing anything. Called from
-   [propagate_shapes], before the step writes anything. *)
+(* A slice fetch whose source is 0-D (gh-ocannl-2763), refused by {!slice_split} without forcing
+   anything. Called from [propagate_shapes], before the step writes anything. *)
 let refuse_rank_zero_slice (update_step : update_step) =
   match update_step.logic with
   | Terminal { logic = Fetch (Slice { sliced = tn; _ }); _ } ->
-      let rank_zero =
-        match slice_source_rows tn with
-        | Some (b, o, i) -> List.for_all [ b; o; i ] ~f:(fun row -> List.is_empty (row_axes row))
-        | None -> Option.exists (slice_source_forced_dims tn) ~f:Array.is_empty
-      in
-      if rank_zero then raise @@ rank_zero_slice_error tn
+      ignore (slice_split tn : (Row.dim list * Row.dim list * Row.dim list) option)
   | _ -> ()
 
 (* The closure's side of the slice-source relation (gh-ocannl-2823), called from
    [derive_projections], where a closure has applied the rows: a source whose rank was still open
    when the slice was built, so that [get_inequalities] could not relate the two, is judged here --
-   refused at 0-D, else its sizes after the leading one must be the slice's. Sizes, not axes: a
-   slice stating its shape is held to the source's sizes alone ({!slice_constraints}). *)
+   refused at 0-D, else its sizes after the leading one must be the slice's -- materialized sizes, a
+   symbolic extent at its maximum, as the node's dims take it. It judges every slice: one whose rows
+   [get_inequalities] left stated or unconstrained ({!slice_constraints}) is held to the source's
+   sizes here. *)
 let refuse_unrelated_slice (update_step : update_step) =
   match update_step.logic with
   | Terminal { logic = Fetch (Slice { sliced = tn; _ }); _ } -> (
