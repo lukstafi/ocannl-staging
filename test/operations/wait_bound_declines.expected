@@ -21,4 +21,9 @@ no candidate was attempted after the expired one: true
 the expiry was injected at the diagnostic control's wait: true
 an expiry at the diagnostic control propagates as the expiry itself: true
 an expiry at the diagnostic control poisons the lineage with it: true
+a Break at the diagnostic control's compile was injected there: true
+a Break at the diagnostic control's compile propagates out of the search: true
+a Break at the diagnostic control's timing wait was injected there: true
+a Break at the diagnostic control's timing wait propagates out of the search: true
+the compiled control is released as the Break propagates: true
 on the device, a normal search's bounded waits never expire: true

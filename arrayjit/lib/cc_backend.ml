@@ -283,25 +283,44 @@ let compiler_command_with ?probed_compiler () =
 
 let () = compiler_command_ref := compiler_command
 
-(* A probe's temporaries are removed whether it answers or raises: the probes contain only the
-   filesystem's and the process layer's refusals, so an interrupt propagates through them
+(* Runs every cleanup action whatever an earlier one raised. The filesystem's and the process
+   layer's refusals are dropped, the cleanup being best-effort; anything else -- an interrupt
+   arriving during the cleanup -- is raised once the last action has run. *)
+let attempt_all actions =
+  let deferred = ref None in
+  List.iter actions ~f:(fun action ->
+      try action () with
+      | Stdlib.Sys_error _ | Unix.Unix_error _ -> ()
+      | exn ->
+          if Option.is_none !deferred then
+            deferred := Some (exn, Stdlib.Printexc.get_raw_backtrace ()));
+  Option.iter !deferred ~f:(fun (exn, backtrace) ->
+      Stdlib.Printexc.raise_with_backtrace exn backtrace)
+
+(* [f temp], where [temp make] allocates a temporary by [make] and owns it from the moment [make]
+   returns: every owned temporary is removed whether [f] answers or raises. The probes contain only
+   the filesystem's and the process layer's refusals, so an interrupt propagates through them
    (gh-ocannl-2793) and must not leave their files behind. *)
-let removing_temporaries paths f =
-  Exn.protect ~f ~finally:(fun () ->
-      List.iter (paths ()) ~f:(fun path ->
-          try Stdlib.Sys.remove path with Stdlib.Sys_error _ -> ()))
+let with_temporaries f =
+  let owned = ref [] in
+  let temp make =
+    let path = make () in
+    owned := path :: !owned;
+    path
+  in
+  Exn.protect
+    ~f:(fun () -> f temp)
+    ~finally:(fun () -> attempt_all (List.map !owned ~f:(fun path () -> Stdlib.Sys.remove path)))
 
 (* Probe whether the configured compiler accepts [flags] on the translation unit [data]. [`Compile]
    is compile-only ([-c]); [`Link] builds a full executable ([data] must define [main]), catching
    runtimes that the compiler accepts flags for but cannot link -- e.g. clang accepting [-fopenmp]
    at compile time without libomp installed. Shared by the SIMD-flags and parallel-grid probes. *)
 let probe_compiles ?(mode = `Compile) ~flags ~data () =
-  let src = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".c" in
-  let out = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".out" in
-  let log = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".log" in
-  removing_temporaries
-    (fun () -> [ src; out; log ])
-    (fun () ->
+  with_temporaries (fun temp ->
+      let src = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_probe_" ".c") in
+      let out = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_probe_" ".out") in
+      let log = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_probe_" ".log") in
       try
         Stdio.Out_channel.write_all src ~data;
         let compile_only = match mode with `Compile -> "-c " | `Link -> "" in
@@ -876,14 +895,13 @@ let target_fingerprint =
   lazy
     (cached_probe ~name:"target"
        ~compute:(fun () ->
-         let src = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".c" in
-         let out = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".txt" in
-         let log = Stdlib.Filename.temp_file "ocannl_cc_probe_" ".log" in
+         (* Resolved before the temporaries exist: the flags are probes of their own. *)
          let flags = String.strip (arch_flags () ^ " " ^ simd_flags ()) in
          let fingerprint =
-           removing_temporaries
-             (fun () -> [ src; out; log ])
-             (fun () ->
+           with_temporaries (fun temp ->
+               let src = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_probe_" ".c") in
+               let out = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_probe_" ".txt") in
+               let log = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_probe_" ".log") in
                let dumped =
                  try
                    Stdio.Out_channel.write_all src ~data:"";
@@ -1321,16 +1339,8 @@ const char *ocannl_openmp_provider(int i) {
    file. The probe library is never unloaded, as no OpenMP kernel is. *)
 let probe_openmp_provider ~command_flags =
   ignore (Lazy.force pool_restriction : Utils.Cpu_topology.pool_decision);
-  let allocated = ref [] in
-  let temp make =
-    let path = make () in
-    allocated := path :: !allocated;
-    path
-  in
   let providers =
-    removing_temporaries
-      (fun () -> !allocated)
-      (fun () ->
+    with_temporaries (fun temp ->
         try
           let src = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_openmp_" ".c") in
           let log = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_openmp_" ".log") in
@@ -1450,15 +1460,8 @@ type toolchain_probe = Probe_compiles | Probe_fails of { command : string; outpu
 let probe_kernel_toolchain ~flags =
   (* Every temporary is allocated inside the guard, and only the allocated ones are removed: a temp
      directory that fails here (full, gone) must leave the original rejection standing. *)
-  let allocated = ref [] in
-  let temp suffix =
-    let path = Stdlib.Filename.temp_file "ocannl_cc_toolchain_" suffix in
-    allocated := path :: !allocated;
-    path
-  in
-  removing_temporaries
-    (fun () -> !allocated)
-    (fun () ->
+  with_temporaries (fun temp ->
+      let temp suffix = temp (fun () -> Stdlib.Filename.temp_file "ocannl_cc_toolchain_" suffix) in
       try
         let src = temp ".c" in
         let lib = temp Utils.dynamic_library_extension in
@@ -1690,30 +1693,66 @@ let%track7_sexp c_compile_and_load ~name:(base_name : string) ~run_id ~f_paths =
            process, all at once, then linked into the one library. Everything a process needs is
            prepared before the first starts; the objects and the compile logs are this compilation's
            temporaries, removed on every path. *)
-        let units =
-          List.map f_paths ~f:(fun f_path ->
-              let obj = Stdlib.Filename.temp_file "ocannl_cc_" ".o" in
-              let log = Stdlib.Filename.temp_file "ocannl_cc_" ".log" in
-              let command =
-                Printf.sprintf "%s -c %s %s -fPIC -o %s > %s 2>&1" (compiler_command ())
-                  (Stdlib.Filename.quote f_path) (kernel_compiler_flags ())
-                  (Stdlib.Filename.quote obj) (Stdlib.Filename.quote log)
-              in
-              [%log3 "command", command];
-              (f_path, obj, log, command))
+        let owned = ref []
+        and running = ref [] in
+        let temp suffix =
+          let path = Stdlib.Filename.temp_file "ocannl_cc_" suffix in
+          owned := path :: !owned;
+          path
         in
-        let started =
-          List.map units ~f:(fun (_, _, _, command) ->
-              try Ok (Unix.open_process_out command) with Unix.Unix_error _ as exn -> Error exn)
+        let reap process =
+          match Unix.close_process_out process with
+          | Unix.WEXITED rc -> rc
+          | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 255
+          | exception Unix.Unix_error _ -> 255
         in
-        let exits =
-          List.map started ~f:(function
-            | Error _ -> 127
-            | Ok process -> (
-                match Unix.close_process_out process with
-                | Unix.WEXITED rc -> rc
-                | Unix.WSIGNALED _ | Unix.WSTOPPED _ -> 255
-                | exception Unix.Unix_error _ -> 255))
+        (* On the unwind, by pid: an interrupted [close_process_out] may already have forgotten the
+           process, and a compiler left running would write its log after the log is removed. *)
+        let reap_by_pid (process, pid) () =
+          Stdlib.close_out_noerr process;
+          ignore (Unix.waitpid [] pid : int * Unix.process_status)
+        in
+        let units, exits =
+          try
+            let units =
+              List.map f_paths ~f:(fun f_path ->
+                  let obj = temp ".o" in
+                  let log = temp ".log" in
+                  let command =
+                    Printf.sprintf "%s -c %s %s -fPIC -o %s > %s 2>&1" (compiler_command ())
+                      (Stdlib.Filename.quote f_path) (kernel_compiler_flags ())
+                      (Stdlib.Filename.quote obj) (Stdlib.Filename.quote log)
+                  in
+                  [%log3 "command", command];
+                  (f_path, obj, log, command))
+            in
+            let started =
+              List.map units ~f:(fun (_, _, _, command) ->
+                  match Unix.open_process_out command with
+                  | process ->
+                      running := (process, Unix.process_out_pid process) :: !running;
+                      Some process
+                  | exception Unix.Unix_error _ -> None)
+            in
+            let exits =
+              List.map started ~f:(function
+                | None -> 127
+                | Some process ->
+                    let rc = reap process in
+                    running := List.filter !running ~f:(fun (p, _) -> not (phys_equal p process));
+                    rc)
+            in
+            (units, exits)
+          with exn ->
+            (* Preparing or running the compilers raised -- an interrupt propagates through them
+               (gh-ocannl-2793): the compilers already started are reaped before the files they
+               write are removed, and every temporary is. *)
+            let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+            attempt_all
+              (List.map !running ~f:reap_by_pid
+              @ List.map !owned ~f:(fun path () -> remove path)
+              @ if retain_debug then [] else List.map f_paths ~f:(fun path () -> remove path));
+            Stdlib.Printexc.raise_with_backtrace exn backtrace
         in
         Translation_units.record (List.length units);
         if not retain_debug then List.iter units ~f:(fun (f_path, _, _, _) -> remove f_path);

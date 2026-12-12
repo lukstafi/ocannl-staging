@@ -12254,6 +12254,13 @@ module Make (D : Driver) = struct
                        logf "untuned-default control: %s" (Exn.to_string exn);
                        D.poison_lineage cctx ~routine_name:(D.routine_name croutine) exn;
                        Stdlib.Printexc.raise_with_backtrace exn backtrace
+                   | exception exn when process_fatal_exn exn ->
+                       (* An interrupt is not the diagnostic's failure: it propagates
+                          (gh-ocannl-2793), releasing the compiled control on the way, as the
+                          completed path below does. *)
+                       let backtrace = Stdlib.Printexc.get_raw_backtrace () in
+                       release_quietly ~what:"the untuned-default control" cctx;
+                       Stdlib.Printexc.raise_with_backtrace exn backtrace
                    | exception exn ->
                        logf "untuned-default control run failed: %s" (Exn.to_string exn));
                    (* A diagnostic's artifacts are dead the moment it has printed its number
@@ -12264,7 +12271,7 @@ module Make (D : Driver) = struct
                       so a backend still reporting that failure must not be allowed to turn a
                       completed search with a valid winner into a fatal one. *)
                    release_quietly ~what:"the untuned-default control" cctx
-               | exception exn ->
+               | exception exn when not (process_fatal_exn exn) ->
                    logf "untuned-default control compile failed: %s" (Exn.to_string exn));
             let completed_report =
               {

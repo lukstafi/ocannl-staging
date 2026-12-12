@@ -29,6 +29,12 @@ let fault = ref false
    that is not a candidate's [compile_outcome], run only under [autotune_log]). *)
 let at_control = ref false
 
+(* gh-ocannl-2793: what the fault at the diagnostic control is -- the expiry, or a Ctrl-C
+   ([Sys.Break]) raised at the control's compile or at its timing wait -- and the releases the
+   search makes once that interrupt has fired. *)
+let interrupt : [ `No | `At_compile | `At_wait ] ref = ref `No
+let releases_after_interrupt = ref 0
+
 (* The candidate the fault is aimed at, as in metal_hang_declines: chosen at its attempt, recognized
    by the routine its compile returns, fired at the first wait after that routine's first dispatch,
    then [fired] names it. *)
@@ -45,6 +51,9 @@ let waits : (float * bool) list ref = ref []
 module Expiry_driver = struct
   include Autotune.Context_driver
 
+  (* The diagnostic control's compiled context, so its release is told from a candidate's. *)
+  let control_ctx : ctx option ref = ref None
+
   (* A candidate's routine exists once its code is linked. *)
   let link_outcome ~provenance ?candidate code =
     let outcome = Autotune.Context_driver.link_outcome ~provenance ?candidate code in
@@ -57,12 +66,18 @@ module Expiry_driver = struct
     outcome
 
   let compile ?name ?lowered_transform ctx comp bindings =
-    let ((_, routine) as compiled) =
+    let ((compiled_ctx, routine) as compiled) =
       Autotune.Context_driver.compile ?name ?lowered_transform ctx comp bindings
     in
     if !at_control && Option.is_none !target then (
       target := Some "untuned control";
-      target_routine := Some (routine_id routine));
+      target_routine := Some (routine_id routine);
+      control_ctx := Some compiled_ctx;
+      match !interrupt with
+      | `At_compile ->
+          fired := Some ("untuned control", 0.);
+          raise Stdlib.Sys.Break
+      | `No | `At_wait -> ());
     compiled
 
   let dispatch ctx routine =
@@ -75,10 +90,18 @@ module Expiry_driver = struct
     let completed = Autotune.Context_driver.await_within ctx ~seconds in
     waits := (seconds, completed) :: !waits;
     match !target with
-    | Some label when !fault && !dispatched && Option.is_none !fired ->
+    | Some label when !fault && !dispatched && Option.is_none !fired -> (
         fired := Some (label, seconds);
-        false
+        match !interrupt with `At_wait -> raise Stdlib.Sys.Break | `No | `At_compile -> false)
     | _ -> completed
+
+  let release ctx =
+    if
+      (not (Poly.equal !interrupt `No))
+      && Option.is_some !fired
+      && Option.exists !control_ctx ~f:(fun c -> phys_equal c ctx)
+    then Int.incr releases_after_interrupt;
+    Autotune.Context_driver.release ctx
 
   let poison_lineage ctx ~routine_name exn =
     poisoned := (routine_name, exn) :: !poisoned;
@@ -116,9 +139,13 @@ type run = {
 (* One search of [comp] through the wrapped driver on a fresh context from [make_ctx]. With
    [~expire:true], the fault is aimed at the first candidate attempted once the baseline is
    timed. *)
-let search ?(make_ctx = fun () -> Context.cpu ()) ?(expire = false) ?(control = false) () =
+let search ?(make_ctx = fun () -> Context.cpu ()) ?(expire = false) ?(control = false)
+    ?(interrupt_control = `No) () =
   fault := expire || control;
   at_control := control;
+  interrupt := interrupt_control;
+  releases_after_interrupt := 0;
+  Expiry_driver.control_ctx := None;
   target := None;
   target_routine := None;
   Hashtbl.clear compiled;
@@ -155,6 +182,7 @@ let search ?(make_ctx = fun () -> Context.cpu ()) ?(expire = false) ?(control = 
   in
   fault := false;
   at_control := false;
+  interrupt := `No;
   {
     result;
     report = !report;
@@ -244,6 +272,20 @@ let () =
     (match control.result with Error (SO.Wait_bound_expired _) -> true | Ok _ | Error _ -> false);
   p_exists "an expiry at the diagnostic control poisons the lineage with it" control.poisonings
     ~f:(fun (_, exn) -> match exn with SO.Wait_bound_expired _ -> true | _ -> false);
+  (* --- A Ctrl-C at the diagnostic control: not the diagnostic's failure to log
+     (gh-ocannl-2793). *)
+  let interrupted = search ~control:true ~interrupt_control:`At_compile () in
+  p "a Break at the diagnostic control's compile was injected there"
+    (Option.exists interrupted.fired_at ~f:(fun (l, _) -> String.equal l "untuned control"));
+  p "a Break at the diagnostic control's compile propagates out of the search"
+    (match interrupted.result with Error Stdlib.Sys.Break -> true | Ok _ | Error _ -> false);
+  let interrupted = search ~control:true ~interrupt_control:`At_wait () in
+  let released = !releases_after_interrupt in
+  p "a Break at the diagnostic control's timing wait was injected there"
+    (Option.exists interrupted.fired_at ~f:(fun (l, _) -> String.equal l "untuned control"));
+  p "a Break at the diagnostic control's timing wait propagates out of the search"
+    (match interrupted.result with Error Stdlib.Sys.Break -> true | Ok _ | Error _ -> false);
+  p "the compiled control is released as the Break propagates" (released >= 1);
   (* --- The GPU leg: the healthy control through the device's own bounded wait. *)
   let ctx = Context.auto () in
   let backend_name = Context.backend_name ctx in

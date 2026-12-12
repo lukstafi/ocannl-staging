@@ -720,7 +720,41 @@ let () =
                        [ FI.Cuda_scratch_allocated; FI.Cuda_scratch_freed ]
                   && List.equal Int.equal cached [ 0 ]
                   && List.equal Int.equal rebuilt [ (if graph then 1 else 0) ]
-                  && Array.equal Float.equal value (serial_expected ~graph serial_cells)))));
+                  && Array.equal Float.equal value (serial_expected ~graph serial_cells))));
+        (* gh-ocannl-2793: the failure path's [free] runs the cleanup hook, so the cleanup's own
+           failure meets the one being propagated. An interrupt in the cleanup propagates in place
+           of an ordinary failure; an ordinary cleanup failure does not replace an interrupt. *)
+        List.iteri
+          [
+            ("an ordinary failure, then an interrupt at cleanup", Scratch_fault, Stdlib.Sys.Break);
+            ("an interrupt, then an ordinary failure at cleanup", Stdlib.Sys.Break, Scratch_fault);
+          ]
+          ~f:(fun i (what, at_allocation, at_cleanup) ->
+            in_legf ~leg "serial scratch: %s, %s: the interrupt propagates and a retry runs" kind
+              what (fun label ->
+                let name = Printf.sprintf "clr_interrupt_%s_%d" kind i in
+                let linked, out =
+                  link_program ~ctx ~name ~graph
+                    (serial_frame_program
+                       ~first_id:(first_id + 20 + (10 * i))
+                       ~name ~graph serial_cells)
+                in
+                let callback = function
+                  | FI.Cuda_scratch_allocated -> raise at_allocation
+                  | FI.Cuda_scratch_freed -> raise at_cleanup
+                  | _ -> ()
+                in
+                let interrupted =
+                  match FI.with_callback callback ~f:(fun () -> run_linked linked ~seed:[]) with
+                  | exception Stdlib.Sys.Break -> true
+                  | exception _ -> false
+                  | _ -> false
+                in
+                let ran = run_linked linked ~seed:[] in
+                p label
+                  (interrupted
+                  && Array.equal Float.equal (Context.get_values ran out)
+                       (serial_expected ~graph serial_cells)))));
 
     (* --- 4. HIP: the scratch frame runs; the back-off is in place and untouched. --- *)
     let hip_floats =

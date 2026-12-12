@@ -810,4 +810,26 @@ let () =
         && !third_destroy_hits = 0
         && destroyed_after_third = destroyed0 + 2
         && ac_after_third.AC.pools_freed = ac_after_exec_fail.AC.pools_freed
-        && mods_unloaded_delta >= mods_loaded_delta))
+        && mods_unloaded_delta >= mods_loaded_delta));
+  (* gh-ocannl-2793: a failed capture's teardown ends and destroys the capture, absorbing only the
+     driver's own error; a Ctrl-C during the teardown propagates. Last: a [Break] there can leave
+     the stream capturing, which no later claim should meet. *)
+  in_leg ~leg:gpu_graph_leg
+    "gpu graph capture: a Break at each sampled allocation of a failed capture's teardown escapes"
+    (fun label ->
+      let ctx, routine = make_graph_routine ~name:"grfi_gc_interrupt" seg_comp in
+      let result =
+        Interrupt_sweep.run
+          ~within:
+            (List.exists ~f:(fun frame ->
+                 String.is_substring frame ~substring:"Graph.end_capture"
+                 || String.is_substring frame ~substring:"Graph.destroy"))
+          (fun () ->
+            FI.with_callback
+              (fun seen ->
+                if FI.equal_point seen FI.Graph_capture_end then
+                  failwith "gh2793 injected graph capture failure")
+              ~f:(fun () -> ignore (Context.run ctx routine : Context.t)))
+      in
+      Interrupt_sweep.report "graph capture teardown" result;
+      p label (Interrupt_sweep.escapes result))

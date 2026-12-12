@@ -2179,10 +2179,15 @@ end = struct
 
     let graph_reserved device = Cu.Graph.get_mem_attribute device Cu.Graph.RESERVED_MEM_CURRENT
 
+    (* [None] for a driver that cannot answer; an interrupt during the queries propagates
+       (gh-ocannl-2793). *)
     let total query =
-      Option.try_with (fun () ->
-          List.init (num_devices ()) ~f:(fun ordinal -> query (Cu.Device.get ~ordinal))
-          |> List.fold ~init:Unsigned.UInt64.zero ~f:Unsigned.UInt64.add)
+      match
+        List.init (num_devices ()) ~f:(fun ordinal -> query (Cu.Device.get ~ordinal))
+        |> List.fold ~init:Unsigned.UInt64.zero ~f:Unsigned.UInt64.add
+      with
+      | bytes -> Some bytes
+      | exception Cu.Cuda_error _ -> None
 
     let field name query =
       ( name,

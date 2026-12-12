@@ -3916,6 +3916,27 @@
    "--ocannl_log_main_domain_to_stdout=false"
    "--ocannl_log_level=3")))
 
+; gh-ocannl-2793: a Ctrl-C while a split cc compile starts or reaps its per-unit compilers
+; propagates, leaving no compiler running and no temporary behind (a private temp directory).
+
+(test
+ (name cc_compile_interrupt)
+ ; ocannl-backend: cc -- Context.cpu (); the claims are about cc's compiler processes
+ (package neural_nets_lib)
+ (deps ocannl_config)
+ (modules cc_compile_interrupt)
+ (libraries
+  base
+  ocannl
+  stdio
+  unix
+  arrayjit.verdict
+  interrupt_sweep
+  arrayjit.ir
+  arrayjit.context)
+ (preprocess
+  (pps ppx_here ppx_ocannl)))
+
 ; gh-ocannl-1077: a cc kernel that compiles but fails at dlopen surfaces as a typed Backend_link
 ; cause, and autotune does not absorb it. The compiler command renames `expf` to a symbol nothing
 ; defines; strict classification is off so the autotune claims discriminate (the header of
@@ -7200,6 +7221,7 @@
   ocannl
   stdio
   arrayjit.verdict
+  interrupt_sweep
   gc_witness
   arrayjit.ir
   arrayjit.utils
@@ -7775,7 +7797,13 @@
  ; compile otherwise refuses it at before ever reaching the allocator.
  (action
   (run %{test} --ocannl_large_models=true))
- (libraries base ocannl stdio arrayjit.verdict arrayjit.context)
+ (libraries
+  base
+  ocannl
+  stdio
+  arrayjit.verdict
+  interrupt_sweep
+  arrayjit.context)
  (preprocess
   (pps ppx_here ppx_ocannl)))
 
@@ -9920,6 +9948,7 @@
   ocannl
   stdio
   gc_witness
+  interrupt_sweep
   ll_test
   arrayjit.utils
   arrayjit.verdict
@@ -10784,9 +10813,9 @@
  (modules interpret_gather_parity)
  (libraries base ocannl arrayjit.verdict ll_test))
 
-; gh-ocannl-2793: a Ctrl-C (Sys.Break) at every poll point of the autotune config parses and the cc
-; backend's executable lookup propagates, through their failing branches, instead of reading as
-; the step's own failure.
+; gh-ocannl-2793: a Ctrl-C (Sys.Break) at each sampled allocation of the autotune config parses, the
+; cc backend's executable lookup and Atomic_file's stale-staging sweep propagates, through their
+; failing branches, instead of reading as the step's own failure.
 
 (test
  (name interrupt_propagation)
@@ -10799,6 +10828,7 @@
   stdio
   unix
   arrayjit.verdict
+  interrupt_sweep
   arrayjit.utils
   arrayjit.context
   arrayjit.autotune))

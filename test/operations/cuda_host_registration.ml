@@ -121,6 +121,20 @@ let () =
         (count ctx "host_register_eligible_devices");
       in_leg ~leg:cuda_backend "cuda global debug info reports host_register_eligible_devices"
         (fun label -> p label (Option.is_some (debug_counter ctx "host_register_eligible_devices")));
+      (* gh-ocannl-2793: the memory pools' reserved-bytes fields absorb only the driver's refusal
+         ("unavailable"); a Ctrl-C during their queries propagates. *)
+      in_leg ~leg:cuda_backend
+        "cuda global debug info: a Break at each sampled allocation of its pool queries escapes"
+        (fun label ->
+          let result =
+            Interrupt_sweep.run
+              ~within:
+                (List.exists ~f:(fun frame ->
+                     String.is_substring frame ~substring:"Async_memory_debug.total"))
+              (fun () -> ignore (Context.global_debug_info ctx : Sexp.t))
+          in
+          Interrupt_sweep.report "cuda pool queries" result;
+          p label (Interrupt_sweep.escapes result));
 
       (* 1. Small recurring array (4 KiB < 4 MiB stated threshold). *)
       let ctx, small_routine, small_x, small_y =

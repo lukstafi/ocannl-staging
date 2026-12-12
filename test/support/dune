@@ -49,6 +49,15 @@
  (modules stderr_capture)
  (libraries base stdio unix))
 
+; A Ctrl-C (Sys.Break) raised at each sampled allocation of a call in turn, through Gc.Memprof, and
+; whether it escaped (gh-ocannl-2793). Links no backend.
+
+(library
+ (name interrupt_sweep)
+ (package neural_nets_lib)
+ (modules interrupt_sweep)
+ (libraries base stdio))
+
 ; A possibly non-returning call on its own domain under a deadline, a hang reported as a failed
 ; [Verdict] claim (gh-ocannl-1790's helper, shared by the projection-solver tests, gh-ocannl-1889).
 
