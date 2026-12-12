@@ -335,6 +335,26 @@ let no_search_report ~timing =
     compile_cost = Ir.Compile_cost.empty;
   }
 
+(* The crown taken off a report whose routine is not what its search measured -- the untuned default
+   shipped unmeasured in its place -- with the search's census kept (gh-ocannl-2365,
+   gh-ocannl-2416). *)
+let clear_crown (r : report) outcome =
+  {
+    r with
+    outcome;
+    best_ms = Float.infinity;
+    best_spread = None;
+    best_label = "";
+    best_tensorized = false;
+    best_tensorization = None;
+    best_mma_statements = 0;
+    best_mma_scalar_fallbacks = 0;
+    best_grid = None;
+    best_schedule = [];
+    fissioned = false;
+    best_steps = [];
+  }
+
 (** The stable one-word name of an outcome state, for logs, JSON records and test goldens. *)
 let outcome_name = function
   | Searched -> "searched"
@@ -8114,16 +8134,31 @@ module Make (D : Driver) = struct
   let restore_timing_state search_ctx snapshot =
     List.iter snapshot ~f:(fun (tn, nd) -> ignore (D.from_host search_ctx tn nd : D.ctx))
 
-  (* What a search hands back: the compile of what it ships, as a thunk. Without [defer] the thunk
-     is already forced (it returns the routine [tune] compiled before reporting); with it
-     (gh-ocannl-1408, {!tune_deferred}) the search has reported, released everything it compiled,
-     and the thunk compiles the shipped schedule on first call. [substituted] is set when that
-     compile ships the untuned default in place of the schedule the report named (a winner or cache
-     replay that failed or degenerated), which a deferred caller ranking by the report must hear
-     about. *)
-  let tune_in_stream_scope ~timing_state ~defer ~substituted ?name ?search ?beam_width ?rounds
-      ?repeats ?timing ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites
-      ?timing_ctx ?abandon ?call_budget ?report ctx comp bindings : unit -> D.ctx * D.routine =
+  (* What a shipping compile produced: the schedule the report named, or the untuned default in its
+     place (a winner or cache replay that failed or degenerated). A report delivered before the
+     compile still names that schedule, so its caller must hear about a substitute. *)
+  type shipped = As_reported of (D.ctx * D.routine) | Substituted of (D.ctx * D.routine)
+
+  let shipped_routine = function As_reported r | Substituted r -> r
+
+  (* What a search ships. [Compile]: nothing is compiled for it yet. [Replayed]: a cache hit, whose
+     validating replay is already compiled and linked -- [replay] -- and whose kept code [relink]
+     links again on the caller's context, for a caller that releases [replay] before shipping
+     (gh-ocannl-1440). *)
+  type ship =
+    | Compile of (unit -> shipped)
+    | Replayed of { replay : D.ctx * D.routine; relink : unit -> shipped }
+
+  (* A search's result: its report, not yet delivered, and what it ships. [deliver] is the call's
+     report sink: it stamps the call's compile counters at delivery, writes the closing progress
+     line and runs [?report]; after it, the call's failure paths report nothing (gh-ocannl-1408). So
+     the order of delivery and shipping decides what the report counts: {!tune} ships first,
+     {!tune_deferred} delivers first. *)
+  type searched = { report : report; ship : ship; deliver : report -> unit }
+
+  let tune_in_stream_scope ~timing_state ?name ?search ?beam_width ?rounds ?repeats ?timing
+      ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites ?timing_ctx ?abandon
+      ?call_budget ?report ctx comp bindings : searched =
     (* gh-ocannl-559: with the search off, [tune] still replays an explicitly provided cache -- a
        pinned schedule is deterministic, and committing one is how a reproducible run keeps a tuned
        schedule -- but never times candidates, whose crowning is the largest cross-machine
@@ -8363,9 +8398,9 @@ module Make (D : Driver) = struct
           call_share_s=%s"
          backend device search beam_width rounds (opt budget_s) (opt call_budget_s)
          (opt call_share_s));
-    (* gh-ocannl-1408: set once a deferred call has delivered its report. The deferred compile runs
-       after that, and its failure paths ([raise_pre_search], [emit_partial_and_raise]) would
-       otherwise report a second time. *)
+    (* gh-ocannl-1408: set once [deliver] has delivered the call's report. A {!tune_deferred}
+       compile runs after that, and its failure paths ([raise_pre_search], [emit_partial_and_raise])
+       would otherwise report a second time. *)
     let sealed = ref false in
     (* Every report goes through here, exactly once per call on every path (gh-ocannl-550), so this
        is where a search's closing progress line is written: before the callback, which may
@@ -8433,56 +8468,16 @@ module Make (D : Driver) = struct
         Stdio.eprintf "autotune: pre-search failure report callback failed: %s\n%!"
           (Exn.to_string report_exn)
     in
-    let report_or_release r result =
-      report_or_release ~what:"the routine of a failed completion report"
-        ~report:(fun () -> emit_report r)
-        result
+    let deliver r =
+      emit_report r;
+      sealed := true
     in
-    (* gh-ocannl-1408: the deferred compile of a {!tune_deferred} call. The report has been
-       delivered and sealed, so the compile's own failure paths raise without a second one; the
-       streams this call ran under are re-entered, since the compile runs after the call's scope has
-       closed; and the compile happens at most once, a second call returning the same routine. *)
-    let deferred_compile compile =
-      sealed := true;
-      let log = log_enabled () and progress = progress_enabled () in
-      let compiled = ref None in
-      let outcome () =
-        match !compiled with
-        | Some (Ok result) -> result
-        | Some (Error (exn, backtrace)) -> Stdlib.Printexc.raise_with_backtrace exn backtrace
-        | None -> invalid_arg "Autotune.compile_deferred: no outcome recorded"
-      in
-      fun () ->
-        if Option.is_some !compiled then outcome ()
-        else
-          (* The search's own compile, so it holds the search like the search did (gh-ocannl-1352)
-             -- only where it runs: a memoized outcome is returned unguarded. A failure is kept too:
-             the compile runs once, and a caller catching its exception and asking again gets the
-             same exception, not a second attempt's side effects. *)
-          match
-            exclusive_search (fun () ->
-                (* Rechecked under the guard: another domain may have compiled between the read
-                   above and the acquisition. *)
-                if Option.is_none !compiled then
-                  compiled :=
-                    Some
-                      (match with_streams ~log ~progress compile with
-                      | result -> Ok result
-                      | exception exn -> Error (exn, Stdlib.Printexc.get_raw_backtrace ())))
-          with
-          | () -> outcome ()
-          (* The guard refused before anything ran: not an outcome, so a later turn compiles. *)
-          | exception (Concurrent_search _ as exn) -> raise exn
-    in
-    (* The end of every path that ships a routine: [compile] produces it. Eagerly, it is compiled
-       first and reported after -- a report is a record of what the call achieved, and a compile
-       that raises reports its own failure instead (gh-ocannl-550). Deferred, the report comes first
-       and the compile is handed back. *)
-    let finish r compile =
-      if defer then (
-        emit_report r;
-        deferred_compile compile)
-      else Fn.const (report_or_release r (compile ()))
+    (* The end of every path that ships a routine [compile] produces and has nothing compiled for it
+       yet. Its caller orders the two: {!tune} compiles first and reports after -- a report is a
+       record of what the call achieved, and a compile that raises reports its own failure instead
+       (gh-ocannl-550) -- and {!tune_deferred} reports first and hands the compile back. *)
+    let ships r compile =
+      { report = r; ship = Compile (fun () -> As_reported (compile ())); deliver }
     in
     let raise_pre_search ?base (failure : Outcome.failure) =
       (match failure with
@@ -8556,11 +8551,12 @@ module Make (D : Driver) = struct
     if (not search) && String.is_empty cache_dir then (
       logf
         "search disabled (autotune_search=false) and no chosen cache: compiling the untuned default";
-      (* Report AFTER the fallback compile ([finish]): a report is a record of what this call
-         achieved, and the base report says the untuned default shipped. Emitting it first would
-         leave a consumer holding a clean, non-partial report for a call that then raised (Codex P2
-         on PR #291); a compile that raises reports its own failure instead (gh-ocannl-550). *)
-      finish base_report (fun () -> compile_untuned_default ()))
+      (* {!tune} reports AFTER the fallback compile ([ships]): a report is a record of what this
+         call achieved, and the base report says the untuned default shipped. Emitting it first
+         would leave a consumer holding a clean, non-partial report for a call that then raised
+         (Codex P2 on PR #291); a compile that raises reports its own failure instead
+         (gh-ocannl-550). *)
+      ships base_report (fun () -> compile_untuned_default ()))
     else
       let is_gpu = Ir.Backend_intf.binds_hardware_grid facts
       and is_cpu = Ir.Backend_intf.renders_on_host_pool facts in
@@ -9187,14 +9183,14 @@ module Make (D : Driver) = struct
                  refused replay (gh-ocannl-1340). This arm is the post-codegen check on what was
                  shipped.
 
-                 gh-ocannl-1440: a deferred call keeps the compiled code, so the routine it ships is
-                 this compile's code linked again rather than a second compile. *)
+                 gh-ocannl-1440: the compiled code is kept, so the routine a {!tune_deferred} call
+                 ships is this compile's code linked again rather than a second compile. *)
               let kept_code = ref None in
-              let keep_code = if defer then Some (fun code -> kept_code := Some code) else None in
+              let keep_code code = kept_code := Some code in
               (* Counted as the backend compiles the replay completed, a replay whose link then
                  failed included (review round 2). *)
               let before = D.backend_compiles () in
-              let replay_compile = compile_spec_real ?keep_code Outcome.Cache_replay spec in
+              let replay_compile = compile_spec_real ~keep_code Outcome.Cache_replay spec in
               replay_compiles := !replay_compiles + (D.backend_compiles () - before);
               match replay_compile with
               | Ok c when not (shipped_dispatchable ~is_gpu c) ->
@@ -9222,19 +9218,6 @@ module Make (D : Driver) = struct
               | Ok c ->
                   logf "cache hit: %s (best %.4f ms, baseline %.4f ms)" (spec_label spec)
                     entry.SC.best_ms entry.SC.baseline_ms;
-                  (* gh-ocannl-550: the report happens INSIDE the construction of [cached], so a
-                     [report] callback that raises here abandons the replayed winner — a rooted
-                     routine footprint per call, for a caller that retries. Released before the
-                     callback's exception propagates; the exception and its backtrace are
-                     unchanged. *)
-                  let emit_report report =
-                    match emit_report report with
-                    | () -> ()
-                    | exception exn ->
-                        let backtrace = Stdlib.Printexc.get_raw_backtrace () in
-                        release_quietly ~what:"the replay of a failed cache-hit report" c.cctx;
-                        Stdlib.Printexc.raise_with_backtrace exn backtrace
-                  in
                   let hit_report =
                     {
                       outcome = Cache_replay;
@@ -9367,48 +9350,45 @@ module Make (D : Driver) = struct
                       compile_cost = Ir.Compile_cost.empty;
                     }
                   in
-                  if not defer then (
-                    emit_report hit_report;
-                    Some (Fn.const (c.cctx, c.routine)))
-                  else (
-                    (* gh-ocannl-1408: the replay above validated the entry -- a stale one goes on
-                       to search, which only a compile can tell -- and supplied the emission census
-                       the report carries. Its routine is not kept: a deferred call leaves nothing
-                       resident. gh-ocannl-1440: its compiled code is, holding no working pools, and
-                       the routine the caller asks for is that code linked again on [ctx]
-                       ([D.link_outcome]) -- the census the report carries is the shipped code's,
-                       and the schedule compiles once. A link that fails anyway ships the untuned
-                       default rather than a search, which has already been reported as not
-                       needed. *)
-                    release_quietly ~what:"the validating cache replay of a deferred call" c.cctx;
-                    emit_report hit_report;
-                    let kept_code = !kept_code in
-                    Some
-                      (deferred_compile (fun () ->
-                           progress_stage "cache_replay_relink";
-                           match
-                             match kept_code with
-                             | Some code ->
-                                 D.link_outcome ~provenance:Outcome.Cache_replay
-                                   ~candidate:(spec_label spec) code
-                             | None ->
-                                 failwith
-                                   "Autotune: a deferred cache replay compiled without retaining \
-                                    its code"
-                           with
-                           | Ok result -> result
-                           | Error (Outcome.Classified classified) ->
-                               logf
-                                 "the deferred cache replay's link FAILED (%s), compiling the \
-                                  untuned default"
-                                 (Outcome.detail_of_cause classified.cause);
-                               substituted := true;
-                               compile_untuned_default ~base:(census ()) ()
-                               [@searchless
-                                 "a cache hit's relink: no search ran, and nothing is timed or \
-                                  stored"]
-                           | Error (Outcome.Fatal _ as failure) ->
-                               raise_pre_search ~base:(census ()) failure)))
+                  (* gh-ocannl-1408: the replay above validated the entry -- a stale one goes on to
+                     search, which only a compile can tell -- and supplied the emission census the
+                     report carries. {!tune} ships it as it is. {!tune_deferred} leaves nothing
+                     resident, so it releases the replay; gh-ocannl-1440: its compiled code holds no
+                     working pools and is kept, and the routine that call ships is that code linked
+                     again on [ctx] ([D.link_outcome]) -- the census the report carries is the
+                     shipped code's, and the schedule compiles once. A link that fails anyway ships
+                     the untuned default rather than a search, which has already been reported as
+                     not needed. *)
+                  let kept_code = !kept_code in
+                  let relink () =
+                    progress_stage "cache_replay_relink";
+                    match
+                      match kept_code with
+                      | Some code ->
+                          D.link_outcome ~provenance:Outcome.Cache_replay
+                            ~candidate:(spec_label spec) code
+                      | None ->
+                          failwith "Autotune: a cache replay compiled without retaining its code"
+                    with
+                    | Ok result -> As_reported result
+                    | Error (Outcome.Classified classified) ->
+                        logf
+                          "the deferred cache replay's link FAILED (%s), compiling the untuned \
+                           default"
+                          (Outcome.detail_of_cause classified.cause);
+                        Substituted
+                          (compile_untuned_default ~base:(census ()) ()
+                           [@searchless
+                             "a cache hit's relink: no search ran, and nothing is timed or stored"])
+                    | Error (Outcome.Fatal _ as failure) ->
+                        raise_pre_search ~base:(census ()) failure
+                  in
+                  Some
+                    {
+                      report = hit_report;
+                      ship = Replayed { replay = (c.cctx, c.routine); relink };
+                      deliver;
+                    }
               | Error (Outcome.Classified classified) ->
                   (* Stale or corrupt entry: fall through to a fresh search, whose store then
                      overwrites the entry. A reference the canonical form cannot resolve
@@ -9460,7 +9440,7 @@ module Make (D : Driver) = struct
           let reached =
             { (census ()) with outcome = Lineage_refused { caller_digest; timing_digest } }
           in
-          finish reached (fun () ->
+          ships reached (fun () ->
               (compile_untuned_default ~base:reached ()
                [@searchless "a refused lineage: no search runs, and nothing is timed or stored"]))
       | None, Some result, _ -> result
@@ -9481,8 +9461,8 @@ module Make (D : Driver) = struct
           (* After the compile, as in the no-cache branch above. The census the base compile already
              produced is carried whether this succeeds or fails. *)
           let reached = census () in
-          finish reached (fun () -> compile_untuned_default ~base:reached ())
-      | None, None, None ->
+          ships reached (fun () -> compile_untuned_default ~base:reached ())
+      | None, None, None -> (
           (* A rejected explicit schedule cannot justify admitting its smaller footprint for the
              generated candidates about to run. *)
           if Option.is_some !cache_replay_refusal && Lazy.force shared_replay then
@@ -10150,6 +10130,26 @@ module Make (D : Driver) = struct
                       (Outcome.detail_of_cause classified.cause);
                     plain_default_or_raise ()
                 | Error (Outcome.Fatal fatal) -> emit_partial_and_raise fatal)
+          in
+          (* The search's failure boundary: an exception escaping the search, or the compile of what
+             it ships, ends the call with a partial report unless one was already emitted. A
+             {!tune_deferred} ship compiles after [deliver] sealed the report, so there the boundary
+             only sweeps -- nothing: the sweep before that compile emptied it, and [release] is
+             idempotent -- and re-raises.
+
+             A raise that carries its phase keeps it: the lineage-wide pre-dispatch validation is
+             deliberately raised outside the candidate loop's failure boundary (gh-ocannl-569), so
+             it arrives here rather than at a classifier, and reporting it under the [Transform]
+             default would tell the caller a validation error was a transform failure. The original
+             exception is re-raised, not the wrapper, so the caller still sees its message. *)
+          let escaped exn backtrace =
+            let phase, exn, backtrace =
+              match exn with
+              | Outcome.Raised_at (phase, exn, backtrace) -> (phase, exn, backtrace)
+              | exn -> (Outcome.Transform, exn, backtrace)
+            in
+            if !partial_emitted then Stdlib.Printexc.raise_with_backtrace exn backtrace
+            else emit_partial_and_raise { exn; backtrace; phase; candidate = None; cause = None }
           in
           let exception Abandon_now of abandonment in
           let search () =
@@ -12352,16 +12352,15 @@ module Make (D : Driver) = struct
                 compile_cost = Ir.Compile_cost.empty;
               }
             in
-            (* What ships, as the compile that produces it: run here unless the call is deferred
-               (gh-ocannl-1408). Every branch sweeps the candidates first, so a deferred call leaves
-               nothing of its search resident. *)
+            (* What ships, as the compile that produces it (gh-ocannl-1408). Every branch sweeps the
+               candidates first, so a deferred call leaves nothing of its search resident. *)
             let ship =
               if budget_fallback then (
                 logf
                   "the budget cut the search before it measured the untuned default: shipping the \
                    untuned default compile (gh-ocannl-1409)";
                 release_all_candidates ();
-                untuned_default_or_raise)
+                fun () -> As_reported (untuned_default_or_raise ()))
               else if nothing_timed then (
                 (* Returning the incumbent here would hand the caller the very serial routine this
                    search refused to dispatch (gh-ocannl-532) — slower than not tuning at all, and
@@ -12371,7 +12370,7 @@ module Make (D : Driver) = struct
                 logf
                   "nothing was timed: falling back to the untuned default compile (gh-ocannl-532)";
                 release_all_candidates ();
-                untuned_default_or_raise)
+                fun () -> As_reported (untuned_default_or_raise ()))
               else
                 (* [nothing_timed] is false, so the beam holds a timed winner. *)
                 let best_c = Option.value_exn best_c ~message:timed_winner_exists in
@@ -12412,11 +12411,10 @@ module Make (D : Driver) = struct
                          memory. Same one-liner as the rejected cache replay above; the pre-replay
                          sweep could not cover this context, which did not exist yet. *)
                       release_quietly ~what:"the rejected winner replay" c.cctx;
-                      substituted := true;
-                      untuned_default_or_raise ()
+                      Substituted (untuned_default_or_raise ())
                   | Ok c ->
                       logf "winner replay ok: %s" label;
-                      (c.cctx, c.routine)
+                      As_reported (c.cctx, c.routine)
                   | Error (Outcome.Classified classified) ->
                       logf "winner replay FAILED (%s), falling back to the default compile: %s"
                         label
@@ -12432,93 +12430,48 @@ module Make (D : Driver) = struct
                          %!"
                         (Lazy.force routine_name) label
                         (Outcome.detail_of_cause classified.cause);
-                      substituted := true;
-                      untuned_default_or_raise ()
+                      Substituted (untuned_default_or_raise ())
                   | Error (Outcome.Fatal fatal) -> emit_partial_and_raise fatal
             in
-            let result = if defer then ship else Fn.const (ship ()) in
-            (* Both fallbacks discarded the search's timed candidates and shipped the untuned
+            (* The budget fallback discarded the search's timed candidates and ships the untuned
                default unmeasured. Keep the search census without crediting the default with a crown
-               or its measurement (gh-ocannl-2365, gh-ocannl-2416). For [tune_deferred] ([defer]),
-               [ship] has not run yet, so a later replay substitution is reported through
-               [shipped_substitute] instead. *)
-            let clear_crown r outcome =
-              {
-                r with
-                outcome;
-                best_ms = Float.infinity;
-                best_spread = None;
-                best_label = "";
-                best_tensorized = false;
-                best_tensorization = None;
-                best_mma_statements = 0;
-                best_mma_scalar_fallbacks = 0;
-                best_grid = None;
-                best_schedule = [];
-                fissioned = false;
-                best_steps = [];
-              }
-            in
+               or its measurement (gh-ocannl-2365, gh-ocannl-2416); the replay fallback's is
+               {!tune}'s to clear, once its compile has shipped a substitute. *)
             let completed_report =
               if budget_fallback then clear_crown completed_report Searched_budget_fallback
-              else if (not defer) && !substituted then
-                clear_crown completed_report Searched_replay_fallback
               else completed_report
             in
-            (result, completed_report)
-          in
-          let result, completed_report =
-            let escaped ~phase exn backtrace =
-              if !partial_emitted then Stdlib.Printexc.raise_with_backtrace exn backtrace
-              else emit_partial_and_raise { exn; backtrace; phase; candidate = None; cause = None }
+            let ship () =
+              try ship () with exn -> escaped exn (Stdlib.Printexc.get_raw_backtrace ())
             in
-            try search () with
-            | Abandon_now ab ->
-                logf
-                  "abandoned after %d timed candidates: best %.4f ms trails the incumbent's %.4f \
-                   ms at the same depth by more than %.4gx"
-                  ab.ab_timed ab.ab_best_ms ab.ab_incumbent_ms ab.ab_ratio;
-                (* Built before the sweep, which the report's winner label outlives (see
-                   [release_all_candidates]). No winner is crowned, but the clean measured prefix
-                   can spare a replay this same search (gh-ocannl-1136). *)
-                let r = partial_report (Abandoned ab) in
-                release_all_candidates ();
-                if
-                  use_cache
-                  && search_measurements_cacheable ~nothing_timed:false
-                       ~timings_contended:r.timings_contended
-                then
-                  SC.store_abandonment ~dir:cache_dir ~key
-                    {
-                      SC.version = SC.entry_version;
-                      source_digest = base_digest;
-                      trajectory =
-                        { SC.search_shape = Lazy.force search_shape; steps = r.best_steps };
-                    };
-                (* The callback's own exception propagates, as on the completion path. *)
-                emit_report r;
-                raise (Search_abandoned ab)
-            (* A raise that carries its phase keeps it: the lineage-wide pre-dispatch validation is
-               deliberately raised outside the candidate loop's failure boundary (gh-ocannl-569), so
-               it arrives here rather than at a classifier, and reporting it under the [Transform]
-               default below would tell the caller a validation error was a transform failure. The
-               original exception is re-raised, not the wrapper, so the caller still sees its
-               message. *)
-            | Outcome.Raised_at (phase, exn, backtrace) -> escaped ~phase exn backtrace
-            | exn -> escaped ~phase:Outcome.Transform exn (Stdlib.Printexc.get_raw_backtrace ())
+            { report = completed_report; ship = Compile ship; deliver }
           in
-          (* A callback failure on the ordinary completion path is the callback's own exception and
-             propagates normally; only fatal-path callbacks are best-effort. But propagating means
-             the caller never receives [result], so its buffers become unreachable while the pool
-             table keeps rooting them (gh-ocannl-550) — one full winner's footprint per aborted
-             report, which for a caller that retries would accumulate exactly like the candidates
-             used to. The exit sweep above deliberately kept this one; nothing is keeping it now. *)
-          if defer then (
-            emit_report completed_report;
-            deferred_compile result)
-          else (
-            ignore (report_or_release completed_report (result ()) : _ * _);
-            result)
+          try search () with
+          | Abandon_now ab ->
+              logf
+                "abandoned after %d timed candidates: best %.4f ms trails the incumbent's %.4f ms \
+                 at the same depth by more than %.4gx"
+                ab.ab_timed ab.ab_best_ms ab.ab_incumbent_ms ab.ab_ratio;
+              (* Built before the sweep, which the report's winner label outlives (see
+                 [release_all_candidates]). No winner is crowned, but the clean measured prefix can
+                 spare a replay this same search (gh-ocannl-1136). *)
+              let r = partial_report (Abandoned ab) in
+              release_all_candidates ();
+              if
+                use_cache
+                && search_measurements_cacheable ~nothing_timed:false
+                     ~timings_contended:r.timings_contended
+              then
+                SC.store_abandonment ~dir:cache_dir ~key
+                  {
+                    SC.version = SC.entry_version;
+                    source_digest = base_digest;
+                    trajectory = { SC.search_shape = Lazy.force search_shape; steps = r.best_steps };
+                  };
+              (* The callback's own exception propagates, as on the completion path. *)
+              emit_report r;
+              raise (Search_abandoned ab)
+          | exn -> escaped exn (Stdlib.Printexc.get_raw_backtrace ()))
 
   (* [?log] and [?progress] scope [autotune_log] and [autotune_progress] to this call: every
      diagnostic the search emits, the untuned control it gates, the cache-hit and fallback lines,
@@ -12529,45 +12482,108 @@ module Make (D : Driver) = struct
     exclusive_search @@ fun () ->
     with_streams ?log ?progress (fun () ->
         with_timing_state_restored (fun timing_state ->
-            tune_in_stream_scope ~timing_state ~defer:false ~substituted:(ref false) ?name ?search
-              ?beam_width ?rounds ?repeats ?timing ?seed_block_sizes ?cache_dir ?keep_fraction
-              ?max_split_reduce_sites ?timing_ctx ?abandon ?report ctx comp bindings ()))
+            let { report; ship; deliver } =
+              tune_in_stream_scope ~timing_state ?name ?search ?beam_width ?rounds ?repeats ?timing
+                ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites ?timing_ctx
+                ?abandon ?report ctx comp bindings
+            in
+            (* Shipped first, reported after: the report counts the shipping compile, and one that
+               raises reports its own failure instead (gh-ocannl-550). A substitute for the searched
+               winner discarded the search's work and shipped the untuned default unmeasured, so the
+               report takes its crown off (gh-ocannl-2416). *)
+            let shipped, report, what =
+              match ship with
+              | Compile compile -> (
+                  match compile () with
+                  | As_reported shipped ->
+                      (shipped, report, "the routine of a failed completion report")
+                  | Substituted shipped ->
+                      ( shipped,
+                        clear_crown report Searched_replay_fallback,
+                        "the routine of a failed completion report" ))
+              | Replayed { replay; relink = _ } ->
+                  (replay, report, "the replay of a failed cache-hit report")
+            in
+            (* A callback failure on the ordinary completion path is the callback's own exception
+               and propagates normally; only fatal-path callbacks are best-effort. But propagating
+               means the caller never receives the routine, so its buffers become unreachable while
+               the pool table keeps rooting them (gh-ocannl-550) -- one full winner's footprint per
+               aborted report, which for a caller that retries would accumulate exactly like the
+               candidates used to. *)
+            report_or_release ~what ~report:(fun () -> deliver report) shipped))
 
+  (* The memoised outcome of a {!tune_deferred} call's compile: absent until it has run. *)
   type deferred = {
-    compile : unit -> D.ctx * D.routine;
-    substituted : bool ref;
-    compiles : int Atomic.t;
+    compile : unit -> shipped;
+    outcome : (shipped, exn * Stdlib.Printexc.raw_backtrace) Result.t option ref;
   }
 
   let tune_deferred ?name ?search ?beam_width ?rounds ?repeats ?timing ?seed_block_sizes ?cache_dir
       ?keep_fraction ?max_split_reduce_sites ?timing_ctx ?abandon ?call_budget ?log ?progress
       ?report ctx comp bindings =
-    let substituted = ref false in
     exclusive_search @@ fun () ->
     with_streams ?log ?progress (fun () ->
-        {
-          substituted;
-          compiles = Atomic.make 0;
-          compile =
-            (* The search runs here, so its lineage is restored here, before the thunk is handed
-               back. *)
-            with_timing_state_restored (fun timing_state ->
-                tune_in_stream_scope ~timing_state ~defer:true ~substituted ?name ?search
-                  ?beam_width ?rounds ?repeats ?timing ?seed_block_sizes ?cache_dir ?keep_fraction
-                  ?max_split_reduce_sites ?timing_ctx ?abandon ?call_budget ?report ctx comp
-                  bindings);
-        })
+        let compile =
+          (* The search runs here, so its lineage is restored here, before the compile is handed
+             back. *)
+          with_timing_state_restored (fun timing_state ->
+              let { report; ship; deliver } =
+                tune_in_stream_scope ~timing_state ?name ?search ?beam_width ?rounds ?repeats
+                  ?timing ?seed_block_sizes ?cache_dir ?keep_fraction ?max_split_reduce_sites
+                  ?timing_ctx ?abandon ?call_budget ?report ctx comp bindings
+              in
+              (* Reported first, compiled on demand (gh-ocannl-1408): nothing the search compiled
+                 stays resident, a validating cache replay included, whose kept code the compile
+                 links again (gh-ocannl-1440). After [deliver] the compile's own failure paths raise
+                 without a second report. *)
+              let compile =
+                match ship with
+                | Compile compile -> compile
+                | Replayed { replay; relink } ->
+                    release_quietly ~what:"the validating cache replay of a deferred call"
+                      (fst replay);
+                    relink
+              in
+              deliver report;
+              compile)
+        in
+        (* The compile runs after this call's scope has closed, so it re-enters the streams the call
+           ran under. *)
+        let log = log_enabled () and progress = progress_enabled () in
+        { compile = (fun () -> with_streams ~log ~progress compile); outcome = ref None })
 
   let compile_deferred d =
-    let before = D.backend_compiles () in
-    (* Atomic (review round 3): a memoized call on another domain adds its zero concurrently with
-       the compiling call's count. The counter itself is per domain, and the compile runs on the
-       caller's. *)
-    Exn.protect ~f:d.compile ~finally:(fun () ->
-        ignore (Atomic.fetch_and_add d.compiles (D.backend_compiles () - before) : int))
+    let outcome () =
+      match !(d.outcome) with
+      | Some (Ok shipped) -> shipped_routine shipped
+      | Some (Error (exn, backtrace)) -> Stdlib.Printexc.raise_with_backtrace exn backtrace
+      | None -> invalid_arg "Autotune.compile_deferred: no outcome recorded"
+    in
+    if Option.is_some !(d.outcome) then outcome ()
+    else
+      (* The search's own compile, so it holds the search like the search did (gh-ocannl-1352) --
+         only where it runs: a memoized outcome is returned unguarded. A failure is kept too: the
+         compile runs once, and a caller catching its exception and asking again gets the same
+         exception, not a second attempt's side effects. *)
+      match
+        exclusive_search (fun () ->
+            (* Rechecked under the guard: another domain may have compiled between the read above
+               and the acquisition. *)
+            if Option.is_none !(d.outcome) then
+              d.outcome :=
+                Some
+                  (match d.compile () with
+                  | shipped -> Ok shipped
+                  | exception exn -> Error (exn, Stdlib.Printexc.get_raw_backtrace ())))
+      with
+      | () -> outcome ()
+      (* The guard refused before anything ran: not an outcome, so a later turn compiles. *)
+      | exception (Concurrent_search _ as exn) -> raise exn
 
-  let deferred_compiles d = Atomic.get d.compiles
-  let shipped_substitute d = !(d.substituted)
+  let shipped_substitute d =
+    match !(d.outcome) with
+    | Some (Ok (Substituted _)) -> true
+    | Some (Ok (As_reported _)) | Some (Error _) | None -> false
 end
 
 (** {2 The production instantiation}

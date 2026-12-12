@@ -247,8 +247,12 @@ let materialized () =
   Tensor.iter_embedded loss ~f:(fun tn -> embedded := tn :: !embedded);
   Context.decide_materialized (Context.auto ()) !embedded
 
+(* [call_compiles] counts the [tune_deferred] call, [shipping] every [compile_deferred] after it, as
+   [Train.tune_placements] counts its [ship_compiles]: both per domain, and these run on this
+   one. *)
 let deferred ?refuse () =
   let report = ref None in
+  let before = Context.backend_compiles () in
   let (d, ios), _record =
     Scripted_search.scripted ~measure (fun () ->
         SC.recording_cache_io (fun () ->
@@ -256,8 +260,16 @@ let deferred ?refuse () =
               ~report:(fun r -> report := Some r)
               (materialized ()) comp Ir.Indexing.Empty))
   in
+  let call_compiles = Context.backend_compiles () - before in
   let refused = ref 0 in
+  let shipping = ref 0 in
+  let counted f =
+    let before = Context.backend_compiles () in
+    Exn.protect ~f ~finally:(fun () ->
+        shipping := !shipping + (Context.backend_compiles () - before))
+  in
   let compile () =
+    counted @@ fun () ->
     match refuse with
     | None -> Autotune.compile_deferred d
     | Some () ->
@@ -276,7 +288,7 @@ let deferred ?refuse () =
             | _ -> ())
           ~f:(fun () -> Autotune.compile_deferred d)
   in
-  (d, !report, compile, refused, cold.ios @ ios)
+  (d, !report, call_compiles, compile, shipping, refused, cold.ios @ ios)
 
 let run_routine (ctx, routine) =
   let ctx = Context.run ctx routine in
@@ -285,23 +297,23 @@ let run_routine (ctx, routine) =
   values
 
 let () =
-  let d, report, compile, _, ios = deferred () in
+  let d, report, call_compiles, compile, shipping, _, ios = deferred () in
   hit_claim ios "deferred: the warm search is a cache hit" (Option.exists report ~f:replay);
   p "deferred: nothing compiled for the ship before compile_deferred"
-    (Autotune.deferred_compiles d = 0);
+    (Option.exists report ~f:(fun r -> r.Autotune.compiles = call_compiles));
   let first = compile () in
   let second = compile () in
   hit_claim ios "deferred: the shipped routine is the validated code linked again, no compile"
-    (Autotune.deferred_compiles d = 0 && not (Autotune.shipped_substitute d));
+    (!shipping = 0 && not (Autotune.shipped_substitute d));
   p "deferred: a second compile_deferred returns the same routine"
     (phys_equal (fst first) (fst second) && phys_equal (snd first) (snd second));
   p_all2 "deferred: it computes the cold output bit for bit" (run_routine first) cold.output
     ~f:Float.equal;
-  let d, _, compile, refused, ios = deferred ~refuse:() () in
+  let d, _, _, compile, shipping, refused, ios = deferred ~refuse:() () in
   let shipped = compile () in
   hit_claim ios "refused relink: the device refused the relink's allocation once" (!refused = 1);
   hit_claim ios "refused relink: the untuned default shipped in the schedule's place"
-    (Autotune.shipped_substitute d && Autotune.deferred_compiles d >= 1);
+    (Autotune.shipped_substitute d && !shipping >= 1);
   p_all2 "refused relink: the untuned default computes the cold output bit for bit"
     (run_routine shipped) cold.output ~f:Float.equal
 
