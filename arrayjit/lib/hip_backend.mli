@@ -29,16 +29,17 @@ val hip_path_warning_once :
   rocm_path:string option ->
   default_root:string option ->
   string option
-(** The warning text, at the first call with a given [checked] flag only, when [hip_path] is set and
-    non-empty, [rocm_path] unset or empty, and [hip_path] is not [default_root] (the SDK root the
-    backend resolves with [HIP_PATH] unset; [None] when there is none). comgr puts its own ROCm
-    root's include directory ahead of [HIP_PATH]'s, whatever [-I] names either, so the root's
-    headers may win (gh-ocannl-2806); the text makes no claim about which tree did. Callers pass
-    [hip_path] and [default_root] as realpaths. *)
+(** The warning text when [hip_path] is set and non-empty, [rocm_path] unset or empty, and
+    [hip_path] is not [default_root] (the SDK root the backend resolves with [HIP_PATH] unset;
+    [None] when there is none) -- at the first such call for a given [checked] flag only, which the
+    warning itself sets. comgr puts its own ROCm root's include directory ahead of [HIP_PATH]'s,
+    whatever [-I] names either, so the root's headers may win (gh-ocannl-2806); the text makes no
+    claim about which tree did. Callers pass [hip_path] and [default_root] as realpaths. *)
 
 val warn_if_hip_path_shadowed : unit -> unit
 (** {!hip_path_warning_once} on the process environment and a process-wide flag, printed on stderr.
-    The backend calls it before each hiprtc compile, so it decides at the first one. *)
+    The backend calls it before each hiprtc compile, so the first compile whose environment
+    qualifies warns. *)
 
 val hip_probe_include_options : unit -> string list
 (** The HIP and rocWMMA include options used for the routine-name probe's full prelude. The harvest

@@ -3836,10 +3836,10 @@ files.
   reads `ROCM_PATH` once, at the process's first compile. clang drops a caller `-I` naming a
   directory already among the system ones, so the `HIP_PATH` tree's `-I` is a no-op and that tree
   comes after `/usr/include` on the distro stack. Setting `ROCM_PATH` to the same tree before that
-  compile is the remedy; the backend leaves the environment alone, and at its first hiprtc compile
-  in a process it warns once on stderr when `HIP_PATH` is set while `ROCM_PATH` is unset or empty
-  and `HIP_PATH` is not the root the backend resolves without it, so the fleet's `HIP_PATH=/usr`
-  stays silent (`Hip_backend.hip_path_warning_once`, pinned by
+  compile is the remedy; the backend leaves the environment alone, and it warns on stderr, at most
+  once per process, at the first hiprtc compile at which `HIP_PATH` is set while `ROCM_PATH` is
+  unset or empty and `HIP_PATH` is not the root the backend resolves without it, so the fleet's
+  `HIP_PATH=/usr` stays silent (`Hip_backend.hip_path_warning_once`, pinned by
   `arrayjit/test/test_hip_path_shadow_warning`). The warning rests on the environment alone and says
   the root's headers may win, not that they did: three review rounds found a dependency-list probe
   of comgr's root steerable (a forced `-include`, comgr keeping the `ROCM_PATH` it read first), so

@@ -39,8 +39,11 @@ let run ~leg ~tag ~fresh_check =
       Option.is_none ((fresh_check ()) ~hip_path:None ~rocm_path:None ~default_root:usr)
       && Option.is_none ((fresh_check ()) ~hip_path:(Some "") ~rocm_path:None ~default_root:usr));
   claim
-    "the first check consumes the flag whatever the environment: after a silent check, a check \
-     under a warning environment returns nothing" (fun () ->
+    "the flag records an emitted warning: a silent check with HIP_PATH naming the default root \
+     leaves it, the next check with HIP_PATH switched to another tree warns, and a third check is \
+     silent" (fun () ->
       let check = fresh_check () in
-      let (_ : string option) = check ~hip_path:usr ~rocm_path:None ~default_root:usr in
-      Option.is_none (check ~hip_path:(Some "/sdk") ~rocm_path:None ~default_root:usr))
+      let silent_first = check ~hip_path:usr ~rocm_path:None ~default_root:usr in
+      let switched = check ~hip_path:(Some "/sdk") ~rocm_path:None ~default_root:usr in
+      let third = check ~hip_path:(Some "/sdk") ~rocm_path:None ~default_root:usr in
+      Option.is_none silent_first && warns "/sdk" switched && Option.is_none third)

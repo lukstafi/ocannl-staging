@@ -239,35 +239,39 @@ let hip_include_options () = match hip_sdk_include_dir () with Some d -> [ "-I" 
    as a possibility. A [HIP_PATH] naming the root the backend resolves without it (the
    [LOCALAPPDATA] junction, /opt/rocm or /usr) names the default install -- the fleet's login shells
    set [HIP_PATH=/usr] to reach the distro tree (gh-ocannl-1070) -- and stays silent. A pure
-   function of the two variables, that root and a once flag, so the predicate and the once-only
-   firing are tested without an SDK; the caller passes [HIP_PATH] and the root as realpaths. *)
+   function of the two variables, that root and a flag the warning itself sets, so a silent compile
+   leaves the warning to the first compile whose environment qualifies, and the predicate and the
+   once-only firing are tested without an SDK; the caller passes [HIP_PATH] and the root as
+   realpaths. *)
 let hip_path_shadowed_tag = "hip: HIP_PATH's headers may not be the ones hiprtc reads first:"
 
 let hip_path_warning_once ~checked ~hip_path ~rocm_path ~default_root =
   let nonempty = function Some "" | None -> None | Some v -> Some v in
-  if not (Atomic.compare_and_set checked false true) then None
-  else
-    match (nonempty hip_path, nonempty rocm_path) with
-    | Some hip_path, None when not (Option.equal String.equal (Some hip_path) default_root) ->
-        Some
-          (Printf.sprintf
-             "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty. hiprtc's comgr puts its own \
-              ROCm root's include directory ahead of HIP_PATH's as system includes, and clang \
-              drops an -I naming either; set ROCM_PATH to the same tree as HIP_PATH if you mean \
-              HIP_PATH's headers to win (gh-ocannl-2806)."
-             hip_path_shadowed_tag hip_path)
-    | _ -> None
+  match (nonempty hip_path, nonempty rocm_path) with
+  | Some hip_path, None
+    when (not (Option.equal String.equal (Some hip_path) default_root))
+         && Atomic.compare_and_set checked false true ->
+      Some
+        (Printf.sprintf
+           "%s HIP_PATH=%s is set and ROCM_PATH is unset or empty. hiprtc's comgr puts its own \
+            ROCm root's include directory ahead of HIP_PATH's as system includes, and clang drops \
+            an -I naming either; set ROCM_PATH to the same tree as HIP_PATH if you mean HIP_PATH's \
+            headers to win (gh-ocannl-2806)."
+           hip_path_shadowed_tag hip_path)
+  | _ -> None
 
-let hip_path_checked = Atomic.make false
+let hip_path_warned = Atomic.make false
+let hip_path_real path = try Unix.realpath path with Unix.Unix_error _ -> path
+
+let default_sdk_root =
+  synchronized_once (fun () -> Option.map (hip_sdk_root ~hip_path:None) ~f:hip_path_real)
 
 let warn_if_hip_path_shadowed () =
-  if not (Atomic.get hip_path_checked) then
-    let real path = try Unix.realpath path with Unix.Unix_error _ -> path in
+  if not (Atomic.get hip_path_warned) then
     Option.iter
-      (hip_path_warning_once ~checked:hip_path_checked
-         ~hip_path:(Option.map (Sys.getenv "HIP_PATH") ~f:real)
-         ~rocm_path:(Sys.getenv "ROCM_PATH")
-         ~default_root:(Option.map (hip_sdk_root ~hip_path:None) ~f:real))
+      (hip_path_warning_once ~checked:hip_path_warned
+         ~hip_path:(Option.map (Sys.getenv "HIP_PATH") ~f:hip_path_real)
+         ~rocm_path:(Sys.getenv "ROCM_PATH") ~default_root:(default_sdk_root ()))
       ~f:(Stdio.eprintf "%s\n%!")
 
 (* The two guarded narrowing helpers HIP emits in place of a bare cast (gh-ocannl-647), as SOURCE
