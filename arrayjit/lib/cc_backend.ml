@@ -312,12 +312,19 @@ type compiler_slot = {
 (* Reaps a compiler an unwind found still running; safe to repeat after an interruption. Through
    [close_process_out] while the process is registered; by its pid once an interrupted close has
    already taken it out of the table. *)
+(* Returns once the process has exited and been waited for, or was never this process's child to
+   wait for ([ECHILD]); a signal interrupting the wait ([EINTR]) is not an exit. *)
+let rec wait_for_exit pid =
+  match Unix.waitpid [] pid with
+  | _ -> ()
+  | exception Unix.Unix_error (Unix.EINTR, _, _) -> wait_for_exit pid
+  | exception Unix.Unix_error (Unix.ECHILD, _, _) -> ()
+
 let reap_pending slot =
   if slot.running then (
     (match Unix.close_process_out slot.channel with
     | _ -> ()
-    | exception Unix.Unix_error (Unix.EBADF, _, _) when slot.pid > 0 -> (
-        match Unix.waitpid [] slot.pid with _ -> () | exception Unix.Unix_error _ -> ())
+    | exception Unix.Unix_error (Unix.EBADF, _, _) when slot.pid > 0 -> wait_for_exit slot.pid
     | exception Unix.Unix_error _ -> ());
     slot.running <- false)
 
