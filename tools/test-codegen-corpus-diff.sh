@@ -429,6 +429,10 @@ leg10() {
   run --out "$TMP/kept10b" hostonly hostonly
   expect_rc "an inventory alias this host builds at neither revision, failing alike" 0
   has "its equal statuses are compared and kept" "$TMP/kept10b/head.status" 'plain @emit/runtest-elsewhere 1 0'
+  has "it is named NO CORPUS, never passed over in silence" "$err" \
+    'codegen-corpus-diff: NO CORPUS  plain @emit/runtest-elsewhere: exit 1 on both sides, no file (its log, not read, says why)'
+  has "and counted in the verdict" "$err" \
+    "codegen-corpus-diff: no difference between $(short hostonly) and $(short hostonly) over 6 file(s) from 3 alias(es) ($src at both revisions), modes: plain: 6 identical, 0 RENUMBERED, 0 DIFFERS, 0 ADDED, 0 REMOVED, 0 STATUS; 1 alias build(s) with NO CORPUS"
   # The same alias, its head build killed: a different exit status is a STATUS, whatever the
   # sides emitted. A dune on PATH that dies with 137 for that alias at the head commit alone.
   local stub="$TMP/stub-killed" head_sha
@@ -438,9 +442,12 @@ leg10() {
     "$(command -v dune)" >"$stub/dune"
   chmod +x "$stub/dune"
   KILL_AT=$head_sha PATH="$stub:$PATH" run base hostonly
-  expect_rc "the head's build of a fileless alias killed" 1
-  has "is a STATUS, not an agreement of two failures" "$err" \
-    'codegen-corpus-diff: STATUS     plain @emit/runtest-elsewhere: base exit 1, head exit 137'
+  expect_rc "the head's build of an alias killed" 2 \
+    "codegen-corpus-diff: head: a build was interrupted (exit 128 or more, a signal): plain @emit/runtest-elsewhere exit 137"
+  # Killed on both sides alike: still no verdict, never two failures agreeing.
+  KILL_AT=$head_sha PATH="$stub:$PATH" run hostonly hostonly
+  expect_rc "the same alias killed on both sides" 2 \
+    "codegen-corpus-diff: base: a build was interrupted (exit 128 or more, a signal): plain @emit/runtest-elsewhere exit 137"
   run hostonly dropped
   expect_rc "an alias the head's inventory drops, failing alike on both sides" 1
   has "is an INVENTORY difference" "$err" \
