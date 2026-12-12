@@ -1986,25 +1986,63 @@ let slice_split (tn : Tn.t) : (Row.dim list * Row.dim list * Row.dim list) optio
 (* The construction's side of the slice-source relation (gh-ocannl-2823). No stated axis is equated
    with a source axis: a stated axis need not repeat the source's basis, and binds no basis onto an
    unresolved source axis. Sizes pass both ways as held size claims ([Row.Dim_size]), which claim no
-   basis; {!refuse_unrelated_slice} judges the sizes at closure. - When the source's split fits
-   every row the slice states, a row the slice leaves unstated takes its split row, axes and all,
-   and a stated closed row sizes the unresolved source axes aligned with it. - Otherwise the stated
-   rows split the tail differently: the slice's rows are the flattened tail, as basis-free variables
-   holding the source's sizes, so that the solver places the axes no row states; with every row of
-   the slice closed, its axes size the unresolved source axes aligned with them. *)
+   basis; {!refuse_unrelated_slice} judges the sizes at closure.
+
+   The slice's rows are placed on the source's tail by the first that applies: the source's own
+   split, when it agrees with every row the slice states; else the one placement of the tail that
+   agrees with the slice's stated rows, all of them closed; else the flattened tail, as basis-free
+   variables holding the source's sizes, which the solver places. A placed row the slice leaves
+   unstated takes its segment, axes and all; a placed stated row sizes the unresolved source axes
+   aligned with it. "Agrees" compares ranks and the sizes known on both sides. *)
 let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ list =
   let unstated : Row.t -> bool = function
     | { beg_dims = []; dims = []; bcast = Row_var _; _ } -> true
     | _ -> false
   in
   let closed (row : Row.t) = Row.is_broadcastable row.bcast in
-  let fits (row : Row.t) split =
-    if closed row then List.length (row_axes row) = List.length split
-    else List.length (row_axes row) <= List.length split
+  let size_of : Row.dim -> int option = function
+    | Dim { d; _ } -> Some d
+    | Sym s -> Some (Row.sym_dim_extent_exn s)
+    | Var _ | Affine _ | Concat _ -> None
+  in
+  let agree stated segment =
+    List.length stated = List.length segment
+    && List.for_all2_exn stated segment ~f:(fun a b ->
+        match (size_of a, size_of b) with Some x, Some y -> x = y | _ -> true)
+  in
+  (* A closed row is its whole segment; an open one anchors its flanks at the segment's ends. *)
+  let fits (row : Row.t) segment =
+    if closed row then agree (row_axes row) segment
+    else
+      let n = List.length segment and nb = List.length row.beg_dims in
+      let nd = List.length row.dims in
+      nb + nd <= n
+      && agree row.beg_dims (List.take segment nb)
+      && agree row.dims (List.drop segment (n - nd))
+  in
+  (* The placements of [tail] on the rows in order, each closed row taking a segment it agrees with
+     and each unstated row any segment. *)
+  let rec placements rows tail =
+    match rows with
+    | [] -> if List.is_empty tail then [ [] ] else []
+    | row :: rest ->
+        let lengths =
+          if unstated row then List.range 0 (List.length tail) ~stop:`inclusive
+          else [ List.length (row_axes row) ]
+        in
+        List.concat_map lengths ~f:(fun k ->
+            if k > List.length tail then []
+            else
+              let segment = List.take tail k in
+              if unstated row || fits row segment then
+                List.map
+                  (placements rest (List.drop tail k))
+                  ~f:(fun segments -> segment :: segments)
+              else [])
   in
   match slice_split tn with
   | None -> (Row.dim_var_set_empty, [])
-  | Some (b, o, i) ->
+  | Some (b, o, i) -> (
       let origin =
         [
           Row.
@@ -2023,53 +2061,58 @@ let slice_constraints (sh : t) (tn : Tn.t) : Row.dim_var_set * Row.constraint_ l
           | Row.Dim { d; _ }, (Row.Var _ as unresolved) -> Some (held_size unresolved d)
           | _ -> None)
       in
-      let rows = [ (sh.batch, b); (sh.output, o); (sh.input, i) ] in
-      if List.for_all rows ~f:(fun (row, split) -> fits row split) then
-        ( Row.dim_var_set_empty,
-          List.concat_map rows ~f:(fun ((row : Row.t), split) ->
-              if unstated row then
-                [
-                  Row.Row_eq
-                    {
-                      r1 = row;
-                      r2 = { beg_dims = []; dims = split; bcast = Broadcastable; prov = row.prov };
-                      origin;
-                    };
-                ]
-              else if closed row then sizing_source (row_axes row) split
-              else []) )
+      let rows = [ sh.batch; sh.output; sh.input ] in
+      let placed segments =
+        List.concat_map (List.zip_exn rows segments) ~f:(fun ((row : Row.t), segment) ->
+            if unstated row then
+              [
+                Row.Row_eq
+                  {
+                    r1 = row;
+                    r2 = { beg_dims = []; dims = segment; bcast = Broadcastable; prov = row.prov };
+                    origin;
+                  };
+              ]
+            else if closed row then sizing_source (row_axes row) segment
+            else [])
+      in
+      let tail = b @ o @ i in
+      let unique_placement =
+        if List.for_all rows ~f:(fun row -> unstated row || closed row) then
+          match placements rows tail with [ segments ] -> Some segments | _ -> None
+        else None
+      in
+      if List.for_all2_exn rows [ b; o; i ] ~f:(fun row split -> unstated row || fits row split)
+      then (Row.dim_var_set_empty, placed [ b; o; i ])
       else
-        let tail = b @ o @ i in
-        let own = List.concat_map rows ~f:(fun (row, _) -> row_axes row) in
-        let size_of : Row.dim -> int option = function
-          | Dim { d; _ } -> Some d
-          | Sym s -> Some (Row.sym_dim_extent_exn s)
-          | Var _ | Affine _ | Concat _ -> None
-        in
-        let vars = List.map tail ~f:(fun _ -> Row.get_var ~name:"slice" ()) in
-        let sized_vars =
-          List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
-              Option.map (size_of axis) ~f:(held_size (Row.Var var)))
-        in
-        (* A held size states 0 only for a variable made emptiable ([Row.stated_zero]): the source's
-           zero extents make theirs so. *)
-        let emptiable =
-          List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
-              Option.some_if (Option.equal Int.equal (size_of axis) (Some 0)) var)
-        in
-        let sized_source =
-          if List.for_all rows ~f:(fun (row, _) -> closed row) && List.length own = List.length tail
-          then sizing_source own tail
-          else []
-        in
-        ( List.fold emptiable ~init:Row.dim_var_set_empty ~f:Set.add,
-          Row.Rows_constr
-            {
-              r = Three_rows (sh.batch, sh.output, sh.input);
-              constr = Exact (List.map vars ~f:(fun var -> Row.Var var));
-              origin;
-            }
-          :: (sized_vars @ sized_source) )
+        match unique_placement with
+        | Some segments -> (Row.dim_var_set_empty, placed segments)
+        | None ->
+            let own = List.concat_map rows ~f:row_axes in
+            let vars = List.map tail ~f:(fun _ -> Row.get_var ~name:"slice" ()) in
+            let sized_vars =
+              List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
+                  Option.map (size_of axis) ~f:(held_size (Row.Var var)))
+            in
+            (* A held size states 0 only for a variable made emptiable ([Row.stated_zero]): the
+               source's zero extents make theirs so. *)
+            let emptiable =
+              List.filter_map (List.zip_exn vars tail) ~f:(fun (var, axis) ->
+                  Option.some_if (Option.equal Int.equal (size_of axis) (Some 0)) var)
+            in
+            let sized_source =
+              if List.for_all rows ~f:closed && List.length own = List.length tail then
+                sizing_source own tail
+              else []
+            in
+            ( List.fold emptiable ~init:Row.dim_var_set_empty ~f:Set.add,
+              Row.Rows_constr
+                {
+                  r = Three_rows (sh.batch, sh.output, sh.input);
+                  constr = Exact (List.map vars ~f:(fun var -> Row.Var var));
+                  origin;
+                }
+              :: (sized_vars @ sized_source) ))
 
 (* [projection_sizing]: given by {!derive_projections} only, the one way to ask for its constraints;
    the step's capture sizes are added there and are absent from the result
