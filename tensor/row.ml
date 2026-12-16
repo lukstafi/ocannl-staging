@@ -366,7 +366,7 @@ let kernel_size_of_span ~dilation ~span =
   (* Inverse of effective_kernel_span. Given span, find kernel_size such that effective_kernel_span
      ~dilation ~kernel_size = span. Since effective_kernel_span = 1 + (kernel_size - 1) * dilation,
      we have: span - 1 = (kernel_size - 1) * dilation kernel_size = (span - 1) / dilation + 1 *)
-  if span < 1 || (span - 1) % dilation <> 0 then None else Some (((span - 1) / dilation) + 1)
+  if (span - 1) % dilation <> 0 then None else Some (((span - 1) / dilation) + 1)
 
 (* A stride-1 valid window of effective span 1 -- [input = 1 * (output - 1) + 1] -- is the identity
    on its output extent, as a stride-1 padded window or a plain stride-1 affine is (a valid 1x1
@@ -7972,7 +7972,8 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           { stride; over = Dim s; conv = Some { dilation; kernel = Var v; use_padding = false }; _ }
         when (not (is_reserved_basis s.basis)) && s.d >= 1 && is_free_open_var v ->
           let span = size - (stride * (s.d - 1)) in
-          if Option.is_some (kernel_size_of_span ~dilation ~span) then `Window_basis s.basis
+          if span >= 1 && Option.is_some (kernel_size_of_span ~dilation ~span) then
+            `Window_basis s.basis
           else `Master_default
       | _ -> `Master_default
     in

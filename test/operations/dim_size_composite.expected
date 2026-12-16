@@ -14,14 +14,14 @@ cyclic x = 1_default<+(x^0_default), Dim_size x 6: x = 6_default: true
 cyclic x = 1_default<+Concat[x], Dim_size x 6: x = 6_default: true
 inconsistent cyclic x = 1_default<+(1_default^x), Dim_size (1_default^x) 100000: true
 mutual cyclic x, y with Dim_size 6: x = 6_default, y = 6_default: true
-2_rgb^i = 6: i = 4_default, axis = 6_rgb (batched + incremental): true
-i^2_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental): true
+2_rgb^i = 6: i = 4_default, axis = 6_rgb (batched + incremental both orders): true
+i^2_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental both orders): true
 2_rgb^1_default^i = 6: i = 3_default, axis = 6_rgb: true
 5_rgb^i = 6: i = 1_default, axis = 6_rgb: true
-i<+3_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental): true
+i<+3_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental both orders): true
 2*i<+2*3_rgb = 9: i = 3_default, axis = 9_rgb: true
 i<+3_rgb = 3: i = 1_default, axis = 3_rgb: true
-4_rgb<+k = 6: k = 3_default, axis = 6_rgb (batched + incremental): true
+4_rgb<+k = 6: k = 3_default, axis = 6_rgb (batched + incremental both orders): true
 2*3_rgb<+2*k = 9: k = 3_default, axis = 9_rgb: true
 4_rgb<+k = 4: k = 1_default, axis = 4_rgb: true
 2_rgb^i = 6 with i = 4_default (size first): v = 4_default, axis = 6_rgb: true
@@ -42,7 +42,6 @@ v<+3_rgb = 6 and 2_xyz^v = 6 (first): v = 4_default, axes 6_rgb and 6_xyz: true
 v<+3_rgb = 6 and 2_xyz^v = 6 (second): v = 4_default, axes 6_rgb and 6_xyz: true
 nonpositive kernel 4_rgb<+k = 3 (span=0) refused: true
 negative kernel 4_rgb<+k = 2 (span=-1) refused: true
-nonpositive kernel 4_default<+k = 3 (span=0) refused: true
 2_rgb^3_xyz^i = 7 refused: true
 2_rgb^i = 6 with i = 4_xyz refused: true
 i<+3_rgb = 6 with i = 4_xyz refused: true
@@ -69,3 +68,7 @@ set_dim on i<+k (set_dim after capture): infers input [4] and result [6] with ba
 set_dim on a^i with conflicting xyz partner stated elsewhere: true
 set_dim on a^i with conflicting xyz component equated directly: true
 set_dim on a^i with disagreeing size 2+5 vs 6: true
+ordinary row equality (zero span i, i<+k, k => i on [4;3;0]): infers [4]: true
+ordinary row equality (zero span i, k, i<+k => i on [4;0;3]): infers [4]: true
+ordinary row equality (negative dilated span i, i<+2*k, k => i on [4;2;0]): infers [4]: true
+ordinary row equality (negative dilated span i, k, i<+2*k => i on [4;0;2]): infers [4]: true

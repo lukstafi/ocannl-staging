@@ -212,22 +212,30 @@ let () =
 (* --- 2. Additive in-scope pins: single-open named-basis Concat and valid-window Affine --- *)
 let () =
   Verdict.case "Additive single-open named-basis Concat and valid-window Affine" (fun () ->
-      (* Concat: 2_rgb^i = 6 (both component orders, batched and incremental). *)
+      (* Concat: 2_rgb^i = 6 (both component orders, batched and two-batch Stage1 incremental in
+         both arrival orders). *)
       List.iter
-        [
-          ("2_rgb^i", fun v -> Row.Concat [ rgb 2; v ]);
-          ("i^2_rgb", fun v -> Row.Concat [ v; rgb 2 ]);
-        ]
+        [ ("2_rgb^i", fun a v -> Row.Concat [ a; v ]); ("i^2_rgb", fun a v -> Row.Concat [ v; a ]) ]
         ~f:(fun (name, mk) ->
           let i = Row.get_var ~name:"i" () in
-          let axis = mk (Row.Var i) in
+          let axis = mk (rgb 2) (Row.Var i) in
           let pending_b, env_b = run_stages [ dim_size axis 6 ] in
-          let pending_i, env_i = run_incremental [ [ dim_size axis 6 ] ] in
+          let a1 = Row.get_var ~name:"a" () and i1 = Row.get_var ~name:"i" () in
+          let ax1 = mk (Row.Var a1) (Row.Var i1) in
+          let pending_i1, env_i1 =
+            run_incremental [ [ dim_size ax1 6 ]; [ eq (Row.Var a1) (rgb 2) ] ]
+          in
+          let a2 = Row.get_var ~name:"a" () and i2 = Row.get_var ~name:"i" () in
+          let ax2 = mk (Row.Var a2) (Row.Var i2) in
+          let pending_i2, env_i2 =
+            run_incremental [ [ eq (Row.Var a2) (rgb 2) ]; [ dim_size ax2 6 ] ]
+          in
           p
-            (name ^ " = 6: i = 4_default, axis = 6_rgb (batched + incremental)")
-            (no_pending pending_b && no_pending pending_i && has_dim env_b i "4_default"
-           && has_axis env_b axis "6_rgb" && has_dim env_i i "4_default"
-           && has_axis env_i axis "6_rgb"));
+            (name ^ " = 6: i = 4_default, axis = 6_rgb (batched + incremental both orders)")
+            (no_pending pending_b && has_dim env_b i "4_default" && has_axis env_b axis "6_rgb"
+           && no_pending pending_i1 && has_dim env_i1 i1 "4_default" && has_axis env_i1 ax1 "6_rgb"
+           && no_pending pending_i2 && has_dim env_i2 i2 "4_default" && has_axis env_i2 ax2 "6_rgb"
+            ));
 
       (* Mixed solved components: 2_rgb^1_default^i = 6 -> i = 3_default, axis = 6_rgb. *)
       let i = Row.get_var ~name:"i" () in
@@ -247,11 +255,20 @@ let () =
       let i = Row.get_var ~name:"i" () in
       let axis = valid_window ~kernel:(rgb 3) (Row.Var i) in
       let pending_b, env_b = run_stages [ dim_size axis 6 ] in
-      let pending_i, env_i = run_incremental [ [ dim_size axis 6 ] ] in
-      p "i<+3_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental)"
-        (no_pending pending_b && no_pending pending_i && has_dim env_b i "4_default"
-       && has_axis env_b axis "6_rgb" && has_dim env_i i "4_default" && has_axis env_i axis "6_rgb"
-        );
+      let k1 = Row.get_var ~name:"k" () and i1 = Row.get_var ~name:"i" () in
+      let ax1 = valid_window ~kernel:(Row.Var k1) (Row.Var i1) in
+      let pending_i1, env_i1 =
+        run_incremental [ [ dim_size ax1 6 ]; [ eq (Row.Var k1) (rgb 3) ] ]
+      in
+      let k2 = Row.get_var ~name:"k" () and i2 = Row.get_var ~name:"i" () in
+      let ax2 = valid_window ~kernel:(Row.Var k2) (Row.Var i2) in
+      let pending_i2, env_i2 =
+        run_incremental [ [ eq (Row.Var k2) (rgb 3) ]; [ dim_size ax2 6 ] ]
+      in
+      p "i<+3_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental both orders)"
+        (no_pending pending_b && has_dim env_b i "4_default" && has_axis env_b axis "6_rgb"
+       && no_pending pending_i1 && has_dim env_i1 i1 "4_default" && has_axis env_i1 ax1 "6_rgb"
+       && no_pending pending_i2 && has_dim env_i2 i2 "4_default" && has_axis env_i2 ax2 "6_rgb");
 
       (* Strided + dilated valid window with named kernel: 2*i<+2*3_rgb = 9 -> i = 3_default. *)
       let i = Row.get_var ~name:"i" () in
@@ -272,11 +289,20 @@ let () =
       let k = Row.get_var ~name:"k" () in
       let axis = valid_window ~kernel:(Row.Var k) (rgb 4) in
       let pending_b, env_b = run_stages [ dim_size axis 6 ] in
-      let pending_i, env_i = run_incremental [ [ dim_size axis 6 ] ] in
-      p "4_rgb<+k = 6: k = 3_default, axis = 6_rgb (batched + incremental)"
-        (no_pending pending_b && no_pending pending_i && has_dim env_b k "3_default"
-       && has_axis env_b axis "6_rgb" && has_dim env_i k "3_default" && has_axis env_i axis "6_rgb"
-        );
+      let s1 = Row.get_var ~name:"s" () and k1 = Row.get_var ~name:"k" () in
+      let ax1 = valid_window ~kernel:(Row.Var k1) (Row.Var s1) in
+      let pending_i1, env_i1 =
+        run_incremental [ [ dim_size ax1 6 ]; [ eq (Row.Var s1) (rgb 4) ] ]
+      in
+      let s2 = Row.get_var ~name:"s" () and k2 = Row.get_var ~name:"k" () in
+      let ax2 = valid_window ~kernel:(Row.Var k2) (Row.Var s2) in
+      let pending_i2, env_i2 =
+        run_incremental [ [ eq (Row.Var s2) (rgb 4) ]; [ dim_size ax2 6 ] ]
+      in
+      p "4_rgb<+k = 6: k = 3_default, axis = 6_rgb (batched + incremental both orders)"
+        (no_pending pending_b && has_dim env_b k "3_default" && has_axis env_b axis "6_rgb"
+       && no_pending pending_i1 && has_dim env_i1 k1 "3_default" && has_axis env_i1 ax1 "6_rgb"
+       && no_pending pending_i2 && has_dim env_i2 k2 "3_default" && has_axis env_i2 ax2 "6_rgb");
 
       (* Strided + dilated valid window with named output: 2*3_rgb<+2*k = 9 -> k = 3_default. *)
       let k = Row.get_var ~name:"k" () in
@@ -355,19 +381,16 @@ let () =
 (* --- 3. Negative controls and out-of-boundary refusals --- *)
 let () =
   Verdict.case "Negative controls and out-of-boundary refusals" (fun () ->
-      (* Nonpositive inferred kernels rejected by kernel_size_of_span span < 1 guard. *)
+      (* Nonpositive inferred kernels rejected locally in named_composite_size (leaving master's
+         strict refusal on named axes without altering kernel_size_of_span). *)
       check_refused "nonpositive kernel 4_rgb<+k = 3 (span=0) refused"
-        ~substring:"cannot infer kernel dimension" ~op1:"rgb=4" ~op2:"3" (fun () ->
+        ~substring:"convolution: conflicting dimension bases" ~op1:"rgb=4" ~op2:"3" (fun () ->
           let k = Row.get_var ~name:"k" () in
           ignore (run_stages [ dim_size (valid_window ~kernel:(Row.Var k) (rgb 4)) 3 ] : _ * _));
       check_refused "negative kernel 4_rgb<+k = 2 (span=-1) refused"
         ~substring:"numerically inconsistent" ~op1:"rgb=4" ~op2:"2" (fun () ->
           let k = Row.get_var ~name:"k" () in
           ignore (run_stages [ dim_size (valid_window ~kernel:(Row.Var k) (rgb 4)) 2 ] : _ * _));
-      check_refused "nonpositive kernel 4_default<+k = 3 (span=0) refused"
-        ~substring:"cannot infer kernel dimension" ~op1:"4" ~op2:"3" (fun () ->
-          let k = Row.get_var ~name:"k" () in
-          ignore (run_stages [ dim_size (valid_window ~kernel:(Row.Var k) (plain 4)) 3 ] : _ * _));
 
       (* Conflicting bases refused. *)
       check_refused "2_rgb^3_xyz^i = 7 refused" ~substring:"concat: conflicting dimension bases"
@@ -578,4 +601,24 @@ let () =
           let cat = NTDSL.concat "a; i => a^i" [| a; other |] () in
           let y = NTDSL.einsum1 ~capture_dims:[ tot ] "t => t" cat () in
           ignore (dims y : int list));
-      Tensor.rewind_to_last_closure ())
+      Tensor.rewind_to_last_closure ();
+
+      (* Ordinary row equality regression pins: literal zero-extent kernel axes in both axis orders
+         stay identical to origin/master (kernel_size_of_span untouched). *)
+      List.iter
+        [
+          ("zero span i, i<+k, k => i on [4;3;0]", "i, i<+k, k => i", [ 4; 3; 0 ]);
+          ("zero span i, k, i<+k => i on [4;0;3]", "i, k, i<+k => i", [ 4; 0; 3 ]);
+          ("negative dilated span i, i<+2*k, k => i on [4;2;0]", "i, i<+2*k, k => i", [ 4; 2; 0 ]);
+          ("negative dilated span i, k, i<+2*k => i on [4;0;2]", "i, k, i<+2*k => i", [ 4; 0; 2 ]);
+        ]
+        ~f:(fun (label, spec, output_dims) ->
+          reset ();
+          let t =
+            NTDSL.term ~label:[ "x" ] ~batch_dims:[] ~input_dims:[] ~output_dims
+              ~fetch_op:(Constant 1.) ()
+          in
+          let y = NTDSL.einsum1 spec t () in
+          p
+            ("ordinary row equality (" ^ label ^ "): infers [4]")
+            (List.equal Int.equal (dims y) [ 4 ])))
