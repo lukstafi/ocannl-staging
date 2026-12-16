@@ -294,11 +294,10 @@ type eager_choice = Eager_top | Eager_closed_row [@@deriving compare, equal, sex
 (** The basis a {!constraint_.Dim_size} claim takes when an ordinary equation has not solved its
     dimension first: for a setter's number, a use-site GLB's basis of its size, else [default] (with
     an additive fallback on a single-open named-basis [Concat] or valid-window [Affine] whose open
-    component has no bound and no other pending [Dim_eq]/[Dim_ineq]/[Dim_size], so the open
-    component is sized without imposing [default] on the named basis); for a total's unit quotient,
-    a size fact only, the claim-free broadcast top [1_(bcast_if_1)] it has always produced, which
-    every size-1 bound admits (gh-ocannl-2677). [Fallback_broadcast_top]'s site is trace provenance.
-*)
+    component has no bound and no other pending active relation, so the open component is sized
+    without imposing [default] on the named basis); for a total's unit quotient, a size fact only,
+    the claim-free broadcast top [1_(bcast_if_1)] it has always produced, which every size-1 bound
+    admits (gh-ocannl-2677). [Fallback_broadcast_top]'s site is trace provenance. *)
 type size_fallback =
   | Fallback_default
   | Fallback_broadcast_top of { site : site_tag; deduction : int; eager : eager_choice }

@@ -390,6 +390,139 @@ let () =
                   let cs = if named_first then [ c_named; c_win ] else [ c_win; c_named ] in
                   ignore (run_stages cs : _ * _))));
 
+      (* Confirm-6 controls (1): deferred row equality and row inequality with shifted flanks
+         mentioning the candidate variable stay on origin/master's refusal path through closing. *)
+      List.iter [ 3; 4 ] ~f:(fun target ->
+          List.iter
+            [
+              ("row_eq", fun r1 r2 -> Row.Row_eq { r1; r2; origin });
+              ("row_ineq", fun r1 r2 -> Row.Row_ineq { res = r1; opnd = r2; origin });
+            ]
+            ~f:(fun (kind, mk_rel) ->
+              let mk_rows () =
+                let r = Row.get_row_var ()
+                and x = Row.get_var ~name:"x" ()
+                and k = Row.get_var ~name:"k" () in
+                let left =
+                  {
+                    Row.beg_dims = [ plain target ];
+                    dims = [];
+                    bcast = Row.Row_var r;
+                    prov = Row.empty_provenance;
+                  }
+                and right =
+                  {
+                    Row.beg_dims = [];
+                    dims = [ valid_window ~kernel:(Row.Var k) (Row.Var x) ];
+                    bcast = Row.Row_var r;
+                    prov = Row.empty_provenance;
+                  }
+                and closer =
+                  Row.Shape_row
+                    ( {
+                        Row.beg_dims = [];
+                        dims = [];
+                        bcast = Row.Row_var r;
+                        prov = Row.empty_provenance;
+                      },
+                      origin )
+                in
+                (x, mk_rel left right, closer)
+              in
+              check_refused
+                (Printf.sprintf "deferred %s [target=%d].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused"
+                   kind target)
+                ~substring:"concat: conflicting dimension bases" ~op1:"rgb=2" ~op2:"7" (fun () ->
+                  let x, rel, closer = mk_rows () in
+                  ignore
+                    (run_stages [ rel; dim_size (Row.Concat [ rgb 2; Row.Var x ]) 7; closer ]
+                      : _ * _));
+              check_refused
+                (Printf.sprintf "deferred %s [target=%d].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused"
+                   kind target)
+                ~substring:"convolution: conflicting dimension bases" ~op1:"rgb=4" ~op2:"8"
+                (fun () ->
+                  let x, rel, closer = mk_rows () in
+                  ignore
+                    (run_stages
+                       [ rel; dim_size (valid_window ~kernel:(Row.Var x) (rgb 4)) 8; closer ]
+                      : _ * _))));
+
+      (* Confirm-6 controls (2): scanning pending constraints never evaluates them, so a conflict in
+         an unrelated pending Dim_size/Dim_eq/Dim_ineq blames that constraint rather than an earlier
+         satisfiable 2_rgb^i claim. *)
+      let check_trace_head label expected_head cs =
+        let ok =
+          try
+            ignore (run_stages cs : _ * _);
+            false
+          with
+          | Row.Shape_error (_, Row.Constraint_failed got :: _) -> Poly.equal expected_head got
+          | Row.Shape_error _ -> false
+        in
+        p label ok
+      in
+      let x = Row.get_var ~name:"x" () and i = Row.get_var ~name:"i" () in
+      let bad_size = dim_size (Row.Concat [ rgb 3; Row.Var x ]) 7 in
+      check_trace_head "unrelated failing Dim_size blames itself, not 2_rgb^i" bad_size
+        [
+          bound (xyz 4) x;
+          dim_size (Row.Var x) 4;
+          dim_size (Row.Concat [ rgb 2; Row.Var i ]) 6;
+          bad_size;
+        ];
+
+      let x = Row.get_var ~name:"x" ()
+      and i = Row.get_var ~name:"i" ()
+      and u = Row.get_var ~name:"u" ()
+      and v = Row.get_var ~name:"v" () in
+      let bad_eq = eq (Row.Concat [ Row.Var x; rgb 3 ]) (Row.Concat [ Row.Var u; Row.Var v ]) in
+      check_trace_head "unrelated failing Dim_eq blames itself, not 2_rgb^i" bad_eq
+        [
+          bound (xyz 4) x;
+          dim_size (Row.Var x) 4;
+          dim_size (Row.Concat [ rgb 2; Row.Var i ]) 6;
+          bad_eq;
+        ];
+
+      let x = Row.get_var ~name:"x" ()
+      and i = Row.get_var ~name:"i" ()
+      and u = Row.get_var ~name:"u" ()
+      and v = Row.get_var ~name:"v" () in
+      let good_size = dim_size (Row.Concat [ rgb 2; Row.Var i ]) 6
+      and bad_eq_rev = eq (Row.Concat [ rgb 3; Row.Var x ]) (Row.Concat [ Row.Var u; Row.Var v ]) in
+      let rev_ok =
+        try
+          ignore
+            (run_stages [ bound (xyz 4) x; dim_size (Row.Var x) 4; good_size; bad_eq_rev ] : _ * _);
+          false
+        with
+        | Row.Shape_error (_, Row.Constraint_failed (Row.Dim_eq _ as got) :: _) ->
+            not (Poly.equal good_size got)
+        | Row.Shape_error _ -> false
+      in
+      p "unrelated failing Dim_eq (3_rgb^x = u^v) blames the Dim_eq, not 2_rgb^i" rev_ok;
+
+      let x = Row.get_var ~name:"x" ()
+      and i = Row.get_var ~name:"i" ()
+      and j = Row.get_var ~name:"j" () in
+      let bad_ineq =
+        Row.Dim_ineq
+          {
+            res = Row.Concat [ rgb 3; Row.Var x ];
+            opnd = Row.Concat [ Row.Var j ];
+            from_ = Sexp.List [];
+            origin;
+          }
+      in
+      check_trace_head "unrelated failing Dim_ineq blames itself, not 2_rgb^i" bad_ineq
+        [
+          bound (xyz 4) x;
+          dim_size (Row.Var x) 4;
+          dim_size (Row.Concat [ rgb 2; Row.Var i ]) 6;
+          bad_ineq;
+        ];
+
       (* Conflicting bases refused. *)
       check_refused "2_rgb^3_xyz^i = 7 refused" ~substring:"concat: conflicting dimension bases"
         ~op1:"rgb=2^xyz=3" ~op2:"7" (fun () ->

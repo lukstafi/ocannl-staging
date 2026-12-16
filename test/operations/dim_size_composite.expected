@@ -46,6 +46,18 @@ shared held size 2_rgb^x = 7 and x<+k = 4 (named first) refused: true
 shared held size 4_rgb<+x = 8 and x<+k = 4 (named first) refused: true
 shared held size 2_rgb^x = 7 and x<+k = 4 (window first) refused: true
 shared held size 4_rgb<+x = 8 and x<+k = 4 (window first) refused: true
+deferred row_eq [target=3].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused: true
+deferred row_eq [target=3].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused: true
+deferred row_ineq [target=3].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused: true
+deferred row_ineq [target=3].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused: true
+deferred row_eq [target=4].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused: true
+deferred row_eq [target=4].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused: true
+deferred row_ineq [target=4].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused: true
+deferred row_ineq [target=4].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused: true
+unrelated failing Dim_size blames itself, not 2_rgb^i: true
+unrelated failing Dim_eq blames itself, not 2_rgb^i: true
+unrelated failing Dim_eq (3_rgb^x = u^v) blames the Dim_eq, not 2_rgb^i: true
+unrelated failing Dim_ineq blames itself, not 2_rgb^i: true
 2_rgb^3_xyz^i = 7 refused: true
 2_rgb^i = 6 with i = 4_xyz refused: true
 i<+3_rgb = 6 with i = 4_xyz refused: true

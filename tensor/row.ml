@@ -7933,10 +7933,37 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       done
     in
     (* Additive fallback for a single-open named-basis [Concat] or valid-window [Affine] where
-       [get_default_dim] would refuse solely by imposing [default] on the named basis
-       (gh-ocannl-2847). Any open component with a bound or another pending
-       [Dim_eq]/[Dim_ineq]/[Dim_size] keeps the existing path untouched. *)
+       [get_default_dim] refuses solely by imposing [default] on the named basis (gh-ocannl-2847).
+       Variables are checked syntactically through [env] so other pending constraints are never
+       evaluated or misattributed. *)
     let named_composite_size ~pending ~current env ~dim ~size =
+      let rec dim_reaches seen dv target =
+        equal_dim_var dv target
+        || (not (Set.mem seen dv))
+           &&
+           match find_dim env.dim_env dv with
+           | Some (Solved_dim d) ->
+               Set.exists (vars_of_dim d) ~f:(fun w -> dim_reaches (Set.add seen dv) w target)
+           | _ -> false
+      in
+      let rec row_reaches seen rv target =
+        (not (Set.mem seen rv))
+        &&
+        let check_row r =
+          Set.exists (dim_vars_of_row r) ~f:(fun dv -> dim_reaches dim_var_set_empty dv target)
+          ||
+          match r.bcast with
+          | Row_var rv' -> row_reaches (Set.add seen rv) rv' target
+          | Broadcastable -> false
+        in
+        match find_row env.row_env rv with
+        | Some (Solved_row r) -> check_row r
+        | Some (Bounds_row { glb; constr; _ }) ->
+            Option.exists glb ~f:check_row
+            || Set.exists (row_constraint_dim_vars constr) ~f:(fun dv ->
+                dim_reaches dim_var_set_empty dv target)
+        | None -> false
+      in
       let is_free_open_var v =
         (match find_dim env.dim_env v with
           | None
@@ -7945,15 +7972,13 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           | Some _ -> false)
         && not
              (List.exists pending ~f:(function
-               | Dim_eq { d1; d2; _ } ->
-                   Set.mem (vars_of_dim (subst_dim env d1)) v
-                   || Set.mem (vars_of_dim (subst_dim env d2)) v
-               | Dim_ineq { res; opnd; _ } ->
-                   Set.mem (vars_of_dim (subst_dim env res)) v
-                   || Set.mem (vars_of_dim (subst_dim env opnd)) v
-               | Dim_size { dim = other; _ } as c when not (phys_equal c current) ->
-                   Set.mem (vars_of_dim (subst_dim env other)) v
-               | _ -> false))
+               | Terminal_dim _ | Terminal_row _ | Shape_row _ -> false
+               | c when phys_equal c current -> false
+               | ( Dim_eq _ | Dim_ineq _ | Dim_size _ | Row_eq _ | Row_ineq _ | Dim_constr _
+                 | Rows_constr _ ) as c ->
+                   let dvars, rvars = constraint_vars c in
+                   List.exists dvars ~f:(fun dv -> dim_reaches dim_var_set_empty dv v)
+                   || List.exists rvars ~f:(fun rv -> row_reaches row_var_set_empty rv v)))
       in
       match dim with
       | Concat xs -> (

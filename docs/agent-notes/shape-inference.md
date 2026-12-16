@@ -549,11 +549,13 @@ files.
   before a held output size reached it (review of gh-ocannl-2131). An open size takes its matching
   use-site basis or else `default`, with one additive exception on a single-open named-basis
   `Concat` or valid-window `Affine` whose open component is a bare variable with no bound of its
-  own and no other pending `Dim_eq`/`Dim_ineq`/`Dim_size` (gh-ocannl-2847): there `Concat` binds
+  own and no other pending active relation (`Dim_eq`, `Dim_ineq`, `Dim_size`, `Row_eq`, `Row_ineq`,
+  `Dim_constr`, `Rows_constr`) reaching it syntactically (gh-ocannl-2847): there `Concat` binds
   the positive residual to `default` (leaving the sum named) and a valid window passes the solved
   component's named basis so `unify_dim`'s window settling chooses `default` for the open
-  component; every other form (deferred windows, bounded components, shared held sizes, zero
-  residuals, multi-open composites) keeps the default path unchanged. A total's unit quotient (the arms that once bound a factor to
+  component; every other form (deferred windows, deferred row relations, bounded components, shared
+  held sizes, zero residuals, multi-open composites) keeps the default path unchanged. A total's
+  unit quotient (the arms that once bound a factor to
   `1_(bcast_if_1)`, and a single remaining factor at 1, also when substitution left it alone) is a
   `Dim_size` too, whose `fallback` is the broadcast top (`unit_quotient` in `tensor/row.ml`,
   gh-ocannl-2677): an ordinary equation that solves the axis first, such as a data flank's strict
