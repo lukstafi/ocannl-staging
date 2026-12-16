@@ -366,7 +366,7 @@ let kernel_size_of_span ~dilation ~span =
   (* Inverse of effective_kernel_span. Given span, find kernel_size such that effective_kernel_span
      ~dilation ~kernel_size = span. Since effective_kernel_span = 1 + (kernel_size - 1) * dilation,
      we have: span - 1 = (kernel_size - 1) * dilation kernel_size = (span - 1) / dilation + 1 *)
-  if (span - 1) % dilation <> 0 then None else Some (((span - 1) / dilation) + 1)
+  if span < 1 || (span - 1) % dilation <> 0 then None else Some (((span - 1) / dilation) + 1)
 
 (* A stride-1 valid window of effective span 1 -- [input = 1 * (output - 1) + 1] -- is the identity
    on its output extent, as a stride-1 padded window or a plain stride-1 affine is (a valid 1x1
@@ -7932,8 +7932,52 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                       Option.iter (exact d2) ~f:(learn d1))))
       done
     in
+    (* Additive fallback for a single-open named-basis [Concat] or valid-window [Affine] where
+       [get_default_dim] would refuse solely by imposing [default] on the named basis
+       (gh-ocannl-2847). Any open component with a bound or pending [Dim_eq]/[Dim_ineq] keeps the
+       existing path untouched. *)
+    let named_composite_size ~pending env ~dim ~size =
+      let is_free_open_var v =
+        (match find_dim env.dim_env v with
+          | None
+          | Some (Bounds_dim { res = []; opnd = []; glb = None; constr = Unconstrained_dim; _ }) ->
+              true
+          | Some _ -> false)
+        && not
+             (List.exists pending ~f:(function
+               | Dim_eq { d1; d2; _ } ->
+                   Set.mem (vars_of_dim (subst_dim env d1)) v
+                   || Set.mem (vars_of_dim (subst_dim env d2)) v
+               | Dim_ineq { res; opnd; _ } ->
+                   Set.mem (vars_of_dim (subst_dim env res)) v
+                   || Set.mem (vars_of_dim (subst_dim env opnd)) v
+               | _ -> false))
+      in
+      match dim with
+      | Concat xs -> (
+          let solved, rest = partition_solved_dims (flatten_concat xs) in
+          let residual = size - List.sum (module Int) solved ~f:(fun s -> s.d) in
+          match (rest, reduce_solved_basis solved) with
+          | [ Var v ], Some named
+            when (not (is_reserved_basis named)) && residual > 0 && is_free_open_var v ->
+              `Bind_concat_var (v, residual)
+          | _ -> `Master_default)
+      | Affine
+          { stride; over = Var v; conv = Some { dilation; kernel = Dim k; use_padding = false }; _ }
+        when (not (is_reserved_basis k.basis)) && k.d >= 1 && is_free_open_var v ->
+          let numerator = size - effective_kernel_span ~dilation ~kernel_size:k.d in
+          if numerator >= 0 && numerator % stride = 0 then `Window_basis k.basis
+          else `Master_default
+      | Affine
+          { stride; over = Dim s; conv = Some { dilation; kernel = Var v; use_padding = false }; _ }
+        when (not (is_reserved_basis s.basis)) && s.d >= 1 && is_free_open_var v ->
+          let span = size - (stride * (s.d - 1)) in
+          if Option.is_some (kernel_size_of_span ~dilation ~span) then `Window_basis s.basis
+          else `Master_default
+      | _ -> `Master_default
+    in
     (* Process a single constraint and return new constraints + updated env *)
-    let process_constraint env ineq =
+    let process_constraint ?(pending = []) env ineq =
       match ineq with
       | Dim_eq { d1; d2; origin } -> (
           let _ineq : constraint_ = ineq in
@@ -7946,24 +7990,32 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
               unify_dim ~stage origin (d1, d2) env)
       | Dim_size { dim; size; fallback; origin } -> (
           let dim = subst_dim env dim in
-          match dim with
-          | Dim { d; _ } when d = size -> ([], env)
-          | (Var _ | Affine _ | Concat _) when not (is_stage2_up stage) -> ([ ineq ], env)
+          let composite =
+            if is_stage2_up stage && equal_size_fallback fallback Fallback_default then
+              named_composite_size ~pending env ~dim ~size
+            else `Master_default
+          in
+          match (dim, composite) with
+          | Dim { d; _ }, _ when d = size -> ([], env)
+          | (Var _ | Affine _ | Concat _), _ when not (is_stage2_up stage) -> ([ ineq ], env)
+          | _, `Bind_concat_var (v, residual) ->
+              unify_dim ~stage origin (Var v, get_default_dim ~d:residual ()) env
           | _ -> (
               (* A quotient's top satisfies every use-site bound of its size ([glb ⊑ top]), and it
                  is what the quotient always gave: naming the axis after a GLB could refuse a
                  concatenation or a bound the top meets (review of gh-ocannl-2677). *)
               let sized =
-                match (dim, fallback) with
-                | Dim { basis; _ }, _ -> get_dim ~d:size ~basis ()
-                | _, Fallback_broadcast_top { site = Site site; _ } ->
+                match (dim, fallback, composite) with
+                | _, _, `Window_basis basis -> get_dim ~d:size ~basis ()
+                | Dim { basis; _ }, _, _ -> get_dim ~d:size ~basis ()
+                | _, Fallback_broadcast_top { site = Site site; _ }, _ ->
                     get_bcast_dim ~d:size ~site ()
-                | Var v, Fallback_default -> (
+                | Var v, Fallback_default, _ -> (
                     match find_dim env.dim_env v with
                     | Some (Bounds_dim { glb = Some (Dim { d; basis; _ }); _ }) when d = size ->
                         get_dim ~d:size ~basis ()
                     | _ -> get_default_dim ~d:size ())
-                | (Sym _ | Affine _ | Concat _), Fallback_default -> get_default_dim ~d:size ()
+                | (Sym _ | Affine _ | Concat _), Fallback_default, _ -> get_default_dim ~d:size ()
               in
               (* A setter's 0 arrives here when its reference has no basis: it meets the statement
                  rule as the [Dim_eq] a basis would make it (gh-ocannl-2368). *)
@@ -8044,13 +8096,13 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     in
 
     (* Fold function that processes constraint, propagates origin, and handles errors *)
-    let f (ineqs, env) ineq =
+    let f_with ~pending (ineqs, env) ineq =
       (match ineq with
       | Dim_size _ when (not (is_stage2_up stage)) && phys_equal ineq (List.hd_exn sizes) ->
           check_held_sizes env
       | _ -> ());
       try
-        let more_ineqs, env = process_constraint env ineq in
+        let more_ineqs, env = process_constraint ~pending env ineq in
         if is_stage6_up stage then remember_emitted_totals env more_ineqs;
         (more_ineqs @ ineqs, env)
       with Shape_error (s, trace) ->
@@ -8063,6 +8115,7 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
         in
         raise @@ Shape_error (s, Constraint_failed ineq :: trace)
     in
+    let f = f_with ~pending:[] in
     (* At a fixpoint, from Stage2 on, nothing more will solve what an open window left open, and the
        closing stages need its size. One at a time, in that a choice can solve another window
        (gh-ocannl-1968). Stage1 waits: its constraints are still arriving. A window pair with both
@@ -8306,7 +8359,9 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       | `Changed (top_sizes', top_env) ->
           solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
       | `Unchanged (top_sizes', top_env) -> (
-          let sizes', sized_env = List.fold default_sizes ~init:([], top_env) ~f in
+          let sizes', sized_env =
+            List.fold default_sizes ~init:([], top_env) ~f:(f_with ~pending:ineqs')
+          in
           let sizes' = top_sizes' @ List.rev sizes' in
           (* An unchanged constraint can still gain information from a binding solved later in the
              pass. Retry it before spending any window or closing choice. *)

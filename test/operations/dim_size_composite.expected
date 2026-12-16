@@ -1,0 +1,71 @@
+2*i = 2 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+2*Concat[i] = 2 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+2*(0_default^i) = 2 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+2*(0_(bcast_if_1)^i) = 2 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+i<+3_default = 3 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+4_default<+k = 4 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+2*4_default<+k = 7 with 4_default ⊑ i settles to 1_(bcast_if_1): true
+competing bounds x=4<+k, x=4<+j, 1_rgb⊑k, 1_xyz⊑j, 2*x=8: x=4_default, k=j=1_bcast_if_1: true
+2*Concat[x] = 2 with x = 1_(bcast_if_1)<+k keeps master refusal: true
+indirect closing x=i<+k, x<+3_default=8: x=6_default, i=1_bcast_if_1, k=6_default: true
+empty valid window 0_default<+3_default = 2 refused: true
+empty identity valid window 0_default<+1_default = 0 refused: true
+cyclic x = 1_default<+(x^0_default), Dim_size x 6: x = 6_default: true
+cyclic x = 1_default<+Concat[x], Dim_size x 6: x = 6_default: true
+inconsistent cyclic x = 1_default<+(1_default^x), Dim_size (1_default^x) 100000: true
+mutual cyclic x, y with Dim_size 6: x = 6_default, y = 6_default: true
+2_rgb^i = 6: i = 4_default, axis = 6_rgb (batched + incremental): true
+i^2_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental): true
+2_rgb^1_default^i = 6: i = 3_default, axis = 6_rgb: true
+5_rgb^i = 6: i = 1_default, axis = 6_rgb: true
+i<+3_rgb = 6: i = 4_default, axis = 6_rgb (batched + incremental): true
+2*i<+2*3_rgb = 9: i = 3_default, axis = 9_rgb: true
+i<+3_rgb = 3: i = 1_default, axis = 3_rgb: true
+4_rgb<+k = 6: k = 3_default, axis = 6_rgb (batched + incremental): true
+2*3_rgb<+2*k = 9: k = 3_default, axis = 9_rgb: true
+4_rgb<+k = 4: k = 1_default, axis = 4_rgb: true
+2_rgb^i = 6 with i = 4_default (size first): v = 4_default, axis = 6_rgb: true
+2_rgb^i = 6 with i = 4_rgb (size first): v = 4_rgb, axis = 6_rgb: true
+i<+3_rgb = 6 with i = 4_default (size first): v = 4_default, axis = 6_rgb: true
+i<+3_rgb = 6 with i = 4_rgb (size first): v = 4_rgb, axis = 6_rgb: true
+4_rgb<+k = 6 with k = 3_default (size first): v = 3_default, axis = 6_rgb: true
+4_rgb<+k = 6 with k = 3_rgb (size first): v = 3_rgb, axis = 6_rgb: true
+2_rgb^i = 6 with i = 4_default (eq first): v = 4_default, axis = 6_rgb: true
+2_rgb^i = 6 with i = 4_rgb (eq first): v = 4_rgb, axis = 6_rgb: true
+i<+3_rgb = 6 with i = 4_default (eq first): v = 4_default, axis = 6_rgb: true
+i<+3_rgb = 6 with i = 4_rgb (eq first): v = 4_rgb, axis = 6_rgb: true
+4_rgb<+k = 6 with k = 3_default (eq first): v = 3_default, axis = 6_rgb: true
+4_rgb<+k = 6 with k = 3_rgb (eq first): v = 3_rgb, axis = 6_rgb: true
+2_rgb^v = 6 and 3_xyz^v = 7 (first): v = 4_default, axes 6_rgb and 7_xyz: true
+v<+3_rgb = 6 and 2_xyz^v = 6 (first): v = 4_default, axes 6_rgb and 6_xyz: true
+2_rgb^v = 6 and 3_xyz^v = 7 (second): v = 4_default, axes 6_rgb and 7_xyz: true
+v<+3_rgb = 6 and 2_xyz^v = 6 (second): v = 4_default, axes 6_rgb and 6_xyz: true
+nonpositive kernel 4_rgb<+k = 3 (span=0) refused: true
+negative kernel 4_rgb<+k = 2 (span=-1) refused: true
+nonpositive kernel 4_default<+k = 3 (span=0) refused: true
+2_rgb^3_xyz^i = 7 refused: true
+2_rgb^i = 6 with i = 4_xyz refused: true
+i<+3_rgb = 6 with i = 4_xyz refused: true
+4_rgb<+k = 6 with k = 3_xyz refused: true
+5_rgb^i = 3 excess refused: true
+2_rgb^i = 6 with i = 5 refused: true
+i<+3_rgb = 6 with i = 5 refused: true
+4_rgb<+k = 6 with k = 4 refused: true
+2*i<+3_rgb = 6 incompatible stride refused: true
+4_rgb<+2*k = 5 indivisible dilation refused: true
+out-of-scope: 2_rgb^i = 6 with 4_xyz ⊑ i refused: true
+out-of-scope: 2_rgb^i = 6 with 4_rgb ⊑ i keeps master refusal: true
+out-of-scope: i<+3_rgb = 6 with 4_xyz ⊑ i refused: true
+out-of-scope: 4_rgb<+k = 6 with 3_xyz ⊑ k refused: true
+out-of-scope: 2_rgb^i = 6 with deferred window i = a<+b refused: true
+out-of-scope: zero residual 2_rgb^i = 2 refused: true
+out-of-scope: multi-open 2_rgb^i^j = 9 refused: true
+out-of-scope: x = 4_default<+(2_rgb^k), 2_default ⊑ k, Dim_size x 7 refused: true
+out-of-scope: chained x = 4_default<+(2_default^k), k = 2_rgb<+j, Dim_size x 8: true
+set_dim on a^i (set_dim before capture): infers open_part [4] and result [6] with basis rgb: true
+set_dim on i<+k (set_dim before capture): infers input [4] and result [6] with basis rgb: true
+set_dim on a^i (set_dim after capture): infers open_part [4] and result [6] with basis rgb: true
+set_dim on i<+k (set_dim after capture): infers input [4] and result [6] with basis rgb: true
+set_dim on a^i with conflicting xyz partner stated elsewhere: true
+set_dim on a^i with conflicting xyz component equated directly: true
+set_dim on a^i with disagreeing size 2+5 vs 6: true
