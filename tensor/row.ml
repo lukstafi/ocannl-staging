@@ -7934,14 +7934,15 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     in
     (* Additive fallback for a single-open named-basis [Concat] or valid-window [Affine] where
        [get_default_dim] refuses solely by imposing [default] on the named basis (gh-ocannl-2847).
-       Variables are checked syntactically through [env] so other pending constraints are never
-       evaluated or misattributed. *)
-    let named_composite_size ~pending ~current env ~dim ~size =
+       Eligibility is checked syntactically against the pre-batch [base_env] (own entry, live stored
+       bounds via [dims_mentioning]/[rows_mentioning_dim], and pending active relations) so other
+       constraints are never evaluated or misattributed. *)
+    let named_composite_size ~base_env ~pending ~current env ~dim ~size =
       let rec dim_reaches seen dv target =
         equal_dim_var dv target
         || (not (Set.mem seen dv))
            &&
-           match find_dim env.dim_env dv with
+           match find_dim base_env.dim_env dv with
            | Some (Solved_dim d) ->
                Set.exists (vars_of_dim d) ~f:(fun w -> dim_reaches (Set.add seen dv) w target)
            | _ -> false
@@ -7949,27 +7950,39 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       let rec row_reaches seen rv target =
         (not (Set.mem seen rv))
         &&
-        let check_row r =
-          Set.exists (dim_vars_of_row r) ~f:(fun dv -> dim_reaches dim_var_set_empty dv target)
-          ||
-          match r.bcast with
-          | Row_var rv' -> row_reaches (Set.add seen rv) rv' target
-          | Broadcastable -> false
-        in
-        match find_row env.row_env rv with
-        | Some (Solved_row r) -> check_row r
-        | Some (Bounds_row { glb; constr; _ }) ->
-            Option.exists glb ~f:check_row
-            || Set.exists (row_constraint_dim_vars constr) ~f:(fun dv ->
-                dim_reaches dim_var_set_empty dv target)
-        | None -> false
+        match find_row base_env.row_env rv with
+        | Some (Solved_row r) -> (
+            Set.exists (dim_vars_of_row r) ~f:(fun dv -> dim_reaches dim_var_set_empty dv target)
+            ||
+            match r.bcast with
+            | Row_var rv' -> row_reaches (Set.add seen rv) rv' target
+            | Broadcastable -> false)
+        | Some (Bounds_row _) | None -> false
+      in
+      let unbound_in e v =
+        match find_dim e.dim_env v with
+        | None
+        | Some (Bounds_dim { res = []; opnd = []; glb = None; constr = Unconstrained_dim; _ }) ->
+            true
+        | Some _ -> false
       in
       let is_free_open_var v =
-        (match find_dim env.dim_env v with
-          | None
-          | Some (Bounds_dim { res = []; opnd = []; glb = None; constr = Unconstrained_dim; _ }) ->
-              true
-          | Some _ -> false)
+        unbound_in base_env v && unbound_in env v
+        && (not
+              (Set.exists (mentioning base_env.dims_mentioning v ~empty:dim_var_set_empty)
+                 ~f:(fun w ->
+                   match find_dim base_env.dim_env w with Some (Bounds_dim _) -> true | _ -> false)))
+        && (not
+              (Set.exists (mentioning base_env.rows_mentioning_dim v ~empty:row_var_set_empty)
+                 ~f:(fun r ->
+                   match find_row base_env.row_env r with Some (Bounds_row _) -> true | _ -> false)))
+        && (not
+              (Set.exists base_env.pending_rows ~f:(fun r ->
+                   match find_row base_env.row_env r with
+                   | Some (Bounds_row { constr = Total_elems _ as constr; _ }) ->
+                       Set.exists (row_constraint_dim_vars constr) ~f:(fun dv ->
+                           dim_reaches dim_var_set_empty dv v)
+                   | _ -> false)))
         && not
              (List.exists pending ~f:(function
                | Terminal_dim _ | Terminal_row _ | Shape_row _ -> false
@@ -8005,7 +8018,7 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       | _ -> `Master_default
     in
     (* Process a single constraint and return new constraints + updated env *)
-    let process_constraint ?(pending = []) env ineq =
+    let process_constraint ?size_batch env ineq =
       match ineq with
       | Dim_eq { d1; d2; origin } -> (
           let _ineq : constraint_ = ineq in
@@ -8019,9 +8032,11 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       | Dim_size { dim; size; fallback; origin } -> (
           let dim = subst_dim env dim in
           let composite =
-            if is_stage2_up stage && equal_size_fallback fallback Fallback_default then
-              named_composite_size ~pending ~current:ineq env ~dim ~size
-            else `Master_default
+            match size_batch with
+            | Some (base_env, pending)
+              when is_stage2_up stage && equal_size_fallback fallback Fallback_default ->
+                named_composite_size ~base_env ~pending ~current:ineq env ~dim ~size
+            | _ -> `Master_default
           in
           match (dim, composite) with
           | Dim { d; _ }, _ when d = size -> ([], env)
@@ -8124,13 +8139,13 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     in
 
     (* Fold function that processes constraint, propagates origin, and handles errors *)
-    let f_with ~pending (ineqs, env) ineq =
+    let f_with ?size_batch (ineqs, env) ineq =
       (match ineq with
       | Dim_size _ when (not (is_stage2_up stage)) && phys_equal ineq (List.hd_exn sizes) ->
           check_held_sizes env
       | _ -> ());
       try
-        let more_ineqs, env = process_constraint ~pending env ineq in
+        let more_ineqs, env = process_constraint ?size_batch env ineq in
         if is_stage6_up stage then remember_emitted_totals env more_ineqs;
         (more_ineqs @ ineqs, env)
       with Shape_error (s, trace) ->
@@ -8143,7 +8158,7 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
         in
         raise @@ Shape_error (s, Constraint_failed ineq :: trace)
     in
-    let f = f_with ~pending:[] in
+    let f = f_with ?size_batch:None in
     (* At a fixpoint, from Stage2 on, nothing more will solve what an open window left open, and the
        closing stages need its size. One at a time, in that a choice can solve another window
        (gh-ocannl-1968). Stage1 waits: its constraints are still arriving. A window pair with both
@@ -8389,7 +8404,7 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
       | `Unchanged (top_sizes', top_env) -> (
           let sizes', sized_env =
             List.fold default_sizes ~init:([], top_env)
-              ~f:(f_with ~pending:(ineqs' @ default_sizes))
+              ~f:(f_with ~size_batch:(top_env, ineqs' @ default_sizes))
           in
           let sizes' = top_sizes' @ List.rev sizes' in
           (* An unchanged constraint can still gain information from a binding solved later in the

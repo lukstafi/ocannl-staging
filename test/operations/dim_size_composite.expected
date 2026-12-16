@@ -54,6 +54,14 @@ deferred row_eq [target=4].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused: true
 deferred row_eq [target=4].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused: true
 deferred row_ineq [target=4].<r> ~ <r>.[x<+k] with 2_rgb^x = 7 refused: true
 deferred row_ineq [target=4].<r> ~ <r>.[x<+k] with 4_rgb<+x = 8 refused: true
+stored dim bound (1^x)⊑y, y<+k=4, 2_rgb^x=7 refused: true
+stored dim bound (1^(x<+k))⊑y, y=4, 2_rgb^x=7 (y size first) refused: true
+stored dim bound (1^(x<+k))⊑y, y=4, 2_rgb^x=7 (named size first) refused: true
+stored dim bound (1^x)⊑y, y<+k=5, 2_rgb^x=7 refused: true
+stored dim bound (1^(x<+k))⊑y, y=5, 2_rgb^x=7 (y size first) refused: true
+stored dim bound (1^(x<+k))⊑y, y=5, 2_rgb^x=7 (named size first) refused: true
+stored row bound [x<+k]⊑<r>, Exact[3], 2_rgb^x=7 refused: true
+stored row bound [x<+k]⊑<r>, Exact[4], 2_rgb^x=7 refused: true
 unrelated failing Dim_size blames itself, not 2_rgb^i: true
 unrelated failing Dim_eq blames itself, not 2_rgb^i: true
 unrelated failing Dim_eq (3_rgb^x = u^v) blames the Dim_eq, not 2_rgb^i: true

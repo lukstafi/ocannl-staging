@@ -448,6 +448,73 @@ let () =
                        [ rel; dim_size (valid_window ~kernel:(Row.Var x) (rgb 4)) 8; closer ]
                       : _ * _))));
 
+      (* Confirm-7 controls: live stored bounds in pre-batch env (dims_mentioning and
+         rows_mentioning_dim) exclude the candidate variable in every size order. *)
+      List.iter [ 4; 5 ] ~f:(fun target ->
+          check_refused
+            (Printf.sprintf "stored dim bound (1^x)⊑y, y<+k=%d, 2_rgb^x=7 refused" target)
+            ~substring:"concat: conflicting dimension bases" ~op1:"rgb=2" ~op2:"7" (fun () ->
+              let x = Row.get_var ~name:"x" ()
+              and y = Row.get_var ~name:"y" ()
+              and k = Row.get_var ~name:"k" () in
+              ignore
+                (run_stages
+                   [
+                     bound (Row.Concat [ plain 1; Row.Var x ]) y;
+                     Row.Terminal_dim (false, Row.Var y, origin);
+                     eq (valid_window ~kernel:(Row.Var k) (Row.Var y)) (plain target);
+                     dim_size (Row.Concat [ rgb 2; Row.Var x ]) 7;
+                   ]
+                  : _ * _));
+          List.iter
+            [ ("y size first", true); ("named size first", false) ]
+            ~f:(fun (ord, y_first) ->
+              check_refused
+                (Printf.sprintf "stored dim bound (1^(x<+k))⊑y, y=%d, 2_rgb^x=7 (%s) refused" target
+                   ord) ~substring:"concat: conflicting dimension bases" ~op1:"rgb=2" ~op2:"7"
+                (fun () ->
+                  let x = Row.get_var ~name:"x" ()
+                  and y = Row.get_var ~name:"y" ()
+                  and k = Row.get_var ~name:"k" () in
+                  let c_y = dim_size (Row.Var y) target
+                  and c_named = dim_size (Row.Concat [ rgb 2; Row.Var x ]) 7 in
+                  let sizes_ord = if y_first then [ c_y; c_named ] else [ c_named; c_y ] in
+                  ignore
+                    (run_stages
+                       (bound
+                          (Row.Concat [ plain 1; valid_window ~kernel:(Row.Var k) (Row.Var x) ])
+                          y
+                       :: sizes_ord)
+                      : _ * _))));
+
+      List.iter [ 3; 4 ] ~f:(fun target ->
+          check_refused
+            (Printf.sprintf "stored row bound [x<+k]⊑<r>, Exact[%d], 2_rgb^x=7 refused" target)
+            ~substring:"concat: conflicting dimension bases" ~op1:"rgb=2" ~op2:"7" (fun () ->
+              let r = Row.get_row_var ()
+              and x = Row.get_var ~name:"x" ()
+              and k = Row.get_var ~name:"k" () in
+              let r_var =
+                { Row.beg_dims = []; dims = []; bcast = Row.Row_var r; prov = Row.empty_provenance }
+              and win_row =
+                {
+                  Row.beg_dims = [];
+                  dims = [ valid_window ~kernel:(Row.Var k) (Row.Var x) ];
+                  bcast = Row.Broadcastable;
+                  prov = Row.empty_provenance;
+                }
+              in
+              ignore
+                (run_stages
+                   [
+                     Row.Row_ineq { res = win_row; opnd = r_var; origin };
+                     Row.Rows_constr
+                       { r = Row.One_row r_var; constr = Row.Exact [ plain target ]; origin };
+                     Row.Terminal_row (false, r_var, origin);
+                     dim_size (Row.Concat [ rgb 2; Row.Var x ]) 7;
+                   ]
+                  : _ * _)));
+
       (* Confirm-6 controls (2): scanning pending constraints never evaluates them, so a conflict in
          an unrelated pending Dim_size/Dim_eq/Dim_ineq blames that constraint rather than an earlier
          satisfiable 2_rgb^i claim. *)
