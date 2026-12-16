@@ -7934,9 +7934,9 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
     in
     (* Additive fallback for a single-open named-basis [Concat] or valid-window [Affine] where
        [get_default_dim] would refuse solely by imposing [default] on the named basis
-       (gh-ocannl-2847). Any open component with a bound or pending [Dim_eq]/[Dim_ineq] keeps the
-       existing path untouched. *)
-    let named_composite_size ~pending env ~dim ~size =
+       (gh-ocannl-2847). Any open component with a bound or another pending
+       [Dim_eq]/[Dim_ineq]/[Dim_size] keeps the existing path untouched. *)
+    let named_composite_size ~pending ~current env ~dim ~size =
       let is_free_open_var v =
         (match find_dim env.dim_env v with
           | None
@@ -7951,6 +7951,8 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
                | Dim_ineq { res; opnd; _ } ->
                    Set.mem (vars_of_dim (subst_dim env res)) v
                    || Set.mem (vars_of_dim (subst_dim env opnd)) v
+               | Dim_size { dim = other; _ } as c when not (phys_equal c current) ->
+                   Set.mem (vars_of_dim (subst_dim env other)) v
                | _ -> false))
       in
       match dim with
@@ -7993,7 +7995,7 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           let dim = subst_dim env dim in
           let composite =
             if is_stage2_up stage && equal_size_fallback fallback Fallback_default then
-              named_composite_size ~pending env ~dim ~size
+              named_composite_size ~pending ~current:ineq env ~dim ~size
             else `Master_default
           in
           match (dim, composite) with
@@ -8361,7 +8363,8 @@ let%debug4_sexp rec solve_inequalities ~(stage : stage)
           solve ~extra_total_vars ~unblocked_dims (ineqs' @ top_sizes' @ default_sizes) top_env
       | `Unchanged (top_sizes', top_env) -> (
           let sizes', sized_env =
-            List.fold default_sizes ~init:([], top_env) ~f:(f_with ~pending:ineqs')
+            List.fold default_sizes ~init:([], top_env)
+              ~f:(f_with ~pending:(ineqs' @ default_sizes))
           in
           let sizes' = top_sizes' @ List.rev sizes' in
           (* An unchanged constraint can still gain information from a binding solved later in the

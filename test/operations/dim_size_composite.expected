@@ -36,12 +36,16 @@ i<+3_rgb = 6 with i = 4_default (eq first): v = 4_default, axis = 6_rgb: true
 i<+3_rgb = 6 with i = 4_rgb (eq first): v = 4_rgb, axis = 6_rgb: true
 4_rgb<+k = 6 with k = 3_default (eq first): v = 3_default, axis = 6_rgb: true
 4_rgb<+k = 6 with k = 3_rgb (eq first): v = 3_rgb, axis = 6_rgb: true
-2_rgb^v = 6 and 3_xyz^v = 7 (first): v = 4_default, axes 6_rgb and 7_xyz: true
-v<+3_rgb = 6 and 2_xyz^v = 6 (first): v = 4_default, axes 6_rgb and 6_xyz: true
-2_rgb^v = 6 and 3_xyz^v = 7 (second): v = 4_default, axes 6_rgb and 7_xyz: true
-v<+3_rgb = 6 and 2_xyz^v = 6 (second): v = 4_default, axes 6_rgb and 6_xyz: true
 nonpositive kernel 4_rgb<+k = 3 (span=0) refused: true
 negative kernel 4_rgb<+k = 2 (span=-1) refused: true
+shared held size 2_rgb^x = 7 and x<+k = 3 (named first) refused: true
+shared held size 4_rgb<+x = 8 and x<+k = 3 (named first) refused: true
+shared held size 2_rgb^x = 7 and x<+k = 3 (window first) refused: true
+shared held size 4_rgb<+x = 8 and x<+k = 3 (window first) refused: true
+shared held size 2_rgb^x = 7 and x<+k = 4 (named first) refused: true
+shared held size 4_rgb<+x = 8 and x<+k = 4 (named first) refused: true
+shared held size 2_rgb^x = 7 and x<+k = 4 (window first) refused: true
+shared held size 4_rgb<+x = 8 and x<+k = 4 (window first) refused: true
 2_rgb^3_xyz^i = 7 refused: true
 2_rgb^i = 6 with i = 4_xyz refused: true
 i<+3_rgb = 6 with i = 4_xyz refused: true

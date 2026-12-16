@@ -349,34 +349,7 @@ let () =
             (plain 3) "3_default";
           check_pair "4_rgb<+k = 6 with k = 3_rgb"
             (fun v -> valid_window ~kernel:v (rgb 4))
-            (rgb 3) "3_rgb");
-
-      (* Multiple held sizes on one free variable agree in both orders. *)
-      List.iter
-        [ ("first", true); ("second", false) ]
-        ~f:(fun (ord, first) ->
-          let v = Row.get_var ~name:"v" () in
-          let a1 = Row.Concat [ rgb 2; Row.Var v ] and a2 = Row.Concat [ xyz 3; Row.Var v ] in
-          let cs =
-            if first then [ dim_size a1 6; dim_size a2 7 ] else [ dim_size a2 7; dim_size a1 6 ]
-          in
-          let pending, env = run_stages cs in
-          p
-            ("2_rgb^v = 6 and 3_xyz^v = 7 (" ^ ord ^ "): v = 4_default, axes 6_rgb and 7_xyz")
-            (no_pending pending && has_dim env v "4_default" && has_axis env a1 "6_rgb"
-           && has_axis env a2 "7_xyz");
-
-          let v = Row.get_var ~name:"v" () in
-          let a1 = valid_window ~kernel:(rgb 3) (Row.Var v)
-          and a2 = Row.Concat [ xyz 2; Row.Var v ] in
-          let cs =
-            if first then [ dim_size a1 6; dim_size a2 6 ] else [ dim_size a2 6; dim_size a1 6 ]
-          in
-          let pending, env = run_stages cs in
-          p
-            ("v<+3_rgb = 6 and 2_xyz^v = 6 (" ^ ord ^ "): v = 4_default, axes 6_rgb and 6_xyz")
-            (no_pending pending && has_dim env v "4_default" && has_axis env a1 "6_rgb"
-           && has_axis env a2 "6_xyz")))
+            (rgb 3) "3_rgb"))
 
 (* --- 3. Negative controls and out-of-boundary refusals --- *)
 let () =
@@ -391,6 +364,31 @@ let () =
         ~substring:"numerically inconsistent" ~op1:"rgb=4" ~op2:"2" (fun () ->
           let k = Row.get_var ~name:"k" () in
           ignore (run_stages [ dim_size (valid_window ~kernel:(Row.Var k) (rgb 4)) 2 ] : _ * _));
+
+      (* Confirm-5 controls: when the candidate variable also appears in another held Dim_size (such
+         as an open-kernel window x<+k = 3 or 4), the fallback stays off and keeps origin/master's
+         refusal in both arrival orders. *)
+      List.iter [ 3; 4 ] ~f:(fun target ->
+          List.iter
+            [ ("named first", true); ("window first", false) ]
+            ~f:(fun (ord, named_first) ->
+              check_refused
+                (Printf.sprintf "shared held size 2_rgb^x = 7 and x<+k = %d (%s) refused" target ord)
+                ~substring:"concat: conflicting dimension bases" ~op1:"rgb=2" ~op2:"7" (fun () ->
+                  let x = Row.get_var ~name:"x" () and k = Row.get_var ~name:"k" () in
+                  let c_named = dim_size (Row.Concat [ rgb 2; Row.Var x ]) 7
+                  and c_win = dim_size (valid_window ~kernel:(Row.Var k) (Row.Var x)) target in
+                  let cs = if named_first then [ c_named; c_win ] else [ c_win; c_named ] in
+                  ignore (run_stages cs : _ * _));
+              check_refused
+                (Printf.sprintf "shared held size 4_rgb<+x = 8 and x<+k = %d (%s) refused" target
+                   ord) ~substring:"convolution: conflicting dimension bases" ~op1:"rgb=4" ~op2:"8"
+                (fun () ->
+                  let x = Row.get_var ~name:"x" () and k = Row.get_var ~name:"k" () in
+                  let c_named = dim_size (valid_window ~kernel:(Row.Var x) (rgb 4)) 8
+                  and c_win = dim_size (valid_window ~kernel:(Row.Var k) (Row.Var x)) target in
+                  let cs = if named_first then [ c_named; c_win ] else [ c_win; c_named ] in
+                  ignore (run_stages cs : _ * _))));
 
       (* Conflicting bases refused. *)
       check_refused "2_rgb^3_xyz^i = 7 refused" ~substring:"concat: conflicting dimension bases"
