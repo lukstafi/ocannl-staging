@@ -173,6 +173,8 @@ def search(store, caps, *, endpoints=False):
 
 
 def check():
+    if not __debug__:
+        raise SystemExit("differential checks require Python assertions")
     # Compare against exhaustive placements. Keep flat values and actual
     # reads, so a swapped alignment is caught even on repeated extents.
     x, y = Row(hole="x"), Row(hole="y")
