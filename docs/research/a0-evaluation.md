@@ -1,4 +1,4 @@
-# A0 · Closing a shared attention graph in OCANNL
+# A0 - Closing a shared attention graph in OCANNL
 
 The [executable](../../test/operations/attention_inference.ml) builds
 the two contractions in [Figure 1 of the workshop manuscript](../ocannl_workshop_article_human.md)
