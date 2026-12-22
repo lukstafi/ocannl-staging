@@ -50,7 +50,7 @@ let at site f = try f () with Row.Shape_error (msg, trace) -> raise (Rejected (s
 
 type finish = Through_projection | Add of int list option
 
-let block ?exp_view ?output_view ?(finish = Add None) ~full x source =
+let block ?(preserve_value = false) ?exp_view ?output_view ?(finish = Add None) ~full x source =
   let w_q = TDSL.param "w_q" () in
   let w_k = TDSL.param "w_k" () in
   let w_v = TDSL.param "w_v" () in
@@ -58,6 +58,7 @@ let block ?exp_view ?output_view ?(finish = Add None) ~full x source =
   let%op q = w_q * x in
   let%op k = w_k * x in
   let%op v = w_v * source in
+  if preserve_value then Shape.infer_equal_batch source.Tensor.shape v.Tensor.shape;
   let%op scores = q +* k " ... s | h d; ... t | h d => ... s | t -> h" [ "h"; "d" ] in
   pin h 2;
   pin d 4;
@@ -338,3 +339,34 @@ let () =
       witness "prepend" ~weights:[ 7; 3; 2; 3 ] ~result ~marker:0
         (modified ~exp_view:"bt|... -> ... => ~bt|... -> ..." ~output_view:"butr|... => ~butr|..."
            ~finish:(Add (Some result)) [ 7; 3 ]))
+
+(* The diagnostic can also suggest an explicit change to the shared input. This is a different graph
+   from the unannotated witnesses above. Check that the proposed view works in production without
+   supplying a residual shape, a projection view or a choice inside softmax. *)
+let () =
+  Verdict.case "A0 shared input marker suggestions" (fun () ->
+      let trial ~preserve_value spec batch =
+        Tensor.unsafe_reinitialize ();
+        let x = TDSL.einsum1 spec (input [ 2; 3 ]) () in
+        let y, ports = block ~preserve_value ~full:true x (input batch) in
+        let dims = Shape.to_dims y.Tensor.shape in
+        (dims, batch_of ports "v")
+      in
+      let insert = "bs|... => b~s|..." in
+      let source = [ 2; 5; 3 ] in
+      let dims, v = trial ~preserve_value:true insert source in
+      p "shared b~s keeps one sequence axis and preserves V"
+        (Array.equal Int.equal dims [| 2; 5; 3; 8 |] && same_axes v source);
+      let dims, _ = trial ~preserve_value:false "bs|... => ~bs|..." source in
+      p "shared ~bs repeats the original batch" (Array.equal Int.equal dims [| 2; 5; 3; 2; 3; 8 |]);
+      let dims, v = trial ~preserve_value:false insert [ 2; 4 ] in
+      p "shared b~s alone can turn a length mismatch into a new axis"
+        (Array.equal Int.equal dims [| 2; 4; 3; 8 |] && same_axes v [ 2; 4; 3 ]);
+      let trace =
+        match trial ~preserve_value:true insert [ 2; 4 ] with
+        | exception (Row.Shape_error (_, trace) | Rejected (_, _, trace)) -> trace
+        | _ -> []
+      in
+      p_exists "preserving V exposes the length mismatch" trace ~f:(function
+        | Row.Dim_mismatch [ Row.Dim x; Row.Dim y ] -> (x.d = 3 && y.d = 4) || (x.d = 4 && y.d = 3)
+        | _ -> false))

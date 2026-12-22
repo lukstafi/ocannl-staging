@@ -29,7 +29,7 @@ def parse_row(text):
     return Row(axes[:k], None, axes[k:])
 
 
-def read(lines):
+def read_ports(lines):
     cases = {}
     for line in lines:
         if not line.startswith("A0_PORT\t"):
@@ -39,6 +39,11 @@ def read(lines):
         if name in group:
             raise ValueError(f"duplicate {variant} rank {rank} tensor {name}")
         group[name] = tuple(map(parse_row, (batch, inp, out)))
+    return cases
+
+
+def read(lines):
+    cases = read_ports(lines)
     expected = {(v, r) for r in BATCHES for v in ("raw", "softmax")}
     expected.update((v, 2) for v in SOURCES)
     if cases.keys() != expected:
@@ -46,7 +51,7 @@ def read(lines):
     return cases
 
 
-def check(variant, rank, ports):
+def observed(variant, rank, ports):
     full = variant != "raw"
     batch = BATCHES[rank]
     source = SOURCES.get(variant)
@@ -59,7 +64,6 @@ def check(variant, rank, ports):
     # Fold each identity view back into the producer. Only the batch
     # marker may change. The original store has no identity nodes, no
     # explicit residual batch and no annotation on V's batch.
-    observations = 3 * len(ports)
     ports = dict(ports)
     originals = {}
     if source is not None:
@@ -96,6 +100,12 @@ def check(variant, rank, ports):
     for key, before in originals.items():
         if recover(store, {**visible, key: before}) is not None:
             raise ValueError(f"{variant}: replay still succeeds without {key}'s marker change")
+    return store, visible, answer, originals
+
+
+def check(variant, rank, ports):
+    observations = 3 * len(ports)
+    store, visible, answer, originals = observed(variant, rank, ports)
     # Keep all widths fixed and corrupt only the basis of the query's
     # head axis. The score specification pins this axis to default 2.
     q = visible["0.q.o"]

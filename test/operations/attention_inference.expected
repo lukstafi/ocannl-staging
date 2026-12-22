@@ -78,3 +78,7 @@ extend projection view has the chosen split: true
 prepend closes to the specified residual: true
 prepend V, weights and context agree on the batch: true
 prepend projection view has the chosen split: true
+shared b~s keeps one sequence axis and preserves V: true
+shared ~bs repeats the original batch: true
+shared b~s alone can turn a length mismatch into a new axis: true
+preserving V exposes the length mismatch: true
