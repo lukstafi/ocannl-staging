@@ -104,6 +104,10 @@ only occurs in flat equations, so the split of a label is immaterial. -/
 def Endpoints (t : Assignment) : Prop :=
   ∀ v, v ≤ residual → ∀ p, Contiguous.Endpoint (t v p)
 
+/-- Preserve the flat word, leaving the two markers independent. -/
+def PreservesValueBatch (t : Assignment) : Prop :=
+  (t value batch).flat = (t source batch).flat
+
 def rank (t : Assignment) := (t weights batch).flat.length
 
 /-! ## Lower bounds on arbitrary solutions -/
@@ -113,7 +117,8 @@ variable {k : Nat} {t : Assignment}
 /-- The last labels of the value and weight batches need not agree. -/
 private theorem contextWords (ok : Solution k t) :
     ∃ (p rest : Axes) (s u : Option Atom),
-      (t weights batch).flat = p ++ [s] ∧ p ++ [u] = S k ++ rest := by
+      (t weights batch).flat = p ++ [s] ∧
+      (t value batch).flat = S k ++ rest ∧ p ++ [u] = S k ++ rest := by
   obtain ⟨_, comp⟩ := ok.2 (.compose value wv source) (by simp [graph])
   have src := comp.2.2.1
   rw [ok.1.second] at src
@@ -121,16 +126,26 @@ private theorem contextWords (ok : Solution k t) :
   obtain ⟨ℓ, spec⟩ := ok.2 contextOp (by simp [graph])
   have w := spec.2 (weights, th) (by simp) batch
   have v := spec.2 (value, hd 1) (by simp) batch
-  exact ⟨(ℓ.row 0).flat, rest, ℓ.dim 0, ℓ.dim 1, w.symm, v.trans eq⟩
+  exact ⟨(ℓ.row 0).flat, rest, ℓ.dim 0, ℓ.dim 1, w.symm, eq, v.trans eq⟩
 
 /-- The literal source and the context spec suffice, without any
 alignment restriction on inferred tensors. -/
 theorem lower (ok : Solution k t) : k + 2 + 1 ≤ rank t := by
-  obtain ⟨p, rest, s, u, w, v⟩ := contextWords ok
+  obtain ⟨p, rest, s, u, w, _, v⟩ := contextWords ok
   have lens := congrArg List.length v
   simp [S] at lens
   simp [rank, w]
   omega
+
+/-- V must start with the entire source batch. Its rank is the weight
+rank, even though the context contraction gives their last axes
+different labels. Equality with the source is exactly minimum rank. -/
+theorem preservesValueBatch_iff (ok : Solution k t) :
+    PreservesValueBatch t ↔ rank t = k + 2 + 1 := by
+  obtain ⟨p, rest, s, u, w, eq, v⟩ := contextWords ok
+  have len : rank t = (S k ++ rest).length := by simp [rank, w, ← v]
+  rw [PreservesValueBatch, len, eq, ok.1.second]
+  simp [tensor, Row.flat, S]
 
 private theorem queryBlock (ok : Solution k t) (ends : Endpoints t) :
     X k <:+: (t weights batch).flat := by
@@ -186,7 +201,7 @@ extension, only a single free coordinate remains after the fixed part.
 No equality between the final sequence labels is needed. -/
 theorem endpointLower (ok : Solution k t) (ends : Endpoints t) :
     2 * (k + 2) + 1 ≤ rank t := by
-  obtain ⟨p, rest, s, u, w, v⟩ := contextWords ok
+  obtain ⟨p, rest, s, u, w, _, v⟩ := contextWords ok
   have block := queryBlock ok ends
   rw [w] at block
   rcases List.eq_nil_or_concat rest with rfl | ⟨r, last, rfl⟩
@@ -204,6 +219,7 @@ theorem endpointLower (ok : Solution k t) (ends : Endpoints t) :
     omega
 
 #print axioms lower
+#print axioms preservesValueBatch_iff
 #print axioms endpointLower
 
 end Shape.Attention
