@@ -1,4 +1,4 @@
-# A0 · Closing a shared attention graph in OCANNL
+# A0 - Closing a shared attention graph in OCANNL
 
 The [executable](../../test/operations/attention_inference.ml) builds
 the two contractions in [Figure 1 of the workshop manuscript](../ocannl_workshop_article_human.md)
@@ -172,6 +172,85 @@ the additional nodes or the annotation on the residual. Restoring any
 one producer's previous split, with all other ports fixed, makes recovery
 fail. This establishes the gap between existence and the inference
 policy for these graphs. It makes no claim of numerical equivalence.
+
+## Diagnose a refusal
+
+The [offline diagnostic](a0_diagnose.py) reads the log from
+[Reproduce](#reproduce). It leaves the compiler's acceptance policy alone.
+Pass the same log to each command.
+
+```sh
+python3 -B docs/research/a0_diagnose.py "$log" --max-rank 4 --preserve-value
+python3 -B docs/research/a0_diagnose.py "$log" --max-rank 3 --preserve-value --try-views
+python3 -B docs/research/a0_diagnose.py "$log" --max-rank 7 --endpoints
+python3 -B docs/research/a0_diagnose.py "$log" --max-rank 3 --case extend --try-views
+```
+
+The first command starts from the refusal at the residual. The solver
+had no chance to retry at closure. Search finds the following reads,
+with indices local to each result and `~` denoting the operand marker.
+
+```text
+attn reads exp_vals[2,~,3] at (i0,i2)
+attn reads sum[2,~,3] at (i0,i2)
+residual reads x[2,3,~] at (i0,i1)
+residual reads projected[2,~,5,3] at (i0,i2,i3)
+```
+
+The residual has batch [2,3,5,3]. Its two sequence positions vary
+independently. The second command asks whether all batch rows fit in
+rank three. With the original declarations the answer is no.
+`--try-views` separately explores changed programs. An explicit
+`bs|... => b~s|...` view of x shared by Q, K and the skip gives
+[2,5,3]. Both summands now read the same sequence coordinate.
+`--preserve-value` adds one flat equation between V and its source,
+leaving V's marker free.
+
+The third command allows V to grow and restricts inferred markers to
+the endpoints. The weights reach [2,5,3,2,3] and the residual reaches
+[2,3,2,5,3,2,3]. The fourth illustrates why the diagnostic never
+applies a suggestion. With source [2,4], the same `b~s` view allows
+a new batch axis of width 4. Preserving V blocks that interpretation.
+The OCaml test runs these input views directly. Even after a view is
+chosen, a model witness need not be the assignment the compiler picks.
+
+### Search boundary
+
+* `--case insert`, `extend` and `prepend` select the three separate
+  sources. `--raw` selects the graph without softmax. The tool requires
+  the corresponding `A0_REFUSAL` line and rank-two baseline ports.
+  It reconstructs the [hand translation](a0_coverage.py) of one forward
+  block. It fixes the input and output **rows** and scalar scale batch
+  from the working baseline, with flat equations. It never imports an
+  intermediate batch assignment from a successful repair.
+* The [search engine](a0_search.py) propagates rank inequalities both
+  ways under caller-supplied caps. It tries shared ranks and splits,
+  pruning conflicts on the already ranked comparisons. A split can
+  affect reads only where the operand broadcasts across a positive
+  rank gap. At each split the greatest scalar solution supplies a
+  representative. Every candidate must replay. The diagnostic also
+  reconstructs the local labels from the candidate's visible ports.
+* The command prints the first witness. It makes no optimality or
+  uniqueness claim. `bounded-unsat` excludes assignments only under
+  the stated cap and restrictions. In the engine API an unbounded
+  hole is tried at its rank floor and an inconclusive miss is
+  `unknown`. The search is exponential in the worst case.
+* The view experiment changes the declared split seen by downstream
+  consumers. It does not replay that choice against the original
+  declaration. Reads describe row alignment in the forward model.
+  The experiment checks neither generated kernel indices nor gradients.
+
+Run the differential checks against exhaustive bounded placements
+and compare discovered assignments with the independent OCaml controls.
+
+```sh
+python3 -B docs/research/a0_search.py
+python3 -B docs/research/a0_diagnose.py "$log" --check
+```
+
+The latter checks all visible flat rows and every comparison's
+operand reads after folding the successful views back into their
+producers. In particular, a matching residual size would be insufficient.
 
 ## What the compiler carries into closure
 
