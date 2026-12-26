@@ -2480,39 +2480,39 @@ let copy_source_authorized src (tn : Tn.t) : bool =
   intrinsic || Set.mem src.host_authorized tn
   || Tn.Placements.is_observed_lineage (placements src) tn
 
+let raw_observability ctx (tn : Tn.t) : observability =
+  (* A copying slice with a buffer follows the usual storage and liveness checks. *)
+  match Tn.slice_of tn with
+  | Some (parent, _)
+    when Option.is_some (Tn.Placements.alias_of_open (placements ctx) tn) || not (mem ctx tn) ->
+      Slice_view parent
+  | Some _ | None -> (
+      let replay () =
+        match walk_virtual ctx tn with
+        | W_ok -> Recomputable
+        | W_local path -> Unobservable_local path
+        | W_aliased path -> Unobservable_aliased path
+        | W_merge path -> Unobservable_merge path
+        | W_launch (path, syms) -> Launch_bound (path, syms)
+        | W_missing leaves -> Needs_context (Set.to_list leaves)
+      in
+      match Tn.Placements.get (placements ctx) tn with
+      | Some (Tn.Local, _) -> Unobservable_local [ tn ]
+      | Some (Tn.Virtual, _) when has_authoritative_host_init tn -> Host_init
+      | Some (Tn.Virtual, _) ->
+          (* A host upload can allocate a buffer that the virtual producer never writes. *)
+          if inherits_computation ctx tn then replay () else Not_computed
+      | _ when aliased ctx tn -> Unobservable_aliased [ tn ]
+      | _ when mem ctx tn -> Stored
+      | _ when Ir.Host_inits.mem tn -> Host_init
+      | Some (Tn.Effectively_constant, _) when inherits_computation ctx tn -> replay ()
+      | Some (Tn.On_device, _) -> Needs_context [ tn ]
+      | Some ((Tn.Effectively_constant | Tn.Never_virtual), _) | None -> Not_computed)
+
 let observability ctx (tn : Tn.t) : observability =
   check_live ~fn:"observability" ctx;
   check_node_valid tn;
-  let raw_observability () =
-    (* A copying slice with a buffer follows the usual storage and liveness checks. *)
-    match Tn.slice_of tn with
-    | Some (parent, _)
-      when Option.is_some (Tn.Placements.alias_of_open (placements ctx) tn) || not (mem ctx tn) ->
-        Slice_view parent
-    | Some _ | None -> (
-        let replay () =
-          match walk_virtual ctx tn with
-          | W_ok -> Recomputable
-          | W_local path -> Unobservable_local path
-          | W_aliased path -> Unobservable_aliased path
-          | W_merge path -> Unobservable_merge path
-          | W_launch (path, syms) -> Launch_bound (path, syms)
-          | W_missing leaves -> Needs_context (Set.to_list leaves)
-        in
-        match Tn.Placements.get (placements ctx) tn with
-        | Some (Tn.Local, _) -> Unobservable_local [ tn ]
-        | Some (Tn.Virtual, _) when has_authoritative_host_init tn -> Host_init
-        | Some (Tn.Virtual, _) ->
-            (* A host upload can allocate a buffer that the virtual producer never writes. *)
-            if inherits_computation ctx tn then replay () else Not_computed
-        | _ when aliased ctx tn -> Unobservable_aliased [ tn ]
-        | _ when mem ctx tn -> Stored
-        | _ when Ir.Host_inits.mem tn -> Host_init
-        | Some (Tn.Effectively_constant, _) when inherits_computation ctx tn -> replay ()
-        | Some (Tn.On_device, _) -> Needs_context [ tn ]
-        | Some ((Tn.Effectively_constant | Tn.Never_virtual), _) | None -> Not_computed)
-  in
-  match raw_observability () with
+  match raw_observability ctx tn with
   | (Stored | Recomputable) as obs ->
       if strict_observation_requests () && not (copy_source_authorized ctx tn) then Not_observed
       else obs
@@ -3070,18 +3070,11 @@ let read_device_buffer_to_host ctx tn =
          "Context.to_host: internal error: no transfer for %a, which has a buffer" Tn.Debug_name.pp
          (Tn.debug_name tn))
 
-(** Transfers [tn]'s value into a fresh host [Ndarray] and returns it: its device buffer, its
-    host-init data, or its recomputation ({!observability}); refuses with the reason otherwise. *)
-let to_host ctx (tn : Tn.t) : Nd.t =
-  check_live ~fn:"to_host" ctx;
-  check_node_valid tn;
-  check_not_poisoned ctx;
+let to_host_with_obs ~fn ctx (tn : Tn.t) (obs : observability) : Nd.t =
   let refuse reason =
     raise
-    @@ Utils.User_error
-         (Printf.sprintf "Context.to_host: %s (backend %s)" reason (backend_name ctx))
+    @@ Utils.User_error (Printf.sprintf "Context.%s: %s (backend %s)" fn reason (backend_name ctx))
   in
-  let obs = observability ctx tn in
   match obs with
   | Stored -> read_device_buffer_to_host ctx tn
   | Host_init ->
@@ -3095,7 +3088,7 @@ let to_host ctx (tn : Tn.t) : Nd.t =
       (* A [Local] node's own buffer, if the context has one at all, holds only what a host write
          put there, and its host-init data predates every run -- neither is what the routines
          computed. *)
-      refuse_local ~fn:"to_host" ctx tn (Option.value_exn ~here:[%here] (local_placement ctx tn))
+      refuse_local ~fn ctx tn (Option.value_exn ~here:[%here] (local_placement ctx tn))
   | Needs_context _ | Not_computed ->
       refuse
         (Stdlib.Format.asprintf "node %a is not present in context: %s" Tn.Debug_name.pp
@@ -3104,6 +3097,20 @@ let to_host ctx (tn : Tn.t) : Nd.t =
   | Unobservable_local _ | Unobservable_aliased _ | Unobservable_merge _ | Launch_bound _
   | Slice_view _ | Not_observed ->
       refuse (Option.value_exn ~here:[%here] (explain_observability ctx tn obs))
+
+(** Transfers [tn]'s value into a fresh host [Ndarray] and returns it: its device buffer, its
+    host-init data, or its recomputation ({!observability}); refuses with the reason otherwise. *)
+let to_host ctx (tn : Tn.t) : Nd.t =
+  check_live ~fn:"to_host" ctx;
+  check_node_valid tn;
+  check_not_poisoned ctx;
+  to_host_with_obs ~fn:"to_host" ctx tn (observability ctx tn)
+
+let snapshot_for_autotune ctx (tn : Tn.t) : Nd.t =
+  check_live ~fn:"snapshot_for_autotune" ctx;
+  check_node_valid tn;
+  check_not_poisoned ctx;
+  to_host_with_obs ~fn:"snapshot_for_autotune" ctx tn (raw_observability ctx tn)
 
 (** {!to_host} over several nodes, all [Recomputable] ones through one shared throwaway routine
     (gh-ocannl-1737). Every node is classified before anything is read or compiled: the first one
@@ -3301,6 +3308,11 @@ let from_host ctx (tn : Tn.t) (nd : Nd.t) : t =
   check_live ~fn:"from_host" ctx;
   check_host_write_lasts ~fn:"from_host" ctx tn;
   upload ctx tn nd
+
+let restore_for_autotune ctx (tn : Tn.t) (nd : Nd.t) : t =
+  check_live ~fn:"restore_for_autotune" ctx;
+  check_host_write_lasts ~fn:"restore_for_autotune" ctx tn;
+  upload ~authorize:false ctx tn nd
 
 (* A same-backend merge transfer reads the source node immediately. If that source context was
    obtained by compiling a writer but the writer has not run, device synchronization has no event to

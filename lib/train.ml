@@ -784,9 +784,10 @@ let%track7_sexp to_routine (ctx : Context.t) ?(output_cd_file = false) ?(request
   let caller = "Train.to_routine" in
   let name = routine_name ~caller comp in
   if output_cd_file then dump_cd_file ~caller ~name bindings comp;
-  (* Materialize and observe the guessed output nodes via per-comp requests so they persist across
-     calls and are inspectable on demand via the context (gh-ocannl-333, ahrefs/ocannl#1000). *)
-  let comp = Asgns.with_requests (guess_requests comp @ requests) comp in
+  (* Merge caller requests first so [guess_requests] sees any caller [Require_virtual] passed
+     through [~requests] identically to [Assignments.with_requests] (ahrefs/ocannl#1000). *)
+  let comp = Asgns.with_requests requests comp in
+  let comp = Asgns.with_requests (guess_requests comp) comp in
   (* gh-ocannl-498: budget planning goes AFTER the output-materialization requests above (those
      nodes must not be flip candidates) and BEFORE the compile whose placements it steers. Off by
      default: with no budget this is the identity and the compile below is unchanged. *)

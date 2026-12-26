@@ -20,3 +20,5 @@ strict raw split: virtual param grad reads back exact sxin: true
 zero-first: gradient after 1 of 2 accum steps equals 0.5 * zxin: true
 zero-first: gradient is Stored under strict mode: true
 zero-first: accumulated gradient after 2 steps equals zxin: true
+strict backprop-only: inert parameter grad carries Observe from assemble_backprop: true
+strict backprop-only: parameter grad equals bxin: true

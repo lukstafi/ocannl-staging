@@ -167,7 +167,30 @@ let strict_grads_and_zero_first () =
       Verdict.p "zero-first: gradient is Stored under strict mode"
         (match Context.observability ctx gz with Context.Stored -> true | _ -> false);
       Verdict.p_close "zero-first: accumulated gradient after 2 steps equals zxin"
-        (Context.get_values ctx gz) [| 4.; 5. |] ~tol:(fun _ -> 1e-6))
+        (Context.get_values ctx gz) [| 4.; 5. |] ~tol:(fun _ -> 1e-6);
+      (* 5c. Compiling diff.backprop alone (without zero_grads) still carries the inert parameter
+         gradient's Observe request merged by Tensor.assemble_backprop. *)
+      Tensor.unsafe_reinitialize ();
+      let%op lb = { bp = [ 2.; 3. ] } *. { bxin = [ 4.; 5. ] } in
+      let bp = param_by_label lb "bp" in
+      let gbp = grad_of bp in
+      let ldiff = Option.value_exn lb.Tensor.diff in
+      let bprop_only = Asgns.sequence [ [%cd lb.grad =: 1.]; ldiff.Tensor.backprop ] in
+      let ctx0 = Train.init_params (Context.auto ()) IDX.empty lb in
+      let z_no_obs =
+        Asgns.with_requests
+          [ (gbp, Tn.Materialize) ]
+          (Asgns.For_tests.without_requests (Tn.equal gbp) (Train.zero_params_grads lb))
+      in
+      let ctx0, zr = Context.compile ~name:"og_bprop_zero" ctx0 z_no_obs IDX.empty in
+      let ctx0 = Context.run ctx0 zr in
+      let ctx, br = Context.compile ~name:"og_bprop_only" ctx0 bprop_only IDX.empty in
+      let ctx = Context.run ctx br in
+      Verdict.p "strict backprop-only: inert parameter grad carries Observe from assemble_backprop"
+        (Tn.Placements.is_observed_lineage (Context.placements ctx) gbp
+        && match Context.observability ctx gbp with Context.Stored -> true | _ -> false);
+      Verdict.p_close "strict backprop-only: parameter grad equals bxin"
+        (Context.get_values ctx gbp) [| 4.; 5. |] ~tol:(fun _ -> 1e-6))
 
 let () =
   fused ();

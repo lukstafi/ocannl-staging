@@ -43,6 +43,8 @@ strict: sibling isolation in both compile orders: true
 strict: legacy Tnode.set_observable before or after compile does not authorize reads: true
 strict: read-only compile with Observe does not retroactively authorize sy: true
 strict: empty Noop compile with Observe does not retroactively authorize sy: true
+strict: a dead-loop write with Observe does not authorize an existing unobserved buffer: true
+strict: snapshot_for_autotune reads and restore_for_autotune restores without granting readback: true
 strict_observation_requests is execution-neutral for authorized programs: true
 the replay reads self's source: true
 a sibling setter's read and launch symbol are not the replay's: true

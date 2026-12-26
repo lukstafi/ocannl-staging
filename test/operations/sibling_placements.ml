@@ -612,4 +612,63 @@ let () =
       Tn.equal cand.fc_tn smid.Tensor.value);
   p_none "Y1f: compute_flip_candidates excludes a node requested Require_virtual"
     opt_rv.LL.flip_candidates ~f:(fun (cand : LL.flip_candidate) ->
-      Tn.equal cand.fc_tn smid.Tensor.value)
+      Tn.equal cand.fc_tn smid.Tensor.value);
+  (* Local review fixes: 1. Explicit lineage decide_inline persists across seal when the node seals
+     Virtual, while a per-comp Inline request does not leak across seals. 2. Train.to_routine
+     ~requests:[(out, Require_virtual)] matches Assignments.with_requests. 3. Observe on a pre-seal
+     declared Local node is refused unless paired with Materialize. *)
+  let plc_virt_pref =
+    Tn.Placements.set_soft_preference Tn.Placements.empty req_node Tn.Pref_inline
+  in
+  let plc_virt_sealed =
+    let nodes = Set.singleton (module Tn) req_node in
+    let o = ok_exn (Tn.Placements.propose plc_virt_pref req_node Tn.Virtual prov_a) in
+    Tn.Placements.seal o ~nodes ~writers:nodes ~provenance:prov_b
+  in
+  let plc_dev_sealed =
+    let nodes = Set.singleton (module Tn) req_node in
+    let o = ok_exn (Tn.Placements.propose plc_virt_pref req_node Tn.On_device prov_a) in
+    Tn.Placements.seal o ~nodes ~writers:nodes ~provenance:prov_b
+  in
+  let plc_comp_pref =
+    ok_exn (Tn.Placements.apply_requests Tn.Placements.empty ~requests:[ (req_node, Tn.Inline) ] ())
+  in
+  let plc_comp_sealed =
+    let nodes = Set.singleton (module Tn) req_node in
+    let o = ok_exn (Tn.Placements.propose plc_comp_pref req_node Tn.Virtual prov_a) in
+    Tn.Placements.seal o ~nodes ~writers:nodes ~provenance:prov_b
+  in
+  p "Y1f: explicit lineage inline preference survives seal for Virtual and drops for On_device"
+    (Tn.Placements.is_inline_preferred (Tn.Placements.start plc_virt_sealed) req_node
+    && not (Tn.Placements.is_inline_preferred (Tn.Placements.start plc_dev_sealed) req_node));
+  p "Y1f: per-comp Inline request steers the current compile without leaking across seals"
+    (Tn.Placements.is_inline_preferred plc_comp_pref req_node
+    && not (Tn.Placements.is_inline_preferred (Tn.Placements.start plc_comp_sealed) req_node));
+  let%op tr_out = sx + 5 in
+  let tr_comp =
+    let c = Tensor.consume_forward_code tr_out in
+    { c with asgns = Asgns.Block_comment ("y1f_tr_rv", c.asgns) }
+  in
+  let tr_ctx, _ =
+    Ocannl.Train.to_routine root Idx.Empty
+      ~requests:[ (tr_out.Tensor.value, Tn.Require_virtual) ]
+      tr_comp
+  in
+  p "Y1f: Train.to_routine ~requests:[(out, Require_virtual)] suppresses guessed Materialize"
+    (Tn.Placements.known_virtual (Context.placements tr_ctx) tr_out.Tensor.value);
+  let decl_loc = mk ~dims:[| n |] "y1f_decl_local" in
+  Tn.update_memory_mode decl_loc Tn.Local prov_a;
+  p "Y1f: Observe alone on a pre-seal declared Local node is refused"
+    (match
+       Tn.Placements.apply_requests Tn.Placements.empty ~requests:[ (decl_loc, Tn.Observe) ] ()
+     with
+    | Error (Tn.Placements.Observable_cannot_be_local _) -> true
+    | _ -> false);
+  p "Y1f: Observe + Materialize on a pre-seal declared Local node promotes it to On_device"
+    (match
+       Tn.Placements.apply_requests Tn.Placements.empty
+         ~requests:[ (decl_loc, Tn.Observe); (decl_loc, Tn.Materialize) ]
+         ()
+     with
+    | Ok o -> Option.equal Tn.equal_decision (Tn.Placements.peek o decl_loc) (Some Tn.On_device)
+    | Error _ -> false)

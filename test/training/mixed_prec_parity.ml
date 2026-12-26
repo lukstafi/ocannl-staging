@@ -112,8 +112,18 @@ let run_scaled base_ctx ~input_l ~build ~prepare ~w_vals ~scaler =
   let loss, y = build_leg ~input_l ~build ~prepare in
   let checksum, grad_comp = MP.scaled_grad_update scaler loss in
   let sgd_comp = MP.scaled_sgd_update scaler ~learning_rate:(learning_rate ()) loss in
-  let ctx = Train.init_params base_ctx IDX.empty loss in
-  let ctx, grad_routine = Train.to_routine ctx IDX.empty grad_comp in
+  let init_ctx = Train.init_params base_ctx IDX.empty loss in
+  (* Raw Context.compile (no Train.to_routine output guessing) verifies scaled_grad_update itself
+     requests Materialize on every trainable parameter gradient. *)
+  let raw_grad_ctx, _ =
+    Context.compile ~name:("mp_raw_scaled_" ^ input_l) init_ctx grad_comp IDX.empty
+  in
+  let raw_grads_stored =
+    List.map
+      (Set.to_list (Train.trainable_params loss))
+      ~f:(fun p -> Context.mem raw_grad_ctx (Option.value_exn p.Tensor.diff).Tensor.grad)
+  in
+  let ctx, grad_routine = Train.to_routine init_ctx IDX.empty grad_comp in
   let ctx, sgd_routine = Train.to_routine ctx IDX.empty sgd_comp in
   let ctx = copy_weights ctx loss w_vals in
   let losses = ref [] and stepped = ref [] and scales = ref [] in
@@ -127,7 +137,7 @@ let run_scaled base_ctx ~input_l ~build ~prepare ~w_vals ~scaler =
         ctx)
       ctx
   in
-  (ctx, loss, y, Array.of_list_rev !losses, List.rev !stepped, List.rev !scales)
+  (ctx, loss, y, Array.of_list_rev !losses, List.rev !stepped, List.rev !scales, raw_grads_stored)
 
 let max_abs_diff a b =
   Array.foldi a ~init:0. ~f:(fun i acc va -> Float.max acc (Float.abs (va -. b.(i))))
@@ -189,7 +199,7 @@ let () =
       loss
   in
   let scaler_c = MP.Loss_scaler.create ~init_scale:8. ~growth_interval:100 () in
-  let _ctx_c, loss_c, _y_c, losses_c, stepped_c, _scales_c =
+  let _ctx_c, loss_c, _y_c, losses_c, stepped_c, _scales_c, _raw_stored_c =
     run_scaled base_ctx ~input_l:"xc" ~build:build_f16 ~prepare:prepare_f16 ~w_vals ~scaler:scaler_c
   in
   let w1_c = find_param loss_c "w1" in
@@ -211,9 +221,11 @@ let () =
     MP.Loss_scaler.create ~init_scale:65536. ~growth_interval:3 ~growth_factor:2.
       ~backoff_factor:0.5 ()
   in
-  let _ctx_d, _loss_d, _y_d, losses_d, stepped_d, scales_d =
+  let _ctx_d, _loss_d, _y_d, losses_d, stepped_d, scales_d, raw_grads_stored_d =
     run_scaled base_ctx ~input_l:"xd" ~build:build_f16 ~prepare:prepare_f16 ~w_vals ~scaler:scaler_d
   in
+  Verdict.p_all "dynamic leg scaled_grad_update materializes every trainable param gradient"
+    raw_grads_stored_d ~f:Fn.id;
   Stdio.printf "dynamic leg stepped flags: %s\n"
     (String.concat ~sep:" " (List.map stepped_d ~f:(fun b -> if b then "T" else "F")));
   Stdio.printf "dynamic leg scale after each step: %s\n"
@@ -233,6 +245,11 @@ let () =
     let wflag, comp = MP.gated_scaled_update scaler ~learning_rate:(learning_rate ()) loss in
     let ctx = Train.init_params base_ctx IDX.empty loss in
     let ctx, routine = Train.to_routine ctx IDX.empty comp in
+    let gated_grads_stored =
+      List.map
+        (Set.to_list (Train.trainable_params loss))
+        ~f:(fun p -> Context.mem ctx (Option.value_exn p.Tensor.diff).Tensor.grad)
+    in
     let ctx = copy_weights ctx loss w_vals in
     let w1 = find_param loss "w1" in
     let w1_init = Context.get_values ctx w1.Tensor.value in
@@ -249,10 +266,14 @@ let () =
       let w1_now = Context.get_values !ctx w1.Tensor.value in
       w1_moved := not (Array.equal Float.equal w1_now w1_init) :: !w1_moved
     done;
-    (Array.of_list_rev !losses, List.rev !finite_flags, List.rev !scales, List.rev !w1_moved)
+    ( Array.of_list_rev !losses,
+      List.rev !finite_flags,
+      List.rev !scales,
+      List.rev !w1_moved,
+      gated_grads_stored )
   in
   let scaler_e1 = MP.Loss_scaler.create ~init_scale:8. ~growth_interval:100 () in
-  let losses_e1, finite_e1, _scales_e1, _moved_e1 =
+  let losses_e1, finite_e1, _scales_e1, _moved_e1, _stored_e1 =
     run_gated ~input_l:"xe" ~scaler:scaler_e1 ~check_interval:1
   in
   Verdict.p_all "gated leg all windows finite" finite_e1 ~f:Fn.id;
@@ -261,9 +282,11 @@ let () =
   let scaler_e2 =
     MP.Loss_scaler.create ~init_scale:65536. ~growth_interval:100 ~backoff_factor:0.5 ()
   in
-  let _losses_e2, finite_e2, scales_e2, moved_e2 =
+  let _losses_e2, finite_e2, scales_e2, moved_e2, stored_e2 =
     run_gated ~input_l:"xf" ~scaler:scaler_e2 ~check_interval:2
   in
+  Verdict.p_all "gated leg gated_scaled_update materializes every trainable param gradient"
+    stored_e2 ~f:Fn.id;
   Stdio.printf "gated overflow leg window flags: %s\n"
     (String.concat ~sep:" " (List.map finite_e2 ~f:(fun b -> if b then "T" else "F")));
   Stdio.printf "gated overflow leg scale after each step: %s\n"

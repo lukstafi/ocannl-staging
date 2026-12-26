@@ -1077,6 +1077,17 @@ val save_accumulation_history : t -> unit -> unit
     it, for the same reason. Records of routines or buffers released since the snapshot are not
     restored. *)
 
+val snapshot_for_autotune : t -> Ir.Tnode.t -> Ir.Ndarray.t
+(** Reads [tn]'s current buffer for autotuner timing-state save/restore (gh-ocannl-1621): preserves
+    all liveness, poison, alias, local and structural {!val-observability} checks while remaining
+    independent of [strict_observation_requests], so tuning a routine that writes an existing
+    unobserved computed buffer neither fails nor drifts. *)
+
+val restore_for_autotune : t -> Ir.Tnode.t -> Ir.Ndarray.t -> t
+(** Restores a buffer previously captured by {!snapshot_for_autotune}: preserves all {!from_host}
+    liveness and fetch-overwrite checks without adding [tn] to the context's host-read authorization
+    set. *)
+
 val check_runnable : t -> routine -> unit
 (** {!run}'s pre-dispatch validation on its own — poisoned lineage, uninitialized inputs,
     unsatisfied execution dependencies, out-of-range bindings — raising exactly what [run] would,

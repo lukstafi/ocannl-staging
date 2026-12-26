@@ -279,6 +279,48 @@ let () =
         && Array.equal Float.equal (Context.get_values ro_ctx reader_out.value) [| 14.; 32. |]);
       p "strict: empty Noop compile with Observe does not retroactively authorize sy"
         (match obs noop_ctx sy with Not_observed -> true | _ -> false));
+  (* --- Local review fixes: dead-loop write grants nothing; autotune snapshot/restore stays
+     independent of strict_observation_requests without manufacturing grants --- *)
+  let open Ll_test in
+  let dl_mk = node_factory ~first_id:9200 ~dims:[| 4 |] () in
+  let dl_src = dl_mk "dl_src" and dl_buf = dl_mk "dl_buf" in
+  let dl_i = sym () and dl_j = sym () in
+  let dl_prod =
+    optimize_in ~materialized:[ dl_src; dl_buf ] (Ll.empty_optimize_ctx ()) ~name:"oq_dl_prod"
+      (loop_n dl_i 4 (set dl_buf [| iter dl_i |] (add (get dl_src [| iter dl_i |]) (c 5.))))
+  in
+  let dl_ctx, dl_r = link ~ctx:(Context.cpu ()) ~name:"oq_dl_prod" dl_prod in
+  let dl_ctx = Context.set_values dl_ctx dl_src [| 1.; 2.; 3.; 4. |] in
+  let dl_ctx = Context.run dl_ctx dl_r in
+  let dl_dead_octx =
+    let placements =
+      Result.ok_or_failwith
+        (Result.map_error
+           (Tn.Placements.apply_requests (Context.placements dl_ctx)
+              ~requests:[ (dl_buf, Tn.Observe) ]
+              ())
+           ~f:(fun r -> Sexp.to_string (Tn.Placements.sexp_of_refusal r)))
+    in
+    { (Ll.empty_optimize_ctx ()) with placements }
+  in
+  let dl_dead_opt =
+    optimize_in dl_dead_octx ~name:"oq_dl_dead"
+      (loop ~from_:1 ~upto:0 dl_j (set dl_buf [| iter dl_j |] (c 99.)))
+  in
+  let dl_after, dl_dead_r = link ~ctx:dl_ctx ~name:"oq_dl_dead" dl_dead_opt in
+  let dl_after = Context.run dl_after dl_dead_r in
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      p "strict: a dead-loop write with Observe does not authorize an existing unobserved buffer"
+        (match Context.observability dl_after dl_buf with Not_observed -> true | _ -> false);
+      let snap = Context.snapshot_for_autotune dl_ctx dl_buf in
+      let restored = Context.restore_for_autotune dl_ctx dl_buf snap in
+      p
+        "strict: snapshot_for_autotune reads and restore_for_autotune restores without granting \
+         readback"
+        (Array.equal Float.equal (Ir.Ndarray.retrieve_flat_values snap) [| 6.; 7.; 8.; 9. |]
+        && match Context.observability restored dl_buf with Not_observed -> true | _ -> false));
   (* --- Execution neutrality of strict_observation_requests --- *)
   let module SC = Ir.Schedule_cache in
   let nx = TDSL.ndarray [| 1.5; 2.5 |] ~label:[ "oq_nx" ] ~output_dims:[ 2 ] () in

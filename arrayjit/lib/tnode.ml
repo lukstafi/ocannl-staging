@@ -952,11 +952,6 @@ module Request_map = struct
     let single = single_of_request req in
     Map.update m tn ~f:(function None -> single | Some prev -> merge_node tn prev single)
 
-  let set_soft m (tn : tn) (pref : soft_preference) : t =
-    Map.update m tn ~f:(function
-      | None -> { empty_nr with soft = Some pref }
-      | Some prev -> { prev with soft = Some pref })
-
   let of_list xs = List.fold xs ~init:empty ~f:(fun acc (tn, req) -> add acc tn req)
 
   let merge a b =
@@ -1025,7 +1020,9 @@ module Placements = struct
             see them, {!start} hands them to the lineage's next compile. *)
     observed : t_set;  (** Explicit producing-compile [Observe] grants for this lineage. *)
     pending_soft : soft_preference Map.M(Comp).t;
-        (** Undecided [Inline]/[Footprint] preferences for nodes outside {!field-decisions}. *)
+        (** Explicit lineage [Inline]/[Footprint] preferences for undecided or [Virtual] nodes:
+            [Virtual] does not settle how later routines serve reads (inlining vs footprint
+            scratch), so preferences persist across seals until a node seals [On_device]/[Local]. *)
   }
 
   type open_ = {
@@ -1034,6 +1031,11 @@ module Placements = struct
     proposals : (decision * provenance) Map.M(Comp).t;
     never_virtual : (provenance * nv_origin) Map.M(Comp).t;
     requests : Request_map.t;
+    lineage_soft : soft_preference Map.M(Comp).t;
+        (** Explicit lineage preferences set by {!set_soft_preference} (and inherited from
+            {!field-pending_soft}), kept separate from per-comp {!field-requests} so per-comp soft
+            preferences stay scoped to the current compile while lineage decisions survive seals for
+            undecided and [Virtual] nodes. *)
     seed_proposals : (seed_proposal * provenance) Map.M(Comp).t;
     hypothetical : bool;
   }
@@ -1050,6 +1052,7 @@ module Placements = struct
       * [ `Proposals of (Debug_name.t * (decision * provenance)) list ]
       * [ `Never_virtual of (Debug_name.t * (provenance * nv_origin)) list ]
       * [ `Requests of Request_map.t ]
+      * [ `Lineage_soft of (Debug_name.t * soft_preference) list ]
       * [ `Seeds of (Debug_name.t * (seed_proposal * provenance)) list ]
       * aliases
       * [ `Hypothetical of bool ]]
@@ -1058,6 +1061,8 @@ module Placements = struct
         `Never_virtual
           (List.map (Map.to_alist o.never_virtual) ~f:(fun (tn, p) -> (debug_name tn, p))),
         `Requests o.requests,
+        `Lineage_soft
+          (List.map (Map.to_alist o.lineage_soft) ~f:(fun (tn, p) -> (debug_name tn, p))),
         `Seeds (List.map (Map.to_alist o.seed_proposals) ~f:(fun (tn, s) -> (debug_name tn, s))),
         o.aliases,
         `Hypothetical o.hypothetical )
@@ -1113,11 +1118,6 @@ module Placements = struct
   let start (sealed : sealed) : open_ =
     let no_pending = Map.empty (module Comp) in
     let no_soft = Map.empty (module Comp) in
-    let requests =
-      Map.fold sealed.pending_soft ~init:Request_map.empty ~f:(fun ~key:tn ~data:pref acc ->
-          Request_map.add acc tn
-            (match pref with Pref_inline -> Inline | Pref_footprint -> Footprint))
-    in
     {
       inherited =
         (if Map.is_empty sealed.pending && Map.is_empty sealed.pending_soft then sealed
@@ -1125,7 +1125,8 @@ module Placements = struct
       proposals = Map.empty (module Comp);
       aliases = sealed.aliases;
       never_virtual = sealed.pending;
-      requests;
+      requests = Request_map.empty;
+      lineage_soft = sealed.pending_soft;
       seed_proposals = Map.empty (module Comp);
       hypothetical = false;
     }
@@ -1141,13 +1142,16 @@ module Placements = struct
   let is_effective_observable_open (o : open_) tn = is_observed_open o tn || is_observable tn
   let is_effective_observable_sealed (s : sealed) tn = is_observed s tn || is_observable tn
 
+  let soft_preference_of (o : open_) tn =
+    match Option.bind (Request_map.find o.requests tn) ~f:(fun nr -> nr.soft) with
+    | Some _ as pref -> pref
+    | None -> Map.find o.lineage_soft tn
+
   let is_inline_preferred (o : open_) tn =
-    Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
-        Option.equal equal_soft_preference nr.soft (Some Pref_inline))
+    Option.equal equal_soft_preference (soft_preference_of o tn) (Some Pref_inline)
 
   let is_footprint_preferred (o : open_) tn =
-    Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
-        Option.equal equal_soft_preference nr.soft (Some Pref_footprint))
+    Option.equal equal_soft_preference (soft_preference_of o tn) (Some Pref_footprint)
 
   let is_require_virtual (o : open_) tn =
     Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
@@ -1162,7 +1166,7 @@ module Placements = struct
   let request_map (o : open_) = o.requests
 
   let set_soft_preference (o : open_) tn pref =
-    { o with requests = Request_map.set_soft o.requests tn pref }
+    { o with lineage_soft = Map.set o.lineage_soft ~key:tn ~data:pref }
 
   let refuse_hypothetical ~op (o : open_) =
     if o.hypothetical then
@@ -1298,6 +1302,32 @@ module Placements = struct
   let request_virtual_prov = Site "1006:request-virtual"
   let request_observe_prov = Site "1007:request-observe"
 
+  let mode_of_decision (d : decision) : memory_mode =
+    match d with Virtual -> Virtual | Local -> Local | On_device -> On_device
+
+  (* The entry this value holds for the node, with no fallback to the declared intent. *)
+  let entry (o : open_) (tn : tn) : (memory_mode * provenance) option =
+    match Map.find o.inherited.decisions tn with
+    | Some (d, prov) -> Some (mode_of_decision d, prov)
+    | None -> (
+        match Map.find o.proposals tn with
+        | Some (d, prov) -> Some (mode_of_decision d, prov)
+        | None ->
+            Option.map (Map.find o.never_virtual tn) ~f:(fun (prov, _) -> (Never_virtual, prov)))
+
+  let get (o : open_) (tn : tn) : (memory_mode * provenance) option =
+    match entry o tn with
+    | None -> declared_mode tn
+    | Some (Never_virtual, prov) as constrained -> (
+        (* A constraint proposed beside a declared intent leaves the intent to say which concrete
+           mode, as {!resolve_node} reads it. *)
+        match (Map.find o.never_virtual tn, intent_of_node tn) with
+        | Some (_, Fresh), Intent_fixed (((On_device | Local) as d), intent_prov) ->
+            Some (mode_of_decision d, intent_prov)
+        | Some (_, Fresh), Intent_constant _ -> Some (On_device, prov)
+        | _ -> constrained)
+    | decided -> decided
+
   let apply_requests (o : open_) ?(requests = []) ?(seed_proposals = []) () :
       (open_, refusal) Result.t =
     let ( let* ) r f = Result.bind r ~f in
@@ -1308,18 +1338,17 @@ module Placements = struct
       Request_map.fold incoming ~init:(Ok o) ~f:(fun ~key:tn ~data:nr acc ->
           let* o = acc in
           let* o =
-            if nr.observe then
-              match peek o tn with
-              | Some Local ->
-                  Error
-                    (Observable_cannot_be_local { node = tn; proposed_by = request_observe_prov })
-              | _ -> Ok o
-            else Ok o
+            match nr.hard with
+            | None -> Ok o
+            | Some Hard_materialize -> propose o tn On_device request_materialize_prov
+            | Some Hard_virtual -> propose o tn Virtual request_virtual_prov
           in
-          match nr.hard with
-          | None -> Ok o
-          | Some Hard_materialize -> propose o tn On_device request_materialize_prov
-          | Some Hard_virtual -> propose o tn Virtual request_virtual_prov)
+          if nr.observe then
+            match get o tn with
+            | Some (Local, _) ->
+                Error (Observable_cannot_be_local { node = tn; proposed_by = request_observe_prov })
+            | _ -> Ok o
+          else Ok o)
     in
     List.fold seed_proposals ~init:(Ok o) ~f:(fun acc (tn, seed, prov) ->
         let* o = acc in
@@ -1386,14 +1415,12 @@ module Placements = struct
       Request_map.fold o.requests ~init:o.inherited.observed ~f:(fun ~key:tn ~data:nr acc ->
           if nr.observe && Set.mem writers tn then Set.add acc tn else acc)
     in
-    let pending_soft =
-      Request_map.fold o.requests
-        ~init:(Map.empty (module Comp))
-        ~f:(fun ~key:tn ~data:nr acc ->
-          match nr.soft with
-          | Some pref when not (Map.mem decisions tn) -> Map.set acc ~key:tn ~data:pref
-          | Some _ | None -> acc)
+    let keeps_soft tn =
+      match Map.find decisions tn with
+      | None | Some (Virtual, _) -> true
+      | Some ((On_device | Local), _) -> false
     in
+    let pending_soft = Map.filter_keys o.lineage_soft ~f:keeps_soft in
     {
       decisions;
       aliases = o.aliases;
@@ -1414,32 +1441,6 @@ module Placements = struct
   let in_context (s : sealed) (tn : tn) : bool =
     (* A slice-alias view owns no buffer, so it is never in context. *)
     (not (Map.mem s.aliases.views tn)) && equal_decision (decided_exn s tn) On_device
-
-  let mode_of_decision (d : decision) : memory_mode =
-    match d with Virtual -> Virtual | Local -> Local | On_device -> On_device
-
-  (* The entry this value holds for the node, with no fallback to the declared intent. *)
-  let entry (o : open_) (tn : tn) : (memory_mode * provenance) option =
-    match Map.find o.inherited.decisions tn with
-    | Some (d, prov) -> Some (mode_of_decision d, prov)
-    | None -> (
-        match Map.find o.proposals tn with
-        | Some (d, prov) -> Some (mode_of_decision d, prov)
-        | None ->
-            Option.map (Map.find o.never_virtual tn) ~f:(fun (prov, _) -> (Never_virtual, prov)))
-
-  let get (o : open_) (tn : tn) : (memory_mode * provenance) option =
-    match entry o tn with
-    | None -> declared_mode tn
-    | Some (Never_virtual, prov) as constrained -> (
-        (* A constraint proposed beside a declared intent leaves the intent to say which concrete
-           mode, as {!resolve_node} reads it. *)
-        match (Map.find o.never_virtual tn, intent_of_node tn) with
-        | Some (_, Fresh), Intent_fixed (((On_device | Local) as d), intent_prov) ->
-            Some (mode_of_decision d, intent_prov)
-        | Some (_, Fresh), Intent_constant _ -> Some (On_device, prov)
-        | _ -> constrained)
-    | decided -> decided
 
   let same_alias (a, i) (b, j) = equal a b && Indexing.equal_static_symbol i j
 
@@ -1512,6 +1513,11 @@ module Placements = struct
         proposals = Map.empty (module Comp);
         never_virtual = undecided_constraints o decisions;
         requests = o.requests;
+        lineage_soft =
+          Map.filter_keys o.lineage_soft ~f:(fun tn ->
+              match Map.find decisions tn with
+              | None | Some (Virtual, _) -> true
+              | Some ((On_device | Local), _) -> false);
         seed_proposals = o.seed_proposals;
         hypothetical = false;
       }
@@ -1533,6 +1539,7 @@ module Placements = struct
        && Map.equal equal_entry a.proposals b.proposals
        && Map.equal equal_constraint a.never_virtual b.never_virtual
        && Request_map.equal a.requests b.requests
+       && Map.equal equal_soft_preference a.lineage_soft b.lineage_soft
        && Map.equal equal_seed a.seed_proposals b.seed_proposals
 
   let nodes (o : open_) : t_set =

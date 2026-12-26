@@ -620,19 +620,28 @@ let written_nodes_of_code (c : t) : Tn.t_set =
         ());
     Continue ()
   in
-  fold ~policy:structural ~hooks:{ (hooks ()) with statement } ~init:() c;
+  fold ~policy:{ structural with dead_loops = Skip } ~hooks:{ (hooks ()) with statement } ~init:() c;
   !acc
 
 let routine_written_nodes (o : _ optimized_over) : Tn.t_set =
-  let from_store =
+  (* Shipped executable writes count directly; virtual producers count only when this compile both
+     had a live write to the node in [source] and retained its stored computation; elided fresh
+     zero-initializations count only when [source] had a live write. Dead-loop writes are skipped by
+     [written_nodes_of_code] so a follow-up dead write cannot authorize an existing buffer. *)
+  let shipped_writers = written_nodes_of_code o.llc in
+  let source_writers = written_nodes_of_code o.source in
+  let virtual_producers =
+    Map.fold o.optimize_ctx.computations
+      ~init:(Set.empty (module Tn))
+      ~f:(fun ~key:tn ~data:_ acc -> if Set.mem source_writers tn then Set.add acc tn else acc)
+  in
+  let zero_init_writers =
     Map.fold o.traced_store
       ~init:(Set.empty (module Tn))
       ~f:(fun ~key:tn ~data:ta acc ->
-        if ta.has_assignment || ta.zeroed_out then Set.add acc tn else acc)
+        if ta.zero_initialized_by_code && Set.mem source_writers tn then Set.add acc tn else acc)
   in
-  Set.union_list
-    (module Tn)
-    [ from_store; written_nodes_of_code o.source; written_nodes_of_code o.llc ]
+  Set.union_list (module Tn) [ shipped_writers; virtual_producers; zero_init_writers ]
 
 let settled_by = Tnode.Site "1000:routine-settlement"
 
@@ -731,20 +740,18 @@ module Scheduled = struct
 
   let seal ~(lowered : optimized) (s : open_) =
     let nodes = Set.union (store_nodes lowered) (Set.of_list (module Tn) (Map.keys s.registry)) in
-    let registry_writers =
+    let source_writers = written_nodes_of_code lowered.source in
+    let registry_zero_init =
       Map.fold s.registry
         ~init:(Set.empty (module Tn))
         ~f:(fun ~key:tn ~data:ta acc ->
-          if ta.has_assignment || ta.zeroed_out then Set.add acc tn else acc)
+          if ta.zero_initialized_by_code && Set.mem source_writers tn then Set.add acc tn else acc)
     in
-    let kernel_writers =
-      List.concat_map (kernels s) ~f:(fun k ->
-          [ written_nodes_of_code k.source; written_nodes_of_code k.llc ])
-    in
+    let kernel_writers = List.map (kernels s) ~f:(fun k -> written_nodes_of_code k.llc) in
     let writers =
       Set.union_list
         (module Tn)
-        (routine_written_nodes lowered :: registry_writers :: kernel_writers)
+        (routine_written_nodes lowered :: registry_zero_init :: kernel_writers)
     in
     let placements = Tn.Placements.seal s.state.placements ~nodes ~writers ~provenance:settled_by in
     let state = { s.state with placements } in
