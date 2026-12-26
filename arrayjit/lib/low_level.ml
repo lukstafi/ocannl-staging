@@ -6655,8 +6655,9 @@ let input_scope_ids (llc : t) : Set.M(Scope_id).t =
   in
   proc (Set.empty (module Scope_id)) llc
 
-let cleanup_virtual_llc ?retractable_observable_scopes (placements : Tn.Placements.open_)
-    ~input_scopes ~static_indices (llc : t) : t * Tn.Placements.open_ =
+let cleanup_virtual_llc ?retractable_observable_scopes ~traced_store
+    (placements : Tn.Placements.open_) ~input_scopes ~static_indices (llc : t) :
+    t * Tn.Placements.open_ =
   (* The walk's own cell: placements are committed in visiting order, and later visits read them. *)
   let plc = ref placements in
   let place tn mode provenance = plc := Tn.Placements.update !plc tn mode provenance in
@@ -6694,13 +6695,25 @@ let cleanup_virtual_llc ?retractable_observable_scopes (placements : Tn.Placemen
         let body = Option.value ~default:Noop (loop_proc ~env_dom body) in
         Some (Scan_loop { scan_config with carried; body })
     | Zero_out tn ->
-        if not @@ Tn.Placements.known_non_virtual !plc tn then (
-          (* #296: a tnode still not [known_non_virtual] by cleanup was never forced [Never_virtual]
-             during tracing/virtualization, so it has no materialized reader left -- its only uses
-             were inlined into [Local_scope] bodies. We therefore commit it to [Virtual] and drop
-             this now-dead initializer. Provenance 151 = dropped from the [Zero_out] cleanup arm. *)
-          place tn Virtual (Site "151:cleanup-dropped-zero-out");
-          None)
+        if not @@ Tn.Placements.known_non_virtual !plc tn then
+          (* A standalone observed zeroing (e.g. [Train.zero_params_grads] compiled before
+             accumulation micro-steps) has no [Set] to virtualize: keep [Zero_out] when the node is
+             undecided and observed so [seal] resolves it to [On_device], while still dropping
+             [Zero_out] on already-[Virtual] or assignment-bearing virtual nodes. *)
+          let standalone_observed =
+            (not (Tn.Placements.known_virtual !plc tn))
+            && Tn.Placements.is_effective_observable_open !plc tn
+            && not (Option.exists (Map.find traced_store tn) ~f:(fun ta -> ta.has_assignment))
+          in
+          if standalone_observed then Some llc
+          else (
+            (* #296: a tnode still not [known_non_virtual] by cleanup was never forced
+               [Never_virtual] during tracing/virtualization, so it has no materialized reader left
+               -- its only uses were inlined into [Local_scope] bodies. We therefore commit it to
+               [Virtual] and drop this now-dead initializer. Provenance 151 = dropped from the
+               [Zero_out] cleanup arm. *)
+            place tn Virtual (Site "151:cleanup-dropped-zero-out");
+            None)
         else Some llc
     | Set { tn; idcs; llsc; debug } ->
         if not @@ Tn.Placements.known_non_virtual !plc tn then (
@@ -15468,7 +15481,8 @@ let widen_narrow_scatters ~(accum_prec : Ops.prec -> Ops.prec) ?(static_indices 
 let post_virtualization_pipeline ?retractable_observable_scopes plc traced_store ~input_scopes
     ~static_indices (llc : t) : t * traced_store * Tn.Placements.open_ =
   let llc, plc =
-    cleanup_virtual_llc ?retractable_observable_scopes plc ~input_scopes ~static_indices llc
+    cleanup_virtual_llc ?retractable_observable_scopes ~traced_store plc ~input_scopes
+      ~static_indices llc
   in
   let llc = simplify_llc static_indices llc in
   let llc, traced_store = hosted_constant_inits_to_link_time plc traced_store llc in

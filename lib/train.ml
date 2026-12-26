@@ -238,10 +238,7 @@ let zero_params_grads ?params loss =
   let one_param p =
     match p.Tensor.diff with
     | None -> raise @@ Tensor.Session_error ("Train.zero_params_grads: not differentiable", Some p)
-    | Some diff ->
-        (* A standalone reset routine is compiled before accumulation micro-steps; materialize the
-           leaf gradient buffers it zeroes so cleanup does not drop their [Zero_out] statements. *)
-        Asgns.with_requests [ (diff.grad, Tn.Materialize) ] diff.zero_grads
+    | Some diff -> diff.zero_grads
   in
   let comp =
     Set.to_list
@@ -773,10 +770,11 @@ let compile_within_budget ?extra_nodes ?budget ?max_candidates ?budget_report ct
       Option.iter budget_report ~f:(fun f -> Option.iter budget_plan ~f));
   (compiled, routine)
 
-let guess_requests comp =
+let guess_requests ~ctx comp =
   let req_virt = Asgns.require_virtual_nodes comp in
+  let plc = Context.placements ctx in
   Set.fold (Asgns.guess_materialized comp.Asgns.asgns) ~init:[] ~f:(fun acc tn ->
-      if Set.mem req_virt tn || Tn.known_virtual tn then acc
+      if Set.mem req_virt tn || Tn.known_virtual tn || Tn.Placements.known_virtual plc tn then acc
       else (tn, Tn.Materialize) :: (tn, Tn.Observe) :: acc)
 
 let%track7_sexp to_routine (ctx : Context.t) ?(output_cd_file = false) ?(requests = []) ?budget
@@ -787,7 +785,7 @@ let%track7_sexp to_routine (ctx : Context.t) ?(output_cd_file = false) ?(request
   (* Merge caller requests first so [guess_requests] sees any caller [Require_virtual] passed
      through [~requests] identically to [Assignments.with_requests] (ahrefs/ocannl#1000). *)
   let comp = Asgns.with_requests requests comp in
-  let comp = Asgns.with_requests (guess_requests comp) comp in
+  let comp = Asgns.with_requests (guess_requests ~ctx comp) comp in
   (* gh-ocannl-498: budget planning goes AFTER the output-materialization requests above (those
      nodes must not be flip candidates) and BEFORE the compile whose placements it steers. Off by
      default: with no budget this is the identity and the compile below is unchanged. *)
@@ -829,7 +827,7 @@ let init_params ?(reinit_all = false) ctx bindings t =
   let host_params = collect_host_params (Set.empty (module Tn)) t in
   (* Materialize and observe the parameters being initialized so they persist and are inspectable on
      demand. *)
-  let comp = Asgns.with_requests (guess_requests comp) comp in
+  let comp = Asgns.with_requests (guess_requests ~ctx comp) comp in
   (* Linking initializes newly allocated literal buffers. Reinitialization must also restore
      existing host-backed parameters (gh-ocannl-641), which have no executable forward initializer.
      Upload after compilation finalizes shapes, before running computed initializers that may read

@@ -50,7 +50,10 @@ let zeros a = Array.create ~len:(Array.length a) 0.
    check [idx == trunc(idx)]; integer-prec ids must not emit it. *)
 let inspect (t : Tensor.t) (index_tn : Ir.Tnode.t) : int * int * bool * int =
   let comp = t.Tensor.forward in
-  let optim_ctx = LL.empty_optimize_ctx () in
+  let optim_ctx =
+    LL.decide_search (LL.empty_optimize_ctx ())
+      [ (t.Tensor.value, Ir.Tnode.Search_request.Materialize) ]
+  in
   let opt =
     Ir.Assignments.lower optim_ctx ~unoptim_ll_source:None ~ll_source:None ~cd_source:None
       ~name:"onehot_probe" [] comp.Ir.Assignments.asgns
@@ -324,7 +327,10 @@ let () =
      [Ir.Ops.single] before creating [ids_wide] would change [ids_wide.value.storage_prec] from
      [double] to [single], making [iprec = single] here. *)
   let comp_wide = emb_wide.Tensor.forward in
-  let optim_ctx_wide = LL.empty_optimize_ctx () in
+  let optim_ctx_wide =
+    LL.decide_search (LL.empty_optimize_ctx ())
+      [ (emb_wide.Tensor.value, Ir.Tnode.Search_request.Materialize) ]
+  in
   let opt_wide =
     Ir.Assignments.lower optim_ctx_wide ~unoptim_ll_source:None ~ll_source:None ~cd_source:None
       ~name:"onehot_probe_wide" [] comp_wide.Ir.Assignments.asgns

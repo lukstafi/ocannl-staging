@@ -527,7 +527,10 @@ let () =
     Array.concat_map (Array.of_list id_ints) ~f:(fun idx ->
         Array.init embed ~f:(fun o -> Float.of_int ((o * vocab) + idx)))
   in
-  let optim_ctx = LL.empty_optimize_ctx () in
+  let optim_ctx =
+    LL.decide_search (LL.empty_optimize_ctx ())
+      [ (embedded.Tensor.value, Ir.Tnode.Search_request.Materialize) ]
+  in
   let lowered =
     Ir.Assignments.lower optim_ctx ~unoptim_ll_source:None ~ll_source:None ~cd_source:None
       ~name:"isc_gather_probe" [] embedded.Tensor.forward.Ir.Assignments.asgns

@@ -124,8 +124,12 @@ let eligible_conv llc =
           cx.Autotune.cx_nk = 3 && cx.cx_stride = 1 && cx.cx_dilation = 1))
 
 let optimized_of (t : Tensor.t) =
-  Ir.Assignments.lower (LL.empty_optimize_ctx ()) ~unoptim_ll_source:None ~ll_source:None
-    ~cd_source:None ~name:"wino_probe" [] t.Tensor.forward.Ir.Assignments.asgns
+  let optim_ctx =
+    LL.decide_search (LL.empty_optimize_ctx ())
+      [ (t.Tensor.value, Ir.Tnode.Search_request.Materialize) ]
+  in
+  Ir.Assignments.lower optim_ctx ~unoptim_ll_source:None ~ll_source:None ~cd_source:None
+    ~name:"wino_probe" [] t.Tensor.forward.Ir.Assignments.asgns
 
 (* {1 Runs} *)
 

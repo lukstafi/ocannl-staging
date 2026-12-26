@@ -52,14 +52,14 @@ n53 grad_relu_margin_loss as relu_margin_loss.grad: unknown; single prec 10x1; m
 n54 10 as _10: Const/24:literal-constant; single prec 1; mem in bytes: 4
 n55 => as n55: unknown; single prec 1; mem in bytes: 4
 n56 grad_=> as n55.grad: unknown; single prec 1; mem in bytes: 4
-n57 /._scalar_loss as scalar_loss: On-dev/28:set-materialized; single prec 1; mem in bytes: 4
+n57 /._scalar_loss as scalar_loss: unknown; single prec 1; mem in bytes: 4
 n58 grad_/._scalar_loss as scalar_loss.grad: unknown; single prec 1; mem in bytes: 4
 n68 /._learning_rate as learning_rate: On-dev/28:set-materialized; single prec 1; mem in bytes: 4
 Tnode: Finished printing headers.
-                                                                                                                                                                                 #57 /._scalar_loss On-dev/28:set-materialized
-                                                                                                                                                                                 <not-in-context: needs scalar_loss>
-                                                                                                                                                                                 #58 grad_/._scalar_loss unknown
-                                                                                                                                                                                 <not-computed>
+                                                                                                                                                                                        #57 /._scalar_loss unknown
+                                                                                                                                                                                        <not-computed>
+                                                                                                                                                                                        #58 grad_/._scalar_loss unknown
+                                                                                                                                                                                        <not-computed>
                                                                                                                                                                               #55 => unknown                                                                                                                                                                                   │#54 10 Const/24:literal-constant
                                                                                                                                                                               <not-computed>                                                                                                                                                                                   │<not-computed>
                                                                                                                                                                               #56 grad_=> unknown                                                                                                                                                                              │
