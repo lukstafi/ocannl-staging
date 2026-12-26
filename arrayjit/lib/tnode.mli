@@ -650,25 +650,23 @@ module Placements : sig
       the constraints {!seal} left undecided still open, and any undecided soft preferences
       preserved. *)
 
-  val start_with :
-    sealed ->
-    ?requests:(node * request) list ->
-    ?seed_proposals:(node * seed_proposal * provenance) list ->
-    unit ->
-    (open_, refusal) Result.t
+  val start_with : sealed -> ?requests:(node * request) list -> unit -> (open_, refusal) Result.t
   (** {!start} followed by {!apply_requests}. *)
 
-  val apply_requests :
-    open_ ->
-    ?requests:(node * request) list ->
-    ?seed_proposals:(node * seed_proposal * provenance) list ->
-    unit ->
-    (open_, refusal) Result.t
-  (** Applies per-compile requests and test-only scratch seed proposals onto an open placement,
-      normalizing requests through {!Request_map} (idempotent duplicates; order-independent
-      [Footprint]-over-[Inline] on simultaneous soft preferences; {!Utils.User_error} on
-      [Materialize] with [Require_virtual] on one node). Incompatible inherited decisions or
-      [Observe] on a [Local] node return [Error refusal]. *)
+  val apply_requests : open_ -> ?requests:(node * request) list -> unit -> (open_, refusal) Result.t
+  (** Applies per-compile requests onto an open placement, normalizing requests through
+      {!Request_map} (idempotent duplicates; order-independent [Footprint]-over-[Inline] on
+      simultaneous soft preferences; {!Utils.User_error} on [Materialize] with [Require_virtual] on
+      one node). Incompatible inherited decisions or [Observe] on a [Local] node return
+      [Error refusal]. *)
+
+  module For_internal : sig
+    val apply_seed_proposals :
+      open_ -> (node * seed_proposal * provenance) list -> (open_, refusal) Result.t
+    (** Internal to {!Assignments.resolve_comp}: applies normalized test-only scratch seed proposals
+        once per open placement. Raises [Invalid_argument] when [seed_proposals] is non-empty and
+        the open placement already carries seed proposals. *)
+  end
 
   val set_soft_preference : open_ -> node -> soft_preference -> open_
   (** Records an exclusive [Inline]/[Footprint] preference on an open placement (used by sequential

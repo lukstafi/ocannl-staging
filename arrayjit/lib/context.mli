@@ -1088,6 +1088,13 @@ val restore_for_autotune : t -> Ir.Tnode.t -> Ir.Ndarray.t -> t
     liveness and fetch-overwrite checks without adding [tn] to the context's host-read authorization
     set. *)
 
+val read_for_diagnostics : t -> Ir.Tnode.t -> float array
+(** Reads [tn]'s current values as a flat host float array for diagnostic tools that enumerate a
+    shipped routine's outputs ([bench_gpt_diag], [bench_conv_diag], [Bench_seed_parity]): shares
+    {!snapshot_for_autotune}'s [raw_observability] implementation (preserving all liveness, poison,
+    alias, local and structural checks without consulting [strict_observation_requests] or node
+    roles), decides no placement, and grants no host-read authorization. *)
+
 val check_runnable : t -> routine -> unit
 (** {!run}'s pre-dispatch validation on its own — poisoned lineage, uninitialized inputs,
     unsatisfied execution dependencies, out-of-range bindings — raising exactly what [run] would,

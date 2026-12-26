@@ -45,6 +45,7 @@ strict: read-only compile with Observe does not retroactively authorize sy: true
 strict: empty Noop compile with Observe does not retroactively authorize sy: true
 strict: a dead-loop write with Observe does not authorize an existing unobserved buffer: true
 strict: snapshot_for_autotune reads and restore_for_autotune restores without granting readback: true
+strict: read_for_diagnostics reads an unobserved buffer without granting readback: true
 strict: surviving kernel output tw_y is Stored and reads back expected values: true
 strict: a writer dropped by kernels_transform + Scheduled.cut does not authorize existing unobserved tw_x: true
 strict_observation_requests is execution-neutral for authorized programs: true

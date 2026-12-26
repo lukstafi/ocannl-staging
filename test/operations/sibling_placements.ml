@@ -636,7 +636,36 @@ let () =
              (Some Tn.On_device)
         && Option.equal Tn.equal_decision
              (Tn.Placements.peek (Context.placements ctx_two) smid.Tensor.value)
-             (Some Tn.On_device)));
+             (Some Tn.On_device));
+      let comp_seed_local =
+        Asgns.For_tests.with_seed_proposals [ (smid.Tensor.value, `Local, seed_prov) ] mat_base
+      in
+      let comp_seed_nv_site =
+        Asgns.For_tests.with_seed_proposals
+          [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+          mat_base
+      in
+      let comp_seed_nv_cap =
+        Asgns.For_tests.with_seed_proposals
+          [ (smid.Tensor.value, `Never_virtual, Tn.Visit_cap) ]
+          mat_base
+      in
+      let seeded_local = Asgns.resolve_comp (LL.empty_optimize_ctx ()) comp_seed_local in
+      let seeded_site = Asgns.resolve_comp (LL.empty_optimize_ctx ()) comp_seed_nv_site in
+      let seeded_local_ctx =
+        { (LL.empty_optimize_ctx ()) with placements = Asgns.resolved_placements seeded_local }
+      in
+      let seeded_site_ctx =
+        { (LL.empty_optimize_ctx ()) with placements = Asgns.resolved_placements seeded_site }
+      in
+      p "Y1f: reseeding an already-seeded open placement (Local -> Never_virtual) is refused"
+        (match Asgns.resolve_comp seeded_local_ctx comp_seed_nv_site with
+        | _ -> false
+        | exception Invalid_argument _ -> true);
+      p "Y1f: reseeding an already-seeded open placement (Site -> Visit_cap) is refused"
+        (match Asgns.resolve_comp seeded_site_ctx comp_seed_nv_cap with
+        | _ -> false
+        | exception Invalid_argument _ -> true));
   (* Actual sealing and fission promotion of a `Local seed without contaminating siblings. *)
   let fx =
     TDSL.ndarray

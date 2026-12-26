@@ -734,8 +734,13 @@ let format_placement_refusal (refusal : Tn.Placements.refusal) : string =
         Tn.Debug_name.pp (Tn.debug_name node)
         (Tn.provenance_to_string proposed_by)
 
-let apply_requests_exn plc ?requests ?seed_proposals () =
-  match Tn.Placements.apply_requests plc ?requests ?seed_proposals () with
+let apply_requests_exn plc ?requests () =
+  match Tn.Placements.apply_requests plc ?requests () with
+  | Ok plc -> plc
+  | Error refusal -> raise (Utils.User_error (format_placement_refusal refusal))
+
+let apply_seed_proposals_exn plc seed_proposals =
+  match Tn.Placements.For_internal.apply_seed_proposals plc seed_proposals with
   | Ok plc -> plc
   | Error refusal -> raise (Utils.User_error (format_placement_refusal refusal))
 
@@ -775,9 +780,8 @@ let resolve_comp (ctx : Low_level.optimize_ctx) (comp : comp) =
           | Tn.Inline | Tn.Footprint | Tn.Require_virtual -> true
           | Tn.Materialize | Tn.Observe -> false)
   in
-  let placements =
-    apply_requests_exn ctx.placements ~requests:pre_requests ~seed_proposals:comp.seed_proposals ()
-  in
+  let placements = apply_requests_exn ctx.placements ~requests:pre_requests () in
+  let placements = apply_seed_proposals_exn placements comp.seed_proposals in
   let resolved = resolve_slices { ctx with placements } comp.asgns in
   let placements =
     if List.is_empty deferred_slice_requests then resolved.optim_ctx.placements

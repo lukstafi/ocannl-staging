@@ -212,25 +212,17 @@ let build_step ~leg ~training st batch_loss =
     `Train (H.train_step_parts ~leg ~learning_rate batch_loss)
   else `Forward (Train.forward batch_loss)
 
-let materialize_requests ~observe ~comp batch_loss =
-  let mats = Train.materialize_non_literals ~comp batch_loss in
-  if observe then mats @ List.map mats ~f:(fun (tn, _) -> (tn, Ir.Tnode.Observe)) else mats
-
-let with_materialize_requests ~materialize ?(observe_materialized = false) batch_loss = function
+let with_materialize_requests ~materialize batch_loss = function
   | `Forward comp ->
       `Forward
         (if materialize then
-           Ir.Assignments.with_requests
-             (materialize_requests ~observe:observe_materialized ~comp batch_loss)
-             comp
+           Ir.Assignments.with_requests (Train.materialize_non_literals ~comp batch_loss) comp
          else comp)
   | `Train (H.Plain_step comp) ->
       `Train
         (H.Plain_step
            (if materialize then
-              Ir.Assignments.with_requests
-                (materialize_requests ~observe:observe_materialized ~comp batch_loss)
-                comp
+              Ir.Assignments.with_requests (Train.materialize_non_literals ~comp batch_loss) comp
             else comp))
   | `Train (H.Device_gated (s, w, comp, interval)) ->
       `Train
@@ -238,9 +230,7 @@ let with_materialize_requests ~materialize ?(observe_materialized = false) batch
            ( s,
              w,
              (if materialize then
-                Ir.Assignments.with_requests
-                  (materialize_requests ~observe:observe_materialized ~comp batch_loss)
-                  comp
+                Ir.Assignments.with_requests (Train.materialize_non_literals ~comp batch_loss) comp
               else comp),
              interval ))
   | `Train (H.Host_gated (s, c, grad_comp, sgd_comp)) ->
@@ -250,20 +240,19 @@ let with_materialize_requests ~materialize ?(observe_materialized = false) batch
              c,
              (if materialize then
                 Ir.Assignments.with_requests
-                  (materialize_requests ~observe:observe_materialized ~comp:grad_comp batch_loss)
+                  (Train.materialize_non_literals ~comp:grad_comp batch_loss)
                   grad_comp
               else grad_comp),
              sgd_comp ))
 
-let prepare ~materialize ?(observe_materialized = false) st =
+let prepare ~materialize st =
   let training = H.is_training st in
   let leg = H.precision_leg ~runner:"bench_gpt" ~training ~st () in
   let { batch_loss; logits; bindings; batch_n; n_batches; batch_size; seq } =
     build_graph ~leg ~training st
   in
   let step_shape =
-    build_step ~leg ~training st batch_loss
-    |> with_materialize_requests ~materialize ~observe_materialized batch_loss
+    build_step ~leg ~training st batch_loss |> with_materialize_requests ~materialize batch_loss
   in
   let ctx = Context.auto () in
   let ctx = Train.init_params ctx bindings batch_loss in

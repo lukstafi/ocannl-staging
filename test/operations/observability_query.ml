@@ -320,7 +320,11 @@ let () =
         "strict: snapshot_for_autotune reads and restore_for_autotune restores without granting \
          readback"
         (Array.equal Float.equal (Ir.Ndarray.retrieve_flat_values snap) [| 6.; 7.; 8.; 9. |]
-        && match Context.observability restored dl_buf with Not_observed -> true | _ -> false));
+        && match Context.observability restored dl_buf with Not_observed -> true | _ -> false);
+      let diag_vals = Context.read_for_diagnostics dl_ctx dl_buf in
+      p "strict: read_for_diagnostics reads an unobserved buffer without granting readback"
+        (Array.equal Float.equal diag_vals [| 6.; 7.; 8.; 9. |]
+        && match Context.observability dl_ctx dl_buf with Not_observed -> true | _ -> false));
   (* A scheduled transform that drops a writer kernel via [Scheduled.cut] must not grant [Observe]
      to an existing unobserved buffer from pre-transform [lowered.llc] writes. *)
   let tw_x_in = TDSL.ndarray [| 2.; 3. |] ~label:[ "oq_tw_in" ] ~output_dims:[ 2 ] () in

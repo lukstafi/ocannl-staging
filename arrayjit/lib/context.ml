@@ -3112,6 +3112,13 @@ let snapshot_for_autotune ctx (tn : Tn.t) : Nd.t =
   check_not_poisoned ctx;
   to_host_with_obs ~fn:"snapshot_for_autotune" ctx tn (raw_observability ctx tn)
 
+let read_for_diagnostics ctx (tn : Tn.t) : float array =
+  check_live ~fn:"read_for_diagnostics" ctx;
+  check_node_valid tn;
+  check_not_poisoned ctx;
+  Nd.retrieve_flat_values
+    (to_host_with_obs ~fn:"read_for_diagnostics" ctx tn (raw_observability ctx tn))
+
 (** {!to_host} over several nodes, all [Recomputable] ones through one shared throwaway routine
     (gh-ocannl-1737). Every node is classified before anything is read or compiled: the first one
     {!to_host} would refuse, in list order, raises its refusal. *)

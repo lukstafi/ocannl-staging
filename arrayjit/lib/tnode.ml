@@ -1328,44 +1328,52 @@ module Placements = struct
         | _ -> constrained)
     | decided -> decided
 
-  let apply_requests (o : open_) ?(requests = []) ?(seed_proposals = []) () :
-      (open_, refusal) Result.t =
+  let apply_requests (o : open_) ?(requests = []) () : (open_, refusal) Result.t =
     let ( let* ) r f = Result.bind r ~f in
     let incoming = Request_map.of_list requests in
     let merged_requests = Request_map.merge o.requests incoming in
     let o = { o with requests = merged_requests } in
-    let* o =
-      Request_map.fold incoming ~init:(Ok o) ~f:(fun ~key:tn ~data:nr acc ->
-          let* o = acc in
-          let* o =
-            match nr.hard with
-            | None -> Ok o
-            | Some Hard_materialize -> propose o tn On_device request_materialize_prov
-            | Some Hard_virtual -> propose o tn Virtual request_virtual_prov
-          in
-          if nr.observe then
-            match get o tn with
-            | Some (Local, _) ->
-                Error (Observable_cannot_be_local { node = tn; proposed_by = request_observe_prov })
-            | _ -> Ok o
-          else Ok o)
-    in
-    let normalized_seeds =
-      List.fold seed_proposals
-        ~init:(Map.empty (module Comp))
-        ~f:(fun acc (tn, seed, prov) -> Map.set acc ~key:tn ~data:(seed, prov))
-    in
-    Map.fold normalized_seeds ~init:(Ok o) ~f:(fun ~key:tn ~data:(seed, prov) acc ->
+    Request_map.fold incoming ~init:(Ok o) ~f:(fun ~key:tn ~data:nr acc ->
         let* o = acc in
         let* o =
-          match seed with
-          | `Never_virtual -> propose_never_virtual o tn prov
-          | `Local -> propose o tn Local prov
+          match nr.hard with
+          | None -> Ok o
+          | Some Hard_materialize -> propose o tn On_device request_materialize_prov
+          | Some Hard_virtual -> propose o tn Virtual request_virtual_prov
         in
-        Ok { o with seed_proposals = Map.set o.seed_proposals ~key:tn ~data:(seed, prov) })
+        if nr.observe then
+          match get o tn with
+          | Some (Local, _) ->
+              Error (Observable_cannot_be_local { node = tn; proposed_by = request_observe_prov })
+          | _ -> Ok o
+        else Ok o)
 
-  let start_with sealed ?requests ?seed_proposals () =
-    apply_requests (start sealed) ?requests ?seed_proposals ()
+  let start_with sealed ?requests () = apply_requests (start sealed) ?requests ()
+
+  module For_internal = struct
+    let apply_seed_proposals (o : open_) (seed_proposals : (tn * seed_proposal * provenance) list) :
+        (open_, refusal) Result.t =
+      if List.is_empty seed_proposals then Ok o
+      else if not (Map.is_empty o.seed_proposals) then
+        invalid_arg
+          "Tnode.Placements.For_internal.apply_seed_proposals: placement already carries seed \
+           proposals"
+      else
+        let ( let* ) r f = Result.bind r ~f in
+        let normalized_seeds =
+          List.fold seed_proposals
+            ~init:(Map.empty (module Comp))
+            ~f:(fun acc (tn, seed, prov) -> Map.set acc ~key:tn ~data:(seed, prov))
+        in
+        Map.fold normalized_seeds ~init:(Ok o) ~f:(fun ~key:tn ~data:(seed, prov) acc ->
+            let* o = acc in
+            let* o =
+              match seed with
+              | `Never_virtual -> propose_never_virtual o tn prov
+              | `Local -> propose o tn Local prov
+            in
+            Ok { o with seed_proposals = Map.set o.seed_proposals ~key:tn ~data:(seed, prov) })
+  end
 
   (* Sole internal default-policy resolver shared by [seal] and [seal_node]. *)
   let resolve_node (o : open_) (tn : tn) : decision * (provenance -> provenance) =
