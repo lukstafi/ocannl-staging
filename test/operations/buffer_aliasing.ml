@@ -629,7 +629,10 @@ let () =
           ]
           @ if observe_early then [ (early.value, Tn.Observe) ] else []
         in
-        let ctx, routine = Context.compile ~name (Context.auto ()) comp IDX.empty ~requests in
+        let ctx, routine =
+          Context.compile ~name ~kernels_transform:cut_producers (Context.auto ()) comp IDX.empty
+            ~requests
+        in
         let ctx = Context.run ctx routine in
         (ctx, early, out)
       in
