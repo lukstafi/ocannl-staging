@@ -1133,7 +1133,18 @@ let () =
      let run_ctx = Context.run run_ctx routine in
      Ir.Ndarray.retrieve_flat_values (Context.to_host run_ctx l_sq)
    in
-   let ref_opt = Ll_test.optimize ~materialized:[ l_sq ] ~name:"osb_reloc_ref" relocated in
+   let opt_with_comp_requests ?(materialized = []) ~name code =
+     let placements =
+       match
+         Tn.Placements.apply_requests Tn.Placements.empty
+           ~requests:comp.Ir.Assignments.placement_requests ()
+       with
+       | Ok p -> p
+       | Error r -> failwith (Sexp.to_string (Tn.Placements.sexp_of_refusal r))
+     in
+     Ll_test.optimize_in ~materialized { (LL.empty_optimize_ctx ()) with placements } ~name code
+   in
+   let ref_opt = opt_with_comp_requests ~materialized:[ l_sq ] ~name:"osb_reloc_ref" relocated in
    let want_reloc =
      run_prelowered ~ctx:(Context.decide_materialized ctx [ l_sq ]) ~name:"osb_reloc_ref" ref_opt
    in
@@ -1148,7 +1159,7 @@ let () =
            Online_softmax.set_backward_enabled (Some true);
            Online_softmax.rewrite relocated)
      in
-     let opt = Ll_test.optimize ~name rewritten in
+     let opt = opt_with_comp_requests ~name rewritten in
      let got = run_prelowered ~ctx ~name opt in
      (rewritten, opt, got)
    in
