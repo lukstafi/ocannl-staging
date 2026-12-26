@@ -58,9 +58,17 @@ let () =
       let sgd = Train.sgd_update ~learning_rate batch_loss in
       Asgns.sequence [ update; sgd ]
   in
+  let parity_mode = H.env_flag "BENCH_PARITY" in
+  let probe_mode = H.env_flag "BENCH_PROBE" in
   let step_comp =
     if materialize then
-      Asgns.with_requests (Train.materialize_non_literals ~comp:step_comp batch_loss) step_comp
+      let mats = Train.materialize_non_literals ~comp:step_comp batch_loss in
+      let reqs =
+        if parity_mode || probe_mode then
+          mats @ List.map mats ~f:(fun (tn, _) -> (tn, Ir.Tnode.Observe))
+        else mats
+      in
+      Asgns.with_requests reqs step_comp
     else step_comp
   in
   let ctx = Context.auto () in
@@ -241,6 +249,17 @@ let () =
                         Ir.Indexing.symbol_ident i ^ "^" ^ Ir.Indexing.symbol_ident o))))));
   (* ...and, for the ones it does not propose, which rule rejected them. *)
   if H.env_flag "BENCH_SR_SITES" then H.print_split_reduce_verdicts opt;
+  let step_comp =
+    if probe_mode then
+      let observe_reqs =
+        Map.fold opt.Ir.Low_level.traced_store ~init:[] ~f:(fun ~key:tn ~data:_ acc ->
+            match Ir.Tnode.Placements.seal_node opt.Ir.Low_level.optimize_ctx.placements tn with
+            | Ir.Tnode.On_device | Ir.Tnode.Virtual -> (tn, Ir.Tnode.Observe) :: acc
+            | Ir.Tnode.Local -> acc)
+      in
+      Asgns.with_requests observe_reqs step_comp
+    else step_comp
+  in
   let t0 = Unix.gettimeofday () in
   let ctx, routine = Context.compile ctx step_comp bindings in
   let compile_s = Unix.gettimeofday () -. t0 in

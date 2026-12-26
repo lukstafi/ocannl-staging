@@ -566,22 +566,129 @@ let () =
   p "Y1f: distinct effective observation separates canonicalize_source keys"
     (not (String.equal (SC.digest c_a) (SC.digest c_no_obs)));
   let seed_prov = Tn.Site "1000:test-spelling" in
+  let mat_base = Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp in
   let c_seed_local =
     source_digest ~name:"y1f_seed_l"
-      (Asgns.For_tests.with_seed_proposals
-         [ (smid.Tensor.value, `Local, seed_prov) ]
-         (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp))
+      (Asgns.For_tests.with_seed_proposals [ (smid.Tensor.value, `Local, seed_prov) ] mat_base)
   in
   let c_seed_nv =
     source_digest ~name:"y1f_seed_nv"
       (Asgns.For_tests.with_seed_proposals
          [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
-         (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp))
+         mat_base)
   in
   p "Y1f: `Local and `Never_virtual seeds produce distinct canonicalize_source keys"
     (SC.complete c_seed_local && SC.complete c_seed_nv
     && (not (String.equal (SC.digest c_seed_local) (SC.digest c_seed_nv)))
     && not (String.equal (SC.digest c_seed_local) (SC.digest c_no_obs)));
+  let c_nv_small_thr =
+    Utils.with_stated_config
+      [ ("stack_threshold_in_bytes", "4") ]
+      (fun () ->
+        source_digest ~name:"y1f_nv_thr4"
+          (Asgns.For_tests.with_seed_proposals
+             [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+             mat_base))
+  in
+  let c_nv_large_thr =
+    Utils.with_stated_config
+      [ ("stack_threshold_in_bytes", "16384") ]
+      (fun () ->
+        source_digest ~name:"y1f_nv_thr16k"
+          (Asgns.For_tests.with_seed_proposals
+             [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+             mat_base))
+  in
+  p "Y1f: `Never_virtual seed keys separate across stack_threshold_in_bytes (On_device vs Local)"
+    (SC.complete c_nv_small_thr && SC.complete c_nv_large_thr
+    && not (String.equal (SC.digest c_nv_small_thr) (SC.digest c_nv_large_thr)));
+  let c_nv_cap =
+    source_digest ~name:"y1f_nv_cap"
+      (Asgns.For_tests.with_seed_proposals
+         [ (smid.Tensor.value, `Never_virtual, Tn.Visit_cap) ]
+         mat_base)
+  in
+  p "Y1f: `Never_virtual seed keys distinguish cap provenance (Visit_cap vs Site)"
+    (SC.complete c_nv_cap && not (String.equal (SC.digest c_nv_cap) (SC.digest c_seed_nv)));
+  let comp_seed_one_list =
+    Asgns.For_tests.with_seed_proposals
+      [ (smid.Tensor.value, `Local, seed_prov); (smid.Tensor.value, `Never_virtual, seed_prov) ]
+      mat_base
+  in
+  let comp_seed_two_calls =
+    Asgns.For_tests.with_seed_proposals
+      [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+      (Asgns.For_tests.with_seed_proposals [ (smid.Tensor.value, `Local, seed_prov) ] mat_base)
+  in
+  Utils.with_stated_config
+    [ ("stack_threshold_in_bytes", "4") ]
+    (fun () ->
+      let c_one = source_digest ~name:"y1f_seed_one" comp_seed_one_list in
+      let c_two = source_digest ~name:"y1f_seed_two" comp_seed_two_calls in
+      let ctx_one, _ = Context.compile ~name:"y1f_seed_one_c" root comp_seed_one_list Idx.Empty in
+      let ctx_two, _ = Context.compile ~name:"y1f_seed_two_c" root comp_seed_two_calls Idx.Empty in
+      p "Y1f: single-list [Local; Never_virtual] seed normalizes identically to two-call form"
+        (SC.complete c_one && SC.complete c_two
+        && String.equal (SC.digest c_one) (SC.digest c_two)
+        && String.equal (SC.digest c_one) (SC.digest c_nv_small_thr)
+        && Option.equal Tn.equal_decision
+             (Tn.Placements.peek (Context.placements ctx_one) smid.Tensor.value)
+             (Some Tn.On_device)
+        && Option.equal Tn.equal_decision
+             (Tn.Placements.peek (Context.placements ctx_two) smid.Tensor.value)
+             (Some Tn.On_device)));
+  (* Actual sealing and fission promotion of a `Local seed without contaminating siblings. *)
+  let fx =
+    TDSL.ndarray
+      (Array.init 16 ~f:(fun i -> Float.of_int (i + 1)))
+      ~label:[ "y1f_fx" ] ~output_dims:[ 4; 4 ] ()
+  in
+  let%op fmid = fx *. 2.0 in
+  let%op fcol = fmid ++ "ij => j" in
+  let%op fcomb = fmid +++ "ij; j => ij" fcol ++ "ij => i" in
+  let f_base =
+    Asgns.For_tests.with_seed_proposals
+      [ (fmid.Tensor.value, `Local, seed_prov) ]
+      (Asgns.with_requests
+         [
+           (fcol.Tensor.value, Tn.Materialize);
+           (fcomb.Tensor.value, Tn.Materialize);
+           (fcomb.Tensor.value, Tn.Observe);
+         ]
+         (Tensor.consume_forward_code fcomb))
+  in
+  Utils.with_stated_config
+    [ ("stack_threshold_in_bytes", "4") ]
+    (fun () ->
+      let single_ctx, _ =
+        Context.compile ~name:"y1f_fseed_single" ~kernels_transform:LL.Scheduled.whole root f_base
+          Idx.Empty
+      in
+      let fiss_kernels = ref 0 in
+      let fiss_ctx, _ =
+        Context.compile ~name:"y1f_fseed_fiss"
+          ~kernels_transform:(fun opt ->
+            let fiss =
+              Ir.Schedule.fission ~promote_locals:true ~arity_cuts:true
+                ~preset:(fun seg -> Ir.Schedule.default_cpu ~min_work:1 seg)
+                ~zero_sched:(fun _ -> [])
+                ~static_indices:[] opt
+            in
+            fiss_kernels := List.length (LL.Scheduled.kernels fiss.scheduled);
+            fiss.scheduled)
+          root f_base Idx.Empty
+      in
+      p "Y1f: `Local seed seals Local in a single kernel"
+        (Option.equal Tn.equal_decision
+           (Tn.Placements.peek (Context.placements single_ctx) fmid.Tensor.value)
+           (Some Tn.Local));
+      p "Y1f: fission splits across the seeded Local and promotes it to On_device"
+        (!fiss_kernels >= 2
+        && Option.equal Tn.equal_decision
+             (Tn.Placements.peek (Context.placements fiss_ctx) fmid.Tensor.value)
+             (Some Tn.On_device));
+      p "Y1f: seeding and fission promotion leave the parent lineage undecided"
+        (Option.is_none (Tn.Placements.get (Context.placements root) fmid.Tensor.value)));
   let unvisited = mk ~dims:[| n |] "y1f_unvisited_seed" in
   let c_unvisited =
     source_digest ~name:"y1f_seed_unvis"

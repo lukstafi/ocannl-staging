@@ -159,9 +159,28 @@ let () =
         Tn.Placements.seal_node opt.LL.optimize_ctx.LL.placements acc
       in
       let defaulted = contraction Constraint and declared = contraction (Explicit Tn.On_device) in
-      p "premise: both spellings are sealed On_device"
+      let observed =
+        let acc, opt = contraction Constraint in
+        let placements =
+          match
+            Tn.Placements.apply_requests opt.LL.optimize_ctx.LL.placements
+              ~requests:[ (acc, Tn.Observe) ]
+              ()
+          with
+          | Ok p -> p
+          | Error r -> failwith (Sexp.to_string (Tn.Placements.sexp_of_refusal r))
+        in
+        (acc, LL.with_placements opt placements)
+      in
+      p "premise: defaulted, declared, and observed spellings all seal On_device"
         (Tn.equal_decision (sealed_as defaulted) Tn.On_device
-        && Tn.equal_decision (sealed_as declared) Tn.On_device);
+        && Tn.equal_decision (sealed_as declared) Tn.On_device
+        && Tn.equal_decision (sealed_as observed) Tn.On_device);
+      p "settled_on_device distinguishes observed from unobserved constrained accumulators"
+        ((not
+            (Sched.settled_on_device (snd defaulted).LL.optimize_ctx.LL.placements (fst defaulted)))
+        && Sched.settled_on_device (snd declared).LL.optimize_ctx.LL.placements (fst declared)
+        && Sched.settled_on_device (snd observed).LL.optimize_ctx.LL.placements (fst observed));
       let fused (acc, opt) =
         let opt = Sched.apply [ Sched.Fuse_epilogue { target = acc; shared = true } ] opt in
         (Set.mem opt.LL.workgroup_shared acc, sealed_as (acc, opt))
@@ -170,8 +189,18 @@ let () =
         (match fused defaulted with true, Tn.Local -> true | _ -> false);
       p "and leaves the declared one on the device"
         (match fused declared with false, Tn.On_device -> true | _ -> false);
+      p "and leaves an observed constrained accumulator on the device"
+        (match fused observed with false, Tn.On_device -> true | _ -> false);
       p "so a node a schedule can still move has its own key"
-        (not (same (digest (snd defaulted)) (digest (snd declared)))))
+        ((not (same (digest (snd defaulted)) (digest (snd declared))))
+        && not (same (digest (snd defaulted)) (digest (snd observed))));
+      p "Placements.update refuses moving an observable node to Local"
+        (match
+           Tn.Placements.update (snd observed).LL.optimize_ctx.LL.placements (fst observed) Tn.Local
+             (Site "1000:test-spelling")
+         with
+        | _ -> false
+        | exception Invalid_argument _ -> true))
 
 (* The chain as a later routine finds it, once an earlier one placed [mid] as scratch. *)
 let commit_mid_local t =

@@ -50,9 +50,11 @@ let snapshot ctx phase nodes =
       dump_replay_values phase tn values)
 
 let () =
+  let snapshots = H.env_flag "BENCH_SNAPSHOT" in
   let st = Safetensors.read (Stdlib.Sys.getenv "BENCH_FIXTURE") in
   let { Bench_gpt_model.ctx; batch_loss; step_shape; bindings; batch_n; n_batches; mapping; _ } =
-    Bench_gpt_model.prepare ~materialize:(H.env_flag "BENCH_MATERIALIZE") st
+    Bench_gpt_model.prepare ~materialize:(H.env_flag "BENCH_MATERIALIZE")
+      ~observe_materialized:snapshots st
   in
   let ctx = H.inject ctx st batch_loss mapping in
   let backend = Context.backend_name ctx in
@@ -142,6 +144,30 @@ let () =
           (List.length c.sd_seeded) c.sd_refined (List.length c.sd_split)
           (if c.sd_fell_back then ", fell back" else ""));
     Stdlib.exit 0);
+  if snapshots && Utils.get_global_flag ~default:false ~arg_name:"buffer_aliasing" then
+    failwith "BENCH_SNAPSHOT requires buffer_aliasing=false";
+  let step_shape =
+    if snapshots then
+      let opt = step_lowering () in
+      let observe_reqs =
+        Map.fold opt.Ir.Low_level.traced_store ~init:[] ~f:(fun ~key:tn ~data:_ acc ->
+            if
+              Ir.Tnode.equal_decision
+                (Ir.Tnode.Placements.seal_node opt.Ir.Low_level.optimize_ctx.placements tn)
+                Ir.Tnode.On_device
+            then (tn, Ir.Tnode.Observe) :: acc
+            else acc)
+      in
+      let add comp = Ir.Assignments.with_requests observe_reqs comp in
+      match step_shape with
+      | `Forward comp -> `Forward (add comp)
+      | `Train (H.Plain_step comp) -> `Train (H.Plain_step (add comp))
+      | `Train (H.Device_gated (s, w, comp, interval)) ->
+          `Train (H.Device_gated (s, w, add comp, interval))
+      | `Train (H.Host_gated (s, c, grad_comp, sgd_comp)) ->
+          `Train (H.Host_gated (s, c, add grad_comp, sgd_comp))
+    else step_shape
+  in
   let t0 = Unix.gettimeofday () in
   let ctx, routines =
     H.compile_step ~tune:false
@@ -153,9 +179,6 @@ let () =
     backend
     (Unix.gettimeofday () -. t0);
   let ctx_ref = ref ctx in
-  let snapshots = H.env_flag "BENCH_SNAPSHOT" in
-  if snapshots && Utils.get_global_flag ~default:false ~arg_name:"buffer_aliasing" then
-    failwith "BENCH_SNAPSHOT requires buffer_aliasing=false";
   let shipped = H.compiled_step_routines routines in
   let inputs =
     List.fold shipped

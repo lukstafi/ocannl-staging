@@ -321,6 +321,52 @@ let () =
          readback"
         (Array.equal Float.equal (Ir.Ndarray.retrieve_flat_values snap) [| 6.; 7.; 8.; 9. |]
         && match Context.observability restored dl_buf with Not_observed -> true | _ -> false));
+  (* A scheduled transform that drops a writer kernel via [Scheduled.cut] must not grant [Observe]
+     to an existing unobserved buffer from pre-transform [lowered.llc] writes. *)
+  let tw_x_in = TDSL.ndarray [| 2.; 3. |] ~label:[ "oq_tw_in" ] ~output_dims:[ 2 ] () in
+  let%op tw_x = tw_x_in + 10 in
+  let tw_ctx, tw_prod_r =
+    Context.compile ~name:"oq_tw_prod" (Context.cpu ())
+      (Tensor.consume_forward_code tw_x)
+      IDX.empty
+      ~requests:[ (tw_x.value, Tn.Materialize) ]
+  in
+  let tw_ctx = Context.run tw_ctx tw_prod_r in
+  let%op tw_y = tw_x_in *. 5 in
+  let tw_both =
+    let c =
+      [%cd
+        tw_x =: tw_x_in + 99;
+        tw_y =: tw_x_in *. 5]
+    in
+    { c with asgns = Ir.Assignments.Block_comment ("oq_tw_cut", c.asgns) }
+  in
+  let writes_tn tn stmt =
+    let found = ref false in
+    Ll_test.walk stmt ~on_stmt:(fun s ->
+        if Option.exists (Ll.direct_write s) ~f:(Tn.equal tn) then found := true);
+    !found
+  in
+  let tw_after, tw_cut_r =
+    Context.compile ~name:"oq_tw_cut"
+      ~kernels_transform:(fun (opt : Ll.optimized) ->
+        let lines = Ll.flat_lines [ opt.llc ] in
+        let y_only = List.filter lines ~f:(writes_tn tw_y.value) in
+        Ll.Scheduled.cut opt [ Ll.unflat_lines y_only ])
+      tw_ctx tw_both IDX.empty
+      ~requests:[ (tw_x.value, Tn.Observe); (tw_y.value, Tn.Materialize); (tw_y.value, Tn.Observe) ]
+  in
+  let tw_after = Context.run tw_after tw_cut_r in
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      p "strict: surviving kernel output tw_y is Stored and reads back expected values"
+        ((match obs tw_after tw_y with Stored -> true | _ -> false)
+        && Array.equal Float.equal (Context.get_values tw_after tw_y.value) [| 10.; 15. |]);
+      p
+        "strict: a writer dropped by kernels_transform + Scheduled.cut does not authorize existing \
+         unobserved tw_x"
+        (match obs tw_after tw_x with Not_observed -> true | _ -> false));
   (* --- Execution neutrality of strict_observation_requests --- *)
   let module SC = Ir.Schedule_cache in
   let nx = TDSL.ndarray [| 1.5; 2.5 |] ~label:[ "oq_nx" ] ~output_dims:[ 2 ] () in
@@ -409,6 +455,12 @@ let () =
     p
       (tag ^ ": mv, whose stored computation reads a merge buffer, is unobservable")
       (match obs ctx mv with Unobservable_merge path -> same_path path [ mv ] | _ -> false);
+    Utils.with_stated_config
+      [ ("strict_observation_requests", "true") ]
+      (fun () ->
+        p
+          (tag ^ ": strict mode preserves Unobservable_merge precedence over Not_observed")
+          (match obs ctx mv with Unobservable_merge path -> same_path path [ mv ] | _ -> false));
     show ctx (tag ^ " mv") mv
   in
   merge_leg ~tag:"cc" (fun () -> Context.cpu ());

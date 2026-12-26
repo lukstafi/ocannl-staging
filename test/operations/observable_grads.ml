@@ -147,13 +147,20 @@ let strict_grads_and_zero_first () =
       Verdict.p_close "strict raw split: virtual param grad reads back exact sxin"
         (Context.get_values ctx g) [| 4.; 5. |] ~tol:(fun _ -> 1e-6);
       (* 5b. Zero-first compile order: Train.zero_params_grads compiled BEFORE Train.grad_update
-         ~accum_steps:2 succeeds without Already_sealed and authorizes strict readback of the
-         accumulated gradient. *)
+         ~accum_steps:2 succeeds without Already_sealed for BOTH vector and scalar
+         ([output_dims:[1]]) parameters, authorizes strict readback of the accumulated gradients,
+         and actually resets nonzero gradients on a second accumulation window. *)
       Tensor.unsafe_reinitialize ();
       let ctx = Context.auto () in
-      let%op lz = { zp = [ 2.; 3. ] } *. { zxin = [ 4.; 5. ] } in
+      let%op lz =
+        ({ zp = [ 2.; 3. ] } *. { zxin = [ 4.; 5. ] })
+        ++ "i => 0"
+        + ({ zps = [ 2. ] } *. { zxs = [ 7. ] })
+      in
       let zp = param_by_label lz "zp" in
+      let zps = param_by_label lz "zps" in
       let gz = grad_of zp in
+      let gzs = grad_of zps in
       let zero_comp = Train.zero_params_grads lz in
       let acc_comp = Train.grad_update ~accum_steps:2 lz in
       let ctx = Train.init_params ctx IDX.empty lz in
@@ -163,11 +170,40 @@ let strict_grads_and_zero_first () =
       let ctx = Context.run ctx a_routine in
       Verdict.p_close "zero-first: gradient after 1 of 2 accum steps equals 0.5 * zxin"
         (Context.get_values ctx gz) [| 2.; 2.5 |] ~tol:(fun _ -> 1e-6);
+      Verdict.p_close "zero-first: scalar gradient after 1 of 2 accum steps equals 0.5 * zxs"
+        (Context.get_values ctx gzs) [| 3.5 |] ~tol:(fun _ -> 1e-6);
       let ctx = Context.run ctx a_routine in
-      Verdict.p "zero-first: gradient is Stored under strict mode"
-        (match Context.observability ctx gz with Context.Stored -> true | _ -> false);
+      Verdict.p "zero-first: vector and scalar gradients are Stored under strict mode"
+        ((match Context.observability ctx gz with Context.Stored -> true | _ -> false)
+        && match Context.observability ctx gzs with Context.Stored -> true | _ -> false);
       Verdict.p_close "zero-first: accumulated gradient after 2 steps equals zxin"
         (Context.get_values ctx gz) [| 4.; 5. |] ~tol:(fun _ -> 1e-6);
+      Verdict.p_close "zero-first: scalar accumulated gradient after 2 steps equals zxs"
+        (Context.get_values ctx gzs) [| 7. |] ~tol:(fun _ -> 1e-6);
+      (* Window 2 starting from nonzero gradients: z_routine must actually clear both buffers. *)
+      let ctx = Context.run ctx z_routine in
+      Verdict.p_close "zero-first window 2: reset clears nonzero vector gradient to 0"
+        (Context.get_values ctx gz) [| 0.; 0. |] ~tol:(fun _ -> 1e-6);
+      Verdict.p_close "zero-first window 2: reset clears nonzero scalar gradient to 0"
+        (Context.get_values ctx gzs) [| 0. |] ~tol:(fun _ -> 1e-6);
+      let ctx = Context.run ctx a_routine in
+      Verdict.p_close "zero-first window 2: step 1 equals fresh 0.5 * zxin (not stale sum)"
+        (Context.get_values ctx gz) [| 2.; 2.5 |] ~tol:(fun _ -> 1e-6);
+      Verdict.p_close "zero-first window 2: scalar step 1 equals fresh 0.5 * zxs (not stale sum)"
+        (Context.get_values ctx gzs) [| 3.5 |] ~tol:(fun _ -> 1e-6);
+      (* Explicit Require_virtual on a scalar gradient still overrides standalone observed
+         zeroing. *)
+      Tensor.unsafe_reinitialize ();
+      let%op lrv = { rvps = [ 2. ] } *. { rvxs = [ 7. ] } in
+      let rvps = param_by_label lrv "rvps" in
+      let grv = grad_of rvps in
+      let rv_zero =
+        Asgns.with_requests [ (grv, Tn.Require_virtual) ] (Train.zero_params_grads lrv)
+      in
+      let rv_ctx = Train.init_params (Context.auto ()) IDX.empty lrv in
+      let rv_ctx, _ = Context.compile ~name:"og_zero_rv_scalar" rv_ctx rv_zero IDX.empty in
+      Verdict.p "zero-first: explicit Require_virtual keeps standalone scalar gradient Virtual"
+        (Tn.Placements.known_virtual (Context.placements rv_ctx) grv);
       (* 5c. Compiling diff.backprop alone (without zero_grads) still carries the inert parameter
          gradient's Observe request merged by Tensor.assemble_backprop. *)
       Tensor.unsafe_reinitialize ();

@@ -1572,13 +1572,10 @@ val with_placements : _ optimized_over -> 'plc -> 'plc optimized_over
 val store_nodes : _ optimized_over -> Tnode.t_set
 (** The nodes of the routine's traced store. *)
 
-val written_nodes_of_code : t -> Tnode.t_set
-(** Nodes written by [Zero_write], [Indexed_write], [Dynamic_write], or [Cooperative_write] in the
-    given low-level code. *)
-
-val routine_written_nodes : _ optimized_over -> Tnode.t_set
-(** Nodes written by the routine (traced-store assignments/zeroings plus writes in [source] and
-    [llc]): the producing-compile write set passed to {!Tnode.Placements.seal}. *)
+val routine_written_nodes : optimized -> Tnode.t_set
+(** Nodes written by the routine (live writes in [llc] plus virtual producers retained in
+    [computations] whose [source] had a live write): the producing-compile write set passed to
+    {!Tnode.Placements.seal}. *)
 
 val settled_by : Tnode.provenance
 (** The provenance a seal records for the nodes it decides. *)

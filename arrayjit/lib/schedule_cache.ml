@@ -464,8 +464,18 @@ let lineage_tag (plc : Tn.Placements.open_) (octx : LL.optimize_ctx) tn =
   ^
   match Tn.Placements.seed_proposal_of opt_plc tn with
   | None -> ""
-  | Some (`Never_virtual, _) -> ";s=nv"
   | Some (`Local, _) -> ";s=l"
+  | Some (`Never_virtual, prov) ->
+      let cap = if LL.is_cap_provenance prov then "/cap" else "" in
+      let resolved =
+        if Tn.Placements.is_effective_observable_open opt_plc tn then "On_device"
+        else
+          let seeded_plc =
+            match Tn.Placements.propose_never_virtual plc tn prov with Ok p -> p | Error _ -> plc
+          in
+          decision_tag seeded_plc tn
+      in
+      ";s=nv" ^ cap ^ ">" ^ resolved
 
 (* Nothing this specialization decided enters the decision problem's identity (gh-ocannl-786):
    [lineage] is the CONTEXT's placements table, not [opt]'s post-decision one, and requests / soft

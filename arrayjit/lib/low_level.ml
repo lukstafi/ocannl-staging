@@ -609,39 +609,36 @@ let with_placements (o : _ optimized_over) placements =
 
 let store_nodes (o : _ optimized_over) = Set.of_list (module Tnode) (Map.keys o.traced_store)
 
-let written_nodes_of_code (c : t) : Tn.t_set =
+(* Nodes written anywhere in [llc] (including inside [Local_scope] bodies, matching
+   [trace_node_facts]'s [local_scopes = Visit] so raw analysis probes like [prelowered_seam] phase 6
+   keep their registration while sibling loops reusing a symbol do not claim each other's
+   candidates, gh-ocannl-2551). Skips dead loops and projection-discarded operands. *)
+let body_writers (llc : t) : Tn.t_set =
   let open Access_fold in
-  let acc = ref (Set.empty (module Tn)) in
-  let statement _ () stmt =
-    (match classify_statement stmt with
-    | Zero_write tn | Indexed_write (tn, _) | Dynamic_write tn -> acc := Set.add !acc tn
-    | Cooperative_write { d; a = _; b = _ } -> acc := Set.add !acc d
-    | Benign | Structural | Local_write | Local_decl | Guard | Scan | Sync_effect | Opaque_effect ->
-        ());
-    Continue ()
-  in
-  fold ~policy:{ structural with dead_loops = Skip } ~hooks:{ (hooks ()) with statement } ~init:() c;
-  !acc
+  let statement _ acc stmt = Continue (Option.fold (direct_write stmt) ~init:acc ~f:Set.add) in
+  fold ~policy:live ~hooks:{ (hooks ()) with statement } ~init:(Set.empty (module Tnode)) llc
 
-let routine_written_nodes (o : _ optimized_over) : Tn.t_set =
+let virtual_producers_of ~source_writers ~placements ~computations : Tn.t_set =
+  Map.fold computations
+    ~init:(Set.empty (module Tn))
+    ~f:(fun ~key:tn ~data:_ acc ->
+      if
+        Set.mem source_writers tn
+        && Tn.equal_decision (Tn.Placements.seal_node placements tn) Tn.Virtual
+      then Set.add acc tn
+      else acc)
+
+let routine_written_nodes (o : optimized) : Tn.t_set =
   (* Shipped executable writes count directly; virtual producers count only when this compile both
-     had a live write to the node in [source] and retained its stored computation; elided fresh
-     zero-initializations count only when [source] had a live write. Dead-loop writes are skipped by
-     [written_nodes_of_code] so a follow-up dead write cannot authorize an existing buffer. *)
-  let shipped_writers = written_nodes_of_code o.llc in
-  let source_writers = written_nodes_of_code o.source in
+     had a live write to the node in [source], retained its stored computation, and actually seals
+     it [Virtual]. Dead loops and discarded operands are skipped by [body_writers]. *)
+  let shipped_writers = body_writers o.llc in
+  let source_writers = body_writers o.source in
   let virtual_producers =
-    Map.fold o.optimize_ctx.computations
-      ~init:(Set.empty (module Tn))
-      ~f:(fun ~key:tn ~data:_ acc -> if Set.mem source_writers tn then Set.add acc tn else acc)
+    virtual_producers_of ~source_writers ~placements:o.optimize_ctx.placements
+      ~computations:o.optimize_ctx.computations
   in
-  let zero_init_writers =
-    Map.fold o.traced_store
-      ~init:(Set.empty (module Tn))
-      ~f:(fun ~key:tn ~data:ta acc ->
-        if ta.zero_initialized_by_code && Set.mem source_writers tn then Set.add acc tn else acc)
-  in
-  Set.union_list (module Tn) [ shipped_writers; virtual_producers; zero_init_writers ]
+  Set.union shipped_writers virtual_producers
 
 let settled_by = Tnode.Site "1000:routine-settlement"
 
@@ -740,19 +737,13 @@ module Scheduled = struct
 
   let seal ~(lowered : optimized) (s : open_) =
     let nodes = Set.union (store_nodes lowered) (Set.of_list (module Tn) (Map.keys s.registry)) in
-    let source_writers = written_nodes_of_code lowered.source in
-    let registry_zero_init =
-      Map.fold s.registry
-        ~init:(Set.empty (module Tn))
-        ~f:(fun ~key:tn ~data:ta acc ->
-          if ta.zero_initialized_by_code && Set.mem source_writers tn then Set.add acc tn else acc)
+    let source_writers = body_writers lowered.source in
+    let virtual_producers =
+      virtual_producers_of ~source_writers ~placements:s.state.placements
+        ~computations:s.state.computations
     in
-    let kernel_writers = List.map (kernels s) ~f:(fun k -> written_nodes_of_code k.llc) in
-    let writers =
-      Set.union_list
-        (module Tn)
-        (routine_written_nodes lowered :: registry_zero_init :: kernel_writers)
-    in
+    let kernel_writers = List.map (kernels s) ~f:(fun k -> body_writers k.llc) in
+    let writers = Set.union_list (module Tn) (virtual_producers :: kernel_writers) in
     let placements = Tn.Placements.seal s.state.placements ~nodes ~writers ~provenance:settled_by in
     let state = { s.state with placements } in
     ( { lowered with optimize_ctx = state },
@@ -5275,15 +5266,6 @@ let rec fixed_capture_body tn = function
   | Tile_mma _ | Set_dynamic _ ->
       false
 
-(* Nodes written anywhere in [llc] (including inside [Local_scope] bodies, matching
-   [trace_node_facts]'s [local_scopes = Visit] so raw analysis probes like [prelowered_seam] phase 6
-   keep their registration while sibling loops reusing a symbol do not claim each other's
-   candidates, gh-ocannl-2551). *)
-let body_writers (llc : t) =
-  let open Access_fold in
-  let statement _ acc stmt = Continue (Option.fold (direct_write stmt) ~init:acc ~f:Set.add) in
-  fold ~policy:live ~hooks:{ (hooks ()) with statement } ~init:(Set.empty (module Tnode)) llc
-
 let rec retract_proc retractable_observable_scopes (llc : t) : t =
   map_stmt_children
     ~stmt:(retract_proc retractable_observable_scopes)
@@ -6655,6 +6637,17 @@ let input_scope_ids (llc : t) : Set.M(Scope_id).t =
   in
   proc (Set.empty (module Scope_id)) llc
 
+(* A standalone observed zeroing (e.g. [Train.zero_params_grads] compiled before accumulation
+   micro-steps) has no [Set] to virtualize: keep its [Zero_out] out of [tentative_constexpr] and
+   cleanup's default-to-[Virtual] arm when the node is undecided, non-constant, unread in this
+   routine, and observed so [seal] resolves it to [On_device], while still dropping [Zero_out] on
+   constant literals, already-[Virtual] nodes, and assignment-bearing virtual nodes. *)
+let is_standalone_observed_zero (plc : Tn.Placements.open_) (traced : traced_array) : bool =
+  Option.is_none (Tn.Placements.get plc traced.tn)
+  && (not (Tn.known_constant traced.tn))
+  && Tn.Placements.is_effective_observable_open plc traced.tn
+  && traced.zeroed_out && (not traced.has_assignment) && not traced.read_by_other
+
 let cleanup_virtual_llc ?retractable_observable_scopes ~traced_store
     (placements : Tn.Placements.open_) ~input_scopes ~static_indices (llc : t) :
     t * Tn.Placements.open_ =
@@ -6696,16 +6689,8 @@ let cleanup_virtual_llc ?retractable_observable_scopes ~traced_store
         Some (Scan_loop { scan_config with carried; body })
     | Zero_out tn ->
         if not @@ Tn.Placements.known_non_virtual !plc tn then
-          (* A standalone observed zeroing (e.g. [Train.zero_params_grads] compiled before
-             accumulation micro-steps) has no [Set] to virtualize: keep [Zero_out] when the node is
-             undecided and observed so [seal] resolves it to [On_device], while still dropping
-             [Zero_out] on already-[Virtual] or assignment-bearing virtual nodes. *)
-          let standalone_observed =
-            (not (Tn.Placements.known_virtual !plc tn))
-            && Tn.Placements.is_effective_observable_open !plc tn
-            && not (Option.exists (Map.find traced_store tn) ~f:(fun ta -> ta.has_assignment))
-          in
-          if standalone_observed then Some llc
+          if Option.exists (Map.find traced_store tn) ~f:(is_standalone_observed_zero !plc) then
+            Some llc
           else (
             (* #296: a tnode still not [known_non_virtual] by cleanup was never forced
                [Never_virtual] during tracing/virtualization, so it has no materialized reader left
@@ -13488,7 +13473,8 @@ let decide_per_node_caps ~reads_covered ~affine_replay_cap
         if
           prefer_scalar_constexpr traced
           && (not (Tn.Placements.known_non_virtual env.optim_ctx.placements tn))
-          && not (Tn.Placements.known_virtual env.optim_ctx.placements tn)
+          && (not (Tn.Placements.known_virtual env.optim_ctx.placements tn))
+          && not (is_standalone_observed_zero env.optim_ctx.placements traced)
         then Hash_set.add env.tentative_constexpr tn;
         (* Recompute-cost guard: inlining a computation replays its reduction loops (loops enclosing
            a setter without appearing in its indices) at every read site, and the cost multiplies

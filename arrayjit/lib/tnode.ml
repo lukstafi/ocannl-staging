@@ -1350,7 +1350,12 @@ module Placements = struct
             | _ -> Ok o
           else Ok o)
     in
-    List.fold seed_proposals ~init:(Ok o) ~f:(fun acc (tn, seed, prov) ->
+    let normalized_seeds =
+      List.fold seed_proposals
+        ~init:(Map.empty (module Comp))
+        ~f:(fun acc (tn, seed, prov) -> Map.set acc ~key:tn ~data:(seed, prov))
+    in
+    Map.fold normalized_seeds ~init:(Ok o) ~f:(fun ~key:tn ~data:(seed, prov) acc ->
         let* o = acc in
         let* o =
           match seed with
@@ -1482,6 +1487,13 @@ module Placements = struct
               for " ^ debug_name tn)
 
   let update (o : open_) (tn : tn) mode provenance : open_ =
+    (match mode with
+    | Local when is_effective_observable_open o tn ->
+        invalid_arg
+          (Stdlib.Format.asprintf
+             "Tnode.Placements.update: cannot place observable node %a Local (by %s)" Debug_name.pp
+             (debug_name tn) (provenance_to_string provenance))
+    | _ -> ());
     record o tn (transition_memory_mode ~debug_name:(debug_name tn) (get o tn) mode provenance)
 
   let withdraw (o : open_) (tn : tn) : open_ =

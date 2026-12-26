@@ -5359,10 +5359,15 @@ let apply_tensorize ~i ~j ~k ~lane ~simd_width ~tile (opt : Low_level.optimized)
   contract_tensorized_accumulator ~lane ~masks opt
 
 (* Whether [tn]'s placement is settled [On_device] in this lineage: the one placement the shared
-   epilogue placement below leaves alone. The device-memory floor's [may_keep_off_device] asks the
-   same question, so the two cannot drift apart. *)
+   epilogue placement below leaves alone. An observable [Never_virtual] or undecided node resolves
+   to [On_device] and cannot be moved to [Local]/workgroup-shared memory. The device-memory floor's
+   [may_keep_off_device] and the schedule digest ask the same question, so all three stay
+   aligned. *)
 let settled_on_device plc tn =
-  match Tn.Placements.get plc tn with Some (Tn.On_device, _) -> true | _ -> false
+  match Tn.Placements.get plc tn with
+  | Some (Tn.On_device, _) -> true
+  | Some (Tn.Never_virtual, _) | None -> Tn.Placements.is_effective_observable_open plc tn
+  | Some ((Tn.Virtual | Tn.Local | Tn.Effectively_constant), _) -> false
 
 let refuse_fuse_epilogue msg = refuse ("Schedule.Fuse_epilogue: " ^ msg)
 

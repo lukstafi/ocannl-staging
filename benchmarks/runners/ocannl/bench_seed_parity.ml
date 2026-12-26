@@ -595,8 +595,32 @@ let parity ?tol ?(perturb = false) ?(round = true) ?(replay = true) ?replay_frac
   let capabilities = Context.codegen_capabilities ctx in
   let accum_prec = capabilities.Ir.Backend_intf.accum_prec in
   let set_list s = Set.to_list s in
+  (* Under strict observation, the reference compiles read every default-pipeline [On_device] output
+     without a prior host prefill, while candidates only observe nodes already [settled_on_device]
+     so unsettled accumulators remain eligible for shared epilogue fusion. *)
+  let ref_comp =
+    let reqs =
+      Map.fold opt.LL.traced_store ~init:[] ~f:(fun ~key:tn ~data:_ acc ->
+          if
+            Tn.equal_decision
+              (Tn.Placements.seal_node opt.LL.optimize_ctx.LL.placements tn)
+              Tn.On_device
+          then (tn, Tn.Observe) :: acc
+          else acc)
+    in
+    Ir.Assignments.with_requests reqs comp
+  in
+  let cand_comp =
+    let reqs =
+      Map.fold opt.LL.traced_store ~init:[] ~f:(fun ~key:tn ~data:_ acc ->
+          if Ir.Schedule.settled_on_device opt.LL.optimize_ctx.LL.placements tn then
+            (tn, Tn.Observe) :: acc
+          else acc)
+    in
+    Ir.Assignments.with_requests reqs comp
+  in
   (* The reference: the untuned default pipeline. *)
-  let rctx, rroutine = Context.compile ctx comp bindings in
+  let rctx, rroutine = Context.compile ctx ref_comp bindings in
   bind rroutine;
   let rbw (r : Context.routine) = set_list (Set.inter r.inputs r.outputs) in
   let snapshot = read rctx (rbw rroutine) in
@@ -677,7 +701,7 @@ let parity ?tol ?(perturb = false) ?(round = true) ?(replay = true) ?replay_frac
     | _ ->
         (* Drop the previous set's values before this one's are read. *)
         last_rounded := None;
-        let rctx, r, stmts = compile_rounded ~targets ctx comp bindings in
+        let rctx, r, stmts = compile_rounded ~targets ctx ref_comp bindings in
         bind r;
         let values =
           Exn.protect
@@ -696,7 +720,7 @@ let parity ?tol ?(perturb = false) ?(round = true) ?(replay = true) ?replay_frac
      candidate compiles. *)
   let replay_compiles = ref 0 in
   let replayed_reference targets candidate =
-    let rctx, r, _ = compile_rounded ~replayed:replayed_tns ~targets ctx comp bindings in
+    let rctx, r, _ = compile_rounded ~replayed:replayed_tns ~targets ctx ref_comp bindings in
     Int.incr replay_compiles;
     bind r;
     Exn.protect
@@ -806,7 +830,7 @@ let parity ?tol ?(perturb = false) ?(round = true) ?(replay = true) ?replay_frac
     in
     let compile ~perturb =
       Context.compile_outcome ~lowered_transform:(transform ~perturb)
-        ~provenance:Ir.Schedule_outcome.Candidate ~candidate:label ctx comp bindings
+        ~provenance:Ir.Schedule_outcome.Candidate ~candidate:label ctx cand_comp bindings
     in
     (* gh-ocannl-1677: under the negative control, the seed compiled unperturbed first, for its mma
        census only: a perturbation that changes how the seed's tensor-core statements render (or

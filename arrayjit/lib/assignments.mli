@@ -170,8 +170,9 @@ val persisting : Tnode.t list -> comp -> comp
 
 val with_requests : (Tnode.t * Tnode.request) list -> comp -> comp
 (** [with_requests reqs c] attaches [reqs] to [c]'s {!field-placement_requests}, normalizing through
-    {!Tnode.Request_map}. Duplicates are idempotent, [Inline]/[Footprint] are exclusive (later
-    wins), and [Materialize] with [Require_virtual] on the same node raises [Utils.User_error]. *)
+    {!Tnode.Request_map} (idempotent duplicates, order-independent [Footprint]-over-[Inline] on
+    simultaneous soft preferences, and [Utils.User_error] on [Materialize] with [Require_virtual] on
+    the same node). *)
 
 val merge_requests_from : comp list -> comp -> comp
 (** Merges [placement_requests] and [seed_proposals] from the given computations into [c] without

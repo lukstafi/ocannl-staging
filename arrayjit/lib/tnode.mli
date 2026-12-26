@@ -664,14 +664,16 @@ module Placements : sig
     ?seed_proposals:(node * seed_proposal * provenance) list ->
     unit ->
     (open_, refusal) Result.t
-  (** Applies per-compile requests and test-only scratch seed proposals onto an open placement.
-      Duplicates are idempotent; [Inline]/[Footprint] is exclusive (later wins); [Materialize] with
-      [Require_virtual] on one node raises {!Utils.User_error}. Incompatible inherited decisions or
+  (** Applies per-compile requests and test-only scratch seed proposals onto an open placement,
+      normalizing requests through {!Request_map} (idempotent duplicates; order-independent
+      [Footprint]-over-[Inline] on simultaneous soft preferences; {!Utils.User_error} on
+      [Materialize] with [Require_virtual] on one node). Incompatible inherited decisions or
       [Observe] on a [Local] node return [Error refusal]. *)
 
   val set_soft_preference : open_ -> node -> soft_preference -> open_
-  (** Records an exclusive [Inline]/[Footprint] preference on an open placement (used by the
-      [Context.decide_inline]/[decide_footprint] adapters). *)
+  (** Records an exclusive [Inline]/[Footprint] preference on an open placement (used by sequential
+      lineage adapters {!Context.decide_inline}/{!Context.decide_footprint}, where a later explicit
+      decision replaces an earlier one). *)
 
   val empty : open_
   (** [start empty_sealed]: a root lineage, with nothing decided. *)
