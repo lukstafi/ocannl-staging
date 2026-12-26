@@ -210,7 +210,8 @@ let retained () =
 
 (* {1 The pass} *)
 
-let rewrite ?(is_alias_parent = Fn.const false) ?(auto_block = 0) (llc : LL.t) : LL.t =
+let rewrite ?(intent_root = default_intent_root ?is_alias_parent:None) ?(auto_block = 0)
+    (llc : LL.t) : LL.t =
   let r = routine_of llc in
   let normalizers = List.filter_map (List.range 0 (Array.length r.stmts)) ~f:(find_normalizer r) in
   if List.is_empty normalizers then llc
@@ -230,7 +231,7 @@ let rewrite ?(is_alias_parent = Fn.const false) ?(auto_block = 0) (llc : LL.t) :
           let fold =
             let* () = Option.some_if (block > 0) () in
             let* m = Online_softmax_fold.find_fold r nz ~block in
-            Online_softmax_fold.build_fold ~is_alias_parent r m
+            Online_softmax_fold.build_fold ~intent_root r m
           in
           match fold with
           | Some (Error root) ->
@@ -263,7 +264,7 @@ let rewrite ?(is_alias_parent = Fn.const false) ?(auto_block = 0) (llc : LL.t) :
       else
         List.fold normalizers ~init:(folded, protected) ~f:(fun (consumed, protected) nz ->
             let fused =
-              let* b = Online_softmax_backward.find_backward ~is_alias_parent r nz in
+              let* b = Online_softmax_backward.find_backward ~intent_root r nz in
               let* code = Online_softmax_backward.emit_backward r b in
               Some (b, code)
             in

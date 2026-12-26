@@ -222,6 +222,10 @@ let merge_requests_from comps c =
     in
     { c with placement_requests = Tn.Request_map.to_list req_map; seed_proposals }
 
+let require_virtual_nodes (c : comp) : Tn.t_set =
+  List.fold c.placement_requests ~init:no_nodes ~f:(fun acc (tn, req) ->
+      match req with Tn.Require_virtual -> Set.add acc tn | _ -> acc)
+
 module For_tests = struct
   let with_seed_proposals seeds c =
     { c with seed_proposals = merge_seed_lists c.seed_proposals seeds }
@@ -2226,7 +2230,7 @@ let%track6_sexp lower_resolved ?(rewrite_target = Rewrites.conservative_target)
      traced store and the placements see the rewritten routine. *)
   let llc =
     Rewrites.apply ~target:rewrite_target
-      ~is_alias_parent:(Tn.Placements.is_alias_parent optim_ctx.placements)
+      ~intent_root:(Online_softmax_core.intent_root_of_placements optim_ctx.placements)
       llc
   in
   Low_level.optimize ?blends_value_selects ?accum_prec optim_ctx ~unoptim_ll_source ~ll_source ~name

@@ -1305,12 +1305,12 @@ let rank_flip_candidates ~ordering ?(profit = Unmeasured) ~enablement ~disableme
   let cls tn (fa : LL.flip_alternative) =
     match (effective, fa.LL.fa_flip) with
     | `Cost, _ -> 1
-    | `Enablement, `Materialize when Set.mem enablement tn -> 0
-    | `Enablement, (`Inline | `Footprint) when Set.mem enablement tn || Set.mem disablement tn ->
+    | `Enablement, Ir.Tnode.Search_request.Materialize when Set.mem enablement tn -> 0
+    | `Enablement, (Inline | Footprint) when Set.mem enablement tn || Set.mem disablement tn ->
         (* A footprint-scoped node is virtual in the lineage like an inlined one: neither reading
            materializes the operand a tensorized site would stage. *)
         2
-    | `Enablement, (`Materialize | `Inline | `Footprint) -> 1
+    | `Enablement, (Materialize | Inline | Footprint) -> 1
   in
   (* Class ascending, cost descending within a class. *)
   let by_rank tn_a (a : LL.flip_alternative) tn_b (b : LL.flip_alternative) =
@@ -1336,18 +1336,20 @@ let rank_flip_candidates ~ordering ?(profit = Unmeasured) ~enablement ~disableme
         (List.hd_exn b.LL.fc_alternatives))
 
 let offers_materialize (fc : LL.flip_candidate) =
-  List.exists fc.LL.fc_alternatives ~f:(fun fa -> LL.equal_reading fa.LL.fa_flip `Materialize)
+  List.exists fc.LL.fc_alternatives ~f:(fun fa ->
+      Ir.Tnode.Search_request.equal fa.LL.fa_flip Materialize)
 
-(* A node that is not materialized by default and offers no [`Materialize] alternative — the one an
+(* A node that is not materialized by default and offers no [Materialize] alternative — the one an
    earlier routine left virtual and this consumer footprint-scoped (gh-ocannl-616), which no routine
    here writes — is one no materialize-all specialization reaches: that specialization keeps its
    prologue and the scratch's traffic, which its inline completion would not have. The floor is then
    not a lower bound over that node's completions, and no floor is better than a wrong one. Read off
-   the candidate's default (gh-ocannl-1017), never off which alternatives exist: [`Inline] alone is
+   the candidate's default (gh-ocannl-1017), never off which alternatives exist: [Inline] alone is
    also what a cap-materialized node with no smaller footprint offers. *)
 let placement_floor_withheld candidates =
   List.exists candidates ~f:(fun (fc : LL.flip_candidate) ->
-      (not (LL.equal_reading fc.LL.fc_default `Materialize)) && not (offers_materialize fc))
+      (not (Ir.Tnode.Search_request.equal fc.LL.fc_default Materialize))
+      && not (offers_materialize fc))
 
 (* gh-ocannl-1274: the flip chain's structural-twin identity of one alternative. The neighbourhood
    is every top-level statement of the raw program ([base.source], where a node the default policy
@@ -1455,7 +1457,8 @@ let flip_twin_identity ~static_indices ~lineage ~inherited ~enablement ~disablem
         | None ->
             any_inherited := true;
             "")
-      ^ (if Ir.Tnode.is_observable n then ";obs" else "")
+      ^ (if Ir.Tnode.Placements.is_effective_observable_open octx.LL.placements n then ";obs"
+         else "")
       ^ (if Set.mem enablement n then ";en" else "")
       ^ (if Set.mem disablement n then ";dis" else "")
       ^ (match Ir.Tnode.bounds_candidate n with
@@ -1464,7 +1467,9 @@ let flip_twin_identity ~static_indices ~lineage ~inherited ~enablement ~disablem
       ^ (match Ir.Tnode.Placements.get decided n with
         | None -> ";d=u"
         | Some (m, _) -> ";d=" ^ Sexp.to_string (Ir.Tnode.sexp_of_memory_mode m))
-      ^ (match chain n with None -> "" | Some r -> ";chain=" ^ LL.reading_to_string r)
+      ^ (match chain n with
+        | None -> ""
+        | Some r -> ";chain=" ^ Ir.Tnode.Search_request.to_string r)
       ^ if Ir.Tnode.equal n tn then ";flip" else ""
     in
     Option.bind hood ~f:(fun hood ->
@@ -1472,8 +1477,8 @@ let flip_twin_identity ~static_indices ~lineage ~inherited ~enablement ~disablem
         Option.some_if
           (produced_here && (not !any_inherited) && SC.complete c && source_complete ())
           (Printf.sprintf "%s;%s->%s;cost=%d;modeled=%b" (SC.digest c)
-             (LL.reading_to_string fc.LL.fc_default)
-             (LL.reading_to_string fa.LL.fa_flip)
+             (Ir.Tnode.Search_request.to_string fc.LL.fc_default)
+             (Ir.Tnode.Search_request.to_string fa.LL.fa_flip)
              fa.LL.fa_recompute_cost fa.LL.fa_modeled))
 
 (** {2 Model-picked untuned defaults (gh-ocannl-491 task 3)}
@@ -1507,7 +1512,7 @@ type model_selection = {
   sel_choice : model_choice ref;
   sel_applied_pick : bool ref;
   sel_on_fallback : exn -> unit;
-  sel_placement_pick : (Ir.Tnode.t list * Ir.Tnode.t list * Ir.Tnode.t list) option;
+  sel_placement_pick : (Ir.Tnode.t * Ir.Tnode.Search_request.t) list option;
   sel_placement_rank_ms : float option;
 }
 
@@ -3777,7 +3782,15 @@ let with_timing_state_restored f =
 
 (* The label a placement pick prefixes the in-compile selection's with: that selection only names
    the pipeline it chose under those placements. *)
-let placements_label (mat, inl, fp) label =
+let partition_search_requests (decisions : (Ir.Tnode.t * Ir.Tnode.Search_request.t) list) =
+  List.fold_right decisions ~init:([], [], []) ~f:(fun (tn, r) (mat, inl, fp) ->
+      match r with
+      | Ir.Tnode.Search_request.Materialize -> (tn :: mat, inl, fp)
+      | Inline -> (mat, tn :: inl, fp)
+      | Footprint -> (mat, inl, tn :: fp))
+
+let placements_label decisions label =
+  let mat, inl, fp = partition_search_requests decisions in
   let names tns =
     String.concat ~sep:","
       (List.map tns ~f:(fun tn ->
@@ -4496,7 +4509,8 @@ let model_selection_of ~target ~static_indices ~placement_surface ~selection_inp
               Stdlib.Format.asprintf "placement#%d %a %s" fc.LL.fc_tn.Ir.Tnode.uid
                 Ir.Tnode.Debug_name.pp (Ir.Tnode.debug_name fc.LL.fc_tn)
                 (String.concat ~sep:"/"
-                   (List.map fc.LL.fc_alternatives ~f:(fun fa -> LL.reading_to_string fa.LL.fa_flip)))
+                   (List.map fc.LL.fc_alternatives ~f:(fun fa ->
+                        Ir.Tnode.Search_request.to_string fa.LL.fa_flip)))
             in
             (* The placement levels commit to DATA like the family levels do (gh-ocannl-591): each
                child carries the candidate it decides and which way, so the bound below reads the
@@ -4520,7 +4534,7 @@ let model_selection_of ~target ~static_indices ~placement_surface ~selection_inp
                     }
             in
             let score vector =
-              match selection_input ~readings:(LL.partition_readings vector) with
+              match selection_input ~decisions:vector with
               | opt_v ->
                   let _lbl, s, _act = select opt_v in
                   s
@@ -4529,16 +4543,18 @@ let model_selection_of ~target ~static_indices ~placement_surface ~selection_inp
             let bound ~path _sub =
               let mat =
                 List.filter_map path ~f:(fun (_level, ((fc : LL.flip_candidate), commitment)) ->
-                    (* Certainly materialized below this node: a committed [`Materialize] flip, or a
-                       kept node whose default reading is [`Materialize] — the candidate's own field
+                    (* Certainly materialized below this node: a committed [Materialize] flip, or a
+                       kept node whose default reading is [Materialize] — the candidate's own field
                        (gh-ocannl-1017), not an inference from which alternatives it offers. A level
                        decides its whole node, so a kept level is the whole node kept. The other
                        commitments (and every open level) contribute zero. *)
                     match commitment with
-                    | `Flip `Materialize -> Some fc.LL.fc_tn
+                    | `Flip Ir.Tnode.Search_request.Materialize -> Some fc.LL.fc_tn
                     | `Keep ->
-                        Option.some_if (LL.equal_reading fc.LL.fc_default `Materialize) fc.LL.fc_tn
-                    | `Flip (`Inline | `Footprint) -> None)
+                        Option.some_if
+                          (Ir.Tnode.Search_request.equal fc.LL.fc_default Materialize)
+                          fc.LL.fc_tn
+                    | `Flip (Inline | Footprint) -> None)
               in
               (* [ps_floor_ms] is milliseconds; [select]'s scores are roofline seconds. *)
               Option.map (surface.ps_floor_ms ~materialized:mat) ~f:(fun ms -> ms /. 1e3)
@@ -4551,7 +4567,7 @@ let model_selection_of ~target ~static_indices ~placement_surface ~selection_inp
               stats.Sspace.st_unscored stats.Sspace.st_fathomed;
             match best with
             | Some (vector, s) when not (List.is_empty vector) ->
-                let mat, inl, fp = LL.partition_readings vector in
+                let mat, inl, fp = partition_search_requests vector in
                 let names tns =
                   String.concat ~sep:","
                     (List.map tns ~f:(fun tn ->
@@ -4561,7 +4577,7 @@ let model_selection_of ~target ~static_indices ~placement_surface ~selection_inp
                   "model_default: placement pick: materialize [%s], inline [%s], footprint [%s] \
                    (model %.6f ms)"
                   (names mat) (names inl) (names fp) (s *. 1e3);
-                (Some (mat, inl, fp), Some (s *. 1e3))
+                (Some vector, Some (s *. 1e3))
             | Some (_, s) -> (None, Some (s *. 1e3))
             | None -> (None, None)
         with
@@ -5186,10 +5202,11 @@ module Make (D : Driver) = struct
        work sit in its own producer statement — the form [completion_floor]'s [open_placement]
        contract asks for. *)
     let to_materialize =
-      List.filter_map candidates ~f:(fun fc -> Option.some_if (offers_materialize fc) fc.LL.fc_tn)
+      List.filter_map candidates ~f:(fun fc ->
+          Option.some_if (offers_materialize fc) (fc.LL.fc_tn, Ir.Tnode.Search_request.Materialize))
     in
     let allmat =
-      D.lowered_for_decisions ?name ~materialized:to_materialize ~facts ~limits ~accum_prec ctx comp
+      D.lowered_for_decisions ?name ~decisions:to_materialize ~facts ~limits ~accum_prec ctx comp
         bindings
     in
     let enablement, disablement =
@@ -5353,20 +5370,19 @@ module Make (D : Driver) = struct
           transform ctx comp bindings
         |> report_or_release ~report:emit
 
-  (* The hermetic lowering under [readings] (materialized, inline, footprint), in the form a compile
-     under those placements hands its transform ([D.lowered_transform_input]): what a decision-only
-     reader must run [model_default]'s selection on for its verdict to be the compile's. *)
-  let selection_input ?name ?(readings = ([], [], [])) ~target ctx comp bindings =
-    let materialized, inline, footprint = readings in
+  (* The hermetic lowering under [decisions], in the form a compile under those placements hands its
+     transform ([D.lowered_transform_input]): what a decision-only reader must run [model_default]'s
+     selection on for its verdict to be the compile's. *)
+  let selection_input ?name ?(decisions = []) ~target ctx comp bindings =
     D.lowered_transform_input
-      (D.lowered_for_decisions ?name ~materialized ~inline ~footprint ~facts:target.mt_facts
-         ~limits:target.mt_limits ~accum_prec:target.mt_capabilities.Ir.Backend_intf.accum_prec ctx
-         comp bindings)
+      (D.lowered_for_decisions ?name ~decisions ~facts:target.mt_facts ~limits:target.mt_limits
+         ~accum_prec:target.mt_capabilities.Ir.Backend_intf.accum_prec ctx comp bindings)
 
   let model_selection ?name ~target ctx comp bindings =
     model_selection_of ~target ~static_indices:(Idx.bound_symbols bindings)
       ~placement_surface:(fun () -> placement_surface ?name ~target ctx comp bindings)
-      ~selection_input:(fun ~readings -> selection_input ?name ~readings ~target ctx comp bindings)
+      ~selection_input:(fun ~decisions ->
+        selection_input ?name ~decisions ~target ctx comp bindings)
 
   let model_default ?name ?report ctx comp bindings =
     let emit r = Option.iter report ~f:(fun f -> f r) in
@@ -5398,10 +5414,10 @@ module Make (D : Driver) = struct
               let result = compile_from ctx in
               choice := { !choice with mc_placement_rank_ms = placement_rank_ms };
               result
-          | Some (mat, inl, fp) ->
+          | Some pick ->
               (* A context of its own even for an empty pick: skipping would change only context
                  identity, not the decisions. *)
-              let ctx' = D.decide_readings ~skip_empty:false ctx (mat, inl, fp) in
+              let ctx' = D.decide_search ~skip_empty:false ctx pick in
               let picked = ref true in
               (* A CLASSIFIED rejection that [compile_advisory] had nothing to fall back to under
                  the picked placements: [applied_pick] was false (the pick's win was the placement
@@ -5439,7 +5455,7 @@ module Make (D : Driver) = struct
                 choice :=
                   {
                     !choice with
-                    mc_label = placements_label (mat, inl, fp) !choice.mc_label;
+                    mc_label = placements_label pick !choice.mc_label;
                     mc_placement_rank_ms = placement_rank_ms;
                   };
               result
@@ -5454,11 +5470,11 @@ module Make (D : Driver) = struct
         ignore
           (Sched.or_raise_transform
              (sel_transforms
-                (selection_input ?name ?readings:sel_placement_pick ~target ctx comp bindings))
+                (selection_input ?name ?decisions:sel_placement_pick ~target ctx comp bindings))
             : LL.Scheduled.open_);
         let choice = { !sel_choice with mc_placement_rank_ms = sel_placement_rank_ms } in
-        Option.value_map sel_placement_pick ~default:choice ~f:(fun readings ->
-            { choice with mc_label = placements_label readings choice.mc_label })
+        Option.value_map sel_placement_pick ~default:choice ~f:(fun decisions ->
+            { choice with mc_label = placements_label decisions choice.mc_label })
 
   let model_explain ?name ?(coalesced = false) ?target ctx comp bindings =
     let target = match target with Some t -> t | None -> model_target_of ctx in

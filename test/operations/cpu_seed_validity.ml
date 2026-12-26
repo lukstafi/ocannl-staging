@@ -117,7 +117,9 @@ let ints label ~rows ~cols modulus =
     ~label:[ label ] ~output_dims:[ rows; cols ] ()
 
 let lower ?(materialized = []) comp =
-  Context.lowered_for_decisions ~materialized (Context.cpu ()) comp Ir.Indexing.Empty
+  Context.lowered_for_decisions
+    ~decisions:(List.map materialized ~f:(fun tn -> (tn, Ir.Tnode.Search_request.Materialize)))
+    (Context.cpu ()) comp Ir.Indexing.Empty
 
 (* Part 1: one routine's seed population, judged. [fused_premise] requires fused tensorized twins in
    the population (the routine has a fusable tail). *)

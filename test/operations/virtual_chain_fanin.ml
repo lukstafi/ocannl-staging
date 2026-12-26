@@ -142,10 +142,12 @@ let phase1 () =
     (count_set o c.xs.(7) = 1 && count_get o c.xs.(7) >= 1);
   (match find_flip o c.xs.(7) with
   | Some (flip, cost) ->
-      Stdio.printf "chain: x8's flip: %s, recompute cost %d\n" (LL.reading_to_string flip) cost
+      Stdio.printf "chain: x8's flip: %s, recompute cost %d\n"
+        (Tn.Search_request.to_string flip)
+        cost
   | None -> Stdio.printf "chain: x8 is not a flip candidate\n");
   p "chain: x8 is an Inline flip charged its modeled recompute (the chain prefix's 8 adds)"
-    (match find_flip o c.xs.(7) with Some (`Inline, 8) -> true | _ -> false);
+    (match find_flip o c.xs.(7) with Some (Tn.Search_request.Inline, 8) -> true | _ -> false);
   (* Executed parity: the guard is a placement decision, so both readings of the same program must
      produce the same cells. Discriminating producer values: vary with the link and the cell, off
      the zero-init and the sentinel. *)
@@ -1954,7 +1956,7 @@ let phase7 () =
     fixture "exempt" ~first:[ 0; 1; 2; 3; 4 ] ~second:[ 5; 6; 7; 8 ] ~tail:(`Plain [])
   in
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_inline ctx [ a ] in
+  let ctx = LL.decide_search ctx [ (a, Tn.Search_request.Inline) ] in
   let o = optimize_in ctx ~name:"vcf_cycle_exempt" llc in
   p "cycle with an exempt member: it is charged the set and does not land"
     (fanin o a = 9 && not (on_cap o a));
@@ -2853,7 +2855,9 @@ let phase12 () =
     let mat = optimize ~materialized:[ a; b; c_ ] ~name:mat_name llc in
     let got_mat = execute ~name:mat_name mat ~seed:(seed out) ~read:[ c_; out ] in
     let opt_ctx = LL.empty_optimize_ctx () in
-    let opt_ctx = if inline then LL.prefer_inline opt_ctx [ c_ ] else opt_ctx in
+    let opt_ctx =
+      if inline then LL.decide_search opt_ctx [ (c_, Tn.Search_request.Inline) ] else opt_ctx
+    in
     let o = optimize_in opt_ctx ~name llc in
     let ctx = run ~name o ~seed:(seed out) in
     let what = "observed reduction over the exact-size concat (" ^ label ^ ")" in
@@ -2918,7 +2922,7 @@ let phase12 () =
    in
    let name = "vcf_sites_observed_late" in
    let opt_ctx = LL.empty_optimize_ctx () in
-   let opt_ctx = LL.prefer_inline opt_ctx [ a ] in
+   let opt_ctx = LL.decide_search opt_ctx [ (a, Tn.Search_request.Inline) ] in
    let o = optimize_in opt_ctx ~name llc in
    (* Segment fission sees the reader as a crossing value. Its device placement must preserve the
       provenance that lets a later host replay keep the earlier capture. *)
@@ -2963,7 +2967,9 @@ let phase12 () =
    in
    let name = "vcf_sites_observed_late_shield" in
    let opt_ctx = LL.empty_optimize_ctx () in
-   let opt_ctx = LL.prefer_inline opt_ctx [ a; bridge ] in
+   let opt_ctx =
+     LL.decide_search opt_ctx [ (a, Tn.Search_request.Inline); (bridge, Tn.Search_request.Inline) ]
+   in
    let o = optimize_in opt_ctx ~name llc in
    let seeds = (s1, blank dim) :: (s2, blank dim) :: seed out in
    let ctx = run ~name o ~seed:seeds in
@@ -3059,7 +3065,7 @@ let phase12 () =
    observed_leg ~label:"_cap_off" ~what:"with the fan-in cap disabled" (LL.empty_optimize_ctx ());
    (LL.virtualize_settings ()).max_inline_fanin <- 3;
    let inline_ctx = LL.empty_optimize_ctx () in
-   let inline_ctx = LL.prefer_inline inline_ctx [ c_ ] in
+   let inline_ctx = LL.decide_search inline_ctx [ (c_, Tn.Search_request.Inline) ] in
    observed_leg ~label:"_inline" ~what:"under an explicit Inline preference on the reader"
      inline_ctx;
    (* The guard overrides the one-hot selector exemption by the same argument as [Inline]: an

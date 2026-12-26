@@ -61,7 +61,7 @@ let () =
         List.map fc.LL.fc_alternatives ~f:(fun fa -> (fc.LL.fc_tn, fa.LL.fa_flip)))
   in
   let mat_flips, inline_flips_on_surface =
-    List.partition_tf alternatives ~f:(fun (_, r) -> LL.equal_reading r `Materialize)
+    List.partition_tf alternatives ~f:(fun (_, r) -> Ir.Tnode.Search_request.equal r Materialize)
   in
   p "the surface reports at least one materialize flip" (List.length mat_flips >= 1);
   (* Budget above the whole surface: every candidate is either measured or fathomed. *)

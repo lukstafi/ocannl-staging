@@ -48,11 +48,11 @@ let () =
      List.iter candidates ~f:(fun fc ->
          Stdio.printf "  %-8s %-11s -> %s\n"
            (Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name fc.LL.fc_tn))
-           (LL.reading_to_string fc.LL.fc_default)
+           (Tn.Search_request.to_string fc.LL.fc_default)
            (String.concat ~sep:", "
               (List.map fc.LL.fc_alternatives ~f:(fun fa ->
                    Printf.sprintf "%s cost %d%s"
-                     (LL.reading_to_string fa.LL.fa_flip)
+                     (Tn.Search_request.to_string fa.LL.fa_flip)
                      fa.LL.fa_recompute_cost
                      (Option.value_map fa.LL.fa_refused ~default:"" ~f:(fun code ->
                           " refused " ^ code))))))
@@ -67,7 +67,7 @@ let () =
    let refused = List.filter (flips lowered) ~f:(fun (_, fa) -> Option.is_some fa.LL.fa_refused) in
    let reductions =
      List.filter (flips lowered) ~f:(fun (fc, fa) ->
-         Tn.num_elems fc.LL.fc_tn = 1 && LL.equal_reading fa.LL.fa_flip `Inline)
+         Tn.num_elems fc.LL.fc_tn = 1 && Tn.Search_request.equal fa.LL.fa_flip Inline)
    in
    p "the lowered surface carries the two scalar reductions' legal flips"
      (List.length reductions = 2);
@@ -75,8 +75,9 @@ let () =
        fa.LL.fa_modeled && Option.is_none fa.LL.fa_refused);
    p_all "each scalar reduction serves its preferred Inline reading" reductions ~f:(fun (fc, _) ->
        let o =
-         Context.lowered_for_decisions ~inline:[ fc.LL.fc_tn ] (Context.auto ()) comp
-           Ir.Indexing.Empty
+         Context.lowered_for_decisions
+           ~decisions:[ (fc.LL.fc_tn, Tn.Search_request.Inline) ]
+           (Context.auto ()) comp Ir.Indexing.Empty
        in
        Tn.Placements.known_virtual o.LL.optimize_ctx.placements fc.LL.fc_tn);
    p_none "no flip on the ranked surface is refused" (flips surface.Autotune.ps_candidates)

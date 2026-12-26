@@ -45,10 +45,7 @@ val find_fold : routine -> normalizer -> block:int -> fold_match option
     computes: recognition and contract. It mints only [canon]'s symbols. *)
 
 val build_fold :
-  is_alias_parent:(Tnode.t -> bool) ->
-  routine ->
-  fold_match ->
-  (fold, Tnode.t * root) Result.t option
+  intent_root:intent_root_fn -> routine -> fold_match -> (fold, Tnode.t * root) Result.t option
 (** The fold's code, then which of the matched statements it replaces. [None] keeps the two-pass
     form: the code cannot be built, or the fold would consume a definition it reads. [Error] keeps
     the attention composed: a node it would no longer write is observed. The code is built first

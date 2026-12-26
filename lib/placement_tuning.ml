@@ -24,8 +24,12 @@ let embedded_nodes loss =
   Tensor.iter_embedded ~f:(fun tn -> embedded := tn :: !embedded) loss;
   !embedded
 
+let embedded_nodes_for_comp ~comp loss =
+  let req_virt = Ir.Assignments.require_virtual_nodes comp in
+  List.filter (embedded_nodes loss) ~f:(fun tn -> not (Set.mem req_virt tn))
+
 let placement_problem ?name ?timing_ctx ctx loss comp bindings =
-  let embedded = Set.of_list (module Tn) (embedded_nodes loss) in
+  let embedded = Set.of_list (module Tn) (embedded_nodes_for_comp ~comp loss) in
   let static_indices = Ir.Indexing.bound_symbols bindings in
   let lowered = Context.lowered_for_decisions ?name ctx comp bindings in
   let timing =
@@ -52,37 +56,37 @@ let placement_problem ?name ?timing_ctx ctx loss comp bindings =
           ^ ";ta=" ^ t_access tn ^ ";ca=" ^ c_access tn))
     ~lineage:(Context.placements ctx) lowered
 
-(** A recorded placement decision as the three lists the context API takes — materialized, inlined,
-    footprint-scoped — resolved against [problem]'s numbering ({!Ir.Schedule_cache.tn_of_ref} raises
-    on a node the problem lacks). [embedded] is the loss's embedded set, what [Materialize_all]
-    decides. *)
-let placement_decision_lists ~embedded problem = function
-  | Ir.Schedule_cache.Default -> ([], [], [])
-  | Materialize_all -> (embedded, [], [])
+(** A recorded placement decision as the search-request vector the context API takes — resolved
+    against [problem]'s numbering ({!Ir.Schedule_cache.tn_of_ref} raises on a node the problem
+    lacks). [embedded] is the loss's embedded set (excluding [Require_virtual] nodes), what
+    [Materialize_all] decides. *)
+let placement_decisions ~embedded problem = function
+  | Ir.Schedule_cache.Default -> []
+  | Materialize_all -> List.map embedded ~f:(fun tn -> (tn, Tn.Search_request.Materialize))
   | Refined flips ->
-      Ir.Low_level.partition_readings
-        (List.map flips ~f:(fun { Ir.Schedule_cache.node; flip } ->
-             (Ir.Schedule_cache.tn_of_ref problem node, flip)))
+      List.map flips ~f:(fun { Ir.Schedule_cache.node; flip } ->
+          (Ir.Schedule_cache.tn_of_ref problem node, flip))
 
 (** The placement-aware digest ({!Ir.Schedule_cache.canonicalize}) of the lowering the decision
-    lists produce in the lineage the arms are searched in — [timing_ctx] when given, else [ctx] —
+    vector produces in the lineage the arms are searched in — [timing_ctx] when given, else [ctx] —
     recomputed analysis-only through {!Context.lowered_for_decisions}. The placement store's replay
     guard (gh-ocannl-786): it must equal the recorded [outcome_digest], which since gh-ocannl-1022
     is the shipped search's own {!Autotune.report.source_digest}. The search lineage, not [ctx],
     because that is where the base lowering every candidate and the shipped winner derive from is
     taken. *)
-let decision_lowering_digest ?name ?timing_ctx ctx comp bindings (mat, inl, fp) =
+let decision_lowering_digest ?name ?timing_ctx ctx comp bindings decisions =
   let module SC = Ir.Schedule_cache in
   SC.digest
     (SC.canonicalize
        ~static_indices:(Ir.Indexing.bound_symbols bindings)
-       (Context.lowered_for_decisions ?name ~materialized:mat ~inline:inl ~footprint:fp
+       (Context.lowered_for_decisions ?name ~decisions
           (Option.value timing_ctx ~default:ctx)
           comp bindings))
 
 let placement_outcome_digest ?name ?timing_ctx ctx loss comp bindings decision =
   decision_lowering_digest ?name ?timing_ctx ctx comp bindings
-    (placement_decision_lists ~embedded:(embedded_nodes loss)
+    (placement_decisions
+       ~embedded:(embedded_nodes_for_comp ~comp loss)
        (placement_problem ?name ?timing_ctx ctx loss comp bindings)
        decision)
 
@@ -151,14 +155,15 @@ let release_on_raise ?log ~caller ~what held f =
 
 let placement_final_identity ?name ?timing_ctx ctx loss comp bindings decision ~saved ~segments =
   let decisions =
-    placement_decision_lists ~embedded:(embedded_nodes loss)
+    placement_decisions
+      ~embedded:(embedded_nodes_for_comp ~comp loss)
       (placement_problem ?name ?timing_ctx ctx loss comp bindings)
       decision
   in
   (* As {!tune_placements} applies a decision it replays: in the caller's lineage and the timing
      one. *)
   let under_decision ctx f =
-    let decided = Context.decide_readings ctx decisions in
+    let decided = Context.decide_search ctx decisions in
     Exn.protect
       ~f:(fun () -> f decided)
       ~finally:(fun () ->
@@ -478,7 +483,7 @@ let tune_placements ?name ?beam_width ?rounds ?repeats ?cache_dir ?timing_ctx ?r
         Stdlib.Printexc.raise_with_backtrace exn backtrace
     | _ -> ()
   in
-  let embedded = embedded_nodes loss in
+  let embedded = embedded_nodes_for_comp ~comp loss in
   (* [decide_materialized] skips the nodes constrained away from materialization (constants,
      declared-virtual), mirroring [every_non_literal_materialized]'s guards at the decision
      level. *)
@@ -541,8 +546,8 @@ let tune_placements ?name ?beam_width ?rounds ?repeats ?cache_dir ?timing_ctx ?r
   (* A decision as the three lists the context API takes ({!placement_decision_lists}); the context
      it yields; and, at replay, the lowering it produces in the search lineage, whose
      placement-aware digest is the entry's guard ({!decision_lowering_digest}). *)
-  let decisions_of problem = placement_decision_lists ~embedded problem in
-  let apply decisions c = decided c (Context.decide_readings c decisions) in
+  let decisions_of problem = placement_decisions ~embedded problem in
+  let apply decisions c = decided c (Context.decide_search c decisions) in
   let outcome_digest decisions =
     decision_lowering_digest ?name ?timing_ctx ctx comp bindings decisions
   in
@@ -1151,7 +1156,7 @@ let tune_placements ?name ?beam_width ?rounds ?repeats ?cache_dir ?timing_ctx ?r
                 let consider (fa : LL.flip_alternative) =
                   let arm =
                     Stdlib.Format.asprintf "flip %s %a (cost %d%s)"
-                      (LL.reading_to_string fa.LL.fa_flip)
+                      (Tn.Search_request.to_string fa.LL.fa_flip)
                       Tn.Debug_name.pp (Tn.debug_name tn) fa.LL.fa_recompute_cost
                       (if Set.mem surface.Autotune.ps_enablement tn then ", enablement" else "")
                   in
@@ -1169,9 +1174,9 @@ let tune_placements ?name ?beam_width ?rounds ?repeats ?cache_dir ?timing_ctx ?r
                   | None -> (
                       let floor =
                         match fa.LL.fa_flip with
-                        | `Materialize when bound_pruning ->
+                        | Tn.Search_request.Materialize when bound_pruning ->
                             surface.Autotune.ps_floor_ms ~materialized:(tn :: !certain_mat)
-                        | `Materialize | `Inline | `Footprint -> None
+                        | Materialize | Inline | Footprint -> None
                       in
                       match floor with
                       | Some fl when Float.(fl >= chain_ms) ->
@@ -1183,7 +1188,9 @@ let tune_placements ?name ?beam_width ?rounds ?repeats ?cache_dir ?timing_ctx ?r
                           None
                       | _ when stop_for_call_budget () -> Some `Cut
                       | _ ->
-                          let apply c = decided c (Context.decide_reading c fa.LL.fa_flip [ tn ]) in
+                          let apply c =
+                            decided c (Context.decide_search c [ (tn, fa.LL.fa_flip) ])
+                          in
                           let ctx' = apply base_ctx in
                           let timing' = Option.map base_timing ~f:apply in
                           let r, ms, rep =
@@ -1269,18 +1276,18 @@ let tune_placements ?name ?beam_width ?rounds ?repeats ?cache_dir ?timing_ctx ?r
                     if List.length fc.LL.fc_alternatives > 1 then
                       logf "flip group %s: %s wins at %.4f ms"
                         (Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name tn))
-                        (LL.reading_to_string bfa.LL.fa_flip)
+                        (Tn.Search_request.to_string bfa.LL.fa_flip)
                         ms;
                     match bfa.LL.fa_flip with
-                    | `Materialize -> certain_mat := tn :: !certain_mat
-                    | `Inline | `Footprint -> ())
+                    | Tn.Search_request.Materialize -> certain_mat := tn :: !certain_mat
+                    | Inline | Footprint -> ())
                 | _ ->
                     (* Every alternative measured and rejected: a default-materialized node stays
                        materialized in every completion the chain can still reach; a virtual or
                        footprint-scoped one keeps its reading and stays open. A pruned alternative
                        leaves the node open too. *)
                     if
-                      LL.equal_reading fc.LL.fc_default `Materialize
+                      Tn.Search_request.equal fc.LL.fc_default Materialize
                       && List.length outcomes = List.length fc.LL.fc_alternatives
                     then certain_mat := tn :: !certain_mat);
                 walk rest

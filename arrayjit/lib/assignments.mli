@@ -177,6 +177,9 @@ val merge_requests_from : comp list -> comp -> comp
 (** Merges [placement_requests] and [seed_proposals] from the given computations into [c] without
     adding their code or fragment ownership (for fragment assembly paths that omit inert code). *)
 
+val require_virtual_nodes : comp -> Tnode.t_set
+(** Nodes carrying [Tnode.Require_virtual] in [comp.placement_requests]. *)
+
 module For_tests : sig
   val with_seed_proposals : (Tnode.t * Tnode.seed_proposal * Tnode.provenance) list -> comp -> comp
   (** Attaches current-compile placement seed proposals for test controls (ahrefs/ocannl#1000 §3.5).

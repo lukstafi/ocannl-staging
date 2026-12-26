@@ -810,7 +810,7 @@ let lower_resolved (module B : Backend) resolved ?name bindings (comp : Assignme
   }
 
 let lower backend optim_ctx ?name bindings (comp : Assignments.comp) =
-  lower_resolved backend (Assignments.resolve_slices optim_ctx comp.asgns) ?name bindings comp
+  lower_resolved backend (Assignments.resolve_comp optim_ctx comp) ?name bindings comp
 
 (* A node the code needs from a prior context that the linked context does not hold. Structured, so
    that [Context] -- the one caller of [link] -- can name the node in its lineage's terms

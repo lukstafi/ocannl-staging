@@ -954,7 +954,9 @@ let () =
     && List.length (placement_keys ()) = Option.length recorded);
   (* --- Runs 4 and 5: stale entries are ignored, re-tuned, and overwritten. Each corruption comes
      with the fact that tells the re-tune's entry from it. --- *)
-  let stale_decision = SC.Refined [ { SC.node = 100_000; flip = `Inline } ] in
+  let stale_decision =
+    SC.Refined [ { SC.node = 100_000; flip = Ir.Tnode.Search_request.Inline } ]
+  in
   let stale =
     [
       ( "no longer reproduces its program",

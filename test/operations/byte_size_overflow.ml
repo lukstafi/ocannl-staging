@@ -240,7 +240,7 @@ let () =
   p_exists "inline cost saturates for two operations per visit" opt.flip_candidates ~f:(fun fc ->
       Tn.equal fc.LL.fc_tn a
       && List.exists fc.fc_alternatives ~f:(fun fa ->
-          LL.equal_reading fa.LL.fa_flip `Inline && fa.fa_modeled && fa.fa_recompute_cost = m));
+          Tn.Search_request.equal fa.LL.fa_flip Inline && fa.fa_modeled && fa.fa_recompute_cost = m));
   p "visit width overflow materializes even at max_int cap"
     (materializes (visits ~cap:m (loop ~upto:m (sym ()))));
   p "overlapping visits past max_int materialize"

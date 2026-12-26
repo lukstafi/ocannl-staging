@@ -420,31 +420,30 @@ let () =
   let start =
     let ctx = lowered (LL.empty_optimize_ctx ()) ~name:"pri_octx_start" stored out in
     let ctx = { ctx with LL.alias_candidates = Set.add ctx.LL.alias_candidates out } in
-    LL.prefer_footprint (LL.prefer_inline ctx [ inlined ]) [ footprint ]
+    LL.decide_search ctx
+      [ (inlined, Ir.Tnode.Search_request.Inline); (footprint, Ir.Tnode.Search_request.Footprint) ]
   in
-  let { LL.computations; placements; alias_candidates; inline_preferences; footprint_preferences } =
-    start
-  in
+  let { LL.computations; placements; alias_candidates } = start in
   p "optimize_ctx: the record started from holds an entry of every kind"
     (Map.mem computations stored
     && Ir.Tnode.Placements.known_virtual placements stored
     && Set.mem alias_candidates out
-    && Set.mem inline_preferences inlined
-    && Set.mem footprint_preferences footprint);
+    && Ir.Tnode.Placements.is_inline_preferred placements inlined
+    && Ir.Tnode.Placements.is_footprint_preferred placements footprint);
   let contents () = Sexp.to_string (LL.sexp_of_optimize_ctx start) in
   let before = contents () in
-  let inline = LL.prefer_inline start [ footprint ]
-  and footprinted = LL.prefer_footprint start [ inlined ]
+  let inline = LL.decide_search start [ (footprint, Ir.Tnode.Search_request.Inline) ]
+  and footprinted = LL.decide_search start [ (inlined, Ir.Tnode.Search_request.Footprint) ]
   and placed = LL.place start fresh Ir.Tnode.Local (Site "999:test-setup")
   and compiled = lowered start ~name:"pri_octx_later" later later_out in
   p "optimize_ctx: an inline preference is in the context returned, the footprint one withdrawn"
-    (Set.mem inline.LL.inline_preferences footprint
-    && Set.mem inline.LL.inline_preferences inlined
-    && not (Set.mem inline.LL.footprint_preferences footprint));
+    (Ir.Tnode.Placements.is_inline_preferred inline.LL.placements footprint
+    && Ir.Tnode.Placements.is_inline_preferred inline.LL.placements inlined
+    && not (Ir.Tnode.Placements.is_footprint_preferred inline.LL.placements footprint));
   p "optimize_ctx: a footprint preference is in the context returned, the inline one withdrawn"
-    (Set.mem footprinted.LL.footprint_preferences inlined
-    && Set.mem footprinted.LL.footprint_preferences footprint
-    && not (Set.mem footprinted.LL.inline_preferences inlined));
+    (Ir.Tnode.Placements.is_footprint_preferred footprinted.LL.placements inlined
+    && Ir.Tnode.Placements.is_footprint_preferred footprinted.LL.placements footprint
+    && not (Ir.Tnode.Placements.is_inline_preferred footprinted.LL.placements inlined));
   p "optimize_ctx: a placement is in the context returned"
     (Option.is_some (Ll_test.placement_entry placed.LL.placements fresh)
     && Option.is_none (Ll_test.placement_entry placements fresh));
@@ -454,6 +453,4 @@ let () =
     (phys_equal start.LL.computations computations
     && phys_equal start.LL.placements placements
     && phys_equal start.LL.alias_candidates alias_candidates
-    && phys_equal start.LL.inline_preferences inline_preferences
-    && phys_equal start.LL.footprint_preferences footprint_preferences
     && String.equal before (contents ()))

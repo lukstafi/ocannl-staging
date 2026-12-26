@@ -172,6 +172,7 @@ val auto : unit -> t
 
 val compile :
   ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?lowered_transform:(Ir.Low_level.optimized -> Ir.Low_level.optimized list) ->
   ?kernels_transform:(Ir.Low_level.optimized -> Ir.Low_level.Scheduled.open_) ->
   t ->
@@ -709,7 +710,13 @@ type code
     collected, together with the context it was compiled from (gh-ocannl-1440). It holds no working
     pools -- those are allocated by a link -- and its code module is reclaimed with it. *)
 
-val lower : ?name:string -> t -> Ir.Assignments.comp -> Ir.Indexing.unit_bindings -> lowering
+val lower :
+  ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
+  t ->
+  Ir.Assignments.comp ->
+  Ir.Indexing.unit_bindings ->
+  lowering
 (** The first stage: admits the program to the context's compilation lineage -- every refusal
     {!compile} documents, decided before anything is lowered -- and lowers it, forking the lineage
     state so that the compile's decisions stay out of the argument context. [name] as for
@@ -787,6 +794,7 @@ val link_outcome :
 
 val lower_outcome :
   ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   provenance:Ir.Schedule_outcome.provenance ->
   ?candidate:string ->
   t ->
@@ -809,6 +817,7 @@ val rebase_lowering : base:Ir.Low_level.optimized -> lowering -> lowering
 
 val compile_outcome :
   ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?lowered_transform:Ir.Backend_intf.lowered_transform ->
   provenance:Ir.Schedule_outcome.provenance ->
   ?candidate:string ->
@@ -829,9 +838,8 @@ val backend_compiles : unit -> int
 
 val lowered_for_decisions :
   ?name:string ->
-  ?materialized:Ir.Tnode.t list ->
-  ?inline:Ir.Tnode.t list ->
-  ?footprint:Ir.Tnode.t list ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
+  ?decisions:(Ir.Tnode.t * Ir.Tnode.Search_request.t) list ->
   ?facts:Ir.Backend_intf.backend_facts ->
   ?limits:Ir.Backend_intf.hardware_limits ->
   ?accum_prec:(Ir.Ops.prec -> Ir.Ops.prec) ->
@@ -929,20 +937,13 @@ val decide_footprint : t -> Ir.Tnode.t list -> t
     [virtualize_footprint_materialization]; same hermeticity and same pre-compile-sibling rule as
     {!decide_inline}. *)
 
-val decide_reading : t -> Ir.Low_level.reading -> Ir.Tnode.t list -> t
-(** Dispatches a reading to its decision: [`Materialize] to {!decide_materialized}, [`Inline] to
-    {!decide_inline}, [`Footprint] to {!decide_footprint} — how a flip of an
-    {!Ir.Low_level.flip_candidate} is applied. *)
-
-val decide_readings :
-  ?skip_empty:bool -> t -> Ir.Tnode.t list * Ir.Tnode.t list * Ir.Tnode.t list -> t
-(** Applies a whole decision vector in the [(materialized, inline, footprint)] form
-    {!Ir.Low_level.partition_readings} produces and {!lowered_for_decisions} takes, recording the
-    three in one child context, in the order [`Materialize], [`Inline], [`Footprint], so a wrapper
-    that minted it holds the whole decision by adopting that one ({!adopt_ancestor},
-    gh-ocannl-1859). With [skip_empty] (the default) an all-empty vector returns the context itself;
-    without it, it still derives a child: the two differ only in context identity, not in the
-    decisions recorded. *)
+val decide_search : ?skip_empty:bool -> t -> (Ir.Tnode.t * Ir.Tnode.Search_request.t) list -> t
+(** Applies a searchable placement decision vector ([Materialize], [Inline], [Footprint]) in one
+    child context, preserving single-child release ownership ({!adopt_ancestor}, gh-ocannl-1859).
+    [Materialize] entries use soft-skip lineage semantics (like {!decide_materialized}) and commit
+    the decision; [Inline] and [Footprint] record mutually exclusive soft preferences (later wins).
+    With [skip_empty] (the default) an empty vector returns the context itself; with
+    [~skip_empty:false] it still derives a child context. *)
 
 (** {2 Allocation estimates and probes} *)
 

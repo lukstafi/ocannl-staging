@@ -2198,8 +2198,9 @@ let () =
       let normal = LL.specialize_proc ctx analysis in
       check_visits "split reduction" analysis normal;
       discounted "footprint preference"
-        (LL.specialize_proc (LL.prefer_footprint ctx [ r ]) analysis);
-      discounted "inline preference" (LL.specialize_proc (LL.prefer_inline ctx [ r ]) analysis);
+        (LL.specialize_proc (LL.decide_search ctx [ (r, Tn.Search_request.Footprint) ]) analysis);
+      discounted "inline preference"
+        (LL.specialize_proc (LL.decide_search ctx [ (r, Tn.Search_request.Inline) ]) analysis);
       B.with_virtualize_settings
         { (B.virtualize_settings_snapshot ()) with max_visits = terms }
         (fun () -> discounted "exactly at the cap" (LL.specialize_proc ctx analysis));

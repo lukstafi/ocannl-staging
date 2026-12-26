@@ -807,7 +807,8 @@ val lookup_abandonment : dir:string -> key:string option -> abandonment_entry op
     would be circular); this store is the other half of the persistence the schedule cache gives
     schedules. *)
 
-type placement_flip = { node : int; flip : Low_level.reading } [@@deriving sexp, compare, equal]
+type placement_flip = { node : int; flip : Tnode.Search_request.t }
+[@@deriving sexp, compare, equal]
 (** One accepted flip of the greedy inline refinement: the node by its {!canonicalize_source} index,
     and the direction ({!Context.decide_materialized} / {!Context.decide_inline} /
     {!Context.decide_footprint}). *)

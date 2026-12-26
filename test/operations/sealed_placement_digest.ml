@@ -305,7 +305,7 @@ let () =
   p "the lineage tag moves with the threshold that decides an undecided node"
     (not (same (tag site) (over_threshold (fun () -> tag site))));
   let octx = LL.empty_optimize_ctx () in
-  let preferring = { octx with LL.inline_preferences = Set.add octx.LL.inline_preferences mid } in
+  let preferring = LL.decide_search octx [ (mid, Tn.Search_request.Inline) ] in
   p "the lineage tag keeps the inline preference"
     (not
        (same

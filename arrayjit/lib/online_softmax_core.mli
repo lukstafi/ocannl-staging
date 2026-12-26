@@ -13,8 +13,18 @@ type root =
   | Observable
   | Reader of int  (** The position of a statement reading it. *)
 
-val intent_root : is_alias_parent:(Tnode.t -> bool) -> Tnode.t -> (Tnode.t * root) option
-val is_unobserved : is_alias_parent:(Tnode.t -> bool) -> Tnode.t -> bool
+type intent_root_fn = Tnode.t -> (Tnode.t * root) option
+
+val default_intent_root : ?is_alias_parent:(Tnode.t -> bool) -> intent_root_fn
+(** Placement-free observation guard reading declared intent, [is_alias_parent], and legacy
+    {!Tnode.is_observable}. *)
+
+val intent_root_of_placements : Tnode.Placements.open_ -> intent_root_fn
+(** Placement-aware observation guard reading declared intent, current-compile [Materialize]
+    requests, slice backing parents, and effective observability (never visit-cap/lineage search
+    decisions). *)
+
+val is_unobserved : intent_root:intent_root_fn -> Tnode.t -> bool
 
 val report_refusal : rewrite:string -> Tnode.t * root -> unit
 (** Logs, above [log_level] 1, that the named rewrite declined for the node. *)
@@ -22,8 +32,7 @@ val report_refusal : rewrite:string -> Tnode.t * root -> unit
 val report_reader_shape : expected:string -> Tnode.t -> int list -> unit
 (** Logs, above [log_level] 1, that the backward fusion declined on a node's readers. *)
 
-val allow_unobserved :
-  is_alias_parent:(Tnode.t -> bool) -> rewrite:string -> Tnode.t list -> unit option
+val allow_unobserved : intent_root:intent_root_fn -> rewrite:string -> Tnode.t list -> unit option
 (** [None], with the refusal reported, when one of the nodes is observed. *)
 
 (** {1 Minted nodes} *)

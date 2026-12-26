@@ -8,16 +8,26 @@ open Lowered_nests
 open Rewrite_kit
 
 type root = Declared of Tn.provenance | Slice_parent | Observable | Reader of int
+type intent_root_fn = Tn.t -> (Tn.t * root) option
 
 (* This runs before optimization. A placement chosen for a lineage cannot protect a definition. *)
-let intent_root ~is_alias_parent (tn : Tn.t) =
+let default_intent_root ?(is_alias_parent = Fn.const false) (tn : Tn.t) =
   match Tn.declared_mode tn with
   | Some (_, provenance) when Tn.known_non_virtual tn -> Some (tn, Declared provenance)
   | _ when is_alias_parent tn -> Some (tn, Slice_parent)
   | _ when Tn.is_observable tn -> Some (tn, Observable)
   | _ -> None
 
-let is_unobserved ~is_alias_parent tn = Option.is_none (intent_root ~is_alias_parent tn)
+let intent_root_of_placements (plc : Tn.Placements.open_) (tn : Tn.t) =
+  match Tn.declared_mode tn with
+  | Some (_, provenance) when Tn.known_non_virtual tn -> Some (tn, Declared provenance)
+  | _ when Tn.Placements.is_materialize_requested plc tn ->
+      Some (tn, Declared (Tn.Site "1005:request-materialize"))
+  | _ when Tn.Placements.is_alias_parent plc tn -> Some (tn, Slice_parent)
+  | _ when Tn.Placements.is_effective_observable_open plc tn -> Some (tn, Observable)
+  | _ -> None
+
+let is_unobserved ~intent_root tn = Option.is_none (intent_root tn)
 
 let report_refusal ~rewrite (tn, root) =
   if Utils.settings.log_level > 1 then
@@ -40,8 +50,8 @@ let report_reader_shape ~expected tn positions =
        %!"
       Tn.Debug_name.output (Tn.debug_name tn) (Tn.id tn) expected statements
 
-let allow_unobserved ~is_alias_parent ~rewrite nodes =
-  match List.find_map nodes ~f:(intent_root ~is_alias_parent) with
+let allow_unobserved ~intent_root ~rewrite nodes =
+  match List.find_map nodes ~f:intent_root with
   | None -> Some ()
   | Some root ->
       report_refusal ~rewrite root;

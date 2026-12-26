@@ -520,8 +520,6 @@ type 'plc optimize_ctx_over = {
   computations : (Indexing.Index_vec.t option * t) list Map.M(Tnode).t;
   placements : 'plc;
   alias_candidates : Tnode.t_set;
-  inline_preferences : Tnode.t_set;
-  footprint_preferences : Tnode.t_set;
 }
 [@@deriving sexp_of]
 
@@ -532,58 +530,42 @@ let empty_optimize_ctx () =
     computations = Map.empty (module Tnode);
     placements = Tnode.Placements.empty;
     alias_candidates = Set.empty (module Tnode);
-    inline_preferences = Set.empty (module Tnode);
-    footprint_preferences = Set.empty (module Tnode);
   }
+
+let decide_materialized_on_plc ?(provenance = Tn.Site "31:decide-materialized") plc tn =
+  if Tnode.Placements.is_require_virtual plc tn then plc
+  else
+    match Tnode.Placements.get plc tn with
+    | None | Some ((Tnode.Never_virtual | Tnode.On_device), _) ->
+        Tnode.Placements.update plc tn Tnode.On_device provenance
+    | Some ((Tnode.Virtual | Tnode.Local | Tnode.Effectively_constant), _) -> plc
 
 let decide_materialized ?(provenance = Tn.Site "31:decide-materialized") (optim_ctx : optimize_ctx)
     tns =
   let placements =
-    List.fold tns ~init:optim_ctx.placements ~f:(fun plc tn ->
-        match Tnode.Placements.get plc tn with
-        | None | Some ((Tnode.Never_virtual | Tnode.On_device), _) ->
-            Tnode.Placements.update plc tn Tnode.On_device provenance
-        | Some ((Tnode.Virtual | Tnode.Local | Tnode.Effectively_constant), _) -> plc)
+    List.fold tns ~init:optim_ctx.placements ~f:(decide_materialized_on_plc ~provenance)
   in
   { optim_ctx with placements }
 
 let place (optim_ctx : optimize_ctx) tn mode provenance =
   { optim_ctx with placements = Tnode.Placements.update optim_ctx.placements tn mode provenance }
 
-(* The two preferences are one node's exclusive readings: recording one withdraws the other. *)
-let record_preference tns ~into ~from =
-  List.fold tns ~init:(into, from) ~f:(fun (into, from) tn -> (Set.add into tn, Set.remove from tn))
-
-let prefer_inline (optim_ctx : optimize_ctx) tns =
-  let inline_preferences, footprint_preferences =
-    record_preference tns ~into:optim_ctx.inline_preferences ~from:optim_ctx.footprint_preferences
+let decide_search ?(provenance = Tn.Site "31:decide-materialized") (optim_ctx : optimize_ctx)
+    (decisions : (Tn.t * Tn.Search_request.t) list) =
+  let placements =
+    List.fold decisions ~init:optim_ctx.placements ~f:(fun plc (tn, d) ->
+        match d with
+        | Tn.Search_request.Materialize -> decide_materialized_on_plc ~provenance plc tn
+        | Inline -> Tnode.Placements.set_soft_preference plc tn Pref_inline
+        | Footprint -> Tnode.Placements.set_soft_preference plc tn Pref_footprint)
   in
-  { optim_ctx with inline_preferences; footprint_preferences }
-
-let prefer_footprint (optim_ctx : optimize_ctx) tns =
-  let footprint_preferences, inline_preferences =
-    record_preference tns ~into:optim_ctx.footprint_preferences ~from:optim_ctx.inline_preferences
-  in
-  { optim_ctx with inline_preferences; footprint_preferences }
+  { optim_ctx with placements }
 
 type traced_store = traced_array Map.M(Tn).t [@@deriving sexp_of]
 type swizzle_kind = Swizzle_elem | Swizzle_b128 [@@deriving sexp, compare, equal]
-type reading = [ `Materialize | `Inline | `Footprint ] [@@deriving sexp, compare, equal]
-
-let reading_to_string : reading -> string = function
-  | `Materialize -> "materialize"
-  | `Inline -> "inline"
-  | `Footprint -> "footprint"
-
-let partition_readings readings =
-  List.fold_right readings ~init:([], [], []) ~f:(fun (tn, (r : reading)) (mat, inl, fp) ->
-      match r with
-      | `Materialize -> (tn :: mat, inl, fp)
-      | `Inline -> (mat, tn :: inl, fp)
-      | `Footprint -> (mat, inl, tn :: fp))
 
 type flip_alternative = {
-  fa_flip : reading;
+  fa_flip : Tnode.Search_request.t;
   fa_recompute_cost : int;
   fa_modeled : bool;
   fa_refused : string option;
@@ -592,7 +574,7 @@ type flip_alternative = {
 
 type flip_candidate = {
   fc_tn : Tnode.t;
-  fc_default : reading;
+  fc_default : Tnode.Search_request.t;
   fc_alternatives : flip_alternative list;
 }
 [@@deriving sexp_of]
@@ -5048,7 +5030,7 @@ let replay_reads_local ?static_indices ?decide_where plc computations ~self comp
           (replay_free_locals ?static_indices ?decide_where plc computations ~self components))
 
 let observable_replay_reads_local ?static_indices ?decide_where plc computations self components =
-  Tn.is_observable self
+  Tn.Placements.is_effective_observable_open plc self
   && (not (Tn.Placements.known_virtual plc self))
   && replay_reads_local ?static_indices ?decide_where plc computations ~self components
 
@@ -5062,7 +5044,8 @@ let materialize_observable_readers ~stores ~static_indices (optim_ctx : optimize
   let readers =
     Map.fold traced_store ~init:[] ~f:(fun ~key:tn ~data:traced readers ->
         if
-          Tn.is_observable tn && stores tn
+          Tn.Placements.is_effective_observable_open plc tn
+          && stores tn
           && (traced.has_assignment || traced.zeroed_out)
           && (not (Tn.Placements.known_non_virtual plc tn))
           && Option.exists (Map.find computations tn)
@@ -5084,7 +5067,11 @@ let materialize_observable_readers ~stores ~static_indices (optim_ctx : optimize
   in
   let incompatible_virtuals =
     Map.fold traced_store ~init:[] ~f:(fun ~key:tn ~data:traced acc ->
-        if Tn.is_observable tn && stores tn && (traced.has_assignment || traced.zeroed_out) then
+        if
+          Tn.Placements.is_effective_observable_open plc tn
+          && stores tn
+          && (traced.has_assignment || traced.zeroed_out)
+        then
           match (Tn.Placements.get plc tn, Map.find computations tn) with
           | Some (Virtual, decided_by), Some comps ->
               let free_locals =
@@ -9951,7 +9938,10 @@ let observable_replay_buffers (ctx : Tn.Placements.sealed optimize_ctx_over) =
       else Option.iter (replay_reads tn) ~f:(List.iter ~f:(Set.iter ~f:visit)))
   in
   Map.iter_keys computations ~f:(fun tn ->
-      if Tn.is_observable tn && not (Tn.Placements.known_non_virtual placements tn) then visit tn);
+      if
+        Tn.Placements.is_effective_observable_open placements tn
+        && not (Tn.Placements.known_non_virtual placements tn)
+      then visit tn);
   buffers
 
 let alias_eligible (routine : sealed_routine) =
@@ -9968,7 +9958,7 @@ let alias_eligible (routine : sealed_routine) =
            (parameter initialization is the ubiquitous case) -- its lifetime extends past this
            routine, so it must keep dedicated bytes. *)
         && node.read_by_other
-        && (not (Tn.is_observable tn))
+        && (not (Tn.Placements.is_effective_observable_sealed ctx.placements tn))
         && (not (Host_inits.mem tn))
         && (not (Option.exists routine.merge_node ~f:(Tn.equal tn)))
         && not (Hash_set.mem (Lazy.force replay_buffers) tn)
@@ -13389,11 +13379,11 @@ let land_on_cap env traced cap =
    ([inline_preferences]) is the same kind of exemption, searchable. *)
 let cap_exempt (ctx : optimize_ctx) traced =
   (traced.prefers_virtual_one_hot && not traced.has_non_one_hot_setter)
-  || Set.mem ctx.inline_preferences traced.tn
+  || Tn.Placements.is_inline_preferred ctx.placements traced.tn
 
 let footprint_preferred (ctx : optimize_ctx) tn =
   (virtualize_settings ()).footprint_materialization
-  && Set.mem ctx.footprint_preferences tn
+  && Tn.Placements.is_footprint_preferred ctx.placements tn
   && (Option.is_none (Tn.Placements.get ctx.placements tn)
      || (Tn.Placements.known_virtual ctx.placements tn && Map.mem ctx.computations tn))
 
@@ -13435,7 +13425,8 @@ let decide_per_node_caps ~reads_covered ~affine_replay_cap
     lazy
       (not
          (Map.exists env.traced_store ~f:(fun t ->
-              t.has_assignment && Tn.is_observable t.tn
+              t.has_assignment
+              && Tn.Placements.is_effective_observable_open env.optim_ctx.placements t.tn
               && Tn.Placements.known_virtual env.optim_ctx.placements t.tn)))
   in
   let traced_store =
@@ -13638,7 +13629,8 @@ let guard_transitive_fanin ~blends_value_selects ~(program_position : (Tn.t, int
       (fanin_cap_on
       || Hashtbl.exists env.footprint_scoped ~f:Option.is_some
          && Map.exists env.traced_store ~f:(fun traced ->
-             Tn.is_observable traced.tn && guard_eligible traced))
+             Tn.Placements.is_effective_observable_open env.optim_ctx.placements traced.tn
+             && guard_eligible traced))
   then (env.traced_store, env.optim_ctx)
   else
     (* The reads a stored computation replays when [inline_computation] inlines it: the one read
@@ -13820,10 +13812,13 @@ let guard_transitive_fanin ~blends_value_selects ~(program_position : (Tn.t, int
                   in
                   if guard_eligible traced then
                     if
-                      Tn.is_observable tn
+                      Tn.Placements.is_effective_observable_open env.optim_ctx.placements tn
                       && List.exists s ~f:(fun loads ->
                           Set.exists loads ~f:(fun p ->
-                              footprint_has_cap p && not (Tn.is_observable p)))
+                              footprint_has_cap p
+                              && not
+                                   (Tn.Placements.is_effective_observable_open
+                                      env.optim_ctx.placements p)))
                     then
                       (* A virtual reader would retract the footprint to a buffer lacking host
                          observation intent. Backend finalization may make it local or alias its
@@ -14009,7 +14004,7 @@ let visit_counts_query static_indices llc ~traced_store ~reads_covered
              Uncovered state (e.g. an accumulation without an init) is placed on device
              independently of visits by [decide_per_node_caps]. *)
           if
-            Tn.is_observable tn
+            Tn.Placements.is_effective_observable_open ctx.placements tn
             || Tn.Placements.known_non_virtual ctx.placements tn
             || (not (Tn.Placements.known_virtual ctx.placements tn))
                &&
@@ -15684,7 +15679,7 @@ let recompute_price_key ~static_indices self world =
                 ( tn.Tn.uid,
                   Tn.Placements.get placements tn,
                   Tn.bounds_candidate tn,
-                  tn.Tn.observable,
+                  Tn.Placements.is_effective_observable_open placements tn,
                   Tn.known_host_constant tn,
                   Host_inits.mem tn )))
       in
@@ -15760,11 +15755,11 @@ let compute_flip_candidates ~read_multiplicity ~(input_ctx : optimize_ctx)
      verdict refuses both (the node is captured the same way whichever reading serves its reads), an
      unservable read site only the inlined one, which a footprint-scoped reading serves from scratch
      instead. A [`Materialize] flip is never refused: it recomputes nothing. *)
-  let refusal tn (flip : reading) =
+  let refusal tn (flip : Tn.Search_request.t) =
     match (flip, world tn) with
-    | `Materialize, _ | _, Ok _ -> None
-    | (`Inline | `Footprint), Error (`Store code) | `Inline, Error (`Read code) -> Some code
-    | `Footprint, Error (`Read _) -> None
+    | Materialize, _ | _, Ok _ -> None
+    | (Inline | Footprint), Error (`Store code) | Inline, Error (`Read code) -> Some code
+    | Footprint, Error (`Read _) -> None
   in
   Map.fold traced_store ~init:[] ~f:(fun ~key:tn ~data:traced acc ->
       let one_hot = traced.prefers_virtual_one_hot && not traced.has_non_one_hot_setter in
@@ -15802,33 +15797,39 @@ let compute_flip_candidates ~read_multiplicity ~(input_ctx : optimize_ctx)
              [`Inline] side needs none. The default reading is decided HERE, where the placement and
              the footprint decision are both in hand (gh-ocannl-1017). *)
           match Tn.Placements.get plc tn with
-          | Some (Virtual, _) when not (Tn.known_virtual tn || Tn.known_constant tn) ->
+          | Some (Virtual, _)
+            when not
+                   (Tn.known_virtual tn || Tn.known_constant tn
+                   || Tn.Placements.is_require_virtual plc tn) ->
               (* A footprint-scoped node is virtual in the lineage; both of its neighbours in the
                  lattice are open. *)
-              if footprinted then Some (`Footprint, [ `Materialize; `Inline ])
-              else Some (`Inline, [ `Materialize ])
+              if footprinted then
+                Some (Tn.Search_request.Footprint, Tn.Search_request.[ Materialize; Inline ])
+              else Some (Tn.Search_request.Inline, Tn.Search_request.[ Materialize ])
           | Some (Never_virtual, p) when is_cap_provenance p ->
               Some
-                ( `Materialize,
-                  if Option.is_some per_cell then [ `Inline; `Footprint ] else [ `Inline ] )
+                ( Tn.Search_request.Materialize,
+                  if Option.is_some per_cell then Tn.Search_request.[ Inline; Footprint ]
+                  else Tn.Search_request.[ Inline ] )
           | _ -> None
         in
         match flips with
         | None -> acc
         | Some (fc_default, flips) -> (
             (* A node no routine of this specialization writes (the inherited footprint-scoped one)
-               has no [`Materialize] direction: nothing would write the buffer. Its default stays
-               [`Footprint] all the same — the reading is a field, not an inference from which
+               has no [Materialize] direction: nothing would write the buffer. Its default stays
+               [Footprint] all the same — the reading is a field, not an inference from which
                alternatives survive this filter (gh-ocannl-1017). *)
             let flips =
-              if traced.has_assignment then flips else List.filter flips ~f:(equal_reading `Inline)
+              if traced.has_assignment then flips
+              else List.filter flips ~f:(Tn.Search_request.equal Tn.Search_request.Inline)
             in
             let mult =
               max 1 (Option.value ((Lazy.force read_multiplicity) tn) ~default:Int.max_value)
             in
             (* One recompute per node, whichever alternatives it prices. *)
             let modeled = lazy (price tn) in
-            let alternative fa_flip =
+            let alternative (fa_flip : Tn.Search_request.t) =
               (* The instantiations the flip's recompute reading performs, per read cell: the read
                  multiplicity for an inlined reading, the sites' fiber cardinalities for a
                  footprint-scoped one (gh-ocannl-616: one instantiation per scratch cell, so per
@@ -15836,9 +15837,9 @@ let compute_flip_candidates ~read_multiplicity ~(input_ctx : optimize_ctx)
                  the instantiating side knows that count). *)
               let instantiations =
                 match fa_flip with
-                | `Footprint -> Option.value per_cell ~default:mult
-                | `Materialize when footprinted -> Option.value per_cell ~default:mult
-                | `Materialize | `Inline -> mult
+                | Footprint -> Option.value per_cell ~default:mult
+                | Materialize when footprinted -> Option.value per_cell ~default:mult
+                | Materialize | Inline -> mult
               in
               (* gh-ocannl-637: the modeled op count of one recompute, times the instantiations; the
                  traced proxy (reduction extent × instantiations × transitive fan-in) where the

@@ -442,9 +442,11 @@ let check_final_identity ~recorded ~found =
          measured on"
 
 let lineage_tag (plc : Tn.Placements.open_) (octx : LL.optimize_ctx) tn =
-  (* Slice storage is an input to optimization, even when the fetch itself vanished. No other
-     decision of this specialization belongs in the key. *)
-  let plc = if Tn.Placements.is_alias_parent octx.placements tn then octx.placements else plc in
+  (* Slice storage, per-compile placement requests, and test seed proposals are inputs to
+     optimization, even when the fetch itself vanished or specialization later promotes a seed. No
+     other decision of this specialization belongs in the key. *)
+  let opt_plc = octx.LL.placements in
+  let plc = if Tn.Placements.is_alias_parent opt_plc tn then opt_plc else plc in
   (match Tn.Placements.get plc tn with
     | None -> ";u>" ^ decision_tag plc tn
     | Some (m, p) -> (
@@ -454,18 +456,43 @@ let lineage_tag (plc : Tn.Placements.open_) (octx : LL.optimize_ctx) tn =
         match m with
         | Never_virtual | Effectively_constant -> ">" ^ decision_tag plc tn
         | Virtual | Local | On_device -> ""))
-  ^ (if Set.mem octx.LL.inline_preferences tn then ";i" else "")
-  ^ if Set.mem octx.LL.footprint_preferences tn then ";f" else ""
+  ^ (if Tn.Placements.is_inline_preferred opt_plc tn then ";i" else "")
+  ^ (if Tn.Placements.is_footprint_preferred opt_plc tn then ";f" else "")
+  ^ (if Tn.Placements.is_materialize_requested opt_plc tn then ";m" else "")
+  ^ (if Tn.Placements.is_observed_open opt_plc tn then ";o" else "")
+  ^ (if Tn.Placements.is_require_virtual opt_plc tn then ";v" else "")
+  ^
+  match Tn.Placements.seed_proposal_of opt_plc tn with
+  | None -> ""
+  | Some (`Never_virtual, _) -> ";s=nv"
+  | Some (`Local, _) -> ";s=l"
 
 (* Nothing this specialization decided enters the decision problem's identity (gh-ocannl-786):
-   [lineage] is the CONTEXT's placements table, not [opt]'s post-decision one, and the inline /
-   footprint preferences are inputs the optimizer reads and never writes. *)
+   [lineage] is the CONTEXT's placements table, not [opt]'s post-decision one, and requests / soft
+   preferences / test seeds are inputs the optimizer reads and never writes. *)
 let canonicalize_source ?(static_indices = []) ?(node_tag = fun _ -> "")
     ~(lineage : Tn.Placements.open_) (opt : LL.optimized) : canonical =
   let node_tag tn = lineage_tag lineage opt.LL.optimize_ctx tn ^ node_tag tn in
-  canonical_of ~static_indices ~node_tag
-    ~companions:(fun ~add:_ ~emit_tn:_ ~rank:_ -> ())
-    opt.LL.source
+  let canonical =
+    canonical_of ~static_indices ~node_tag
+      ~companions:(fun ~add:_ ~emit_tn:_ ~rank:_ -> ())
+      opt.LL.source
+  in
+  let unvisited_seeds =
+    List.filter (Tn.Placements.seed_proposals opt.LL.optimize_ctx.placements) ~f:(fun (tn, _) ->
+        not (Map.mem canonical.tn_refs tn))
+  in
+  if List.is_empty unvisited_seeds then canonical
+  else
+    let reason =
+      Printf.sprintf "%d unvisited seed proposal node(s)" (List.length unvisited_seeds)
+    in
+    let incomplete_reason =
+      match canonical.incomplete_reason with
+      | None -> Some reason
+      | Some prev -> Some (prev ^ "; " ^ reason)
+    in
+    { canonical with complete = false; incomplete_reason }
 
 (* A code fragment's identity under the same walk (gh-ocannl-1274): the flip chain's structural-twin
    rule renders a flipped node's producer/consumer neighbourhood with it, the caller's [node_tag]
@@ -1505,7 +1532,8 @@ let lookup_abandonment ~dir ~key =
 
 (** {2 The placement-decision store} *)
 
-type placement_flip = { node : int; flip : Low_level.reading } [@@deriving sexp, compare, equal]
+type placement_flip = { node : int; flip : Tnode.Search_request.t }
+[@@deriving sexp, compare, equal]
 
 type placement_decision = Default | Materialize_all | Refined of placement_flip list
 [@@deriving sexp, compare, equal]

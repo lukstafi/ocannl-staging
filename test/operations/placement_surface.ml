@@ -42,7 +42,7 @@ let materializing_flips candidates =
   List.filter_map candidates ~f:(fun fc ->
       Option.some_if
         (List.exists fc.LL.fc_alternatives ~f:(fun fa ->
-             LL.equal_reading fa.LL.fa_flip `Materialize))
+             Tn.Search_request.equal fa.LL.fa_flip Materialize))
         fc.LL.fc_tn)
 
 let n = 8
@@ -111,7 +111,9 @@ let enablement_fixture =
   let candidates = base.LL.flip_candidates in
   let to_materialize = materializing_flips candidates in
   let allmat =
-    Context.lowered_for_decisions ~materialized:to_materialize ctx comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map to_materialize ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+      ctx comp Ir.Indexing.Empty
   in
   let enablement, disablement =
     Autotune.placement_enablement ~is_gpu:true ~limits:gpu_limits ~static_indices:[] ~base ~allmat
@@ -128,11 +130,11 @@ let enablement_fixture =
     List.iter ranked ~f:(fun fc ->
         Stdio.printf "  %-12s %-11s -> %s%s\n"
           (Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name fc.LL.fc_tn))
-          (LL.reading_to_string fc.LL.fc_default)
+          (Tn.Search_request.to_string fc.LL.fc_default)
           (String.concat ~sep:", "
              (List.map fc.LL.fc_alternatives ~f:(fun fa ->
                   Printf.sprintf "%s cost %d"
-                    (LL.reading_to_string fa.LL.fa_flip)
+                    (Tn.Search_request.to_string fa.LL.fa_flip)
                     fa.LL.fa_recompute_cost)))
           (if Set.mem enablement fc.LL.fc_tn then "  [enablement]" else ""));
     ranked
@@ -144,14 +146,16 @@ let enablement_fixture =
   let is_en fc = Set.mem enablement fc.LL.fc_tn in
   (* A candidate ranks where its best-ranked alternative does, and lists that one first. *)
   let leads fc r =
-    match fc.LL.fc_alternatives with fa :: _ -> LL.equal_reading fa.LL.fa_flip r | [] -> false
+    match fc.LL.fc_alternatives with
+    | fa :: _ -> Tn.Search_request.equal fa.LL.fa_flip r
+    | [] -> false
   in
   p "cost ranking buries the enablement candidates below the decoy"
     (match by_cost with fc :: _ -> not (is_en fc) | [] -> false);
   p "enablement ranking puts the family-unlocking materialize flip first"
-    (match by_enablement with fc :: _ -> is_en fc && leads fc `Materialize | [] -> false);
+    (match by_enablement with fc :: _ -> is_en fc && leads fc Materialize | [] -> false);
   p "enablement ranking puts the family-breaking inline flip last"
-    (match List.last by_enablement with Some fc -> is_en fc && leads fc `Inline | None -> false);
+    (match List.last by_enablement with Some fc -> is_en fc && leads fc Inline | None -> false);
   (* gh-ocannl-579, the profitability term: the prior above prices EXPRESSIBILITY only, so on a
      device where the family it unlocks has been MEASURED to lose, promoting its flips is pure
      opportunity cost — it displaces cheaper flips out of a small budget. The evidence is the
@@ -260,7 +264,10 @@ let () =
   let ctx = Train.init_params (Context.auto ()) bindings loss in
   let target = Ll_test.cuda_model_target ~limits:gpu_limits () in
   let lowered ?materialized () =
-    Context.lowered_for_decisions ?materialized ~facts:target.mt_facts ~limits:target.mt_limits ctx
+    let decisions =
+      Option.map materialized ~f:(List.map ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+    in
+    Context.lowered_for_decisions ?decisions ~facts:target.mt_facts ~limits:target.mt_limits ctx
       comp bindings
   in
   let mma_target = Ll_test.synthetic_gpu ~limits:gpu_limits () in

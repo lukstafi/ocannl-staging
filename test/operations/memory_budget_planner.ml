@@ -236,10 +236,10 @@ let baseline, minimum, mid, minimize_flips =
   let module LL = Ir.Low_level in
   let surface = Context.decision_surface ctx comp IDX.empty in
   let open_direction (fa : LL.flip_alternative) =
-    Option.is_none fa.LL.fa_refused && not (LL.equal_reading fa.LL.fa_flip `Materialize)
+    Option.is_none fa.LL.fa_refused && not (Tn.Search_request.equal fa.LL.fa_flip Materialize)
   in
   let recompute_refused (fa : LL.flip_alternative) =
-    Option.is_some fa.LL.fa_refused && not (LL.equal_reading fa.LL.fa_flip `Materialize)
+    Option.is_some fa.LL.fa_refused && not (Tn.Search_request.equal fa.LL.fa_flip Materialize)
   in
   p "minimize: the surface carries a refused recompute flip"
     (List.exists surface ~f:(fun fc -> List.exists fc.LL.fc_alternatives ~f:recompute_refused));

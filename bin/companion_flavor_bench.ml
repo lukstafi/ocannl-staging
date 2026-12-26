@@ -197,7 +197,9 @@ let () =
     | None -> failwith "companion_flavor_bench: no segment of the routine holds a sketch site"
   in
   let base =
-    Context.lowered_for_decisions ~materialized:w.w_mat w.w_ctx w.w_comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map w.w_mat ~f:(fun tn -> (tn, Ir.Tnode.Search_request.Materialize)))
+      w.w_ctx w.w_comp Ir.Indexing.Empty
   in
   let opt =
     if w.w_segment then

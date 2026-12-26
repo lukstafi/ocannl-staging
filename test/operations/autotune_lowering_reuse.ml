@@ -277,7 +277,7 @@ let () =
       p "the fingerprint is non-vacuous: the lineage stores a computation"
         (Map.length snapshot.LL.optimize_ctx.LL.computations > 0);
       p "the fingerprint is non-vacuous: the lineage carries an inline preference"
-        (not (Set.is_empty snapshot.LL.optimize_ctx.LL.inline_preferences));
+        (not (Ir.Tnode.Request_map.is_empty (Ir.Tnode.Placements.request_map plc)));
       let base = FP.sections snapshot in
       let perturbed_opt section transform =
         List.equal String.equal (FP.differing base (FP.sections (transform snapshot))) [ section ]
@@ -298,12 +298,14 @@ let () =
              in
              { copy with LL.optimize_ctx = { ctx with placements } }));
       p "the fingerprint discriminates a dropped inline preference"
-        (perturbed_opt "inline_preferences" (fun copy ->
-             {
-               copy with
-               LL.optimize_ctx =
-                 { copy.LL.optimize_ctx with inline_preferences = Set.empty (module Ir.Tnode) };
-             }));
+        (perturbed_opt "placement_requests" (fun copy ->
+             let ctx = copy.LL.optimize_ctx in
+             let placements =
+               List.fold placed ~init:Ir.Tnode.Placements.empty ~f:(fun plc tn ->
+                   let mode, prov = Option.value_exn (Ir.Tnode.Placements.get ctx.placements tn) in
+                   Ir.Tnode.Placements.update plc tn mode prov)
+             in
+             { copy with LL.optimize_ctx = { ctx with placements } }));
       p "the fingerprint discriminates a toggled traced flag"
         (perturbed_opt "traced_store" (fun copy ->
              match Map.min_elt copy.LL.traced_store with

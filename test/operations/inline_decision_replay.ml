@@ -57,7 +57,7 @@ let phase1 () =
   let an = LL.analyze_proc [] llc in
   let o_default = LL.specialize_proc (LL.empty_optimize_ctx ()) an in
   let ctx_inline = LL.empty_optimize_ctx () in
-  let ctx_inline = LL.prefer_inline ctx_inline [ prod ] in
+  let ctx_inline = LL.decide_search ctx_inline [ (prod, Tn.Search_request.Inline) ] in
   let o_inline = LL.specialize_proc ctx_inline an in
   let o_replay = LL.specialize_proc (LL.empty_optimize_ctx ()) an in
   let plc o = o.LL.optimize_ctx.LL.placements in
@@ -81,9 +81,11 @@ let phase1 () =
         | _ -> None)
   in
   p "default arm reports the producer as an Inline flip of cost 2"
-    (match find_flip o_default prod with Some (`Inline, 2) -> true | _ -> false);
+    (match find_flip o_default prod with Some (Tn.Search_request.Inline, 2) -> true | _ -> false);
   p "inline arm reports the producer as a Materialize flip"
-    (match find_flip o_inline prod with Some (`Materialize, 2) -> true | _ -> false)
+    (match find_flip o_inline prod with
+    | Some (Tn.Search_request.Materialize, 2) -> true
+    | _ -> false)
 
 open Ocannl
 open Ocannl.Operation.DSL_modules

@@ -1494,7 +1494,11 @@ let () =
 let () =
   let check raw ~name tn =
     let folded = Ir.Rewrites.apply raw in
-    let protected = Ir.Rewrites.apply ~is_alias_parent:(Tn.equal tn) raw in
+    let protected =
+      Ir.Rewrites.apply
+        ~intent_root:(Ir.Online_softmax_core.default_intent_root ~is_alias_parent:(Tn.equal tn))
+        raw
+    in
     p
       (name ^ ": a slice parent keeps its definition")
       ((not (Set.mem (written folded) tn)) && Set.mem (written protected) tn)
