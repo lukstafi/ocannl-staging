@@ -31,7 +31,7 @@ let dump_replay_values phase tn values =
    construction or placement. Buffer aliasing must be disabled for an after-step snapshot. *)
 let snapshot ctx phase nodes =
   Set.iter nodes ~f:(fun tn ->
-      let values = Context.get_values ctx tn in
+      let values = Context.read_for_diagnostics ctx tn in
       let finite = ref 0 and lo = ref Float.infinity and hi = ref Float.neg_infinity in
       let sum = ref 0. and squares = ref 0. and hash = ref 0L in
       Array.iter values ~f:(fun v ->

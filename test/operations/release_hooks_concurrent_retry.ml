@@ -739,9 +739,9 @@ let () =
     let tn_anc = make_node "rh_ctx_anc" in
     let tn1 = make_node "rh_ctx_leaf1" in
     let tn2 = make_node "rh_ctx_fork2" in
-    let anc_base = Context.decide_readings ~skip_empty:false ctx_root ([], [], []) in
+    let anc_base = Context.decide_search ~skip_empty:false ctx_root [] in
     let anc = Context.from_host anc_base tn_anc anc_nd in
-    let child = Context.decide_readings ~skip_empty:false anc ([], [], []) in
+    let child = Context.decide_search ~skip_empty:false anc [] in
     Context.adopt_ancestor child ~ancestor:anc;
     let leaf1 = Context.from_host child tn1 leaf_nd in
     let fork2 = Context.from_host child tn2 leaf_nd in
@@ -829,9 +829,9 @@ let () =
       let tn_a = make_node ("rh_ctx_s_anc_" ^ Int.to_string i) in
       let tn_l1 = make_node ("rh_ctx_s_l1_" ^ Int.to_string i) in
       let tn_f2 = make_node ("rh_ctx_s_f2_" ^ Int.to_string i) in
-      let anc_b = Context.decide_readings ~skip_empty:false ctx_root ([], [], []) in
+      let anc_b = Context.decide_search ~skip_empty:false ctx_root [] in
       let anc_i = Context.from_host anc_b tn_a anc_nd in
-      let child_i = Context.decide_readings ~skip_empty:false anc_i ([], [], []) in
+      let child_i = Context.decide_search ~skip_empty:false anc_i [] in
       Context.adopt_ancestor child_i ~ancestor:anc_i;
       let l1 = Context.from_host child_i tn_l1 leaf_nd in
       let f2 = Context.from_host child_i tn_f2 leaf_nd in
@@ -913,11 +913,9 @@ let () =
     let tn_anc = make_node "rh_s8_anc" in
     let tn_leaf = make_node "rh_s8_leaf" in
     let anc =
-      Context.from_host
-        (Context.decide_readings ~skip_empty:false cc_root ([], [], []))
-        tn_anc anc_nd
+      Context.from_host (Context.decide_search ~skip_empty:false cc_root []) tn_anc anc_nd
     in
-    let child = Context.decide_readings ~skip_empty:false anc ([], [], []) in
+    let child = Context.decide_search ~skip_empty:false anc [] in
     Context.adopt_ancestor child ~ancestor:anc;
     let leaf = Context.from_host child tn_leaf leaf_nd in
     let anc_released = Atomic.make 0 in
@@ -968,11 +966,9 @@ let () =
       let tn_a = make_node ("rh_s8s_anc_" ^ Int.to_string i) in
       let tn_l = make_node ("rh_s8s_leaf_" ^ Int.to_string i) in
       let anc_i =
-        Context.from_host
-          (Context.decide_readings ~skip_empty:false cc_root ([], [], []))
-          tn_a anc_nd
+        Context.from_host (Context.decide_search ~skip_empty:false cc_root []) tn_a anc_nd
       in
-      let child_i = Context.decide_readings ~skip_empty:false anc_i ([], [], []) in
+      let child_i = Context.decide_search ~skip_empty:false anc_i [] in
       Context.adopt_ancestor child_i ~ancestor:anc_i;
       let leaf_i = Context.from_host child_i tn_l leaf_nd in
       let anc_cnt = Atomic.make 0 in
@@ -1060,9 +1056,7 @@ let () =
        with [finalized = true]. Domain B's [add_release_hook] must wait on [hooks_mutex] and then
        refuse with [User_error], leaving [late_ran = 0]. *)
     let tn0 = make_node "rh_s9_a" in
-    let leaf0 =
-      Context.from_host (Context.decide_readings ~skip_empty:false ctx_root ([], [], [])) tn0 nd
-    in
+    let leaf0 = Context.from_host (Context.decide_search ~skip_empty:false ctx_root []) tn0 nd in
     let late_ran = Atomic.make 0 in
     let h0_attempts = Atomic.make 0 in
     let h0_succeeded = Atomic.make 0 in
@@ -1098,7 +1092,7 @@ let () =
     for i = 0 to trials - 1 do
       let tn_i = make_node ("rh_s9s_" ^ Int.to_string i) in
       let leaf_i =
-        Context.from_host (Context.decide_readings ~skip_empty:false ctx_root ([], [], [])) tn_i nd
+        Context.from_host (Context.decide_search ~skip_empty:false ctx_root []) tn_i nd
       in
       let raced_ran = Atomic.make 0 in
       let barrier = make_barrier () in
@@ -1163,11 +1157,9 @@ let () =
     let tn_leaf = make_node "rh_s10_leaf" in
     let leaf_nd = make_nd ~offset:40 "rh_s10_nd" in
     let leaf =
-      Context.from_host
-        (Context.decide_readings ~skip_empty:false cc_root ([], [], []))
-        tn_leaf leaf_nd
+      Context.from_host (Context.decide_search ~skip_empty:false cc_root []) tn_leaf leaf_nd
     in
-    let desc = Context.decide_readings ~skip_empty:false leaf ([], [], []) in
+    let desc = Context.decide_search ~skip_empty:false leaf [] in
     let a_gate = make_gate () in
     let b_done = Atomic.make false in
     let to_host_hits = Atomic.make 0 in
@@ -1915,9 +1907,7 @@ let () =
     let lineage tag =
       let tn0 = make_node ("rh_s12_" ^ tag ^ "_c0") in
       let tn2 = make_node ("rh_s12_" ^ tag ^ "_f2") in
-      let c0 =
-        Context.from_host (Context.decide_readings ~skip_empty:false ctx_root ([], [], [])) tn0 nd0
-      in
+      let c0 = Context.from_host (Context.decide_search ~skip_empty:false ctx_root []) tn0 nd0 in
       let f1 () = Context.from_host c0 (make_node ("rh_s12_" ^ tag ^ "_f1")) nd0 in
       let f2 () = Context.from_host c0 tn2 nd2 in
       let units_ok f1 f2 =

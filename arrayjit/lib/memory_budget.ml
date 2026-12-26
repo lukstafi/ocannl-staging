@@ -57,30 +57,33 @@ let log_memory_budget () = Utils.get_global_flag ~default:false ~arg_name:"log_m
    the footprint the resulting placement vector implies, plus the decision surface it reports.
    {!Context.lowered_for_decisions} forks the lineage state, so nothing here reaches [ctx] -- and
    the gh-560 analysis cache makes every call after the first one a specialization replay. *)
-let analyze_footprint ?name ~(inline : Tn.t list) ~(footprint : Tn.t list) ctx comp bindings :
+let analyze_footprint ?name ~(decisions : (Tn.t * Tn.Search_request.t) list) ctx comp bindings :
     LL.footprint * LL.flip_candidate list =
-  let lowered = Context.lowered_for_decisions ?name ~inline ~footprint ctx comp bindings in
+  let lowered = Context.lowered_for_decisions ?name ~decisions ctx comp bindings in
   ( Backends.score_footprint ~facts:(Context.backend_facts ctx)
       ~limits:(Context.hardware_limits ctx) ~static_indices:(Idx.bound_symbols bindings) lowered,
     lowered.LL.flip_candidates )
 
 let footprint ?name ctx comp bindings =
-  fst (analyze_footprint ?name ~inline:[] ~footprint:[] ctx comp bindings)
+  fst (analyze_footprint ?name ~decisions:[] ctx comp bindings)
 
-(* A decision is a node with its direction (gh-ocannl-616): [`Inline] recomputes at use,
-   [`Footprint] confines the node to a sub-image scratch filled at the producer; both relieve
-   footprint, differently — an inlined reading keeps the template's leaves live up to the late
-   consumer, a footprint-scoped one only the scratch. *)
+(* A decision is a node with its direction (gh-ocannl-616): [Inline] recomputes at use, [Footprint]
+   confines the node to a sub-image scratch filled at the producer; both relieve footprint,
+   differently — an inlined reading keeps the template's leaves live up to the late consumer, a
+   footprint-scoped one only the scratch. *)
 type direction = [ `Inline | `Footprint ]
 
-let direction_of (r : LL.reading) : direction option =
-  match r with `Footprint -> Some `Footprint | `Inline -> Some `Inline | `Materialize -> None
+let direction_of (r : Tn.Search_request.t) : direction option =
+  match r with Footprint -> Some `Footprint | Inline -> Some `Inline | Materialize -> None
 
-let direction_name (d : direction) = LL.reading_to_string (d :> LL.reading)
+let search_request_of_direction : direction -> Tn.Search_request.t = function
+  | `Inline -> Inline
+  | `Footprint -> Footprint
 
-let split (decs : (Tn.t * direction) list) =
-  let pick d = List.filter_map decs ~f:(fun (tn, d') -> Option.some_if (Poly.equal d d') tn) in
-  (pick `Inline, pick `Footprint)
+let direction_name (d : direction) = Tn.Search_request.to_string (search_request_of_direction d)
+
+let decisions_of (decs : (Tn.t * direction) list) : (Tn.t * Tn.Search_request.t) list =
+  List.map decs ~f:(fun (tn, d) -> (tn, search_request_of_direction d))
 
 let fit ?name ?max_candidates ~budget ctx comp bindings =
   (* [Minimize] promises every flip that still relieves footprint, so it must not silently stop at a
@@ -108,10 +111,9 @@ let fit ?name ?max_candidates ~budget ctx comp bindings =
         fmt
     in
     let score (decs : (Tn.t * direction) list) =
-      let inline, footprint = split decs in
-      fst (analyze_footprint ?name ~inline ~footprint ctx comp bindings)
+      fst (analyze_footprint ?name ~decisions:(decisions_of decs) ctx comp bindings)
     in
-    let bp_baseline, surface = analyze_footprint ?name ~inline:[] ~footprint:[] ctx comp bindings in
+    let bp_baseline, surface = analyze_footprint ?name ~decisions:[] ctx comp bindings in
     (* The acceptance-stopping predicate: [Minimize] is never satisfied, so it keeps taking flips
        that still help. [within] is the reported outcome, where a target-less [Minimize] trivially
        holds -- there is no budget for it to miss. *)
@@ -327,8 +329,7 @@ let fit ?name ?max_candidates ~budget ctx comp bindings =
           logf "budget %d bytes: %d -> %d bytes with %d flip(s), %s" b bp_baseline.LL.fp_total
             bp_final.LL.fp_total (List.length !flips)
             (if bp_within_budget then "within budget" else "STILL OVER BUDGET"));
-      let inline, footprint = split !accepted in
-      let ctx = Context.decide_readings ctx ([], inline, footprint) in
+      let ctx = Context.decide_search ctx (decisions_of !accepted) in
       ( ctx,
         {
           bp_baseline;

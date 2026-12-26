@@ -78,3 +78,6 @@ buffer_alias_shield_no_alias: the shield is stored: true
 buffer_alias_shield_no_alias: the forward output matches the materialized run: true
 buffer_alias_shield_no_alias: the virtual tap is recomputable: true
 buffer_alias_shield_no_alias: the host replay matches the materialized read-time tap: true
+strict+aliasing: Materialize-only aliased early reports Unobservable_aliased, not Not_observed: true
+strict+aliasing: Observe on early disables aliasing and authorizes strict Stored readback: true
+strict+aliasing: both arms produce exact output: true

@@ -78,8 +78,9 @@ let () =
         (Set.equal (Asgns.collect_mentioned code)
            (set [ const; dst; rev_src; rev_dst; vec_src; vec_dst; parent; view ]))
 
-(* The materialization guess is unchanged: a slice parent is an output to materialize, unless the
-   sequence also reads it, which the guess's [Seq] subtracts. *)
+(* ahrefs/ocannl#1000 Slice 9: [guess_materialized] treats a slice parent as a read and never adds
+   it unconditionally as a materialized output (confirmed alias views obtain backing storage during
+   slice resolution). *)
 let () =
   let index, _bindings = Ir.Indexing.get_static_symbol ~static_range:2 Ir.Indexing.Empty in
   let parent = node "vrq_m_parent" and view = node "vrq_m_view" and dst = node "vrq_m_dst" in
@@ -93,8 +94,8 @@ let () =
          })
   in
   let outputs = Asgns.guess_materialized slice in
-  p "an unread slice parent is materialized with its view"
-    (Set.equal outputs (set [ parent; view ]));
+  p "an unread slice parent is not materialized by guess_materialized; only its view is"
+    (Set.equal outputs (set [ view ]));
   p "a slice mentions its parent and view"
     (Set.equal (Asgns.collect_mentioned slice) (set [ parent; view ]));
   let read_later = Asgns.Seq (slice, accum dst (Unop { op = Identity; rhs = Node parent })) in

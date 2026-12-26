@@ -383,6 +383,10 @@ val term_init : ?prec:Ir.Ops.prec -> ?grad_spec:grad_spec -> float array -> op_f
     tensors with inferred shapes). [prec] fixes the value precision at construction, with the same
     defaults as {!ndarray}; shape inference and [grad_spec] follow {!term}. *)
 
+val with_forward_requests : (Ir.Tnode.t * Ir.Tnode.request) list -> t -> t
+(** [with_forward_requests reqs t] attaches placement requests [reqs] to [t.forward] and updates the
+    forward-root registry if [t] is currently a forward root, without mutating any tensor node. *)
+
 val consume_forward_code : t -> comp
 (** A forward root is a tensor that is not (currently) used to compute another tensor. On the first
     handout, checks that non-embedded reads are not owned by other unconsumed roots -- including a

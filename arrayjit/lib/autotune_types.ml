@@ -1091,7 +1091,7 @@ type placement_surface = {
           {!Autotune.placement_floor_withheld}. *)
   ps_twin_identity :
     node_tag:(Ir.Tnode.t -> string option) ->
-    chain:(Ir.Tnode.t -> Ir.Low_level.reading option) ->
+    chain:(Ir.Tnode.t -> Ir.Tnode.Search_request.t option) ->
     Ir.Low_level.flip_candidate ->
     Ir.Low_level.flip_alternative ->
     string option;
@@ -1728,9 +1728,8 @@ module type Driver = sig
 
   val lowered_for_decisions :
     ?name:string ->
-    ?materialized:Ir.Tnode.t list ->
-    ?inline:Ir.Tnode.t list ->
-    ?footprint:Ir.Tnode.t list ->
+    ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
+    ?decisions:(Ir.Tnode.t * Ir.Tnode.Search_request.t) list ->
     ?facts:Ir.Backend_intf.backend_facts ->
     ?limits:Ir.Backend_intf.hardware_limits ->
     ?accum_prec:(Ir.Ops.prec -> Ir.Ops.prec) ->
@@ -1775,8 +1774,8 @@ module type Driver = sig
   val placements : ctx -> Ir.Tnode.Placements.open_
   val inherits_computation : ctx -> Ir.Tnode.t -> bool
 
-  val decide_readings :
-    ?skip_empty:bool -> ctx -> Ir.Tnode.t list * Ir.Tnode.t list * Ir.Tnode.t list -> ctx
+  val decide_search :
+    ?skip_empty:bool -> ctx -> (Ir.Tnode.t * Ir.Tnode.Search_request.t) list -> ctx
 
   val mem : ctx -> Ir.Tnode.t -> bool
   val to_host : ctx -> Ir.Tnode.t -> Ir.Ndarray.t

@@ -247,7 +247,7 @@ let phase1 () =
        (List.exists o_cap.LL.flip_candidates ~f:(fun fc ->
             Tn.equal fc.LL.fc_tn r
             && List.exists fc.LL.fc_alternatives ~f:(fun fa ->
-                LL.equal_reading fa.LL.fa_flip `Inline))));
+                Tn.Search_request.equal fa.LL.fa_flip Inline))));
   let r_seed = [| 71.; 72.; 73.; 74. |] in
   let ar_vals =
     Array.init 40 ~f:(fun i ->

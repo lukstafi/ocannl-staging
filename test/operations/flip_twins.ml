@@ -152,8 +152,8 @@ let () =
       List.iter fc.LL.fc_alternatives ~f:(fun fa ->
           Stdio.printf "  %-10s %-11s -> %-11s cost %-5d class %s\n"
             (Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name fc.LL.fc_tn))
-            (LL.reading_to_string fc.LL.fc_default)
-            (LL.reading_to_string fa.LL.fa_flip)
+            (Tn.Search_request.to_string fc.LL.fc_default)
+            (Tn.Search_request.to_string fa.LL.fa_flip)
             fa.LL.fa_recompute_cost
             (class_of (surface.Autotune.ps_twin_identity ~node_tag:no_tag ~chain:no_chain fc fa))));
   let candidate (t : Tensor.t) =
@@ -176,7 +176,9 @@ let () =
   p "a producer and its consumer are not twins" (not (twins x1 y1));
   (* A reading the chain has committed for a neighbour changes the flip's world: y1 reads x1, so
      materializing x1 changes y1's identity and leaves y2's, which no longer match. *)
-  let x1_committed n = if Tn.equal n x1.Tensor.value then Some `Materialize else None in
+  let x1_committed n =
+    if Tn.equal n x1.Tensor.value then Some Tn.Search_request.Materialize else None
+  in
   p "a chain-committed neighbour reading separates twins"
     (not
        (Option.equal String.equal (identity ~chain:x1_committed y1)

@@ -462,7 +462,7 @@ let host_accessible tn = Option.is_none (Tn.slice_of tn)
    comparison. *)
 let read ctx nodes =
   List.filter_map nodes ~f:(fun tn ->
-      if host_accessible tn then Some (tn, Context.get_values ctx tn) else None)
+      if host_accessible tn then Some (tn, Context.read_for_diagnostics ctx tn) else None)
 
 (* gh-ocannl-1602: the decisions of a lowering -- the discontinuities a value within rounding of a
    threshold can flip -- found structurally, with the forward nodes they are taken on: - [Selection

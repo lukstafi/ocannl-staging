@@ -845,7 +845,8 @@ let unowned_copy ?name (c : Ir.Assignments.comp) =
   let asgns =
     match name with None -> c.asgns | Some n -> Ir.Assignments.Block_comment (n, c.asgns)
   in
-  Ir.Assignments.comp ~embedded:c.embedded_nodes asgns
+  Ir.Assignments.comp ~embedded:c.embedded_nodes ~placement_requests:c.placement_requests
+    ~seed_proposals:c.seed_proposals asgns
 
 (** {2 Printing a schedule} *)
 
@@ -1059,7 +1060,7 @@ let execute_then ?ctx ?program ?bindings ?launch ?fresh_zero ~name (o : LL.optim
                  Tn.Debug_name.pp (Tn.debug_name tn) routine.Context.name)
         | Context.Unobservable_local _ | Context.Unobservable_aliased _
         | Context.Unobservable_merge _ | Context.Launch_bound _ | Context.Needs_context _
-        | Context.Slice_view _ | Context.Not_computed ->
+        | Context.Slice_view _ | Context.Not_computed | Context.Not_observed ->
             (* Every remaining observability outcome is already refused by [Context.get_values] with
                its full [User_error] diagnostic (provenance, cap advice, dependency path, launch
                index). *)

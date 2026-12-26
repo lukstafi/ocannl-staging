@@ -352,7 +352,7 @@ let phase1 () =
     && List.exists rw_opt.LL.flip_candidates ~f:(fun fc ->
         Tn.equal fc.LL.fc_tn rw_a
         && List.exists fc.LL.fc_alternatives ~f:(fun fa ->
-            LL.equal_reading fa.LL.fa_flip `Inline && Option.is_none fa.LL.fa_refused)));
+            Tn.Search_request.equal fa.LL.fa_flip Inline && Option.is_none fa.LL.fa_refused)));
   (* Get_merge_buffer analysis reuse keeps the merge source out of traced_store and unplaced. *)
   let msrc = mk "ac_msrc" and mout = mk "ac_mout" in
   materialize mout;

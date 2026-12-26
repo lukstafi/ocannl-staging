@@ -501,7 +501,7 @@ let emit_fold (m : fold_match) : LL.t option =
   in
   Some (wrap rows row)
 
-let build_fold ~is_alias_parent r (m : fold_match) : (fold, Tn.t * root) Result.t option =
+let build_fold ~intent_root r (m : fold_match) : (fold, Tn.t * root) Result.t option =
   let* code = emit_fold m in
   let { vp; chain; sr_zero; sr_pos; inputs; state; live_defs; replaced; _ } = m in
   let f_at = vp.v_pos in
@@ -521,7 +521,7 @@ let build_fold ~is_alias_parent r (m : fold_match) : (fold, Tn.t * root) Result.
           match target_of r pos with
           | Some tn ->
               let ws = writers r tn in
-              is_unobserved ~is_alias_parent tn
+              is_unobserved ~intent_root tn
               && List.for_all ws ~f:(fun w -> gone w || List.mem candidates w ~equal:Int.equal)
               && List.for_all (readers r tn) ~f:(fun p -> gone p || List.mem ws p ~equal:Int.equal)
           | None -> false)
@@ -550,9 +550,7 @@ let build_fold ~is_alias_parent r (m : fold_match) : (fold, Tn.t * root) Result.
   in
   Some
     (match
-       List.find_map
-         (state @ List.filter_map removed_scores ~f:(target_of r))
-         ~f:(intent_root ~is_alias_parent)
+       List.find_map (state @ List.filter_map removed_scores ~f:(target_of r)) ~f:intent_root
      with
     | Some root -> Error root
     | None ->

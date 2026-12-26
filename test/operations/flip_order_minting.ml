@@ -147,11 +147,11 @@ let observe ~mint =
   let surface =
     List.map lowered.LL.flip_candidates ~f:(fun fc ->
         Printf.sprintf "%d %s -> %s" fc.LL.fc_tn.Tn.id
-          (LL.reading_to_string fc.LL.fc_default)
+          (Tn.Search_request.to_string fc.LL.fc_default)
           (String.concat ~sep:" "
              (List.map fc.LL.fc_alternatives ~f:(fun fa ->
                   Printf.sprintf "%s=%d%s%s"
-                    (LL.reading_to_string fa.LL.fa_flip)
+                    (Tn.Search_request.to_string fa.LL.fa_flip)
                     fa.LL.fa_recompute_cost
                     (if fa.LL.fa_modeled then "" else "~")
                     (Option.value_map fa.LL.fa_refused ~default:"" ~f:(fun c -> "!" ^ c))))))
@@ -548,11 +548,11 @@ let () =
   let candidate tn =
     {
       LL.fc_tn = tn;
-      fc_default = `Inline;
+      fc_default = Tn.Search_request.Inline;
       fc_alternatives =
         [
           {
-            LL.fa_flip = `Materialize;
+            LL.fa_flip = Tn.Search_request.Materialize;
             fa_recompute_cost = 64;
             fa_modeled = true;
             fa_refused = None;

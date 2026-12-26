@@ -270,7 +270,9 @@ let companion_leg ~tag ~n ~k ~grid =
   let comp = Train.forward d in
   let mat = [ a.Tensor.value ] in
   let opt =
-    Context.lowered_for_decisions ~materialized:mat (Context.cpu ()) comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map mat ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+      (Context.cpu ()) comp Ir.Indexing.Empty
   in
   let offered = seeds opt in
   let back = recovered opt in
@@ -392,7 +394,9 @@ let () =
   let comp = Train.forward out in
   let mat = [ prod.Tensor.value ] in
   let opt =
-    Context.lowered_for_decisions ~materialized:mat (Context.cpu ()) comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map mat ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+      (Context.cpu ()) comp Ir.Indexing.Empty
   in
   let offered = seeds opt in
   let back = recovered opt in
@@ -456,7 +460,9 @@ let () =
   let comp = Train.forward total in
   let mat = [ prod.Tensor.value ] in
   let opt =
-    Context.lowered_for_decisions ~materialized:mat (Context.cpu ()) comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map mat ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+      (Context.cpu ()) comp Ir.Indexing.Empty
   in
   let offered = seeds opt and back = recovered opt in
   let companion = total.Tensor.value in
@@ -487,7 +493,9 @@ let () =
   let comp = Train.forward d in
   let mat = [ a.Tensor.value ] in
   let opt =
-    Context.lowered_for_decisions ~materialized:mat (Context.cpu ()) comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map mat ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+      (Context.cpu ()) comp Ir.Indexing.Empty
   in
   let companion = d.Tensor.value in
   let serial_offered =
@@ -517,7 +525,9 @@ let () =
   let comp = Train.forward d in
   let mat = [ a.Tensor.value ] in
   let opt =
-    Context.lowered_for_decisions ~materialized:mat (Context.cpu ()) comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map mat ~f:(fun tn -> (tn, Tn.Search_request.Materialize)))
+      (Context.cpu ()) comp Ir.Indexing.Empty
   in
   let companion = d.Tensor.value in
   p_exists (tag ^ ": premise: ungated, the preset gives the companion a Grid loop") [ companion ]

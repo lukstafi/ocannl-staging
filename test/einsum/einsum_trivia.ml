@@ -534,7 +534,7 @@ let%expect_test "einsum1 broadcast or sum out prefix axes" =
   [%expect
     {|
     HERE: test/einsum/einsum_trivia.ml:533:21
-    [4]: =>_ho3 shape 0:2,1:5|4:4,5:7->2:6,3:3  <not-in-context: needs ho3>
+    [4]: =>_ho3 shape 0:2,1:5|4:4,5:7->2:6,3:3  <not-computed>
     |}];
 
   let%op ho4 = hey2 ++ "...b|...i->...o => i|o->b" in
@@ -543,7 +543,7 @@ let%expect_test "einsum1 broadcast or sum out prefix axes" =
   [%expect
     {|
     HERE: test/einsum/einsum_trivia.ml:542:21
-    [5]: =>_ho4 shape 0:5|2:7->1:3  <not-in-context: needs ho4>
+    [5]: =>_ho4 shape 0:5|2:7->1:3  <not-computed>
     |}];
   let%op ho5 = hey ++ "...|...->...o => |->o" in
   let ctx = Train.forward_once ctx ho5 in

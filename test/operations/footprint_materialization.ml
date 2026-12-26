@@ -58,7 +58,7 @@ let flips_of (o : LL.optimized) tn =
       if Tn.equal fc.LL.fc_tn tn then List.map fc.LL.fc_alternatives ~f:(fun fa -> fa.LL.fa_flip)
       else [])
 
-let offers o tn flip = List.mem (flips_of o tn) flip ~equal:LL.equal_reading
+let offers o tn flip = List.mem (flips_of o tn) flip ~equal:Tn.Search_request.equal
 
 let costs_of (o : LL.optimized) tn =
   List.concat_map o.LL.flip_candidates ~f:(fun fc ->
@@ -73,7 +73,7 @@ let default_of (o : LL.optimized) tn =
   | [ fc ] -> Some fc.LL.fc_default
   | _ -> None
 
-let defaults_to o tn r = Option.exists (default_of o tn) ~f:(LL.equal_reading r)
+let defaults_to o tn r = Option.exists (default_of o tn) ~f:(Tn.Search_request.equal r)
 
 let reduction_cap_off f =
   with_virtualize_settings { (virtualize_settings_snapshot ()) with max_inline_reduction = -1 } f
@@ -116,11 +116,11 @@ let case_diagonal_reduction () =
   p "diagonal: the prologue instantiates the reduction (a loop of the reduction extent survives)"
     (Option.is_some (find_loop_with_extent ~in_scopes:true ~n:kk opt.LL.llc));
   p "diagonal: both lattice neighbours are offered as flips"
-    (offers opt a `Materialize && offers opt a `Inline);
+    (offers opt a Materialize && offers opt a Inline);
   p "diagonal: the footprint form is not offered where it is already chosen"
-    (not (offers opt a `Footprint));
+    (not (offers opt a Footprint));
   p "diagonal: the node's one candidate defaults to the footprint form"
-    (defaults_to opt a `Footprint);
+    (defaults_to opt a Footprint);
   p_all "diagonal: both valid flips stay unrefused"
     (List.concat_map opt.LL.flip_candidates ~f:(fun fc ->
          if Tn.equal fc.LL.fc_tn a then fc.LL.fc_alternatives else []))
@@ -198,10 +198,10 @@ let case_full_reader () =
   p "full: the reduction cap materializes the producer" (is_cap opt a Tn.Inline_reduction_cap);
   p_empty "full: no scratch" ~over:(Map.keys opt.LL.traced_store) (scratches opt);
   p "full: the inline flip is offered, the footprint flip is not (as many cells as the node)"
-    (offers opt a `Inline && not (offers opt a `Footprint));
+    (offers opt a Inline && not (offers opt a Footprint));
   (* The shape the inherited case below shares — a lone [`Inline] alternative — from the opposite
      default (gh-ocannl-1017): what a node offers says nothing about where it stands. *)
-  p "full: the node's one candidate defaults to materialized" (defaults_to opt a `Materialize);
+  p "full: the node's one candidate defaults to materialized" (defaults_to opt a Materialize);
   p
     "full: a lone inline alternative over a materialized default leaves the placement floor \
      standing"
@@ -211,7 +211,7 @@ let case_full_reader () =
   let mat = execute ~name:"fp_full" opt ~seed ~read in
   p "full: executed values are the reduction" (same mat [ expected ]);
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_footprint ctx [ a ] in
+  let ctx = LL.decide_search ctx [ (a, Tn.Search_request.Footprint) ] in
   let pref = optimize_in ctx ~name:"fp_full_pref" llc in
   p "full-preferred: the producer stays virtual" (known_virtual pref a);
   p "full-preferred: one 2-D scratch over the reader's box"
@@ -232,7 +232,7 @@ let case_guarded_reader () =
   let opt = optimize ~name:"fp_guarded" llc in
   p "guarded: the reduction cap materializes the producer" (is_cap opt a Tn.Inline_reduction_cap);
   p_empty "guarded: no scratch" ~over:(Map.keys opt.LL.traced_store) (scratches opt);
-  p "guarded: the footprint flip is not offered" (not (offers opt a `Footprint));
+  p "guarded: the footprint flip is not offered" (not (offers opt a Footprint));
   let expected = Array.init n ~f:(fun i -> if i < n - 1 then reduced i i else sentinel) in
   let got = execute ~name:"fp_guarded" opt ~seed:[ (o, blank n) ] ~read:[ o ] in
   p "guarded: executed values respect the guard" (same got [ expected ])
@@ -254,7 +254,7 @@ let case_preference () =
   p_empty "preference: the default mints no scratch" ~over:(Map.keys dflt.LL.traced_store)
     (scratches dflt);
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_footprint ctx [ a ] in
+  let ctx = LL.decide_search ctx [ (a, Tn.Search_request.Footprint) ] in
   let pref = optimize_in ctx ~name:"fp_pref" llc in
   p "preference: the preference lands the producer on the footprint form"
     (known_virtual pref a && List.equal (List.equal Int.equal) (scratch_dims pref) [ [ n ] ]);
@@ -286,9 +286,9 @@ let case_inherited () =
   p "inherited: the consumer footprint-scopes the inherited node"
     (List.equal (List.equal Int.equal) (scratch_dims consumer) [ [ n ] ] && count_get consumer a = 0);
   p "inherited: the decision is searchable as an inline flip, and only that"
-    (List.equal LL.equal_reading (flips_of consumer a) [ `Inline ]);
+    (List.equal Tn.Search_request.equal (flips_of consumer a) [ Inline ]);
   p "inherited: the node's one candidate still defaults to the footprint form"
-    (defaults_to consumer a `Footprint);
+    (defaults_to consumer a Footprint);
   p "inherited: no materialize-all specialization reaches it, so the placement floor is withheld"
     (Autotune.placement_floor_withheld consumer.LL.flip_candidates);
   let got = execute ~name:"fp_inh_consumer" consumer ~seed:[ (o, blank n) ] ~read:[ o ] in
@@ -373,7 +373,7 @@ let case_candidate_consumer () =
   p_empty "candidate-consumer: no scratch" ~over:(Map.keys opt.LL.traced_store) (scratches opt);
   p "candidate-consumer: the intermediate consumer inlines" (known_virtual opt cc);
   p "candidate-consumer: the retracted node is not offered the footprint flip"
-    (offers opt a `Inline && not (offers opt a `Footprint));
+    (offers opt a Inline && not (offers opt a Footprint));
   let got = execute ~name:"fp_candidate" opt ~seed:[ (o, blank n) ] ~read:[ o ] in
   p "candidate-consumer: executed values are the diagonal" (same got [ diagonal ])
 
@@ -412,7 +412,7 @@ let case_key_off () =
   let opt = footprint_off (fun () -> optimize ~name:"fp_off" llc) in
   p "key-off: the reduction cap materializes the producer" (is_cap opt a Tn.Inline_reduction_cap);
   p_empty "key-off: no scratch" ~over:(Map.keys opt.LL.traced_store) (scratches opt);
-  p "key-off: no footprint flip" (not (offers opt a `Footprint));
+  p "key-off: no footprint flip" (not (offers opt a Footprint));
   let got = execute ~name:"fp_off" opt ~seed:[ (o, blank n) ] ~read:[ o ] in
   p "key-off: executed values are the diagonal" (same got [ diagonal ])
 
@@ -511,7 +511,7 @@ let case_inherited_recurrence () =
   let ctx = LL.empty_optimize_ctx () in
   let producer, ctx = optimize_chain ctx ~name:"fp_rec_producer" (big_reduction_over o a) in
   p "recurrence: the producer routine leaves the node virtual" (known_virtual producer a);
-  let ctx = LL.prefer_footprint ctx [ a ] in
+  let ctx = LL.decide_search ctx [ (a, Tn.Search_request.Footprint) ] in
   let i' = sym () in
   let consumer =
     optimize_in ctx ~name:"fp_rec_consumer"
@@ -712,17 +712,18 @@ let case_stored_template_refusal () =
   let opt = optimize ~name:"fp_stored_refused" llc in
   p "stored-refusal: the footprint retracts to a cap with its template retained"
     (is_cap opt a Tn.Inline_reduction_cap
-    && defaults_to opt a `Materialize
+    && defaults_to opt a Materialize
     && Map.mem opt.LL.optimize_ctx.LL.computations a
     && List.equal (List.equal Int.equal) (scratch_dims opt) [ [ n ] ]);
   let inline_flip =
     List.find_map opt.LL.flip_candidates ~f:(fun fc ->
         if Tn.equal fc.LL.fc_tn a then
-          List.find fc.LL.fc_alternatives ~f:(fun fa -> LL.equal_reading fa.LL.fa_flip `Inline)
+          List.find fc.LL.fc_alternatives ~f:(fun fa ->
+              Tn.Search_request.equal fa.LL.fa_flip Inline)
         else None)
   in
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_inline ctx [ a ] in
+  let ctx = LL.decide_search ctx [ (a, Tn.Search_request.Inline) ] in
   let attempted = optimize_in ctx ~name:"fp_stored_refused_inline" llc in
   p "stored-refusal: inline attempt refuses the mismatched column"
     (known_non_virtual attempted a
@@ -751,7 +752,7 @@ let case_stored_template_refusal () =
       && List.exists o.LL.flip_candidates ~f:(fun fc ->
           Tn.equal fc.fc_tn a
           && List.exists fc.fc_alternatives ~f:(fun fa ->
-              LL.equal_reading fa.fa_flip `Inline
+              Tn.Search_request.equal fa.fa_flip Inline
               && (not fa.fa_modeled)
               && Option.equal String.equal fa.fa_refused
                    (Option.bind inline_flip ~f:(fun f -> f.LL.fa_refused)))));
@@ -833,7 +834,7 @@ let case_preference_ineligible () =
   in
   let llc = seq (big_reduction a) consumer in
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_footprint ctx [ a ] in
+  let ctx = LL.decide_search ctx [ (a, Tn.Search_request.Footprint) ] in
   let opt = optimize_in ctx ~name:"fp_pref_ineligible" llc in
   p "preference-ineligible: the node stays virtual and its read is inlined"
     (known_virtual opt a && count_get opt a = 0);

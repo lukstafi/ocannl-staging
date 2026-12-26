@@ -38,7 +38,8 @@ let sealed (o : LL.optimized) : LL.sealed_routine =
     Set.union (LL.store_nodes o) (Set.of_list (module Tn) (LL.touched_tns_in_order o.llc))
   in
   LL.with_placements o
-    (Tn.Placements.seal o.optimize_ctx.placements ~nodes ~provenance:(Site "99:test-setup"))
+    (Tn.Placements.seal o.optimize_ctx.placements ~nodes ~writers:(LL.routine_written_nodes o)
+       ~provenance:(Site "99:test-setup"))
 
 (** Declares [tn] materialized and observable: the executed legs seed and read back exactly these
     nodes, and observability is also what forbids the buffer-aliasing planner from handing their

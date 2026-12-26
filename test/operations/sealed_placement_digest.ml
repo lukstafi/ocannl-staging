@@ -159,9 +159,28 @@ let () =
         Tn.Placements.seal_node opt.LL.optimize_ctx.LL.placements acc
       in
       let defaulted = contraction Constraint and declared = contraction (Explicit Tn.On_device) in
-      p "premise: both spellings are sealed On_device"
+      let observed =
+        let acc, opt = contraction Constraint in
+        let placements =
+          match
+            Tn.Placements.apply_requests opt.LL.optimize_ctx.LL.placements
+              ~requests:[ (acc, Tn.Observe) ]
+              ()
+          with
+          | Ok p -> p
+          | Error r -> failwith (Sexp.to_string (Tn.Placements.sexp_of_refusal r))
+        in
+        (acc, LL.with_placements opt placements)
+      in
+      p "premise: defaulted, declared, and observed spellings all seal On_device"
         (Tn.equal_decision (sealed_as defaulted) Tn.On_device
-        && Tn.equal_decision (sealed_as declared) Tn.On_device);
+        && Tn.equal_decision (sealed_as declared) Tn.On_device
+        && Tn.equal_decision (sealed_as observed) Tn.On_device);
+      p "settled_on_device distinguishes observed from unobserved constrained accumulators"
+        ((not
+            (Sched.settled_on_device (snd defaulted).LL.optimize_ctx.LL.placements (fst defaulted)))
+        && Sched.settled_on_device (snd declared).LL.optimize_ctx.LL.placements (fst declared)
+        && Sched.settled_on_device (snd observed).LL.optimize_ctx.LL.placements (fst observed));
       let fused (acc, opt) =
         let opt = Sched.apply [ Sched.Fuse_epilogue { target = acc; shared = true } ] opt in
         (Set.mem opt.LL.workgroup_shared acc, sealed_as (acc, opt))
@@ -170,8 +189,18 @@ let () =
         (match fused defaulted with true, Tn.Local -> true | _ -> false);
       p "and leaves the declared one on the device"
         (match fused declared with false, Tn.On_device -> true | _ -> false);
+      p "and leaves an observed constrained accumulator on the device"
+        (match fused observed with false, Tn.On_device -> true | _ -> false);
       p "so a node a schedule can still move has its own key"
-        (not (same (digest (snd defaulted)) (digest (snd declared)))))
+        ((not (same (digest (snd defaulted)) (digest (snd declared))))
+        && not (same (digest (snd defaulted)) (digest (snd observed))));
+      p "Placements.update refuses moving an observable node to Local"
+        (match
+           Tn.Placements.update (snd observed).LL.optimize_ctx.LL.placements (fst observed) Tn.Local
+             (Site "1000:test-spelling")
+         with
+        | _ -> false
+        | exception Invalid_argument _ -> true))
 
 (* The chain as a later routine finds it, once an earlier one placed [mid] as scratch. *)
 let commit_mid_local t =
@@ -305,9 +334,27 @@ let () =
   p "the lineage tag moves with the threshold that decides an undecided node"
     (not (same (tag site) (over_threshold (fun () -> tag site))));
   let octx = LL.empty_optimize_ctx () in
-  let preferring = { octx with LL.inline_preferences = Set.add octx.LL.inline_preferences mid } in
+  let preferring = LL.decide_search octx [ (mid, Tn.Search_request.Inline) ] in
   p "the lineage tag keeps the inline preference"
     (not
        (same
           (SC.lineage_tag octx.LL.placements octx mid)
-          (SC.lineage_tag preferring.LL.placements preferring mid)))
+          (SC.lineage_tag preferring.LL.placements preferring mid)));
+  (* --- Pure Request_map normalization and conflict checks (Slice 9) --- *)
+  let req_node = fresh_nodes () "spd_req" in
+  p "Request_map.of_list refuses Materialize + Require_virtual naming the node"
+    (match
+       Tn.Request_map.of_list [ (req_node, Tn.Materialize); (req_node, Tn.Require_virtual) ]
+     with
+    | _ -> false
+    | exception Utils.User_error msg ->
+        String.is_substring msg ~substring:"spd_req"
+        && String.is_substring msg ~substring:"Materialize"
+        && String.is_substring msg ~substring:"Require_virtual");
+  let both_soft = Tn.Request_map.of_list [ (req_node, Tn.Inline); (req_node, Tn.Footprint) ] in
+  let both_soft_rev = Tn.Request_map.of_list [ (req_node, Tn.Footprint); (req_node, Tn.Inline) ] in
+  p "simultaneous Inline + Footprint lets Footprint win regardless of order"
+    (Tn.Request_map.equal both_soft both_soft_rev
+    && Option.equal Tn.equal_soft_preference
+         (Option.bind (Tn.Request_map.find both_soft req_node) ~f:(fun r -> r.soft))
+         (Some Tn.Pref_footprint))

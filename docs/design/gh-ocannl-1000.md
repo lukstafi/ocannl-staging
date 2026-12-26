@@ -195,12 +195,14 @@ module Placements : sig
   type refusal [@@deriving sexp_of]
 
   val empty_sealed : sealed
-  val start :
-    sealed ->
-    requests:(node * request) list ->
-    ?seed_proposals:(node * [ `Never_virtual | `Local ] * provenance) list ->
-    unit ->
-    (open_, refusal) Result.t
+  val start : sealed -> open_
+  val start_with : sealed -> ?requests:(node * request) list -> unit -> (open_, refusal) Result.t
+  val apply_requests :
+    open_ -> ?requests:(node * request) list -> unit -> (open_, refusal) Result.t
+  module For_internal : sig
+    val apply_seed_proposals :
+      open_ -> (node * [ `Never_virtual | `Local ] * provenance) list -> (open_, refusal) Result.t
+  end
   val peek : open_ -> node -> decision option
   val alias_of_open : open_ -> node -> (node * Indexing.static_symbol) option
   val propose : open_ -> node -> decision -> provenance -> (open_, refusal) Result.t
@@ -449,6 +451,17 @@ let ctx = Train.forward_once ~requests (Context.cpu ()) result
      a `Virtual` node can replay launch-bound (`Launch_bound`) or merge-buffer-dependent
      (`Unobservable_merge`) inputs (`buffer_aliasing.ml:271, 350–359`). Callers needing a host
      snapshot of such a node pair `[ tn, Observe; tn, Materialize ]`.
+- **Diagnostic and autotuner read exception:** Diagnostic tools that enumerate whatever outputs a
+  shipped routine produced (`bench_gpt_diag` `BENCH_SNAPSHOT`, `bench_conv_diag` `BENCH_PROBE`,
+  `Bench_seed_parity.parity`) read through `Context.read_for_diagnostics`, which shares
+  `Context.snapshot_for_autotune`'s `raw_observability` implementation. Because scheduling can
+  promote frontend `Local` intermediates across fission boundaries or mint compiler-private
+  `Minted_device` scratch (such as packetized embedding-scatter masks) after lowering, pre-lowering
+  requests cannot name those buffers without changing the placement being inspected. Both internal
+  entries preserve all liveness, poison, alias, local, and structural checks without consulting
+  `strict_observation_requests` or filtering node roles, decide no placement, and grant no
+  host-read authorization. User-facing reads (`Context.to_host`, `Context.get_values`), tests, and
+  ordinary benchmark runners keep the strict rule.
 - **Per-shard rollout:** Slice 9 adds `Not_observed` behind a switch (`strict_observation_requests`,
   default `false`). Each test-migration shard (Slices 10a–10e) is defined as green with the switch
   **on**, uncovering and fixing unmarked `Recomputable` read-backs incrementally before Slice 11
@@ -476,9 +489,11 @@ scratch modes in the public `request` API:
   `Assignments.For_tests.with_seed_proposals` and shared wrappers in `test/support/test_utils.ml`
   and `test/support/ll_test.ml` (e.g., `Test_utils.with_scratch_proposals` for frontend comps and
   `Ll_test.optimize ~locals ~never_virtual` for hand-built IR).
-- `Context.lower` and `Autotune.tune` forward `comp.seed_proposals` into `Placements.start
-  ~seed_proposals`, which seeds them via `propose_never_virtual` / `propose ... Local` into `open_`'s
-  **current-compile revisable proposals** — never into `inherited : sealed`. Consequently,
+- `Assignments.resolve_comp` forwards `comp.seed_proposals` into
+  `Tnode.Placements.For_internal.apply_seed_proposals` (not the public `Placements.start_with` or
+  `apply_requests`), which seeds them once via `propose_never_virtual` / `propose ... Local` into
+  `open_`'s **current-compile revisable proposals** — never into `inherited : sealed` — and
+  refuses non-empty reseeding of an open placement that already carries seeds. Consequently,
   `zero_out_local_decl.ml` seals `sparse` to `Local`, while fission candidates inside
   `hip_scratch_tune_survives.ml` can promote `mid` from `Local` to `On_device` on their candidate
   `open_` and discard rejected candidates cleanly.

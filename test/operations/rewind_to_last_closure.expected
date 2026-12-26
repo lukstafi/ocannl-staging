@@ -119,3 +119,5 @@ failing shape closure on a Noop literal raises, taints, and leaves the literal o
 the caller's context stays live after a failing Noop shape closure: true
 refused Train.forward_once ~budget over a wrapped parameter leaves earlier checkpoint rewindable: true
 refused duplicate-fragment Train.run_once over a wrapped parameter leaves earlier checkpoint rewindable: true
+discarded node in placement_requests is refused by frontend_gate: true
+discarded node in seed_proposals is refused by frontend_gate: true

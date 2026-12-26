@@ -299,9 +299,15 @@ let pool ~root ~elements =
   let%op y = Nn_blocks.max_pool2d () (relu x) in
   let%op loss = (y *. w) ++ "... | ... => 0" in
   let output = grad x and upstream = grad y in
-  List.iter [ output; upstream; y.Tensor.value ] ~f:Train.set_materialized;
   let ctx, pipeline =
-    Context.compile ~name:"pool_pipeline" root (Train.grad_update loss) Ir.Indexing.Empty
+    Context.compile ~name:"pool_pipeline"
+      ~requests:
+        [
+          (output, Ir.Tnode.Materialize);
+          (upstream, Ir.Tnode.Materialize);
+          (y.Tensor.value, Ir.Tnode.Materialize);
+        ]
+      root (Train.grad_update loss) Ir.Indexing.Empty
   in
   let segment =
     Exn.protect

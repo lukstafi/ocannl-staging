@@ -114,8 +114,7 @@ let template ~name ((idcs : Idx.Index_vec.t option), (code : LL.t)) =
 let sections ?known
     ({
        traced_store;
-       optimize_ctx =
-         { computations; placements; alias_candidates; inline_preferences; footprint_preferences };
+       optimize_ctx = { computations; placements; alias_candidates };
        llc;
        merge_node;
        workgroup_shared;
@@ -160,8 +159,13 @@ let sections ?known
       entries (Map.to_alist computations) (fun ts ->
           "[" ^ String.concat ~sep:";" (List.map ts ~f:(template ~name)) ^ "]") );
     ("alias_candidates", uids (Set.to_list alias_candidates));
-    ("inline_preferences", uids (Set.to_list inline_preferences));
-    ("footprint_preferences", uids (Set.to_list footprint_preferences));
+    ( "placement_requests",
+      entries (Tn.Request_map.to_list (Tn.Placements.request_map placements)) Tn.request_to_string
+    );
+    ( "seed_proposals",
+      entries (Tn.Placements.seed_proposals placements) (fun (seed, prov) ->
+          Sexp.to_string ([%sexp_of: Tn.seed_proposal] seed) ^ "@" ^ Tn.provenance_to_string prov)
+    );
     ("merge_node", Option.value_map merge_node ~default:"-" ~f:name);
     ("workgroup_shared", uids (Set.to_list workgroup_shared));
     ("simdgroup_fragments", uids (Set.to_list simdgroup_fragments));
@@ -177,7 +181,7 @@ let sections ?known
         (List.map flip_candidates ~f:(fun (fc : LL.flip_candidate) ->
              name fc.fc_tn ^ "="
              ^ Sexp.to_string
-                 ([%sexp_of: LL.reading * LL.flip_alternative list]
+                 ([%sexp_of: Tn.Search_request.t * LL.flip_alternative list]
                     (fc.fc_default, fc.fc_alternatives)))) );
     ("spliced_rbw", uids (Set.to_list spliced_rbw));
   ]

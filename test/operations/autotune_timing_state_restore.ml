@@ -52,7 +52,7 @@ let () =
   in
   let grad t = (Option.value_exn ~here:[%here] t.Tensor.diff).grad in
   (* The fixture observes the parameter and needs its gradient to replay over scratch. *)
-  Ir.Tnode.unsafe_clear_observable (grad w);
+  let comp = Ir.Assignments.For_tests.without_requests (Ir.Tnode.equal (grad w)) comp in
   (* gh-ocannl-1724: a lineage refuses a tensor fragment compiled twice. This test's recompiles in
      one lineage exercise tuning a step its lineage already compiled and ran, which an unowned copy
      of the program ([Ll_test.unowned_copy]) still does. *)

@@ -130,6 +130,13 @@ type comp = {
           whose [Fwd] fragment the routine owns) while the buffer still holds a persisting write's
           value, which that run would silently undo; only a write from outside a run replaces the
           value deliberately. *)
+  placement_requests : (Tnode.t * Tnode.request) list;
+      (** Per-computation placement and observation requests carried from frontend construction to
+          compilation (ahrefs/ocannl#1000 Slice 9). Normalized by node identity through
+          {!Tnode.Request_map}. *)
+  seed_proposals : (Tnode.t * Tnode.seed_proposal * Tnode.provenance) list;
+      (** Test-only current-compile placement seeds (ahrefs/ocannl#1000 §3.5), attached via
+          {!For_tests.with_seed_proposals}. *)
 }
 [@@deriving sexp_of]
 (** Computations based on assignments. [Tensor] construction fills in all five sets; zeroing owns
@@ -139,7 +146,8 @@ type comp = {
 val comp_nodes : comp -> Tnode.t_set * Tnode.t_set
 (** All nodes of a computation, split to preserve the first stale-node diagnostic. The first set
     contains {!collect_mentioned}, embedded nodes, fragment owners and requirements, zeroes and
-    accumulations. The second contains nodes named only by [persists] or [accumulation_runs]. *)
+    accumulations. The second contains nodes named only by [persists], [accumulation_runs],
+    [placement_requests], or [seed_proposals]. *)
 
 val comp :
   ?owned:Set.M(Fragment).t ->
@@ -148,15 +156,39 @@ val comp :
   ?accumulates:Set.M(Tnode).t ->
   ?accumulation_runs:int Map.M(Tnode).t ->
   ?persists:Set.M(Tnode).t ->
+  ?placement_requests:(Tnode.t * Tnode.request) list ->
+  ?seed_proposals:(Tnode.t * Tnode.seed_proposal * Tnode.provenance) list ->
   embedded:Set.M(Tnode).t ->
   t ->
   comp
-(** The computation constructor; [owned], [requires], [zeroes], [accumulates], [accumulation_runs]
-    and [persists] default to empty. *)
+(** The computation constructor; [owned], [requires], [zeroes], [accumulates], [accumulation_runs],
+    [persists], [placement_requests] and [seed_proposals] default to empty. *)
 
 val persisting : Tnode.t list -> comp -> comp
 (** [persisting nodes c] adds [nodes] to [c]'s {!field-persists}: the writes [c] makes to them are
     meant to last, as a hand-written [%cd] optimizer step's are. *)
+
+val with_requests : (Tnode.t * Tnode.request) list -> comp -> comp
+(** [with_requests reqs c] attaches [reqs] to [c]'s {!field-placement_requests}, normalizing through
+    {!Tnode.Request_map} (idempotent duplicates, order-independent [Footprint]-over-[Inline] on
+    simultaneous soft preferences, and [Utils.User_error] on [Materialize] with [Require_virtual] on
+    the same node). *)
+
+val merge_requests_from : comp list -> comp -> comp
+(** Merges [placement_requests] and [seed_proposals] from the given computations into [c] without
+    adding their code or fragment ownership (for fragment assembly paths that omit inert code). *)
+
+val require_virtual_nodes : comp -> Tnode.t_set
+(** Nodes carrying [Tnode.Require_virtual] in [comp.placement_requests]. *)
+
+module For_tests : sig
+  val with_seed_proposals : (Tnode.t * Tnode.seed_proposal * Tnode.provenance) list -> comp -> comp
+  (** Attaches current-compile placement seed proposals for test controls (ahrefs/ocannl#1000 §3.5).
+      Applied at lowering without sealing the node before fission. *)
+
+  val without_requests : (Tnode.t -> bool) -> comp -> comp
+  (** Drops placement requests matching the predicate, for opt-out test controls. *)
+end
 
 val no_fragments : Set.M(Fragment).t
 val to_comp : t -> comp
@@ -170,13 +202,13 @@ val context_candidates : t -> Tnode.t_set
 
 val guess_materialized : t -> Tnode.t_set
 (** The materialization guess: nodes written and not read elsewhere in a sequence, plus every
-    [Fetch.Slice]'s view and, unless {!Tnode.known_virtual}, its parent so the parent can back a
-    zero-copy alias view (gh-ocannl-293). A parent already declared virtual lowers through the copy
-    loop instead and is treated as a read, so it is neither added as an output nor kept when written
-    earlier in the sequence (gh-ocannl-2921). A non-virtual slice parent read elsewhere in the
-    sequence is subtracted too. This preserves the historical recursive [Seq] subtraction, not a
-    source-value dependency analysis: use {!collect_value_reads} for dependencies and
-    {!collect_mentioned} for every node named by the code. *)
+    [Fetch.Slice]'s view. A [Fetch.Slice]'s parent is treated as a read, never added unconditionally
+    as a materialized output: confirmed alias views obtain parent storage through
+    {!Tnode.Placements.propose_alias} during slice resolution, while copy-fallback slices keep the
+    parent virtual when it is not otherwise materialized (ahrefs/ocannl#1000 Slice 9). This
+    preserves the historical recursive [Seq] subtraction, not a source-value dependency analysis:
+    use {!collect_value_reads} for dependencies and {!collect_mentioned} for every node named by the
+    code. *)
 
 val collect_mentioned : t -> Tnode.t_set
 (** Every node the code mentions, including slice parents, views and written destinations, but
@@ -280,6 +312,12 @@ type resolved
 
 val resolve_slices : Low_level.optimize_ctx -> t -> resolved
 (** Resolve slice storage after frontend admission. Eligibility forces shapes. *)
+
+val resolve_comp : Low_level.optimize_ctx -> comp -> resolved
+(** Apply [comp.placement_requests] and [comp.seed_proposals], resolve slice views against the
+    resulting placement state, and redirect [Materialize]/[Observe] on confirmed views to their
+    ultimate backing parent. Raises [Utils.User_error] on conflicting requests or incompatible
+    sealed decisions. *)
 
 val resolved_placements : resolved -> Tnode.Placements.open_
 val resolved_code : resolved -> t

@@ -34,8 +34,7 @@ let product () =
     let t = NTDSL.init ~l ~prec:Ir.Ops.single ~i:[ n ] ~o:[ n ] ~f () in
     let c = Operation.cast ~grad_spec:Tensor.Prohibit_grad t () in
     Ir.Tnode.update_prec c.Tensor.value Ir.Ops.half;
-    Train.set_virtual c.Tensor.value;
-    c
+    Tensor.with_forward_requests [ (c.Tensor.value, Ir.Tnode.Require_virtual) ] c
   in
   let a =
     input "ttb_a" (fun ix ->

@@ -80,8 +80,8 @@ let () =
   let groups =
     List.map surface.Autotune.ps_candidates ~f:(fun fc ->
         ( Test_utils.Node_lookup.stable_name fc.LL.fc_tn,
-          LL.reading_to_string fc.LL.fc_default,
-          List.map fc.LL.fc_alternatives ~f:(fun fa -> LL.reading_to_string fa.LL.fa_flip) ))
+          Tn.Search_request.to_string fc.LL.fc_default,
+          List.map fc.LL.fc_alternatives ~f:(fun fa -> Tn.Search_request.to_string fa.LL.fa_flip) ))
   in
   Stdio.eprintf "surface (not part of the golden): %s\n%!"
     (String.concat ~sep:"; "
@@ -93,7 +93,7 @@ let () =
     (match surface.Autotune.ps_candidates with
     | [ fc ] ->
         Tn.equal fc.LL.fc_tn a.Tensor.value
-        && LL.equal_reading fc.LL.fc_default `Footprint
+        && Tn.Search_request.equal fc.LL.fc_default Footprint
         && List.length fc.LL.fc_alternatives = 2
     | _ -> false)
 

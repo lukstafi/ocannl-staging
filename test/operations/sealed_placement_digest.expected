@@ -9,10 +9,13 @@ a constraint sealed Local and a declared Local share a key: true
 a constraint sealed On_device and a declared On_device share a key on a node only read: true
 a constraint sealed On_device and a declared On_device share a key on a node only written: true
 digesting decides nothing in its argument: true
-premise: both spellings are sealed On_device: true
+premise: defaulted, declared, and observed spellings all seal On_device: true
+settled_on_device distinguishes observed from unobserved constrained accumulators: true
 a shared fusion moves the defaulted node to workgroup memory: true
 and leaves the declared one on the device: true
+and leaves an observed constrained accumulator on the device: true
 so a node a schedule can still move has its own key: true
+Placements.update refuses moving an observable node to Local: true
 premise: both are sealed Local, and an earlier routine committed only one: true
 a Local the lineage committed has its own key: true
 without buffer_aliasing, observability does not enter the key: true
@@ -32,3 +35,5 @@ a node outside the store is digested as the seal would place it: true
 the lineage tag tells a cap's constraint from another's: true
 the lineage tag moves with the threshold that decides an undecided node: true
 the lineage tag keeps the inline preference: true
+Request_map.of_list refuses Materialize + Require_virtual naming the node: true
+simultaneous Inline + Footprint lets Footprint win regardless of order: true

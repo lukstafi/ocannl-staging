@@ -54,7 +54,7 @@ let () =
   let grad t = (Option.value_exn ~here:[%here] t.Tensor.diff).grad in
   let y_grad = grad y and w_grad = grad w in
   (* The fixture observes the update and needs the gradient template to replay over scratch. *)
-  Ir.Tnode.unsafe_clear_observable w_grad;
+  let comp = Ir.Assignments.For_tests.without_requests (Ir.Tnode.equal w_grad) comp in
   let read ctx = Context.get_values ctx w.Tensor.value in
   (* gh-ocannl-1653: what a recompile costs the lineage -- the stored template components every
      later read replays, and the statements of the routine the compile emits. *)

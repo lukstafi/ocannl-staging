@@ -367,6 +367,11 @@ type t = {
           {!Ir.Backend_intf.field-release_hooks.hooks_mutex}, which {!Backends.finalize} holds while
           it drains the queue and restores a failed hook to it. *)
   initialized_nodes : Set.M(Tn).t;
+  host_authorized : Set.M(Tn).t;
+      (** Nodes authorized for host reads and non-merge [Context.copy] in this context via explicit
+          host uploads ([from_host]/[set_values]/[set_value]) or an authorized [Context.copy]
+          transfer. Preserved by [derive]; kept outside [Tnode.Placements] so uploads and copies
+          never perturb compile-time placement decisions or [same_lineage_state]. *)
   frontier : (compile_frontier[@sexp.opaque]);
   ledger : (execution_ledger[@sexp.opaque]);
 }
@@ -574,6 +579,7 @@ let create_from_backend ~ordinal backend =
     user_release_hooks = ref [];
     ordinal;
     initialized_nodes = Set.empty (module Tn);
+    host_authorized = Set.empty (module Tn);
     frontier = empty_frontier;
     ledger;
   }
@@ -1374,13 +1380,10 @@ let lineage_state ctx = Backends.query ctx.wrapped { q = (fun _ c -> c.BI.optimi
    [alias_candidates] that would drop what keeps codegen from calling overlapping buffers
    [restrict]. *)
 let same_lineage_state (a : Ir.Low_level.optimize_ctx)
-    ({ computations; placements; alias_candidates; inline_preferences; footprint_preferences } :
-      Ir.Low_level.optimize_ctx) =
+    ({ computations; placements; alias_candidates } : Ir.Low_level.optimize_ctx) =
   (phys_equal a.placements placements || Tn.Placements.equal a.placements placements)
   && phys_equal a.computations computations
   && Set.equal a.alias_candidates alias_candidates
-  && phys_equal a.inline_preferences inline_preferences
-  && phys_equal a.footprint_preferences footprint_preferences
 
 let backend_classifier ctx =
   Backends.query ctx.wrapped
@@ -1442,7 +1445,7 @@ let check_storage ?name ctx comp plc =
 
 let admit ?name ctx comp =
   check_program ?name ctx comp;
-  let resolved = Asgns.resolve_slices (lineage_state ctx) comp.Asgns.asgns in
+  let resolved = Asgns.resolve_comp (lineage_state ctx) comp in
   check_storage ?name ctx comp (Asgns.resolved_placements resolved);
   resolved
 
@@ -1575,10 +1578,12 @@ let finish_code_link (code : code) = function
   | Ok (wrapped, payload, kernels) ->
       Ok (finish_link code.cd_ctx code.cd_program wrapped payload code.cd_render kernels)
 
-let compile_outcome ?name ?lowered_transform ~provenance ?candidate ctx comp bindings =
+let compile_outcome ?name ?(requests = []) ?lowered_transform ~provenance ?candidate ctx comp
+    bindings =
   (* Raised, not returned as an outcome: a dead handle is the caller's error, not a property of any
      candidate, and no search over it can succeed. *)
   check_live ~fn:"compile" ctx;
+  let comp = Asgns.with_requests requests comp in
   let resolved = admit ?name ctx comp in
   let classify_backend = backend_classifier ctx in
   match
@@ -1604,20 +1609,22 @@ let raise_failed = function
   | Ok result -> result
   | Error failure -> Ir.Schedule_outcome.raise_failure failure
 
-let compile ?name ?lowered_transform ?kernels_transform ctx comp bindings =
+let compile ?name ?requests ?lowered_transform ?kernels_transform ctx comp bindings =
   raise_failed
-    (compile_outcome ?name
+    (compile_outcome ?name ?requests
        ?lowered_transform:(returning lowered_transform kernels_transform)
        ~provenance:Ir.Schedule_outcome.User_schedule ctx comp bindings)
 
-let lower_outcome ?name ~provenance ?candidate ctx comp bindings =
+let lower_outcome ?name ?(requests = []) ~provenance ?candidate ctx comp bindings =
   check_live ~fn:"lower" ctx;
+  let comp = Asgns.with_requests requests comp in
   let resolved = admit ?name ctx comp in
   protect_stage ~classify_backend:(backend_classifier ctx) ~provenance ?candidate
     Ir.Schedule_outcome.Lowering (fun () -> lower_admitted ?name ctx comp bindings resolved)
 
-let lower ?name ctx comp bindings =
-  raise_failed (lower_outcome ?name ~provenance:Ir.Schedule_outcome.User_schedule ctx comp bindings)
+let lower ?name ?requests ctx comp bindings =
+  raise_failed
+    (lower_outcome ?name ?requests ~provenance:Ir.Schedule_outcome.User_schedule ctx comp bindings)
 
 let rebase_lowering ~base (lowering : lowering) =
   let optimize_ctx = lowering.lw_stage.BI.lw_lowered.Ir.Low_level.optimize_ctx in
@@ -2352,6 +2359,7 @@ type observability =
   | Launch_bound of Tn.t list * Idx.symbol list
   | Slice_view of Tn.t
   | Not_computed
+  | Not_observed
 
 let aliased ctx (tn : Tn.t) =
   Backends.query ctx.wrapped { q = (fun _ c -> Backends.buffer_aliased c.BI.ctx_buffers tn) }
@@ -2456,9 +2464,23 @@ let slice_alias ctx tn =
   check_node_valid tn;
   Tn.Placements.alias_of_open (placements ctx) tn
 
-let observability ctx (tn : Tn.t) : observability =
-  check_live ~fn:"observability" ctx;
-  check_node_valid tn;
+let strict_observation_requests () = Utils.registered_flag ~arg_name:"strict_observation_requests"
+
+let copy_source_authorized src (tn : Tn.t) : bool =
+  let intrinsic =
+    match Tn.kind tn with
+    | Tn.Parameter | Tn.Host_data _ | Tn.Literal_constant _
+    | Tn.Minted { role = Tn.Minted_packed_constant; _ } ->
+        true
+    | Tn.Computed
+    | Tn.Minted
+        { role = Tn.Minted_virtual | Tn.Minted_local | Tn.Minted_scratch | Tn.Minted_device; _ } ->
+        false
+  in
+  intrinsic || Set.mem src.host_authorized tn
+  || Tn.Placements.is_observed_lineage (placements src) tn
+
+let raw_observability ctx (tn : Tn.t) : observability =
   (* A copying slice with a buffer follows the usual storage and liveness checks. *)
   match Tn.slice_of tn with
   | Some (parent, _)
@@ -2486,6 +2508,15 @@ let observability ctx (tn : Tn.t) : observability =
       | Some (Tn.Effectively_constant, _) when inherits_computation ctx tn -> replay ()
       | Some (Tn.On_device, _) -> Needs_context [ tn ]
       | Some ((Tn.Effectively_constant | Tn.Never_virtual), _) | None -> Not_computed)
+
+let observability ctx (tn : Tn.t) : observability =
+  check_live ~fn:"observability" ctx;
+  check_node_valid tn;
+  match raw_observability ctx tn with
+  | (Stored | Recomputable) as obs ->
+      if strict_observation_requests () && not (copy_source_authorized ctx tn) then Not_observed
+      else obs
+  | other -> other
 
 let path_to_string path =
   String.concat ~sep:" -> "
@@ -2521,6 +2552,7 @@ let observability_tag = function
   | Slice_view parent ->
       Some (Stdlib.Format.asprintf "<slice-view: read %a>" Tn.Debug_name.pp (Tn.debug_name parent))
   | Not_computed -> Some "<not-computed>"
+  | Not_observed -> Some "<not-observed>"
 
 let explain_observability ctx (tn : Tn.t) (obs : observability) : string option =
   let name = Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name tn) in
@@ -2606,6 +2638,14 @@ let explain_observability ctx (tn : Tn.t) (obs : observability) : string option 
             stored by any routine of this context's compilation lineage: compile (and run) a \
             routine computing it into this context first"
            name)
+  | Not_observed ->
+      Some
+        (Printf.sprintf
+           "node %s was not requested as observable in its producing compile \
+            (strict_observation_requests=true): attach (%s, Tnode.Observe) to the producing \
+            computation (or pass ~requests:[(%s, Tnode.Observe)] to Context.compile), or copy from \
+            an authorized source"
+           name name name)
 
 (* A deep copy of a host [Ndarray] (same precision, dims, and layout). Used so reads of shared
    initialization buffers hand the caller a private buffer it may mutate. *)
@@ -3030,18 +3070,11 @@ let read_device_buffer_to_host ctx tn =
          "Context.to_host: internal error: no transfer for %a, which has a buffer" Tn.Debug_name.pp
          (Tn.debug_name tn))
 
-(** Transfers [tn]'s value into a fresh host [Ndarray] and returns it: its device buffer, its
-    host-init data, or its recomputation ({!observability}); refuses with the reason otherwise. *)
-let to_host ctx (tn : Tn.t) : Nd.t =
-  check_live ~fn:"to_host" ctx;
-  check_node_valid tn;
-  check_not_poisoned ctx;
+let to_host_with_obs ~fn ctx (tn : Tn.t) (obs : observability) : Nd.t =
   let refuse reason =
     raise
-    @@ Utils.User_error
-         (Printf.sprintf "Context.to_host: %s (backend %s)" reason (backend_name ctx))
+    @@ Utils.User_error (Printf.sprintf "Context.%s: %s (backend %s)" fn reason (backend_name ctx))
   in
-  let obs = observability ctx tn in
   match obs with
   | Stored -> read_device_buffer_to_host ctx tn
   | Host_init ->
@@ -3055,15 +3088,40 @@ let to_host ctx (tn : Tn.t) : Nd.t =
       (* A [Local] node's own buffer, if the context has one at all, holds only what a host write
          put there, and its host-init data predates every run -- neither is what the routines
          computed. *)
-      refuse_local ~fn:"to_host" ctx tn (Option.value_exn ~here:[%here] (local_placement ctx tn))
+      refuse_local ~fn ctx tn (Option.value_exn ~here:[%here] (local_placement ctx tn))
   | Needs_context _ | Not_computed ->
       refuse
         (Stdlib.Format.asprintf "node %a is not present in context: %s" Tn.Debug_name.pp
            (Tn.debug_name tn)
            (Option.value_exn ~here:[%here] (explain_observability ctx tn obs)))
   | Unobservable_local _ | Unobservable_aliased _ | Unobservable_merge _ | Launch_bound _
-  | Slice_view _ ->
+  | Slice_view _ | Not_observed ->
       refuse (Option.value_exn ~here:[%here] (explain_observability ctx tn obs))
+
+(** Transfers [tn]'s value into a fresh host [Ndarray] and returns it: its device buffer, its
+    host-init data, or its recomputation ({!observability}); refuses with the reason otherwise. *)
+let to_host ctx (tn : Tn.t) : Nd.t =
+  check_live ~fn:"to_host" ctx;
+  check_node_valid tn;
+  check_not_poisoned ctx;
+  to_host_with_obs ~fn:"to_host" ctx tn (observability ctx tn)
+
+let snapshot_for_autotune ctx (tn : Tn.t) : Nd.t =
+  check_live ~fn:"snapshot_for_autotune" ctx;
+  check_node_valid tn;
+  check_not_poisoned ctx;
+  to_host_with_obs ~fn:"snapshot_for_autotune" ctx tn (raw_observability ctx tn)
+
+let retrieve_logical_values (tn : Tn.t) (nd : Nd.t) : float array =
+  let padding = Option.map ~f:fst (Tn.get_padding tn) in
+  Nd.retrieve_flat_values ?padding nd
+
+let read_for_diagnostics ctx (tn : Tn.t) : float array =
+  check_live ~fn:"read_for_diagnostics" ctx;
+  check_node_valid tn;
+  check_not_poisoned ctx;
+  retrieve_logical_values tn
+    (to_host_with_obs ~fn:"read_for_diagnostics" ctx tn (raw_observability ctx tn))
 
 (** {!to_host} over several nodes, all [Recomputable] ones through one shared throwaway routine
     (gh-ocannl-1737). Every node is classified before anything is read or compiled: the first one
@@ -3205,9 +3263,12 @@ let check_copy_lasts ~src ~dst (tn : Tn.t) =
                    parameter."
                   Tn.Debug_name.pp (Tn.debug_name tn) name id reason))
 
+let grant_host_authorized ~authorized ctx (tn : Tn.t) : t =
+  if authorized then { ctx with host_authorized = Set.add ctx.host_authorized tn } else ctx
+
 (** Uploads the host buffer [nd] into [tn]'s device buffer, allocating it if needed, and returns a
     context in which [tn] is marked initialized (so a subsequent {!run} reading [tn] succeeds). *)
-let upload ?persist ctx (tn : Tn.t) (nd : Nd.t) : t =
+let upload ?persist ?(authorize = true) ctx (tn : Tn.t) (nd : Nd.t) : t =
   check_live ~fn:"from_host" ctx;
   check_node_valid tn;
   check_not_poisoned ctx;
@@ -3251,12 +3312,18 @@ let upload ?persist ctx (tn : Tn.t) (nd : Nd.t) : t =
             (c, ()));
       }
   in
-  record_external_writes ?persist (derive ctx wrapped) (Set.singleton (module Tn) tn)
+  let ctx = record_external_writes ?persist (derive ctx wrapped) (Set.singleton (module Tn) tn) in
+  grant_host_authorized ~authorized:authorize ctx tn
 
 let from_host ctx (tn : Tn.t) (nd : Nd.t) : t =
   check_live ~fn:"from_host" ctx;
   check_host_write_lasts ~fn:"from_host" ctx tn;
   upload ctx tn nd
+
+let restore_for_autotune ctx (tn : Tn.t) (nd : Nd.t) : t =
+  check_live ~fn:"restore_for_autotune" ctx;
+  check_host_write_lasts ~fn:"restore_for_autotune" ctx tn;
+  upload ~authorize:false ctx tn nd
 
 (* A same-backend merge transfer reads the source node immediately. If that source context was
    obtained by compiling a writer but the writer has not run, device synchronization has no event to
@@ -3354,10 +3421,21 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
   check_node_valid tn;
   check_not_poisoned src;
   check_not_poisoned dst;
+  let authorized = copy_source_authorized src tn in
   (* gh-ocannl-2022: before [pair_contexts] and any transfer construction, which may allocate. A
      merge-buffer fill writes the transient slab, not the node. *)
   (match into_merge_buffer with
   | BI.No ->
+      if strict_observation_requests () && not authorized then
+        raise
+        @@ Utils.User_error
+             (Stdlib.Format.asprintf
+                "Context.copy: source node %a was not authorized for host or cross-context copy \
+                 (strict_observation_requests=true): attach (%a, Tnode.Observe) to its producing \
+                 compile, upload it via Context.from_host/set_values, or copy from an authorized \
+                 source (backend %s)"
+                Tn.Debug_name.pp (Tn.debug_name tn) Tn.Debug_name.pp (Tn.debug_name tn)
+                (backend_name src));
       check_copy_lasts ~src ~dst tn;
       check_slice_buffer ~fn:"copy" (placements dst) tn
   | BI.Copy -> ());
@@ -3366,7 +3444,7 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
      raises where the fallback would engage. *)
   let host_roundtrip ?(read = to_host) what =
     match into_merge_buffer with
-    | BI.No -> upload dst tn (read src tn)
+    | BI.No -> upload ~authorize:authorized dst tn (read src tn)
     | BI.Copy ->
         raise
         @@ Utils.User_error
@@ -3390,16 +3468,21 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
         Ir.Task.run r.BI.schedule;
         let dst = derive dst (rewrap r.BI.context) in
         match into_merge_buffer with
-        | BI.No -> record_external_writes dst (Set.singleton (module Tn) tn)
+        | BI.No ->
+            let dst = record_external_writes dst (Set.singleton (module Tn) tn) in
+            grant_host_authorized ~authorized dst tn
         | BI.Copy -> record_merge_transfer dst tn ~name:r.BI.name)
     | None ->
         if not (Map.mem sctx.BI.ctx_buffers tn) then
           host_roundtrip "the node is absent from the source context"
         else if not (Map.mem dctx.BI.ctx_buffers tn) then
           (* Present in [src], absent in [dst]: allocate in [dst] and schedule the copy. *)
-          record_external_writes
-            (derive dst (rewrap (Backend.init_from_device tn ~dst:dctx ~src:sctx)))
-            (Set.singleton (module Tn) tn)
+          let dst =
+            record_external_writes
+              (derive dst (rewrap (Backend.init_from_device tn ~dst:dctx ~src:sctx)))
+              (Set.singleton (module Tn) tn)
+          in
+          grant_host_authorized ~authorized dst tn
         else (
           (* The source and destination buffers are physically the same: nothing to transfer. Two
              independently rooted contexts can share it (a device-wide host literal, gh-ocannl-1654)
@@ -3423,7 +3506,8 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
                   ~f:(fun token ->
                     dst.ledger.observed_tokens <-
                       Map.set dst.ledger.observed_tokens ~key ~data:token));
-          mark_initialized dst (Set.singleton (module Tn) tn))
+          let dst = mark_initialized dst (Set.singleton (module Tn) tn) in
+          grant_host_authorized ~authorized dst tn)
   in
   match Backends.pair_contexts src.wrapped dst.wrapped with
   | Backends.Same_backend (impl, s, d) -> same impl s d
@@ -3442,10 +3526,7 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
       host_roundtrip ~read
         (Printf.sprintf "cross-backend transfer (%s to %s)" (backend_name src) (backend_name dst))
 
-let get_values ctx (tn : Tn.t) : float array =
-  let nd = to_host ctx tn in
-  let padding = Option.map ~f:fst (Tn.get_padding tn) in
-  Nd.retrieve_flat_values ?padding nd
+let get_values ctx (tn : Tn.t) : float array = retrieve_logical_values tn (to_host ctx tn)
 
 let set_values ?(persist = false) ctx (tn : Tn.t) (values : float array) : t =
   (* Before [host_buffer] forces the node's dims: [from_host] checks only after (gh-ocannl-1505). *)
@@ -3579,29 +3660,27 @@ let merge_slab_state ctx =
           });
     }
 
-(* A decision made between compiles is the lineage's, final for the compiles that follow, so it is
-   committed ({!Tn.Placements.commit}). *)
-let decide_lineage_materialized (optimize_ctx : Ir.Low_level.optimize_ctx) tns =
-  let optimize_ctx = Ir.Low_level.decide_materialized optimize_ctx tns in
+(* A whole searchable decision vector recorded in one lineage state: [Materialize] decisions are
+   committed as final for subsequent compiles; [Inline]/[Footprint] record soft preferences. *)
+let record_search (optimize_ctx : Ir.Low_level.optimize_ctx)
+    (decisions : (Tn.t * Tn.Search_request.t) list) =
+  let optimize_ctx = Ir.Low_level.decide_search optimize_ctx decisions in
   { optimize_ctx with placements = Tn.Placements.commit optimize_ctx.placements }
-
-(* A whole decision vector recorded in one lineage state. *)
-let record_readings optimize_ctx (materialized, inline, footprint) =
-  let optimize_ctx = decide_lineage_materialized optimize_ctx materialized in
-  let optimize_ctx = Ir.Low_level.prefer_inline optimize_ctx inline in
-  Ir.Low_level.prefer_footprint optimize_ctx footprint
 
 (* gh-560: the analyze-only entry points — lowering and optimization without backend codegen or
    linking. The lineage state is a value: the argument context, its ledger and frontier are
    unaffected. With the analysis cache (gh-560), a context that already compiled this routine (e.g.
    the tuner's arms) pays only the [specialize_proc] replay here. *)
-let lowered_for_decisions ?name ?(materialized = []) ?(inline = []) ?(footprint = []) ?facts ?limits
-    ?accum_prec ctx comp bindings =
+let lowered_for_decisions ?name ?(requests = []) ?(decisions = []) ?facts ?limits ?accum_prec ctx
+    comp bindings =
+  let comp = Asgns.with_requests requests comp in
   (* Lowering forces dims like a compile does: the same gate first. *)
   frontend_gate comp;
   let optim_ctx = Backends.query ctx.wrapped { q = (fun _ c -> c.BI.optimize_ctx) } in
-  (* The decisions [decide_readings] records in a child context, for this one lowering. *)
-  let optim_ctx = record_readings optim_ctx (materialized, inline, footprint) in
+  (* The decisions [decide_search] records in a child context, for this one lowering. *)
+  let optim_ctx =
+    if List.is_empty decisions then optim_ctx else record_search optim_ctx decisions
+  in
   let _name, (lowered : Ir.Low_level.optimized) =
     Backends.lower_resolved_assignments
       ~facts:(Option.value_or_thunk facts ~default:(fun () -> backend_facts ctx))
@@ -3609,7 +3688,7 @@ let lowered_for_decisions ?name ?(materialized = []) ?(inline = []) ?(footprint 
       ~accum_prec:
         (Option.value_or_thunk accum_prec ~default:(fun () -> (codegen_capabilities ctx).accum_prec))
       ?name bindings
-      (Asgns.resolve_slices optim_ctx comp.Asgns.asgns)
+      (Asgns.resolve_comp optim_ctx comp)
   in
   lowered
 
@@ -3633,37 +3712,20 @@ let decided ~fn ctx record =
   in
   derive ctx wrapped
 
+(* gh-ocannl-1859: one child for the whole vector so a wrapper adopting what it minted holds the
+   entire decision. *)
+let decide_search ?(skip_empty = true) ctx decisions =
+  if skip_empty && List.is_empty decisions then ctx
+  else decided ~fn:"decide_search" ctx (fun optimize_ctx -> record_search optimize_ctx decisions)
+
 let decide_materialized ctx tns =
   decided ~fn:"decide_materialized" ctx (fun optimize_ctx ->
-      decide_lineage_materialized optimize_ctx tns)
+      record_search optimize_ctx (List.map tns ~f:(fun tn -> (tn, Tn.Search_request.Materialize))))
 
-(* The preference is recorded rather than a placement decided, because inlining legality is settled
-   only during optimization ([check_and_store_virtual]) — a preferred node the virtualizer rejects
-   still materializes. A node whose placement THIS lineage already decided (e.g. a cap
-   materialization from an earlier compile of a routine setting it) keeps that decision: decisions
-   are final within a lineage — already-compiled routines depend on them (a consumer compiled
-   against the node's buffer must find it written) — so the preference only steers placements not
-   yet decided. Callers wanting the exemption to take effect fork a pre-compile sibling, as
-   [Train.tune_placements] does. *)
 let decide_inline ctx tns =
-  decided ~fn:"decide_inline" ctx (fun optimize_ctx -> Ir.Low_level.prefer_inline optimize_ctx tns)
+  decided ~fn:"decide_inline" ctx (fun optimize_ctx ->
+      record_search optimize_ctx (List.map tns ~f:(fun tn -> (tn, Tn.Search_request.Inline))))
 
-(* A preference like [decide_inline], for the same reasons: the footprint form is served per read
-   site by the virtualizer, which may still decline one. *)
 let decide_footprint ctx tns =
   decided ~fn:"decide_footprint" ctx (fun optimize_ctx ->
-      Ir.Low_level.prefer_footprint optimize_ctx tns)
-
-let decide_reading ctx (reading : Ir.Low_level.reading) tns =
-  match reading with
-  | `Materialize -> decide_materialized ctx tns
-  | `Inline -> decide_inline ctx tns
-  | `Footprint -> decide_footprint ctx tns
-
-(* gh-ocannl-1859: one child for all three, in the order the separate recorders would apply them: a
-   chain of three would leave the wrapper that adopts what it minted holding only the last. *)
-let decide_readings ?(skip_empty = true) ctx (materialized, inline, footprint) =
-  if skip_empty && List.for_all [ materialized; inline; footprint ] ~f:List.is_empty then ctx
-  else
-    decided ~fn:"decide_readings" ctx (fun optimize_ctx ->
-        record_readings optimize_ctx (materialized, inline, footprint))
+      record_search optimize_ctx (List.map tns ~f:(fun tn -> (tn, Tn.Search_request.Footprint))))

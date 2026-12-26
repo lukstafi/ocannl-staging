@@ -723,7 +723,7 @@ val flip_twin_identity :
   disablement:Set.M(Ir.Tnode).t ->
   Ir.Low_level.optimized ->
   node_tag:(Ir.Tnode.t -> string option) ->
-  chain:(Ir.Tnode.t -> Ir.Low_level.reading option) ->
+  chain:(Ir.Tnode.t -> Ir.Tnode.Search_request.t option) ->
   Ir.Low_level.flip_candidate ->
   Ir.Low_level.flip_alternative ->
   string option

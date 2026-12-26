@@ -41,11 +41,11 @@ let () =
       Int.incr program_name_calls;
       Autotune.Context_driver.program_name prog
 
-    let lowered_for_decisions ?name ?materialized ?inline ?footprint ?facts ?limits ?accum_prec ctx
-        comp bindings =
+    let lowered_for_decisions ?name ?requests ?decisions ?facts ?limits ?accum_prec ctx comp
+        bindings =
       Int.incr lowered_for_decisions_calls;
-      Autotune.Context_driver.lowered_for_decisions ?name ?materialized ?inline ?footprint ?facts
-        ?limits ?accum_prec ctx comp bindings
+      Autotune.Context_driver.lowered_for_decisions ?name ?requests ?decisions ?facts ?limits
+        ?accum_prec ctx comp bindings
 
     let lowered_transform_input opt =
       Int.incr lowered_transform_input_calls;

@@ -282,7 +282,7 @@ let () =
       ~f:(fun fc ->
         Tn.equal fc.fc_tn self
         && List.exists fc.fc_alternatives ~f:(fun fa ->
-            LL.equal_reading fa.fa_flip `Materialize
+            Tn.Search_request.equal fa.fa_flip Materialize
             && fa.fa_modeled
             && Option.exists priced ~f:(fun r -> fa.fa_recompute_cost = r.CM.rc_flops)));
     List.iter materialized ~f:materialize;
@@ -534,18 +534,18 @@ let () =
       List.iter fc.LL.fc_alternatives ~f:(fun fa ->
           Stdio.printf "    %-4s %-11s -> %-11s cost %d %s\n"
             (Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name fc.LL.fc_tn))
-            (LL.reading_to_string fc.LL.fc_default)
-            (LL.reading_to_string fa.LL.fa_flip)
+            (Tn.Search_request.to_string fc.LL.fc_default)
+            (Tn.Search_request.to_string fa.LL.fa_flip)
             fa.LL.fa_recompute_cost
             (if fa.LL.fa_modeled then "(modeled)" else "(proxy)")));
   let find tn r =
     List.find_map o.LL.flip_candidates ~f:(fun fc ->
         if Tn.equal fc.LL.fc_tn tn then
-          List.find fc.LL.fc_alternatives ~f:(fun fa -> LL.equal_reading fa.LL.fa_flip r)
+          List.find fc.LL.fc_alternatives ~f:(fun fa -> Tn.Search_request.equal fa.LL.fa_flip r)
         else None)
   in
   p "chain: x2's Materialize flip is priced by the model (2 ops x multiplicity 1, one reader)"
-    (match find x2 `Materialize with
+    (match find x2 Tn.Search_request.Materialize with
     | Some fa -> fa.LL.fa_modeled && fa.LL.fa_recompute_cost = 2
     | None -> false);
   (* Pricing is side-effect free: the lineage's placements are untouched, and no symbol is drawn
@@ -633,7 +633,8 @@ let inline_flip_vs_emitted ~name ~self ~reader ~materialized ~mult ?(prior = Fn.
   let inline_flip =
     List.find_map o.LL.flip_candidates ~f:(fun fc ->
         if Tn.equal fc.LL.fc_tn self then
-          List.find fc.LL.fc_alternatives ~f:(fun fa -> LL.equal_reading fa.LL.fa_flip `Inline)
+          List.find fc.LL.fc_alternatives ~f:(fun fa ->
+              Tn.Search_request.equal fa.LL.fa_flip Inline)
         else None)
   in
   (match inline_flip with
@@ -642,7 +643,7 @@ let inline_flip_vs_emitted ~name ~self ~reader ~materialized ~mult ?(prior = Fn.
         (if fa.LL.fa_modeled then "(modeled)" else "(proxy)")
   | None -> Stdio.printf "  %-46s no Inline flip\n" name);
   let ctx_pref = prior (LL.empty_optimize_ctx ()) in
-  let ctx_pref = LL.prefer_inline ctx_pref [ self ] in
+  let ctx_pref = LL.decide_search ctx_pref [ (self, Tn.Search_request.Inline) ] in
   let o_pref = optimize_in ctx_pref ~materialized ~name:(name ^ "_pref") llc in
   p (name ^ ": preferred inline, the node is inlined at the reader") (known_virtual o_pref self);
   let emitted = emitted_read o_pref ~reader ~self in
@@ -824,13 +825,14 @@ let () =
   let inline_flip =
     List.find_map o.LL.flip_candidates ~f:(fun fc ->
         if Tn.equal fc.LL.fc_tn f then
-          List.find fc.LL.fc_alternatives ~f:(fun fa -> LL.equal_reading fa.LL.fa_flip `Inline)
+          List.find fc.LL.fc_alternatives ~f:(fun fa ->
+              Tn.Search_request.equal fa.LL.fa_flip Inline)
         else None)
   in
   p "reader-refused flip: offered, and priced by the proxy rather than modeled"
     (match inline_flip with Some fa -> not fa.LL.fa_modeled | None -> false);
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_inline ctx [ f ] in
+  let ctx = LL.decide_search ctx [ (f, Tn.Search_request.Inline) ] in
   let o_pref = optimize_in ctx ~materialized:[ x; out ] ~name:"cmt_reader_refused_pref" llc in
   Stdio.printf "  preferred inline, the virtualizer's verdict: %s\n"
     (Option.value_map (rejection_code o_pref f) ~default:"none" ~f:Tn.provenance_to_string);
@@ -883,13 +885,14 @@ let () =
   let inline_flip =
     List.find_map o.LL.flip_candidates ~f:(fun fc ->
         if Tn.equal fc.LL.fc_tn s then
-          List.find fc.LL.fc_alternatives ~f:(fun fa -> LL.equal_reading fa.LL.fa_flip `Inline)
+          List.find fc.LL.fc_alternatives ~f:(fun fa ->
+              Tn.Search_request.equal fa.LL.fa_flip Inline)
         else None)
   in
   p "refused flip: offered, and priced by the proxy rather than modeled"
     (match inline_flip with Some fa -> not fa.LL.fa_modeled | None -> false);
   let ctx = LL.empty_optimize_ctx () in
-  let ctx = LL.prefer_inline ctx [ s ] in
+  let ctx = LL.decide_search ctx [ (s, Tn.Search_request.Inline) ] in
   let o_pref = optimize_in ctx ~materialized:[ a; out ] ~name:"cmt_refused_pref" llc in
   Stdio.printf "  preferred inline, the virtualizer's verdict: %s\n"
     (Option.value_map (rejection_code o_pref s) ~default:"none" ~f:Tn.provenance_to_string);

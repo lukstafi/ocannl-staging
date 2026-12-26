@@ -50,7 +50,6 @@ let () =
   let%op batch_loss =
     cross_entropy_loss ~spec:"...|v" ~normalize_by:!..batch_size () ~logits ~targets:batch_y
   in
-  if materialize then Train.every_non_literal_materialized batch_loss;
   let step_comp =
     if H.env_flag "BENCH_FWD" then Train.forward batch_loss
     else
@@ -58,6 +57,11 @@ let () =
       let learning_rate = TDSL.O.( !. ) lr in
       let sgd = Train.sgd_update ~learning_rate batch_loss in
       Asgns.sequence [ update; sgd ]
+  in
+  let step_comp =
+    if materialize then
+      Asgns.with_requests (Train.materialize_non_literals ~comp:step_comp batch_loss) step_comp
+    else step_comp
   in
   let ctx = Context.auto () in
   let backend = Context.backend_name ctx in
@@ -278,7 +282,7 @@ let () =
     ignore logits;
     dump "loss" batch_loss.Tensor.value 1;
     Map.iter_keys opt.Ir.Low_level.traced_store ~f:(fun tn ->
-        match Context.get_values ctx tn with
+        match Context.read_for_diagnostics ctx tn with
         | vs ->
             Stdio.printf "node %a sum: %.6g first: %.6g\n" Ir.Tnode.Debug_name.output
               (Ir.Tnode.debug_name tn)

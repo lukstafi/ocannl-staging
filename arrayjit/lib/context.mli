@@ -172,6 +172,7 @@ val auto : unit -> t
 
 val compile :
   ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?lowered_transform:(Ir.Low_level.optimized -> Ir.Low_level.optimized list) ->
   ?kernels_transform:(Ir.Low_level.optimized -> Ir.Low_level.Scheduled.open_) ->
   t ->
@@ -425,6 +426,12 @@ type observability =
       (** No readable buffer or host initialization data, and no computation stored by any routine
           of this context's lineage (e.g. the context does not descend from the compile that
           computes it). *)
+  | Not_observed
+      (** Under [strict_observation_requests=true], a computed node that would otherwise be
+          {!Stored} or {!Recomputable} but lacks explicit observation authorization (neither an
+          intrinsic kind, nor a host upload / authorized copy into this context, nor a
+          {!Ir.Tnode.Observe} request on its producing compile). Evaluated strictly after all
+          structural and availability refusals. *)
 
 val slice_alias : t -> Ir.Tnode.t -> (Ir.Tnode.t * Ir.Indexing.static_symbol) option
 (** The parent and batch index of a confirmed view in this lineage. Checks node validity without
@@ -709,7 +716,13 @@ type code
     collected, together with the context it was compiled from (gh-ocannl-1440). It holds no working
     pools -- those are allocated by a link -- and its code module is reclaimed with it. *)
 
-val lower : ?name:string -> t -> Ir.Assignments.comp -> Ir.Indexing.unit_bindings -> lowering
+val lower :
+  ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
+  t ->
+  Ir.Assignments.comp ->
+  Ir.Indexing.unit_bindings ->
+  lowering
 (** The first stage: admits the program to the context's compilation lineage -- every refusal
     {!compile} documents, decided before anything is lowered -- and lowers it, forking the lineage
     state so that the compile's decisions stay out of the argument context. [name] as for
@@ -787,6 +800,7 @@ val link_outcome :
 
 val lower_outcome :
   ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   provenance:Ir.Schedule_outcome.provenance ->
   ?candidate:string ->
   t ->
@@ -809,6 +823,7 @@ val rebase_lowering : base:Ir.Low_level.optimized -> lowering -> lowering
 
 val compile_outcome :
   ?name:string ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?lowered_transform:Ir.Backend_intf.lowered_transform ->
   provenance:Ir.Schedule_outcome.provenance ->
   ?candidate:string ->
@@ -829,9 +844,8 @@ val backend_compiles : unit -> int
 
 val lowered_for_decisions :
   ?name:string ->
-  ?materialized:Ir.Tnode.t list ->
-  ?inline:Ir.Tnode.t list ->
-  ?footprint:Ir.Tnode.t list ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
+  ?decisions:(Ir.Tnode.t * Ir.Tnode.Search_request.t) list ->
   ?facts:Ir.Backend_intf.backend_facts ->
   ?limits:Ir.Backend_intf.hardware_limits ->
   ?accum_prec:(Ir.Ops.prec -> Ir.Ops.prec) ->
@@ -929,20 +943,13 @@ val decide_footprint : t -> Ir.Tnode.t list -> t
     [virtualize_footprint_materialization]; same hermeticity and same pre-compile-sibling rule as
     {!decide_inline}. *)
 
-val decide_reading : t -> Ir.Low_level.reading -> Ir.Tnode.t list -> t
-(** Dispatches a reading to its decision: [`Materialize] to {!decide_materialized}, [`Inline] to
-    {!decide_inline}, [`Footprint] to {!decide_footprint} — how a flip of an
-    {!Ir.Low_level.flip_candidate} is applied. *)
-
-val decide_readings :
-  ?skip_empty:bool -> t -> Ir.Tnode.t list * Ir.Tnode.t list * Ir.Tnode.t list -> t
-(** Applies a whole decision vector in the [(materialized, inline, footprint)] form
-    {!Ir.Low_level.partition_readings} produces and {!lowered_for_decisions} takes, recording the
-    three in one child context, in the order [`Materialize], [`Inline], [`Footprint], so a wrapper
-    that minted it holds the whole decision by adopting that one ({!adopt_ancestor},
-    gh-ocannl-1859). With [skip_empty] (the default) an all-empty vector returns the context itself;
-    without it, it still derives a child: the two differ only in context identity, not in the
-    decisions recorded. *)
+val decide_search : ?skip_empty:bool -> t -> (Ir.Tnode.t * Ir.Tnode.Search_request.t) list -> t
+(** Applies a searchable placement decision vector ([Materialize], [Inline], [Footprint]) in one
+    child context, preserving single-child release ownership ({!adopt_ancestor}, gh-ocannl-1859).
+    [Materialize] entries use soft-skip lineage semantics (like {!decide_materialized}) and commit
+    the decision; [Inline] and [Footprint] record mutually exclusive soft preferences (later wins).
+    With [skip_empty] (the default) an empty vector returns the context itself; with
+    [~skip_empty:false] it still derives a child context. *)
 
 (** {2 Allocation estimates and probes} *)
 
@@ -1069,6 +1076,24 @@ val save_accumulation_history : t -> unit -> unit
     to last (gh-ocannl-2027), a persisting host write's included (gh-ocannl-2155), are captured with
     it, for the same reason. Records of routines or buffers released since the snapshot are not
     restored. *)
+
+val snapshot_for_autotune : t -> Ir.Tnode.t -> Ir.Ndarray.t
+(** Reads [tn]'s current buffer for autotuner timing-state save/restore (gh-ocannl-1621): preserves
+    all liveness, poison, alias, local and structural {!val-observability} checks while remaining
+    independent of [strict_observation_requests], so tuning a routine that writes an existing
+    unobserved computed buffer neither fails nor drifts. *)
+
+val restore_for_autotune : t -> Ir.Tnode.t -> Ir.Ndarray.t -> t
+(** Restores a buffer previously captured by {!snapshot_for_autotune}: preserves all {!from_host}
+    liveness and fetch-overwrite checks without adding [tn] to the context's host-read authorization
+    set. *)
+
+val read_for_diagnostics : t -> Ir.Tnode.t -> float array
+(** Reads [tn]'s current values as a flat host float array for diagnostic tools that enumerate a
+    shipped routine's outputs ([bench_gpt_diag], [bench_conv_diag], [Bench_seed_parity]): shares
+    {!snapshot_for_autotune}'s [raw_observability] implementation (preserving all liveness, poison,
+    alias, local and structural checks without consulting [strict_observation_requests] or node
+    roles), decides no placement, and grants no host-read authorization. *)
 
 val check_runnable : t -> routine -> unit
 (** {!run}'s pre-dispatch validation on its own — poisoned lineage, uninitialized inputs,

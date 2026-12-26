@@ -123,12 +123,11 @@ let conv ~b =
   (* The stem's activation, computed in the routine as in the network, so its buffer takes the
      conv's padding margins. *)
   let%op x = relu x0 in
-  Train.set_materialized x.Tensor.value;
+  let x = Tensor.with_forward_requests [ (x.Tensor.value, Ir.Tnode.Materialize) ] x in
   let block =
     Nn_blocks.conv2d ~label:[ "cfb_s1c1" ] ~kernel_size:3 ~use_padding:true ~out_channels:16 ()
   in
   let%op y = relu (block x) in
-  Train.set_materialized y.Tensor.value;
   {
     w_name = Printf.sprintf "conv_b%d" b;
     (* The whole routine computes the conv's input, which the conv pipeline's packing [Stage] cannot
@@ -197,7 +196,9 @@ let () =
     | None -> failwith "companion_flavor_bench: no segment of the routine holds a sketch site"
   in
   let base =
-    Context.lowered_for_decisions ~materialized:w.w_mat w.w_ctx w.w_comp Ir.Indexing.Empty
+    Context.lowered_for_decisions
+      ~decisions:(List.map w.w_mat ~f:(fun tn -> (tn, Ir.Tnode.Search_request.Materialize)))
+      w.w_ctx w.w_comp Ir.Indexing.Empty
   in
   let opt =
     if w.w_segment then

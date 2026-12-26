@@ -24,6 +24,17 @@ module Context_driver = struct
      derives, for the compile itself to refuse. *)
   let program_name (comp : program) = Ir.Assignments.derived_name comp.asgns
   let program_nodes (comp : program) = Ir.Assignments.collect_mentioned comp.asgns
+  let to_host = Context.snapshot_for_autotune
+  let from_host = Context.restore_for_autotune
+
+  let compile ?name ?lowered_transform ?kernels_transform ctx comp bindings =
+    Context.compile ?name ?lowered_transform ?kernels_transform ctx comp bindings
+
+  let compile_outcome ?name ?lowered_transform ~provenance ?candidate ctx comp bindings =
+    Context.compile_outcome ?name ?lowered_transform ~provenance ?candidate ctx comp bindings
+
+  let lower_outcome ?name ~provenance ?candidate ctx comp bindings =
+    Context.lower_outcome ?name ~provenance ?candidate ctx comp bindings
 end
 
 include Make (Context_driver)

@@ -302,6 +302,60 @@ let () =
   check_staged_structure ~name:"epf_mma_shared" ~label:"staged fused shared structure as expected"
     ~shared_on_cc:true census3_s;
 
+  (* Observed accumulator under [Fuse_epilogue { shared = true }]: the [Observe] request keeps
+     [prod] settled [On_device] (never moved into workgroup-shared [Local] memory), so [prod]
+     remains readable under [strict_observation_requests=true] while the epilogue still fuses. *)
+  let _, _, prod3_o, mc3_o = make_graph () in
+  let has_epilogue_sibling_o = ref false in
+  let is_shared3_o = ref false in
+  let transform3_o =
+    staged_mma_transform ~shared:true ~prod:prod3_o ~mc:mc3_o
+      ~has_epilogue_sibling:has_epilogue_sibling_o ~is_shared:is_shared3_o
+  in
+  let ctx_o = Context.auto () in
+  let ctx_o, routine_o =
+    Context.compile
+      ~lowered_transform:(fun o -> [ transform3_o o ])
+      ctx_o
+      (Asgns.with_requests
+         [ (prod3_o.Tensor.value, Tn.Observe) ]
+         (named "epf_mma_shared_obs" (Train.forward mc3_o)))
+      Ir.Indexing.Empty
+  in
+  let ctx_o = Context.run ctx_o routine_o in
+  let got3_o = Context.get_values ctx_o mc3_o.Tensor.value in
+  let prod_ref =
+    let _, _, prod_r, mc_r = make_graph () in
+    let ctx_r = Context.auto () in
+    let ctx_r, r_r =
+      Context.compile ctx_r
+        (Asgns.with_requests
+           [ (prod_r.Tensor.value, Tn.Materialize); (prod_r.Tensor.value, Tn.Observe) ]
+           (named "epf_prod_ref" (Train.forward mc_r)))
+        Ir.Indexing.Empty
+    in
+    let ctx_r = Context.run ctx_r r_r in
+    nonzero "epf_prod_ref" (Context.get_values ctx_r prod_r.Tensor.value)
+  in
+  p "staged fused shared + Observe: observed accumulator stays On_device (not workgroup-shared)"
+    ((not !is_shared3_o)
+    && Option.equal Tn.equal_decision
+         (Tn.Placements.peek (Context.placements ctx_o) prod3_o.Tensor.value)
+         (Some Tn.On_device));
+  p "staged fused shared + Observe: epilogue still fuses as a sibling of the fragment store-back"
+    !has_epilogue_sibling_o;
+  p_close "staged fused shared + Observe: output values match two-kernel" got3_o want ~tol:(fun _ ->
+      1e-2);
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      p "staged fused shared + Observe: accumulator is Stored under strict mode"
+        (match Context.observability ctx_o prod3_o.Tensor.value with
+        | Context.Stored -> true
+        | _ -> false);
+      p_close "staged fused shared + Observe: accumulator reads back exact matmul product"
+        (Context.get_values ctx_o prod3_o.Tensor.value) prod_ref ~tol:(fun _ -> 1e-2));
+
   (* --- Autotune seeding: every matmul sketch gets a fused-epilogue twin on this graph, and the
      tuned routine (whichever candidate wins) matches the two-kernel reference. --- *)
   let clean_cache dir =

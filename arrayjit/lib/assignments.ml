@@ -148,6 +148,10 @@ type comp = {
   persists : Set.M(Tn).t;
       (** The nodes whose written value this computation means to last across runs: an optimizer
           step (gh-ocannl-2027). *)
+  placement_requests : (Tn.t * Tn.request) list;
+      (** Per-computation placement and observation requests (ahrefs/ocannl#1000 Slice 9). *)
+  seed_proposals : (Tn.t * Tn.seed_proposal * Tn.provenance) list;
+      (** Test-only current-compile placement seeds (ahrefs/ocannl#1000 §3.5). *)
 }
 [@@deriving sexp_of]
 (** Computations based on assignments. Note: the [arrayjit] library makes use of, but does not
@@ -159,9 +163,38 @@ type comp = {
 let no_fragments = Set.empty (module Fragment)
 let no_nodes = Set.empty (module Tn)
 
+let normalize_requests reqs =
+  if List.is_empty reqs then [] else Tn.Request_map.to_list (Tn.Request_map.of_list reqs)
+
+let merge_request_lists a b =
+  match (a, b) with
+  | [], [] -> []
+  | a, [] -> normalize_requests a
+  | [], b -> normalize_requests b
+  | a, b ->
+      Tn.Request_map.merge (Tn.Request_map.of_list a) (Tn.Request_map.of_list b)
+      |> Tn.Request_map.to_list
+
+let normalize_seed_list seeds =
+  if List.is_empty seeds then []
+  else
+    let map =
+      List.fold seeds
+        ~init:(Map.empty (module Tn))
+        ~f:(fun acc (tn, seed, prov) -> Map.set acc ~key:tn ~data:(seed, prov))
+    in
+    Map.to_alist map |> List.map ~f:(fun (tn, (seed, prov)) -> (tn, seed, prov))
+
+let merge_seed_lists a b =
+  match (a, b) with
+  | [], [] -> []
+  | a, [] -> normalize_seed_list a
+  | [], b -> normalize_seed_list b
+  | a, b -> normalize_seed_list (a @ b)
+
 let comp ?(owned = no_fragments) ?(requires = no_fragments) ?(zeroes = no_nodes)
     ?(accumulates = no_nodes) ?(accumulation_runs = Map.empty (module Tn)) ?(persists = no_nodes)
-    ~embedded asgns =
+    ?(placement_requests = []) ?(seed_proposals = []) ~embedded asgns =
   {
     asgns;
     embedded_nodes = embedded;
@@ -171,9 +204,45 @@ let comp ?(owned = no_fragments) ?(requires = no_fragments) ?(zeroes = no_nodes)
     accumulates;
     accumulation_runs;
     persists;
+    placement_requests = normalize_requests placement_requests;
+    seed_proposals;
   }
 
 let persisting nodes c = { c with persists = Set.union c.persists (Set.of_list (module Tn) nodes) }
+
+let with_requests reqs c =
+  if List.is_empty reqs then c
+  else { c with placement_requests = merge_request_lists c.placement_requests reqs }
+
+let merge_requests_from comps c =
+  if List.is_empty comps then c
+  else
+    let req_map =
+      List.fold comps ~init:(Tn.Request_map.of_list c.placement_requests) ~f:(fun acc other ->
+          if List.is_empty other.placement_requests then acc
+          else Tn.Request_map.merge acc (Tn.Request_map.of_list other.placement_requests))
+    in
+    let seed_proposals =
+      List.fold comps ~init:c.seed_proposals ~f:(fun acc other ->
+          merge_seed_lists acc other.seed_proposals)
+    in
+    { c with placement_requests = Tn.Request_map.to_list req_map; seed_proposals }
+
+let require_virtual_nodes (c : comp) : Tn.t_set =
+  List.fold c.placement_requests ~init:no_nodes ~f:(fun acc (tn, req) ->
+      match req with Tn.Require_virtual -> Set.add acc tn | _ -> acc)
+
+module For_tests = struct
+  let with_seed_proposals seeds c =
+    { c with seed_proposals = merge_seed_lists c.seed_proposals seeds }
+
+  let without_requests pred c =
+    {
+      c with
+      placement_requests = List.filter c.placement_requests ~f:(fun (tn, _) -> not (pred tn));
+    }
+end
+
 let to_comp asgns = comp ~embedded:(Set.empty (module Tnode)) asgns
 let empty_comp = to_comp Noop
 
@@ -303,14 +372,11 @@ let%debug3_sexp guess_materialized (asgns : t) : Tn.t_set =
            what it reads. *)
         if is_rev_sides rhs then (one lhs, buffers) else (buffers, one lhs)
     | Set_vec_unop { lhs; rhs; _ } -> (of_node rhs, one lhs)
-    (* Materialize the slice parent too, so it can back a zero-copy alias view of [array]; harmless
-       in the copy-fallback case where the parent is read by the copy loop (gh-ocannl-293 293a).
-       Skip a parent already declared virtual: it cannot back an alias view and lowering reads it
-       through the copy loop instead, so treat it as a read rather than a materialized output
-       (gh-ocannl-2921). *)
-    | Fetch { array; fetch_op = Slice { sliced; _ }; _ } ->
-        if Tn.known_virtual sliced then (one sliced, one array)
-        else (empty, Set.of_list (module Tn) [ array; sliced ])
+    (* A slice reads its parent and defines the slice view. Parent storage for a confirmed alias
+       view is proposed during slice resolution ({!resolve_slices}/{!resolve_comp}), never guessed
+       here, so a copy-fallback slice never forces parent materialization (ahrefs/ocannl#1000 Slice
+       9). *)
+    | Fetch { array; fetch_op = Slice { sliced; _ }; _ } -> (one sliced, one array)
     | Fetch { array; _ } -> (empty, one array)
   in
   let rec loop = function
@@ -359,7 +425,18 @@ let collect_mentioned asgns = Set.union (collect_value_reads asgns) (collect_wri
 
 (* Keep the pattern exhaustive so every new comp field gets a validity decision. *)
 let comp_nodes
-    { asgns; embedded_nodes; owned; requires; zeroes; accumulates; accumulation_runs; persists } =
+    {
+      asgns;
+      embedded_nodes;
+      owned;
+      requires;
+      zeroes;
+      accumulates;
+      accumulation_runs;
+      persists;
+      placement_requests;
+      seed_proposals;
+    } =
   let fragment_nodes fragments =
     Set.map (module Tn) fragments ~f:(fun ((tn, _) : Fragment.t) -> tn)
   in
@@ -377,6 +454,12 @@ let comp_nodes
   in
   let policies =
     Map.fold accumulation_runs ~init:persists ~f:(fun ~key ~data:_ nodes -> Set.add nodes key)
+  in
+  let policies =
+    List.fold placement_requests ~init:policies ~f:(fun nodes (tn, _) -> Set.add nodes tn)
+  in
+  let policies =
+    List.fold seed_proposals ~init:policies ~f:(fun nodes (tn, _, _) -> Set.add nodes tn)
   in
   (primary, Set.diff policies primary)
 [@@warning "@9"]
@@ -557,6 +640,12 @@ let sequence l =
           then 1
           else runs);
     persists = Set.union_list (module Tn) (List.map l ~f:(fun c -> c.persists));
+    placement_requests =
+      List.fold l ~init:Tn.Request_map.empty ~f:(fun acc c ->
+          if List.is_empty c.placement_requests then acc
+          else Tn.Request_map.merge acc (Tn.Request_map.of_list c.placement_requests))
+      |> Tn.Request_map.to_list;
+    seed_proposals = List.fold l ~init:[] ~f:(fun acc c -> merge_seed_lists acc c.seed_proposals);
   }
 
 let collect_neutral_elem (asgns : t) : float option =
@@ -609,10 +698,59 @@ type resolved = { code : t; optim_ctx : Low_level.optimize_ctx } [@@deriving sex
 let resolved_placements r = r.optim_ctx.placements
 let resolved_code r = r.code
 
+let format_placement_refusal (refusal : Tn.Placements.refusal) : string =
+  match refusal with
+  | Already_sealed { node; inherited; inherited_by; proposed; proposed_by } ->
+      Stdlib.Format.asprintf
+        "Placement request conflict for %a: node is already sealed %s (by %s), incompatible with \
+         %s (by %s)"
+        Tn.Debug_name.pp (Tn.debug_name node)
+        (Sexp.to_string (Tn.sexp_of_decision inherited))
+        (Tn.provenance_to_string inherited_by)
+        (Sexp.to_string
+           (match proposed with
+           | `Decision d -> Tn.sexp_of_decision d
+           | `Never_virtual -> Sexp.Atom "Never_virtual"))
+        (Tn.provenance_to_string proposed_by)
+  | Incompatible_constraint { node; prior; prior_by; proposed; proposed_by } ->
+      Stdlib.Format.asprintf
+        "Placement request conflict for %a: prior constraint %s (by %s) is incompatible with %s \
+         (by %s)"
+        Tn.Debug_name.pp (Tn.debug_name node)
+        (Sexp.to_string
+           (match prior with
+           | `Never_virtual -> Sexp.Atom "Never_virtual"
+           | `Current_virtual -> Sexp.Atom "Current_virtual"
+           | `Fixed_intent d -> Tn.sexp_of_decision d))
+        (Tn.provenance_to_string prior_by)
+        (Sexp.to_string
+           (match proposed with
+           | `Decision d -> Tn.sexp_of_decision d
+           | `Never_virtual -> Sexp.Atom "Never_virtual"))
+        (Tn.provenance_to_string proposed_by)
+  | Observable_cannot_be_local { node; proposed_by } ->
+      Stdlib.Format.asprintf
+        "Placement request conflict for %a: an observable node cannot be placed Local (by %s)"
+        Tn.Debug_name.pp (Tn.debug_name node)
+        (Tn.provenance_to_string proposed_by)
+
+let apply_requests_exn plc ?requests () =
+  match Tn.Placements.apply_requests plc ?requests () with
+  | Ok plc -> plc
+  | Error refusal -> raise (Utils.User_error (format_placement_refusal refusal))
+
+let apply_seed_proposals_exn plc seed_proposals =
+  match Tn.Placements.For_internal.apply_seed_proposals plc seed_proposals with
+  | Ok plc -> plc
+  | Error refusal -> raise (Utils.User_error (format_placement_refusal refusal))
+
 let resolve_slices (ctx : Low_level.optimize_ctx) code =
   let resolve_slice plc = function
     | Fetch { array; fetch_op = Slice { batch_idx; sliced }; _ }
-      when slice_alias_eligible ~array ~sliced -> (
+      when slice_alias_eligible ~array ~sliced
+           && (not (Tn.Placements.known_virtual plc sliced))
+           && (not (Tn.Placements.is_require_virtual plc sliced))
+           && not (Tn.Placements.is_inline_preferred plc sliced) -> (
         (* A sealed Virtual or Local parent cannot back a view. The copy loop can inline a virtual
            parent's stored computation. A cross-routine Local read still fails. *)
         match
@@ -625,6 +763,36 @@ let resolve_slices (ctx : Low_level.optimize_ctx) code =
   in
   let placements = fold_leaves code ~init:ctx.placements ~f:resolve_slice in
   { code; optim_ctx = { ctx with placements } }
+
+let rec backing_parent plc tn =
+  match Tn.Placements.alias_of_open plc tn with
+  | Some (parent, _) -> backing_parent plc parent
+  | None -> tn
+
+let resolve_comp (ctx : Low_level.optimize_ctx) (comp : comp) =
+  (* Validate direct request consistency before touching slice shapes. *)
+  let _normalized = Tn.Request_map.of_list comp.placement_requests in
+  let pre_requests, deferred_slice_requests =
+    List.partition_tf comp.placement_requests ~f:(fun (tn, req) ->
+        if not (Tn.is_slice tn) then true
+        else
+          match req with
+          | Tn.Inline | Tn.Footprint | Tn.Require_virtual -> true
+          | Tn.Materialize | Tn.Observe -> false)
+  in
+  let placements = apply_requests_exn ctx.placements ~requests:pre_requests () in
+  let placements = apply_seed_proposals_exn placements comp.seed_proposals in
+  let resolved = resolve_slices { ctx with placements } comp.asgns in
+  let placements =
+    if List.is_empty deferred_slice_requests then resolved.optim_ctx.placements
+    else
+      let plc = resolved.optim_ctx.placements in
+      let redirected =
+        List.map deferred_slice_requests ~f:(fun (tn, req) -> (backing_parent plc tn, req))
+      in
+      apply_requests_exn plc ~requests:redirected ()
+  in
+  { resolved with optim_ctx = { resolved.optim_ctx with placements } }
 
 (* The lowering of {!to_low_level}, as named stages. The loop-nest half, from here to
    [with_product_loops], builds loop nests from [Indexing.projections] and names no type of this
@@ -2072,7 +2240,7 @@ let%track6_sexp lower_resolved ?(rewrite_target = Rewrites.conservative_target)
      traced store and the placements see the rewritten routine. *)
   let llc =
     Rewrites.apply ~target:rewrite_target
-      ~is_alias_parent:(Tn.Placements.is_alias_parent optim_ctx.placements)
+      ~intent_root:(Online_softmax_core.intent_root_of_placements optim_ctx.placements)
       llc
   in
   Low_level.optimize ?blends_value_selects ?accum_prec optim_ctx ~unoptim_ll_source ~ll_source ~name

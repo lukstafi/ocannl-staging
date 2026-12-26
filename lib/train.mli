@@ -56,6 +56,12 @@ val every_non_literal_materialized : Tensor.t -> unit
 (** Materializes every non-literal embedded tensor node of [t] (so its value is inspectable on
     demand via the context). *)
 
+val materialize_non_literals :
+  ?comp:Ir.Assignments.comp -> Tensor.t -> (Ir.Tnode.t * Ir.Tnode.request) list
+(** Pure request-returning counterpart of {!every_non_literal_materialized}: returns
+    [(tn, Ir.Tnode.Materialize)] for every embedded node of [t] with unspecified mode that is not a
+    constant literal and not marked [Require_virtual] in [comp]. *)
+
 (** {2 Forward, backprop and the optimizer} *)
 
 val forward : Tensor.t -> Ir.Assignments.comp
@@ -381,6 +387,7 @@ val memory_budget_setting : unit -> Memory_budget.t option
 val to_routine :
   Context.t ->
   ?output_cd_file:bool ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?budget:Memory_budget.t ->
   ?max_candidates:int ->
   ?budget_report:(Memory_budget.plan -> unit) ->
@@ -424,6 +431,7 @@ val run_once :
   ?reinit_all:bool ->
   ?bindings:Ir.Indexing.unit_bindings ->
   ?launch_values:(Ir.Indexing.static_symbol * int) list ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?budget:Memory_budget.t ->
   ?max_candidates:int ->
   ?budget_report:(Memory_budget.plan -> unit) ->
@@ -474,6 +482,7 @@ val forward_once :
   ?reinit_all:bool ->
   ?bindings:Ir.Indexing.unit_bindings ->
   ?launch_values:(Ir.Indexing.static_symbol * int) list ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?budget:Memory_budget.t ->
   ?max_candidates:int ->
   ?budget_report:(Memory_budget.plan -> unit) ->
@@ -488,6 +497,7 @@ val update_once :
   ?reinit_all:bool ->
   ?bindings:Ir.Indexing.unit_bindings ->
   ?launch_values:(Ir.Indexing.static_symbol * int) list ->
+  ?requests:(Ir.Tnode.t * Ir.Tnode.request) list ->
   ?budget:Memory_budget.t ->
   ?max_candidates:int ->
   ?budget_report:(Memory_budget.plan -> unit) ->

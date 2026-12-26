@@ -41,8 +41,7 @@ type backward_match = {
   emit : int;  (** Where the fused nests go: the first of the replaced nests. *)
 }
 
-val find_backward :
-  is_alias_parent:(Tnode.t -> bool) -> routine -> normalizer -> backward_match option
+val find_backward : intent_root:intent_root_fn -> routine -> normalizer -> backward_match option
 (** The composed backward of the attention the normalizer belongs to, when the fusion preserves what
     it computes: recognition and contract, minting nothing. *)
 

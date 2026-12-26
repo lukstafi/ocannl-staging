@@ -96,8 +96,12 @@ let model ?mask_fill ~layers ~d_k ~prefix () =
 (* The optimized lowering of [t]'s forward code, re-lowered in a fresh lineage after the run (the
    gh-343 recipe: [forward_once] first assembles the forward and settles memory modes). *)
 let inspect (t : Tensor.t) : LL.optimized =
-  Ir.Assignments.lower (LL.empty_optimize_ctx ()) ~unoptim_ll_source:None ~ll_source:None
-    ~cd_source:None ~name:"probe" [] t.Tensor.forward.Ir.Assignments.asgns
+  let optim_ctx =
+    LL.decide_search (LL.empty_optimize_ctx ())
+      [ (t.Tensor.value, Ir.Tnode.Search_request.Materialize) ]
+  in
+  Ir.Assignments.lower optim_ctx ~unoptim_ll_source:None ~ll_source:None ~cd_source:None
+    ~name:"probe" [] t.Tensor.forward.Ir.Assignments.asgns
 
 let is_scan = function LL.Scan_loop _ -> true | _ -> false
 let scans_of (llc : LL.t) = Ll_test.count_stmt ~f:is_scan llc

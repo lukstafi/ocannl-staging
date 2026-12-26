@@ -147,9 +147,6 @@ let data_parallel ?backend_name ?(reduction = Mean) ?(weight_decay = 0.0) ?(mome
   let num_devices = Backend.num_devices () in
   let xs = shard_along ~axis:0 ~n_shards inputs in
   let ys = shard_along ~axis:0 ~n_shards targets in
-  Array.iter xs ~f:(fun x -> Train.set_materialized x.Tensor.value);
-  Array.iter ys ~f:(fun y -> Train.set_materialized y.Tensor.value);
-  Train.set_materialized learning_rate.Tensor.value;
   (* Distinct RNG seed per shard so randomized ops diverge across shards: shard i uses
      [shard_seeds.(i) = base_seed + i]. The same value is passed to [set_random_seed] and recorded
      in [shard_seeds], so the recorded seeds are exactly the ones the shards were built with. The
@@ -189,7 +186,6 @@ let data_parallel ?backend_name ?(reduction = Mean) ?(weight_decay = 0.0) ?(mome
   Array.iter params ~f:(fun ps ->
       if Array.length ps <> n_params then
         invalid_arg "Parallel.data_parallel: shards disagree on the parameter count");
-  Array.iter params ~f:(Array.iter ~f:(fun p -> Train.set_materialized p.Tensor.value));
   (* The state set also owns non-differentiable buffers (e.g. BatchNorm running moments) and frozen
      parameters. Only the subset written by backprop participates in gradient reduction. *)
   let trainable = Array.map losses ~f:Train.trainable_params in
@@ -317,9 +313,11 @@ let data_parallel ?backend_name ?(reduction = Mean) ?(weight_decay = 0.0) ?(mome
      broadcast back to the other shards. *)
   let owner_loss = losses.(0) in
   let sgd_comp =
-    Train.sgd_update ~learning_rate ~weight_decay
-      ?momentum:(if Float.(momentum > 0.0) then Some momentum else None)
-      owner_loss
+    Ir.Assignments.with_requests
+      [ (learning_rate.Tensor.value, Tn.Materialize) ]
+      (Train.sgd_update ~learning_rate ~weight_decay
+         ?momentum:(if Float.(momentum > 0.0) then Some momentum else None)
+         owner_loss)
   in
   (* After gh-ocannl-333 there is no host array on a tensor node; host access goes through explicit
      device transfers with a caller-supplied [Ndarray]. These helpers wrap that for the raw

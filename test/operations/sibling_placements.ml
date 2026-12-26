@@ -166,9 +166,8 @@ let () =
   let o0 = ok_exn (Tn.Placements.propose o0 p_inh_dev Tn.On_device prov_a) in
   let o0 = ok_exn (Tn.Placements.propose o0 p_outside Tn.On_device prov_a) in
   let s_parent =
-    Tn.Placements.seal o0
-      ~nodes:(Set.of_list (module Tn) [ p_inh_virt; p_inh_loc; p_inh_dev ])
-      ~provenance:prov_a
+    let nodes = Set.of_list (module Tn) [ p_inh_virt; p_inh_loc; p_inh_dev ] in
+    Tn.Placements.seal o0 ~nodes ~writers:nodes ~provenance:prov_a
   in
   p "Y1a: seal preserves proposed nodes even when absent from nodes set"
     (Option.equal Tn.equal_decision
@@ -203,7 +202,8 @@ let () =
   let sib_idem = ok_exn (Tn.Placements.propose sib_a3 p_rev Tn.On_device prov_a) in
   let sib_idem_nv = ok_exn (Tn.Placements.propose_never_virtual sib_idem p_rev prov_a) in
   let s_idem =
-    Tn.Placements.seal sib_idem_nv ~nodes:(Set.singleton (module Tn) p_rev) ~provenance:prov_a
+    let nodes = Set.singleton (module Tn) p_rev in
+    Tn.Placements.seal sib_idem_nv ~nodes ~writers:nodes ~provenance:prov_a
   in
   p "Y1a: identical propose and propose_never_virtual over non-virtual are idempotent"
     (match Tn.Placements.decided s_idem p_rev with
@@ -289,9 +289,8 @@ let () =
     [ ("stack_threshold_in_bytes", "256") ]
     (fun () ->
       let s_imp =
-        Tn.Placements.seal o_imp_vnv
-          ~nodes:(Set.of_list (module Tn) [ p_imp_virt; p_imp_nv ])
-          ~provenance:prov_b
+        let nodes = Set.of_list (module Tn) [ p_imp_virt; p_imp_nv ] in
+        Tn.Placements.seal o_imp_vnv ~nodes ~writers:nodes ~provenance:prov_b
       in
       p
         "Y1a: repeating imported Virtual or Never_virtual after intent strengthening is idempotent \
@@ -364,7 +363,9 @@ let () =
         let _, _, _ = LL.Scheduled.seal ~lowered:opt_a (schedule world [ ([ b_loc ], Fn.id) ]) in
         ())
     && refuses_world (fun () ->
-        ignore (Tn.Placements.seal world ~nodes:dom_a ~provenance:prov_a : Tn.Placements.sealed)));
+        ignore
+          (Tn.Placements.seal world ~nodes:dom_a ~writers:dom_a ~provenance:prov_a
+            : Tn.Placements.sealed)));
   let store = Set.of_list (module Tn) in
   let tile = y1b "tile" in
   let promote plc =
@@ -409,9 +410,8 @@ let () =
   and d_nv_loc = declared Tn.Local "declared_nv_loc" in
   let unsettled = ok_exn (Tn.Placements.propose_never_virtual u2 d_nv_loc prov_b) in
   let sealed =
-    Tn.Placements.seal unsettled
-      ~nodes:(store [ d_loc; d_dev; d_nv_loc; b_loc; b_nv ])
-      ~provenance:prov_b
+    let nodes = store [ d_loc; d_dev; d_nv_loc; b_loc; b_nv ] in
+    Tn.Placements.seal unsettled ~nodes ~writers:nodes ~provenance:prov_b
   in
   p_all "Y1c: seal records a declared placement with the provenance of the declaration"
     [ (d_loc, (Tn.Local : Tn.decision)); (d_dev, On_device); (d_nv_loc, Local) ]
@@ -429,7 +429,10 @@ let () =
           Tn.equal_provenance inherited_by prov_a
       | _ -> false);
   (* A routine that does not hold a constrained node must not fix its storage. *)
-  let sealed_elsewhere = Tn.Placements.seal u2 ~nodes:(store [ b_loc ]) ~provenance:prov_b in
+  let sealed_elsewhere =
+    let nodes = store [ b_loc ] in
+    Tn.Placements.seal u2 ~nodes ~writers:nodes ~provenance:prov_b
+  in
   let next = Tn.Placements.start sealed_elsewhere in
   p "Y1c: seal leaves a constraint on a node outside the routine undecided, and start reinstates it"
     (Option.is_none (Tn.Placements.decided sealed_elsewhere b_nv)
@@ -449,7 +452,10 @@ let () =
     Tn.Placements.propose_alias plc tn ~parent:owner ~batch_idx ~provenance:prov_b |> ok_exn
   in
   let views_plc = alias (alias devices view) stray in
-  let held = Tn.Placements.seal views_plc ~nodes:(store [ owner; view ]) ~provenance:prov_b in
+  let held =
+    let nodes = store [ owner; view ] in
+    Tn.Placements.seal views_plc ~nodes ~writers:nodes ~provenance:prov_b
+  in
   let maps_view plc =
     Option.exists (Tn.Placements.alias_of_open plc view) ~f:(fun (p, i) ->
         Tn.equal p owner && Idx.equal_static_symbol i batch_idx)
@@ -505,4 +511,300 @@ let () =
       y5_comp.Asgns.asgns
   in
   p "Y5b: lowering leaves input optimize_ctx.computations untouched and populates returned map"
-    (Map.is_empty y5_in_ctx.LL.computations && Map.mem y5_opt.LL.optimize_ctx.LL.computations y5_x)
+    (Map.is_empty y5_in_ctx.LL.computations && Map.mem y5_opt.LL.optimize_ctx.LL.computations y5_x);
+
+  (* ahrefs/ocannl#1000 Slice 9 (Y1f): comp requests, conflicts, seed proposals, source keys,
+     decide_materialized + Require_virtual control, and compute_flip_candidates exclusion. *)
+  let module SC = Ir.Schedule_cache in
+  let req_node = mk ~dims:[| n |] "y1f_req" in
+  let req_comp = Asgns.with_requests [ (req_node, Tn.Materialize) ] Asgns.empty_comp in
+  let rv_comp = Asgns.with_requests [ (req_node, Tn.Require_virtual) ] Asgns.empty_comp in
+  p "Y1f: Context.compile refuses conflicting Materialize + Require_virtual across sequenced comps"
+    (match
+       Context.compile ~name:"y1f_conflict" (Context.cpu ())
+         (Asgns.sequence [ req_comp; rv_comp ])
+         Idx.Empty
+     with
+    | _ -> false
+    | exception Utils.User_error msg ->
+        String.is_substring msg ~substring:"y1f_req"
+        && String.is_substring msg ~substring:"Materialize"
+        && String.is_substring msg ~substring:"Require_virtual");
+  let fp_ctx = Context.decide_footprint (Context.cpu ()) [ req_node ] in
+  let inl_ctx = Context.decide_inline fp_ctx [ req_node ] in
+  p "Y1f: later explicit lineage decide_inline overrides earlier decide_footprint"
+    (Tn.Placements.is_footprint_preferred (Context.placements fp_ctx) req_node
+    && Tn.Placements.is_inline_preferred (Context.placements inl_ctx) req_node
+    && not (Tn.Placements.is_footprint_preferred (Context.placements inl_ctx) req_node));
+  let open Ocannl.Operation.DSL_modules in
+  let sx = TDSL.ndarray [| 1.; 2.; 3.; 4. |] ~label:[ "y1f_sx" ] ~output_dims:[ 4 ] () in
+  let%op smid = sx + 1 in
+  let%op smid2 = sx + 2 in
+  let%op sout = (smid *. smid) + smid + (smid2 *. smid2) + smid2 in
+  let base_comp = Tensor.consume_forward_code sout in
+  let root = Context.cpu () in
+  let source_digest ~name comp =
+    let opt = Context.lowered_for_decisions ~name root comp Idx.Empty in
+    SC.canonicalize_source ~lineage:(Context.placements root) opt
+  in
+  let reqs_a =
+    [
+      (smid.Tensor.value, Tn.Observe);
+      (sout.Tensor.value, Tn.Materialize);
+      (smid.Tensor.value, Tn.Observe);
+    ]
+  in
+  let reqs_b = [ (sout.Tensor.value, Tn.Materialize); (smid.Tensor.value, Tn.Observe) ] in
+  let c_a = source_digest ~name:"y1f_dup_a" (Asgns.with_requests reqs_a base_comp) in
+  let c_b = source_digest ~name:"y1f_dup_b" (Asgns.with_requests reqs_b base_comp) in
+  p "Y1f: duplicate and reordered equivalent requests agree in canonicalize_source"
+    (SC.complete c_a && SC.complete c_b && String.equal (SC.digest c_a) (SC.digest c_b));
+  let c_no_obs =
+    source_digest ~name:"y1f_no_obs"
+      (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp)
+  in
+  p "Y1f: distinct effective observation separates canonicalize_source keys"
+    (not (String.equal (SC.digest c_a) (SC.digest c_no_obs)));
+  let seed_prov = Tn.Site "1000:test-spelling" in
+  let mat_base = Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp in
+  let c_seed_local =
+    source_digest ~name:"y1f_seed_l"
+      (Asgns.For_tests.with_seed_proposals [ (smid.Tensor.value, `Local, seed_prov) ] mat_base)
+  in
+  let c_seed_nv =
+    source_digest ~name:"y1f_seed_nv"
+      (Asgns.For_tests.with_seed_proposals
+         [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+         mat_base)
+  in
+  p "Y1f: `Local and `Never_virtual seeds produce distinct canonicalize_source keys"
+    (SC.complete c_seed_local && SC.complete c_seed_nv
+    && (not (String.equal (SC.digest c_seed_local) (SC.digest c_seed_nv)))
+    && not (String.equal (SC.digest c_seed_local) (SC.digest c_no_obs)));
+  let c_nv_small_thr =
+    Utils.with_stated_config
+      [ ("stack_threshold_in_bytes", "4") ]
+      (fun () ->
+        source_digest ~name:"y1f_nv_thr4"
+          (Asgns.For_tests.with_seed_proposals
+             [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+             mat_base))
+  in
+  let c_nv_large_thr =
+    Utils.with_stated_config
+      [ ("stack_threshold_in_bytes", "16384") ]
+      (fun () ->
+        source_digest ~name:"y1f_nv_thr16k"
+          (Asgns.For_tests.with_seed_proposals
+             [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+             mat_base))
+  in
+  p "Y1f: `Never_virtual seed keys separate across stack_threshold_in_bytes (On_device vs Local)"
+    (SC.complete c_nv_small_thr && SC.complete c_nv_large_thr
+    && not (String.equal (SC.digest c_nv_small_thr) (SC.digest c_nv_large_thr)));
+  let c_nv_cap =
+    source_digest ~name:"y1f_nv_cap"
+      (Asgns.For_tests.with_seed_proposals
+         [ (smid.Tensor.value, `Never_virtual, Tn.Visit_cap) ]
+         mat_base)
+  in
+  p "Y1f: `Never_virtual seed keys distinguish cap provenance (Visit_cap vs Site)"
+    (SC.complete c_nv_cap && not (String.equal (SC.digest c_nv_cap) (SC.digest c_seed_nv)));
+  let comp_seed_one_list =
+    Asgns.For_tests.with_seed_proposals
+      [ (smid.Tensor.value, `Local, seed_prov); (smid.Tensor.value, `Never_virtual, seed_prov) ]
+      mat_base
+  in
+  let comp_seed_two_calls =
+    Asgns.For_tests.with_seed_proposals
+      [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+      (Asgns.For_tests.with_seed_proposals [ (smid.Tensor.value, `Local, seed_prov) ] mat_base)
+  in
+  Utils.with_stated_config
+    [ ("stack_threshold_in_bytes", "4") ]
+    (fun () ->
+      let c_one = source_digest ~name:"y1f_seed_one" comp_seed_one_list in
+      let c_two = source_digest ~name:"y1f_seed_two" comp_seed_two_calls in
+      let ctx_one, _ = Context.compile ~name:"y1f_seed_one_c" root comp_seed_one_list Idx.Empty in
+      let ctx_two, _ = Context.compile ~name:"y1f_seed_two_c" root comp_seed_two_calls Idx.Empty in
+      p "Y1f: single-list [Local; Never_virtual] seed normalizes identically to two-call form"
+        (SC.complete c_one && SC.complete c_two
+        && String.equal (SC.digest c_one) (SC.digest c_two)
+        && String.equal (SC.digest c_one) (SC.digest c_nv_small_thr)
+        && Option.equal Tn.equal_decision
+             (Tn.Placements.peek (Context.placements ctx_one) smid.Tensor.value)
+             (Some Tn.On_device)
+        && Option.equal Tn.equal_decision
+             (Tn.Placements.peek (Context.placements ctx_two) smid.Tensor.value)
+             (Some Tn.On_device));
+      let comp_seed_local =
+        Asgns.For_tests.with_seed_proposals [ (smid.Tensor.value, `Local, seed_prov) ] mat_base
+      in
+      let comp_seed_nv_site =
+        Asgns.For_tests.with_seed_proposals
+          [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+          mat_base
+      in
+      let comp_seed_nv_cap =
+        Asgns.For_tests.with_seed_proposals
+          [ (smid.Tensor.value, `Never_virtual, Tn.Visit_cap) ]
+          mat_base
+      in
+      let seeded_local = Asgns.resolve_comp (LL.empty_optimize_ctx ()) comp_seed_local in
+      let seeded_site = Asgns.resolve_comp (LL.empty_optimize_ctx ()) comp_seed_nv_site in
+      let seeded_local_ctx =
+        { (LL.empty_optimize_ctx ()) with placements = Asgns.resolved_placements seeded_local }
+      in
+      let seeded_site_ctx =
+        { (LL.empty_optimize_ctx ()) with placements = Asgns.resolved_placements seeded_site }
+      in
+      p "Y1f: reseeding an already-seeded open placement (Local -> Never_virtual) is refused"
+        (match Asgns.resolve_comp seeded_local_ctx comp_seed_nv_site with
+        | _ -> false
+        | exception Invalid_argument _ -> true);
+      p "Y1f: reseeding an already-seeded open placement (Site -> Visit_cap) is refused"
+        (match Asgns.resolve_comp seeded_site_ctx comp_seed_nv_cap with
+        | _ -> false
+        | exception Invalid_argument _ -> true));
+  (* Actual sealing and fission promotion of a `Local seed without contaminating siblings. *)
+  let fx =
+    TDSL.ndarray
+      (Array.init 16 ~f:(fun i -> Float.of_int (i + 1)))
+      ~label:[ "y1f_fx" ] ~output_dims:[ 4; 4 ] ()
+  in
+  let%op fmid = fx *. 2.0 in
+  let%op fcol = fmid ++ "ij => j" in
+  let%op fcomb = fmid +++ "ij; j => ij" fcol ++ "ij => i" in
+  let f_base =
+    Asgns.For_tests.with_seed_proposals
+      [ (fmid.Tensor.value, `Local, seed_prov) ]
+      (Asgns.with_requests
+         [
+           (fcol.Tensor.value, Tn.Materialize);
+           (fcomb.Tensor.value, Tn.Materialize);
+           (fcomb.Tensor.value, Tn.Observe);
+         ]
+         (Tensor.consume_forward_code fcomb))
+  in
+  Utils.with_stated_config
+    [ ("stack_threshold_in_bytes", "4") ]
+    (fun () ->
+      let single_ctx, _ =
+        Context.compile ~name:"y1f_fseed_single" ~kernels_transform:LL.Scheduled.whole root f_base
+          Idx.Empty
+      in
+      let fiss_kernels = ref 0 in
+      let fiss_ctx, _ =
+        Context.compile ~name:"y1f_fseed_fiss"
+          ~kernels_transform:(fun opt ->
+            let fiss =
+              Ir.Schedule.fission ~promote_locals:true ~arity_cuts:true
+                ~preset:(fun seg -> Ir.Schedule.default_cpu ~min_work:1 seg)
+                ~zero_sched:(fun _ -> [])
+                ~static_indices:[] opt
+            in
+            fiss_kernels := List.length (LL.Scheduled.kernels fiss.scheduled);
+            fiss.scheduled)
+          root f_base Idx.Empty
+      in
+      p "Y1f: `Local seed seals Local in a single kernel"
+        (Option.equal Tn.equal_decision
+           (Tn.Placements.peek (Context.placements single_ctx) fmid.Tensor.value)
+           (Some Tn.Local));
+      p "Y1f: fission splits across the seeded Local and promotes it to On_device"
+        (!fiss_kernels >= 2
+        && Option.equal Tn.equal_decision
+             (Tn.Placements.peek (Context.placements fiss_ctx) fmid.Tensor.value)
+             (Some Tn.On_device));
+      p "Y1f: seeding and fission promotion leave the parent lineage undecided"
+        (Option.is_none (Tn.Placements.get (Context.placements root) fmid.Tensor.value)));
+  let unvisited = mk ~dims:[| n |] "y1f_unvisited_seed" in
+  let c_unvisited =
+    source_digest ~name:"y1f_seed_unvis"
+      (Asgns.For_tests.with_seed_proposals
+         [ (unvisited, `Local, seed_prov) ]
+         (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp))
+  in
+  p "Y1f: an unvisited seed proposal marks canonicalize_source incomplete"
+    (not (SC.complete c_unvisited));
+  let decided_mat = Context.decide_materialized root [ smid.Tensor.value ] in
+  p "Y1f: Context.decide_materialized followed by Require_virtual request is refused at compile"
+    (match
+       Context.compile ~name:"y1f_dec_rv" decided_mat base_comp Idx.Empty
+         ~requests:[ (smid.Tensor.value, Tn.Require_virtual); (sout.Tensor.value, Tn.Materialize) ]
+     with
+    | _ -> false
+    | exception Utils.User_error _ -> true);
+  let opt_plain =
+    Context.lowered_for_decisions ~name:"y1f_flip_plain" root base_comp Idx.Empty
+      ~requests:[ (sout.Tensor.value, Tn.Materialize) ]
+  in
+  let opt_rv =
+    Context.lowered_for_decisions ~name:"y1f_flip_rv" root base_comp Idx.Empty
+      ~requests:[ (smid.Tensor.value, Tn.Require_virtual); (sout.Tensor.value, Tn.Materialize) ]
+  in
+  p_exists "Y1f: premise: smid is a flip candidate without Require_virtual"
+    opt_plain.LL.flip_candidates ~f:(fun (cand : LL.flip_candidate) ->
+      Tn.equal cand.fc_tn smid.Tensor.value);
+  p_none "Y1f: compute_flip_candidates excludes a node requested Require_virtual"
+    opt_rv.LL.flip_candidates ~f:(fun (cand : LL.flip_candidate) ->
+      Tn.equal cand.fc_tn smid.Tensor.value);
+  (* Local review fixes: 1. Explicit lineage decide_inline persists across seal when the node seals
+     Virtual, while a per-comp Inline request does not leak across seals. 2. Train.to_routine
+     ~requests:[(out, Require_virtual)] matches Assignments.with_requests. 3. Observe on a pre-seal
+     declared Local node is refused unless paired with Materialize. *)
+  let plc_virt_pref =
+    Tn.Placements.set_soft_preference Tn.Placements.empty req_node Tn.Pref_inline
+  in
+  let plc_virt_sealed =
+    let nodes = Set.singleton (module Tn) req_node in
+    let o = ok_exn (Tn.Placements.propose plc_virt_pref req_node Tn.Virtual prov_a) in
+    Tn.Placements.seal o ~nodes ~writers:nodes ~provenance:prov_b
+  in
+  let plc_dev_sealed =
+    let nodes = Set.singleton (module Tn) req_node in
+    let o = ok_exn (Tn.Placements.propose plc_virt_pref req_node Tn.On_device prov_a) in
+    Tn.Placements.seal o ~nodes ~writers:nodes ~provenance:prov_b
+  in
+  let plc_comp_pref =
+    ok_exn (Tn.Placements.apply_requests Tn.Placements.empty ~requests:[ (req_node, Tn.Inline) ] ())
+  in
+  let plc_comp_sealed =
+    let nodes = Set.singleton (module Tn) req_node in
+    let o = ok_exn (Tn.Placements.propose plc_comp_pref req_node Tn.Virtual prov_a) in
+    Tn.Placements.seal o ~nodes ~writers:nodes ~provenance:prov_b
+  in
+  p "Y1f: explicit lineage inline preference survives seal for Virtual and drops for On_device"
+    (Tn.Placements.is_inline_preferred (Tn.Placements.start plc_virt_sealed) req_node
+    && not (Tn.Placements.is_inline_preferred (Tn.Placements.start plc_dev_sealed) req_node));
+  p "Y1f: per-comp Inline request steers the current compile without leaking across seals"
+    (Tn.Placements.is_inline_preferred plc_comp_pref req_node
+    && not (Tn.Placements.is_inline_preferred (Tn.Placements.start plc_comp_sealed) req_node));
+  let%op tr_out = sx + 5 in
+  let tr_comp =
+    let c = Tensor.consume_forward_code tr_out in
+    { c with asgns = Asgns.Block_comment ("y1f_tr_rv", c.asgns) }
+  in
+  let tr_ctx, _ =
+    Ocannl.Train.to_routine root Idx.Empty
+      ~requests:[ (tr_out.Tensor.value, Tn.Require_virtual) ]
+      tr_comp
+  in
+  p "Y1f: Train.to_routine ~requests:[(out, Require_virtual)] suppresses guessed Materialize"
+    (Tn.Placements.known_virtual (Context.placements tr_ctx) tr_out.Tensor.value);
+  let decl_loc = mk ~dims:[| n |] "y1f_decl_local" in
+  Tn.update_memory_mode decl_loc Tn.Local prov_a;
+  p "Y1f: Observe alone on a pre-seal declared Local node is refused"
+    (match
+       Tn.Placements.apply_requests Tn.Placements.empty ~requests:[ (decl_loc, Tn.Observe) ] ()
+     with
+    | Error (Tn.Placements.Observable_cannot_be_local _) -> true
+    | _ -> false);
+  p "Y1f: Observe + Materialize on a pre-seal declared Local node promotes it to On_device"
+    (match
+       Tn.Placements.apply_requests Tn.Placements.empty
+         ~requests:[ (decl_loc, Tn.Observe); (decl_loc, Tn.Materialize) ]
+         ()
+     with
+    | Ok o -> Option.equal Tn.equal_decision (Tn.Placements.peek o decl_loc) (Some Tn.On_device)
+    | Error _ -> false)

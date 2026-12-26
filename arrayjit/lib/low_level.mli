@@ -1238,23 +1238,6 @@ type 'plc optimize_ctx_over = {
           codegen). Codegen must not emit the [restrict] qualifier for these parameters — whether a
           candidate pair actually shares bytes is settled only at link time, and an aliased
           [restrict] pair is a miscompile. Persistent since ahrefs/ocannl#1000 Slice 3 (row Y5b). *)
-  inline_preferences : Tnode.t_set;
-      (** gh-555: the [Inline] half of the per-lineage inlining decision vector. A node recorded
-          here is exempt from the heuristic virtualization caps ([virtualize_max_visits],
-          [virtualize_max_inline_reduction], [virtualize_max_inline_fanin]) — the caps are priors of
-          the default decision policy, not legality; the legality rejections and observability
-          pessimizations still apply. The [Materialize] half of the vector is a pre-seeded
-          [On_device] decision in [placements] (see [Context.decide_materialized] /
-          [Context.decide_inline]). *)
-  footprint_preferences : Tnode.t_set;
-      (** gh-ocannl-616: the [Footprint] third of the decision vector ([Context.decide_footprint]).
-          A node recorded here is exempt from the heuristic caps like an inline preference, and its
-          reads are served from footprint-scoped scratch where every one of them is footprintable
-          (the scratch form {!virtualize_settings.footprint_materialization} defines); a read the
-          virtualizer cannot serve that way falls back to inlining, and the legality rejections
-          still apply. Exclusive with {!field-inline_preferences} per node: record either through
-          {!prefer_inline} / {!prefer_footprint}, which withdraw the other, so the later request
-          wins. Honored only under [virtualize_footprint_materialization]. *)
 }
 [@@deriving sexp_of]
 
@@ -1299,14 +1282,15 @@ val decide_materialized :
 val place : optimize_ctx -> Tnode.t -> Tnode.memory_mode -> Tnode.provenance -> optimize_ctx
 (** The context with {!Tnode.Placements.update} applied to its {!field-placements}. *)
 
-val prefer_inline : optimize_ctx -> Tnode.t list -> optimize_ctx
-(** The context with the [Inline] preference (gh-555) recorded for the nodes, and any [Footprint]
-    preference they carried withdrawn: the two are one node's mutually exclusive readings, so the
-    later request wins — a search trying a node's sibling flips one after the other must not
-    accumulate them (gh-ocannl-616). *)
-
-val prefer_footprint : optimize_ctx -> Tnode.t list -> optimize_ctx
-(** The [Footprint] counterpart of {!prefer_inline}. *)
+val decide_search :
+  ?provenance:Tnode.provenance ->
+  optimize_ctx ->
+  (Tnode.t * Tnode.Search_request.t) list ->
+  optimize_ctx
+(** Applies a searchable placement decision vector ([Materialize], [Inline], [Footprint]) onto
+    [optimize_ctx.placements]. [Materialize] uses soft-skip semantics (skipping nodes already fixed
+    [Virtual], [Local], [Effectively_constant], or [Require_virtual]); [Inline] and [Footprint]
+    record mutually exclusive soft preferences (later wins). *)
 
 (** Granularity of the XOR remap applied to a swizzled node's minor axis (gh-ocannl-481 item 3, D1).
     Both flavors are per-row bijections of the minor axis, so the IR-level semantics are identical;
@@ -1325,22 +1309,8 @@ type swizzle_kind =
           byte length to be a multiple of 16 and a power of two in 16-byte units. *)
 [@@deriving sexp, compare, equal]
 
-type reading = [ `Materialize | `Inline | `Footprint ] [@@deriving sexp, compare, equal]
-(** gh-ocannl-616/1017: the three placements of a node in the inlining lattice — materialized (a
-    full-domain buffer), inlined (recomputed at every read) and footprint-scoped (a routine-private
-    scratch over the readers' footprint, filled right after the producer's last write). A flip moves
-    a node from its default reading to another one. *)
-
-val reading_to_string : reading -> string
-(** The reading's lowercase name — ["materialize"], ["inline"] or ["footprint"] — for logs, arm
-    labels and test output. *)
-
-val partition_readings : (Tnode.t * reading) list -> Tnode.t list * Tnode.t list * Tnode.t list
-(** Splits decided readings into the [(materialized, inline, footprint)] lists that
-    [Context.lowered_for_decisions] takes, keeping the input order within each list. *)
-
 type flip_alternative = {
-  fa_flip : reading;  (** The reading the flip moves the node to. *)
+  fa_flip : Tnode.Search_request.t;  (** The search reading the flip moves the node to. *)
   fa_recompute_cost : int;
       (** The recompute cost of the recompute reading the flip involves: the modeled op count of one
           instantiation ({!recompute_pricer}, gh-ocannl-637) when [fa_modeled], otherwise the traced
@@ -1354,24 +1324,24 @@ type flip_alternative = {
       (** gh-ocannl-1093: the virtualizer's rejection code where the world {!recompute_pricer} is
           handed already shows the flip refused — the virtualizer's own walk refusing to store the
           node's computation (e.g. [9:sibling-escaping-read-index], a scalar reduction captured at
-          its setter), which refuses an [`Inline] and a [`Footprint] flip alike, or a read site the
-          inliner cannot serve (e.g. [13:call-site-index-mismatch]), which refuses the [`Inline]
-          flip only. A refused flip replays to the materialized placement, so it stays on the
-          surface to be inspected but is not a decision: [Autotune.rank_flip_candidates] and the
-          memory-budget planner exclude it, and its [fa_recompute_cost] is the traced proxy of a
-          reading that cannot happen. [None] is not a legality verdict — a flip's legality is
-          settled only when the virtualizer replays — and a [`Materialize] flip is never refused. *)
+          its setter), which refuses an [Inline] and a [Footprint] flip alike, or a read site the
+          inliner cannot serve (e.g. [13:call-site-index-mismatch]), which refuses the [Inline] flip
+          only. A refused flip replays to the materialized placement, so it stays on the surface to
+          be inspected but is not a decision: [Autotune.rank_flip_candidates] and the memory-budget
+          planner exclude it, and its [fa_recompute_cost] is the traced proxy of a reading that
+          cannot happen. [None] is not a legality verdict — a flip's legality is settled only when
+          the virtualizer replays — and a [Materialize] flip is never refused. *)
 }
 [@@deriving sexp_of]
 (** One reading a search can flip a {!flip_candidate}'s node to. *)
 
 type flip_candidate = {
   fc_tn : Tnode.t;
-  fc_default : reading;
-      (** The reading the default policy decided for the node: [`Inline] for a node it left virtual,
-          [`Footprint] for one it footprint-scoped (by this routine, over this routine's own
-          producer or over a template an earlier routine of the lineage left virtual),
-          [`Materialize] for one a heuristic cap materialized. *)
+  fc_default : Tnode.Search_request.t;
+      (** The reading the default policy decided for the node: [Inline] for a node it left virtual,
+          [Footprint] for one it footprint-scoped (by this routine, over this routine's own producer
+          or over a template an earlier routine of the lineage left virtual), [Materialize] for one
+          a heuristic cap materialized. *)
   fc_alternatives : flip_alternative list;
       (** The readings a search can flip the node to: non-empty, pairwise distinct, none equal to
           [fc_default], most expensive first. Per default reading: [`Inline] offers [`Materialize];
@@ -1566,6 +1536,11 @@ val with_placements : _ optimized_over -> 'plc -> 'plc optimized_over
 
 val store_nodes : _ optimized_over -> Tnode.t_set
 (** The nodes of the routine's traced store. *)
+
+val routine_written_nodes : optimized -> Tnode.t_set
+(** Nodes written by the routine (live writes in [llc] plus virtual producers retained in
+    [computations] whose [source] had a live write): the producing-compile write set passed to
+    {!Tnode.Placements.seal}. *)
 
 val settled_by : Tnode.provenance
 (** The provenance a seal records for the nodes it decides. *)

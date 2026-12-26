@@ -585,7 +585,7 @@ let () =
         \  let _r1 = Ir.Tnode.Placements.propose o tn Ir.Tnode.Local prov in\n\
         \  let _r2 = Ir.Tnode.Placements.propose_never_virtual o tn prov in\n\
         \  let _d : Ir.Tnode.decision = Ir.Tnode.Placements.seal_node o tn in\n\
-        \  let s = Ir.Tnode.Placements.seal o ~nodes ~provenance:prov in\n\
+        \  let s = Ir.Tnode.Placements.seal o ~nodes ~writers:nodes ~provenance:prov in\n\
         \  let _d2 : Ir.Tnode.decision = Ir.Tnode.Placements.decided_exn s tn in\n\
         \  Ir.Tnode.Placements.decided s tn\n"));
   rejected ~anywhere:true "passing Placements.open_ to Placements.decided is a type error"
@@ -611,7 +611,8 @@ let () =
     [ "expected"; "of"; "type"; "Ir"; "Tnode"; "Placements"; "open_" ];
   rejected ~anywhere:true "passing Placements.sealed to Placements.seal is a type error"
     "let bad (s : Ir.Tnode.Placements.sealed) (nodes : Ir.Tnode.t_set) =\n\
-    \  Ir.Tnode.Placements.seal s ~nodes ~provenance:(Ir.Tnode.Site \"99:test-setup\")\n"
+    \  Ir.Tnode.Placements.seal s ~nodes ~writers:nodes ~provenance:(Ir.Tnode.Site \
+     \"99:test-setup\")\n"
     [ "expected"; "of"; "type"; "Ir"; "Tnode"; "Placements"; "open_" ];
   rejected ~anywhere:true "passing Placements.sealed to Placements.seal_node is a type error"
     "let bad (s : Ir.Tnode.Placements.sealed) (tn : tnode) = Ir.Tnode.Placements.seal_node s tn\n"

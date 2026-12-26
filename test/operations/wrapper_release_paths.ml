@@ -177,13 +177,20 @@ let () =
   let root = Context.auto () in
   let a = (fst (graph ())).value and b = (fst (graph ())).value and c = (fst (graph ())).value in
   let contexts = (read ()).contexts in
-  let decided = Context.decide_readings root ([ a ], [ b ], [ c ]) in
+  let decided =
+    Context.decide_search root
+      [
+        (a, Ir.Tnode.Search_request.Materialize);
+        (b, Ir.Tnode.Search_request.Inline);
+        (c, Ir.Tnode.Search_request.Footprint);
+      ]
+  in
   p "decide_readings mints one context for three readings" ((read ()).contexts = contexts + 1);
   p "and adds one lifecycle level"
     (Context.lifecycle_depth decided = Context.lifecycle_depth root + 1);
   p "all three are decided in it" (Context.is_lifecycle_ancestor decided ~ancestor:root);
   p "nothing to decide mints nothing"
-    (Context.same_release_unit root (Context.decide_readings root ([], [], [])));
+    (Context.same_release_unit root (Context.decide_search root []));
   Context.release decided;
   Context.release root;
   back_at "decide_readings" before
