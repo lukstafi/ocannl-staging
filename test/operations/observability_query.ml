@@ -325,6 +325,65 @@ let () =
       p "strict: read_for_diagnostics reads an unobserved buffer without granting readback"
         (Array.equal Float.equal diag_vals [| 6.; 7.; 8.; 9. |]
         && match Context.observability dl_ctx dl_buf with Not_observed -> true | _ -> false));
+  (* Padded-intermediate diagnostic readback and replay control: [read_for_diagnostics] must strip
+     physical padding margins just like [get_values], so feeding its result back through
+     [Context.set_values] (as [Bench_seed_parity.replayed_reference] does) preserves every logical
+     interior element without shifting margins into the interior. *)
+  let pad_x =
+    TDSL.ndarray
+      (Array.init 9 ~f:(fun i -> Float.of_int ((i + 1) * 10)))
+      ~label:[ "oq_pad_x" ] ~output_dims:[ 3; 3; 1 ] ()
+  in
+  let%op pad_mid = pad_x + 1. in
+  let pad_conv =
+    Ocannl.Nn_blocks.conv2d ~label:[ "oq_pad_conv" ] ~kernel_size:3 ~use_padding:true
+      ~out_channels:1 ()
+  in
+  let pad_out = pad_conv pad_mid in
+  let pad_comp =
+    Ir.Assignments.with_requests
+      [
+        (pad_mid.value, Tn.Materialize); (pad_out.value, Tn.Materialize); (pad_out.value, Tn.Observe);
+      ]
+      (Tensor.consume_forward_code pad_out)
+  in
+  let pad_ctx = Train.init_params (Context.cpu ()) IDX.empty pad_out in
+  let pad_ctx, pad_r = Context.compile ~name:"oq_pad_prod" pad_ctx pad_comp IDX.empty in
+  let pad_ctx = Context.run pad_ctx pad_r in
+  let want_pad = Array.init 9 ~f:(fun i -> Float.of_int (((i + 1) * 10) + 1)) in
+  let want_replay = Array.map want_pad ~f:(fun v -> v +. 100.) in
+  let%op pad_copy = pad_mid + 100. in
+  let pad_copy_comp =
+    Ir.Assignments.with_requests
+      [ (pad_copy.value, Tn.Materialize); (pad_copy.value, Tn.Observe) ]
+      (Tensor.consume_forward_code pad_copy)
+  in
+  let replay_ctx, replay_r =
+    Context.compile ~name:"oq_pad_replay" pad_ctx pad_copy_comp IDX.empty
+  in
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      p "premise: padded conv input intermediate has non-empty physical padding and is Not_observed"
+        (Option.is_some (Tn.get_padding pad_mid.value)
+        &&
+        match Context.observability pad_ctx pad_mid.value with
+        | Not_observed -> true
+        | _ -> false);
+      let diag_pad = Context.read_for_diagnostics pad_ctx pad_mid.value in
+      p "strict: read_for_diagnostics returns unpadded logical values without granting readback"
+        (Array.equal Float.equal diag_pad want_pad
+        &&
+        match Context.observability pad_ctx pad_mid.value with
+        | Not_observed -> true
+        | _ -> false);
+      let replay_ctx = Context.set_values replay_ctx pad_mid.value (Array.create ~len:9 (-999.)) in
+      let replay_ctx = Context.set_values replay_ctx pad_mid.value diag_pad in
+      let replay_ctx = Context.run replay_ctx replay_r in
+      p
+        "strict: replaying read_for_diagnostics values through Context.set_values preserves \
+         interior"
+        (Array.equal Float.equal (Context.get_values replay_ctx pad_copy.value) want_replay));
   (* A scheduled transform that drops a writer kernel via [Scheduled.cut] must not grant [Observe]
      to an existing unobserved buffer from pre-transform [lowered.llc] writes. *)
   let tw_x_in = TDSL.ndarray [| 2.; 3. |] ~label:[ "oq_tw_in" ] ~output_dims:[ 2 ] () in

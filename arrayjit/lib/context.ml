@@ -3112,11 +3112,15 @@ let snapshot_for_autotune ctx (tn : Tn.t) : Nd.t =
   check_not_poisoned ctx;
   to_host_with_obs ~fn:"snapshot_for_autotune" ctx tn (raw_observability ctx tn)
 
+let retrieve_logical_values (tn : Tn.t) (nd : Nd.t) : float array =
+  let padding = Option.map ~f:fst (Tn.get_padding tn) in
+  Nd.retrieve_flat_values ?padding nd
+
 let read_for_diagnostics ctx (tn : Tn.t) : float array =
   check_live ~fn:"read_for_diagnostics" ctx;
   check_node_valid tn;
   check_not_poisoned ctx;
-  Nd.retrieve_flat_values
+  retrieve_logical_values tn
     (to_host_with_obs ~fn:"read_for_diagnostics" ctx tn (raw_observability ctx tn))
 
 (** {!to_host} over several nodes, all [Recomputable] ones through one shared throwaway routine
@@ -3522,10 +3526,7 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
       host_roundtrip ~read
         (Printf.sprintf "cross-backend transfer (%s to %s)" (backend_name src) (backend_name dst))
 
-let get_values ctx (tn : Tn.t) : float array =
-  let nd = to_host ctx tn in
-  let padding = Option.map ~f:fst (Tn.get_padding tn) in
-  Nd.retrieve_flat_values ?padding nd
+let get_values ctx (tn : Tn.t) : float array = retrieve_logical_values tn (to_host ctx tn)
 
 let set_values ?(persist = false) ctx (tn : Tn.t) (values : float array) : t =
   (* Before [host_buffer] forces the node's dims: [from_host] checks only after (gh-ocannl-1505). *)
