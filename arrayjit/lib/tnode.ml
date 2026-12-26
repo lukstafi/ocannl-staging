@@ -11,6 +11,37 @@ let _get_local_debug_runtime = Utils.get_local_debug_runtime
 
 type decision = Virtual | Local | On_device [@@deriving sexp_of, compare, equal]
 
+type request = Observe | Materialize | Inline | Footprint | Require_virtual
+[@@deriving sexp, compare, equal]
+
+let request_to_string = function
+  | Observe -> "observe"
+  | Materialize -> "materialize"
+  | Inline -> "inline"
+  | Footprint -> "footprint"
+  | Require_virtual -> "require_virtual"
+
+module Search_request = struct
+  type t = Materialize | Inline | Footprint [@@deriving sexp, compare, equal]
+
+  let to_request = function
+    | Materialize -> (Materialize : request)
+    | Inline -> Inline
+    | Footprint -> Footprint
+
+  let to_string = function
+    | Materialize -> "materialize"
+    | Inline -> "inline"
+    | Footprint -> "footprint"
+end
+
+type seed_proposal = [ `Never_virtual | `Local ] [@@deriving sexp, compare, equal]
+type hard_request = Hard_materialize | Hard_virtual [@@deriving sexp, compare, equal]
+type soft_preference = Pref_inline | Pref_footprint [@@deriving sexp, compare, equal]
+
+type node_requests = { observe : bool; hard : hard_request option; soft : soft_preference option }
+[@@deriving sexp, compare, equal]
+
 type memory_mode = Effectively_constant | Virtual | Never_virtual | Local | On_device
 [@@deriving sexp_of, equal]
 
@@ -870,6 +901,95 @@ type t_set = Set.M(Comp).t
 
 let sexp_of_t_set s = [%sexp_of: t Sequence.t] @@ Set.to_sequence s
 
+module Request_map = struct
+  open struct
+    type tn = t
+  end
+
+  type t = node_requests Map.M(Comp).t
+
+  let sexp_of_t m =
+    [%sexp_of: (Debug_name.t * node_requests) list]
+      (List.map (Map.to_alist m) ~f:(fun (tn, nr) -> (debug_name tn, nr)))
+
+  let empty = Map.empty (module Comp)
+  let is_empty = Map.is_empty
+  let equal = Map.equal equal_node_requests
+  let find = Map.find
+  let empty_nr = { observe = false; hard = None; soft = None }
+  let is_empty_nr nr = (not nr.observe) && Option.is_none nr.hard && Option.is_none nr.soft
+
+  let merge_node (tn : tn) (a : node_requests) (b : node_requests) : node_requests =
+    let hard =
+      match (a.hard, b.hard) with
+      | None, h | h, None -> h
+      | Some Hard_materialize, Some Hard_materialize -> Some Hard_materialize
+      | Some Hard_virtual, Some Hard_virtual -> Some Hard_virtual
+      | Some Hard_materialize, Some Hard_virtual | Some Hard_virtual, Some Hard_materialize ->
+          raise
+            (Utils.User_error
+               (Stdlib.Format.asprintf
+                  "Conflicting placement requests for %a: Materialize and Require_virtual cannot \
+                   both be requested on the same node"
+                  Debug_name.pp (debug_name tn)))
+    in
+    { observe = a.observe || b.observe; hard; soft = Option.first_some b.soft a.soft }
+
+  let single_of_request = function
+    | Observe -> { empty_nr with observe = true }
+    | Materialize -> { empty_nr with hard = Some Hard_materialize }
+    | Require_virtual -> { empty_nr with hard = Some Hard_virtual }
+    | Inline -> { empty_nr with soft = Some Pref_inline }
+    | Footprint -> { empty_nr with soft = Some Pref_footprint }
+
+  let add m (tn : tn) (req : request) : t =
+    let single = single_of_request req in
+    Map.update m tn ~f:(function None -> single | Some prev -> merge_node tn prev single)
+
+  let of_list xs = List.fold xs ~init:empty ~f:(fun acc (tn, req) -> add acc tn req)
+
+  let merge a b =
+    Map.fold b ~init:a ~f:(fun ~key:tn ~data:nr acc ->
+        Map.update acc tn ~f:(function None -> nr | Some prev -> merge_node tn prev nr))
+
+  let to_list m =
+    Map.fold_right m ~init:[] ~f:(fun ~key:tn ~data:nr acc ->
+        let acc =
+          match nr.soft with
+          | None -> acc
+          | Some Pref_inline -> (tn, Inline) :: acc
+          | Some Pref_footprint -> (tn, Footprint) :: acc
+        in
+        let acc =
+          match nr.hard with
+          | None -> acc
+          | Some Hard_materialize -> (tn, Materialize) :: acc
+          | Some Hard_virtual -> (tn, Require_virtual) :: acc
+        in
+        if nr.observe then (tn, Observe) :: acc else acc)
+
+  let filter m ~f =
+    Map.filter_mapi m ~f:(fun ~key:tn ~data:nr ->
+        let observe = nr.observe && f tn Observe in
+        let hard =
+          Option.bind nr.hard ~f:(fun h ->
+              let req =
+                match h with Hard_materialize -> Materialize | Hard_virtual -> Require_virtual
+              in
+              Option.some_if (f tn req) h)
+        in
+        let soft =
+          Option.bind nr.soft ~f:(fun s ->
+              let req = match s with Pref_inline -> Inline | Pref_footprint -> Footprint in
+              Option.some_if (f tn req) s)
+        in
+        let nr' = { observe; hard; soft } in
+        Option.some_if (not (is_empty_nr nr')) nr')
+
+  let nodes m = Set.of_list (module Comp) (Map.keys m)
+  let fold = Map.fold
+end
+
 module Placements = struct
   open struct
     type tn = t
@@ -892,6 +1012,9 @@ module Placements = struct
     pending : (provenance * nv_origin) Map.M(Comp).t;
         (** [Never_virtual] constraints on nodes the seal decided nothing for: {!decided} does not
             see them, {!start} hands them to the lineage's next compile. *)
+    observed : t_set;  (** Explicit producing-compile [Observe] grants for this lineage. *)
+    pending_soft : soft_preference Map.M(Comp).t;
+        (** Undecided [Inline]/[Footprint] preferences for nodes outside {!field-decisions}. *)
   }
 
   type open_ = {
@@ -899,24 +1022,32 @@ module Placements = struct
     aliases : aliases;
     proposals : (decision * provenance) Map.M(Comp).t;
     never_virtual : (provenance * nv_origin) Map.M(Comp).t;
+    requests : Request_map.t;
+    seed_proposals : (seed_proposal * provenance) Map.M(Comp).t;
     hypothetical : bool;
   }
 
   let sexp_of_sealed (s : sealed) =
-    [%sexp_of: (Debug_name.t * (decision * provenance)) list * aliases]
-      (List.map (Map.to_alist s.decisions) ~f:(fun (tn, d) -> (debug_name tn, d)), s.aliases)
+    [%sexp_of: (Debug_name.t * (decision * provenance)) list * aliases * Debug_name.t list]
+      ( List.map (Map.to_alist s.decisions) ~f:(fun (tn, d) -> (debug_name tn, d)),
+        s.aliases,
+        List.map (Set.to_list s.observed) ~f:debug_name )
 
   let sexp_of_open_ (o : open_) =
     [%sexp_of:
       [ `Inherited of sealed ]
       * [ `Proposals of (Debug_name.t * (decision * provenance)) list ]
       * [ `Never_virtual of (Debug_name.t * (provenance * nv_origin)) list ]
+      * [ `Requests of Request_map.t ]
+      * [ `Seeds of (Debug_name.t * (seed_proposal * provenance)) list ]
       * aliases
       * [ `Hypothetical of bool ]]
       ( `Inherited o.inherited,
         `Proposals (List.map (Map.to_alist o.proposals) ~f:(fun (tn, p) -> (debug_name tn, p))),
         `Never_virtual
           (List.map (Map.to_alist o.never_virtual) ~f:(fun (tn, p) -> (debug_name tn, p))),
+        `Requests o.requests,
+        `Seeds (List.map (Map.to_alist o.seed_proposals) ~f:(fun (tn, s) -> (debug_name tn, s))),
         o.aliases,
         `Hypothetical o.hypothetical )
 
@@ -964,20 +1095,64 @@ module Placements = struct
       aliases = { views = Map.empty (module Comp); parents = Set.empty (module Comp) };
       decisions = Map.empty (module Comp);
       pending = Map.empty (module Comp);
+      observed = Set.empty (module Comp);
+      pending_soft = Map.empty (module Comp);
     }
 
   let start (sealed : sealed) : open_ =
     let no_pending = Map.empty (module Comp) in
+    let no_soft = Map.empty (module Comp) in
+    let requests =
+      Map.fold sealed.pending_soft ~init:Request_map.empty ~f:(fun ~key:tn ~data:pref acc ->
+          Request_map.add acc tn
+            (match pref with Pref_inline -> Inline | Pref_footprint -> Footprint))
+    in
     {
       inherited =
-        (if Map.is_empty sealed.pending then sealed else { sealed with pending = no_pending });
+        (if Map.is_empty sealed.pending && Map.is_empty sealed.pending_soft then sealed
+         else { sealed with pending = no_pending; pending_soft = no_soft });
       proposals = Map.empty (module Comp);
       aliases = sealed.aliases;
       never_virtual = sealed.pending;
+      requests;
+      seed_proposals = Map.empty (module Comp);
       hypothetical = false;
     }
 
   let empty = start empty_sealed
+  let is_observed (s : sealed) tn = Set.mem s.observed tn
+  let is_observed_lineage (o : open_) tn = Set.mem o.inherited.observed tn
+
+  let is_observed_requested (o : open_) tn =
+    Option.exists (Request_map.find o.requests tn) ~f:(fun nr -> nr.observe)
+
+  let is_observed_open (o : open_) tn = is_observed_lineage o tn || is_observed_requested o tn
+  let is_effective_observable_open (o : open_) tn = is_observed_open o tn || is_observable tn
+  let is_effective_observable_sealed (s : sealed) tn = is_observed s tn || is_observable tn
+
+  let is_inline_preferred (o : open_) tn =
+    Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
+        Option.equal equal_soft_preference nr.soft (Some Pref_inline))
+
+  let is_footprint_preferred (o : open_) tn =
+    Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
+        Option.equal equal_soft_preference nr.soft (Some Pref_footprint))
+
+  let is_require_virtual (o : open_) tn =
+    Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
+        Option.equal equal_hard_request nr.hard (Some Hard_virtual))
+
+  let is_materialize_requested (o : open_) tn =
+    Option.exists (Request_map.find o.requests tn) ~f:(fun nr ->
+        Option.equal equal_hard_request nr.hard (Some Hard_materialize))
+
+  let seed_proposal_of (o : open_) tn = Map.find o.seed_proposals tn
+  let seed_proposals (o : open_) = Map.to_alist o.seed_proposals
+  let request_map (o : open_) = o.requests
+
+  let set_soft_preference (o : open_) tn pref =
+    let req = match pref with Pref_inline -> Inline | Pref_footprint -> Footprint in
+    { o with requests = Request_map.add o.requests tn req }
 
   let refuse_hypothetical ~op (o : open_) =
     if o.hypothetical then
@@ -1024,14 +1199,19 @@ module Placements = struct
         if already_satisfied then Ok o
         else
           match proposed with
-          | `Decision (Local : decision) when is_observable tn ->
+          | `Decision (Local : decision) when is_effective_observable_open o tn ->
               Error (Observable_cannot_be_local { node = tn; proposed_by = prov })
           | _ -> (
               let intent_violation =
                 let intent =
-                  (* A confirmed view's storage must survive subsequent revisions. *)
-                  match Map.find o.proposals tn with
-                  | Some (On_device, p) when is_alias_parent o tn -> Intent_fixed (On_device, p)
+                  (* A confirmed view's storage or an explicit hard request must survive subsequent
+                     revisions within this compile. *)
+                  match (Map.find o.proposals tn, Request_map.find o.requests tn) with
+                  | Some (On_device, p), _ when is_alias_parent o tn -> Intent_fixed (On_device, p)
+                  | Some (On_device, p), Some { hard = Some Hard_materialize; _ } ->
+                      Intent_fixed (On_device, p)
+                  | Some (Virtual, p), Some { hard = Some Hard_virtual; _ } ->
+                      Intent_fixed (Virtual, p)
                   | _ -> intent_of_node tn
                 in
                 match (intent, proposed) with
@@ -1104,10 +1284,50 @@ module Placements = struct
   let propose_never_virtual (o : open_) (tn : tn) (prov : provenance) : (open_, refusal) Result.t =
     apply_proposal o tn `Never_virtual prov
 
+  let request_materialize_prov = Site "1005:request-materialize"
+  let request_virtual_prov = Site "1006:request-virtual"
+  let request_observe_prov = Site "1007:request-observe"
+
+  let apply_requests (o : open_) ?(requests = []) ?(seed_proposals = []) () :
+      (open_, refusal) Result.t =
+    let ( let* ) r f = Result.bind r ~f in
+    let incoming = Request_map.of_list requests in
+    let merged_requests = Request_map.merge o.requests incoming in
+    let o = { o with requests = merged_requests } in
+    let* o =
+      Request_map.fold incoming ~init:(Ok o) ~f:(fun ~key:tn ~data:nr acc ->
+          let* o = acc in
+          let* o =
+            if nr.observe then
+              match peek o tn with
+              | Some Local ->
+                  Error
+                    (Observable_cannot_be_local { node = tn; proposed_by = request_observe_prov })
+              | _ -> Ok o
+            else Ok o
+          in
+          match nr.hard with
+          | None -> Ok o
+          | Some Hard_materialize -> propose o tn On_device request_materialize_prov
+          | Some Hard_virtual -> propose o tn Virtual request_virtual_prov)
+    in
+    List.fold seed_proposals ~init:(Ok o) ~f:(fun acc (tn, seed, prov) ->
+        let* o = acc in
+        let* o =
+          match seed with
+          | `Never_virtual -> propose_never_virtual o tn prov
+          | `Local -> propose o tn Local prov
+        in
+        Ok { o with seed_proposals = Map.set o.seed_proposals ~key:tn ~data:(seed, prov) })
+
+  let start_with sealed ?requests ?seed_proposals () =
+    apply_requests (start sealed) ?requests ?seed_proposals ()
+
   (* Sole internal default-policy resolver shared by [seal] and [seal_node]. *)
   let resolve_node (o : open_) (tn : tn) : decision * (provenance -> provenance) =
+    let obs = is_effective_observable_open o tn in
     let resolve_never_virtual prior : decision * (provenance -> provenance) =
-      let d : decision = if is_observable tn then On_device else most_local_decision tn in
+      let d : decision = if obs then On_device else most_local_decision tn in
       (d, fun seal_prov -> Refined (prior, seal_prov))
     in
     match Map.find o.inherited.decisions tn with
@@ -1131,7 +1351,7 @@ module Placements = struct
                 | Intent_constant prov -> (Virtual, fun seal_prov -> Refined (prov, seal_prov))
                 | Intent_never_virtual prov -> resolve_never_virtual prov
                 | Intent_none ->
-                    let d : decision = if is_observable tn then On_device else Virtual in
+                    let d : decision = if obs then On_device else Virtual in
                     (d, fun seal_prov -> seal_prov))))
 
   let seal_node (o : open_) (tn : tn) : decision = fst (resolve_node o tn)
@@ -1139,7 +1359,7 @@ module Placements = struct
   let undecided_constraints (o : open_) decisions =
     Map.filter_keys o.never_virtual ~f:(fun tn -> not (Map.mem decisions tn))
 
-  let seal (o : open_) ~(nodes : t_set) ~(provenance : provenance) : sealed =
+  let seal (o : open_) ~(nodes : t_set) ~(writers : t_set) ~(provenance : provenance) : sealed =
     refuse_hypothetical ~op:"seal" o;
     let add_resolved acc tn =
       if Map.mem acc tn then acc
@@ -1152,7 +1372,25 @@ module Placements = struct
           add_resolved acc tn)
     in
     let decisions = Set.fold nodes ~init:decisions ~f:add_resolved in
-    { decisions; aliases = o.aliases; pending = undecided_constraints o decisions }
+    let observed =
+      Request_map.fold o.requests ~init:o.inherited.observed ~f:(fun ~key:tn ~data:nr acc ->
+          if nr.observe && Set.mem writers tn then Set.add acc tn else acc)
+    in
+    let pending_soft =
+      Request_map.fold o.requests
+        ~init:(Map.empty (module Comp))
+        ~f:(fun ~key:tn ~data:nr acc ->
+          match nr.soft with
+          | Some pref when not (Map.mem decisions tn) -> Map.set acc ~key:tn ~data:pref
+          | Some _ | None -> acc)
+    in
+    {
+      decisions;
+      aliases = o.aliases;
+      pending = undecided_constraints o decisions;
+      observed;
+      pending_soft;
+    }
 
   let decided (s : sealed) (tn : tn) : (decision * provenance) option = Map.find s.decisions tn
 
@@ -1253,9 +1491,18 @@ module Placements = struct
       in
       {
         aliases = o.aliases;
-        inherited = { decisions; aliases = o.aliases; pending = Map.empty (module Comp) };
+        inherited =
+          {
+            decisions;
+            aliases = o.aliases;
+            pending = Map.empty (module Comp);
+            observed = o.inherited.observed;
+            pending_soft = Map.empty (module Comp);
+          };
         proposals = Map.empty (module Comp);
         never_virtual = undecided_constraints o decisions;
+        requests = o.requests;
+        seed_proposals = o.seed_proposals;
         hypothetical = false;
       }
 
@@ -1265,14 +1512,18 @@ module Placements = struct
     match (o1, o2) with Fresh, Fresh | Updated, Updated -> true | _ -> false
 
   let equal_constraint (p1, o1) (p2, o2) = equal_provenance p1 p2 && equal_origin o1 o2
+  let equal_seed (s1, p1) (s2, p2) = equal_seed_proposal s1 s2 && equal_provenance p1 p2
 
   let equal (a : open_) (b : open_) =
     phys_equal a b
     || Bool.equal a.hypothetical b.hypothetical
        && Map.equal same_alias a.aliases.views b.aliases.views
        && Map.equal equal_entry a.inherited.decisions b.inherited.decisions
+       && Set.equal a.inherited.observed b.inherited.observed
        && Map.equal equal_entry a.proposals b.proposals
        && Map.equal equal_constraint a.never_virtual b.never_virtual
+       && Request_map.equal a.requests b.requests
+       && Map.equal equal_seed a.seed_proposals b.seed_proposals
 
   let nodes (o : open_) : t_set =
     let keys m = Set.of_list (module Comp) (Map.keys m) in

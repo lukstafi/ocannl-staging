@@ -37,8 +37,8 @@ let _, legal = kernel ~from_:0
 let mis_i, misannotated = kernel ~from_:1
 
 let placements =
-  Tn.Placements.(
-    seal empty ~nodes:(Set.of_list (module Tn) [ s; v ]) ~provenance:(Tn.Site "99:test-setup"))
+  let dom = Set.of_list (module Tn) [ s; v ] in
+  Tn.Placements.(seal empty ~nodes:dom ~writers:dom ~provenance:(Tn.Site "99:test-setup"))
 
 let honest_calls = ref 0
 

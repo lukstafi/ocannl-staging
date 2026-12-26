@@ -166,9 +166,8 @@ let () =
   let o0 = ok_exn (Tn.Placements.propose o0 p_inh_dev Tn.On_device prov_a) in
   let o0 = ok_exn (Tn.Placements.propose o0 p_outside Tn.On_device prov_a) in
   let s_parent =
-    Tn.Placements.seal o0
-      ~nodes:(Set.of_list (module Tn) [ p_inh_virt; p_inh_loc; p_inh_dev ])
-      ~provenance:prov_a
+    let nodes = Set.of_list (module Tn) [ p_inh_virt; p_inh_loc; p_inh_dev ] in
+    Tn.Placements.seal o0 ~nodes ~writers:nodes ~provenance:prov_a
   in
   p "Y1a: seal preserves proposed nodes even when absent from nodes set"
     (Option.equal Tn.equal_decision
@@ -203,7 +202,8 @@ let () =
   let sib_idem = ok_exn (Tn.Placements.propose sib_a3 p_rev Tn.On_device prov_a) in
   let sib_idem_nv = ok_exn (Tn.Placements.propose_never_virtual sib_idem p_rev prov_a) in
   let s_idem =
-    Tn.Placements.seal sib_idem_nv ~nodes:(Set.singleton (module Tn) p_rev) ~provenance:prov_a
+    let nodes = Set.singleton (module Tn) p_rev in
+    Tn.Placements.seal sib_idem_nv ~nodes ~writers:nodes ~provenance:prov_a
   in
   p "Y1a: identical propose and propose_never_virtual over non-virtual are idempotent"
     (match Tn.Placements.decided s_idem p_rev with
@@ -289,9 +289,8 @@ let () =
     [ ("stack_threshold_in_bytes", "256") ]
     (fun () ->
       let s_imp =
-        Tn.Placements.seal o_imp_vnv
-          ~nodes:(Set.of_list (module Tn) [ p_imp_virt; p_imp_nv ])
-          ~provenance:prov_b
+        let nodes = Set.of_list (module Tn) [ p_imp_virt; p_imp_nv ] in
+        Tn.Placements.seal o_imp_vnv ~nodes ~writers:nodes ~provenance:prov_b
       in
       p
         "Y1a: repeating imported Virtual or Never_virtual after intent strengthening is idempotent \
@@ -364,7 +363,9 @@ let () =
         let _, _, _ = LL.Scheduled.seal ~lowered:opt_a (schedule world [ ([ b_loc ], Fn.id) ]) in
         ())
     && refuses_world (fun () ->
-        ignore (Tn.Placements.seal world ~nodes:dom_a ~provenance:prov_a : Tn.Placements.sealed)));
+        ignore
+          (Tn.Placements.seal world ~nodes:dom_a ~writers:dom_a ~provenance:prov_a
+            : Tn.Placements.sealed)));
   let store = Set.of_list (module Tn) in
   let tile = y1b "tile" in
   let promote plc =
@@ -409,9 +410,8 @@ let () =
   and d_nv_loc = declared Tn.Local "declared_nv_loc" in
   let unsettled = ok_exn (Tn.Placements.propose_never_virtual u2 d_nv_loc prov_b) in
   let sealed =
-    Tn.Placements.seal unsettled
-      ~nodes:(store [ d_loc; d_dev; d_nv_loc; b_loc; b_nv ])
-      ~provenance:prov_b
+    let nodes = store [ d_loc; d_dev; d_nv_loc; b_loc; b_nv ] in
+    Tn.Placements.seal unsettled ~nodes ~writers:nodes ~provenance:prov_b
   in
   p_all "Y1c: seal records a declared placement with the provenance of the declaration"
     [ (d_loc, (Tn.Local : Tn.decision)); (d_dev, On_device); (d_nv_loc, Local) ]
@@ -429,7 +429,10 @@ let () =
           Tn.equal_provenance inherited_by prov_a
       | _ -> false);
   (* A routine that does not hold a constrained node must not fix its storage. *)
-  let sealed_elsewhere = Tn.Placements.seal u2 ~nodes:(store [ b_loc ]) ~provenance:prov_b in
+  let sealed_elsewhere =
+    let nodes = store [ b_loc ] in
+    Tn.Placements.seal u2 ~nodes ~writers:nodes ~provenance:prov_b
+  in
   let next = Tn.Placements.start sealed_elsewhere in
   p "Y1c: seal leaves a constraint on a node outside the routine undecided, and start reinstates it"
     (Option.is_none (Tn.Placements.decided sealed_elsewhere b_nv)
@@ -449,7 +452,10 @@ let () =
     Tn.Placements.propose_alias plc tn ~parent:owner ~batch_idx ~provenance:prov_b |> ok_exn
   in
   let views_plc = alias (alias devices view) stray in
-  let held = Tn.Placements.seal views_plc ~nodes:(store [ owner; view ]) ~provenance:prov_b in
+  let held =
+    let nodes = store [ owner; view ] in
+    Tn.Placements.seal views_plc ~nodes ~writers:nodes ~provenance:prov_b
+  in
   let maps_view plc =
     Option.exists (Tn.Placements.alias_of_open plc view) ~f:(fun (p, i) ->
         Tn.equal p owner && Idx.equal_static_symbol i batch_idx)

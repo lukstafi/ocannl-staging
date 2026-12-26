@@ -32,7 +32,7 @@ let expected ~threshold (plc : Tn.Placements.open_) (tn : Tn.t) : Tn.decision * 
     threshold = 0
     || Tn.num_elems tn * Ir.Ops.prec_in_bytes (Lazy.force tn.storage_prec) <= threshold
   in
-  match (Tn.Placements.get plc tn, Tn.is_observable tn) with
+  match (Tn.Placements.get plc tn, Tn.Placements.is_effective_observable_open plc tn) with
   | Some (Virtual, prov), _ -> (Virtual, prov)
   | Some (Local, prov), _ -> (Local, prov)
   | Some (On_device, prov), _ -> (On_device, prov)
@@ -94,7 +94,7 @@ let check_node ~label ~threshold ~(plc : Tn.Placements.open_) ~(sealed : Tn.Plac
        %!"
       label Tn.Debug_name.output (Tn.debug_name tn)
       (Sexp.to_string (sexp_of_legacy_state (legacy_state_of plc tn)))
-      (Tn.is_observable tn)
+      (Tn.Placements.is_effective_observable_open plc tn)
       (Sexp.to_string (Tn.sexp_of_decision sn))
       (Sexp.to_string (Tn.sexp_of_decision sealed_dec))
       (Sexp.to_string (Tn.sexp_of_decision want))
@@ -108,7 +108,7 @@ let check_placements ?(threshold = Utils.registered_int ~arg_name:"stack_thresho
   p (label ^ ": node domain is non-empty") (not (List.is_empty node_list));
   let before = entries_snapshot plc in
   let peek_before = List.map node_list ~f:(fun tn -> (tn, Tn.Placements.peek plc tn)) in
-  let sealed = Tn.Placements.seal plc ~nodes ~provenance:test_prov in
+  let sealed = Tn.Placements.seal plc ~nodes ~writers:nodes ~provenance:test_prov in
   p_all
     (label ^ ": seal_node and seal decide what the policy says, and seal records why")
     node_list

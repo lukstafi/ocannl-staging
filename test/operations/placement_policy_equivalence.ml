@@ -52,7 +52,8 @@ let () =
       | Invalid_argument _ -> `Incompatible
       | Utils.User_error _ -> `Refused
     in
-    let sealed = P.seal P.empty ~nodes:(Set.singleton (module Tn) tn) ~provenance:prov_b in
+    let nodes = Set.singleton (module Tn) tn in
+    let sealed = P.seal P.empty ~nodes ~writers:nodes ~provenance:prov_b in
     let proposal d = Result.is_ok (P.propose P.empty tn d prov_b) in
     ( transition,
       P.get P.empty tn,
@@ -301,7 +302,12 @@ let () =
         | Ok o -> o
         | Error _ -> failwith "unexpected refusal"
       in
-      let s = Tn.Placements.seal o ~nodes:(Set.singleton (module Tn) c_small) ~provenance:prov_a in
+      let s =
+        Tn.Placements.seal o
+          ~nodes:(Set.singleton (module Tn) c_small)
+          ~writers:(Set.singleton (module Tn) c_small)
+          ~provenance:prov_a
+      in
       p
         "direct open_: Proposed_never_virtual on small Effectively_constant resolves On_device \
          with Refined provenance"

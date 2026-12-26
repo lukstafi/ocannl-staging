@@ -8,6 +8,39 @@ open Base
     inside {!Placements.open_}. *)
 type decision = Virtual | Local | On_device [@@deriving sexp_of, compare, equal]
 
+(** Explicit per-compile placement and observation requests (docs/design/gh-ocannl-1000.md §2.1).
+    Replaces the retired [Low_level.reading] vocabulary and mutable node intent setters. *)
+type request =
+  | Observe
+      (** Host-readable: never [Local], never buffer-aliased; leaves [Virtual] open for
+          recomputation. *)
+  | Materialize  (** Physical [On_device] storage: never [Virtual], never [Local]. *)
+  | Inline  (** Soft virtualization preference: exempts from heuristic caps, falls back legally. *)
+  | Footprint  (** Footprint-scoped read preference: exempts from caps, falls back to inlining. *)
+  | Require_virtual  (** Hard virtualization promise: refuses if uninlinable. *)
+[@@deriving sexp, compare, equal]
+
+val request_to_string : request -> string
+
+(** The three-valued searchable subset of {!type-request} used by flip candidates, placement search,
+    and persisted placement entries so [Observe] and [Require_virtual] are excluded by type. *)
+module Search_request : sig
+  type t = Materialize | Inline | Footprint [@@deriving sexp, compare, equal]
+
+  val to_request : t -> request
+  val to_string : t -> string
+end
+
+type seed_proposal = [ `Never_virtual | `Local ] [@@deriving sexp, compare, equal]
+type hard_request = Hard_materialize | Hard_virtual [@@deriving sexp, compare, equal]
+type soft_preference = Pref_inline | Pref_footprint [@@deriving sexp, compare, equal]
+
+type node_requests = { observe : bool; hard : hard_request option; soft : soft_preference option }
+[@@deriving sexp, compare, equal]
+(** Per-node normalized requests: at most one hard storage requirement and at most one soft
+    preference, making [Materialize]/[Require_virtual] and [Inline]/[Footprint] conflicts
+    unrepresentable by type. *)
+
 type memory_mode =
   | Effectively_constant  (** A constant, or a subset of [Virtual]. *)
   | Virtual
@@ -547,6 +580,26 @@ val memo_bucket : 'a Weak_table.t -> t -> create:(unit -> 'a) -> 'a
 
 type t_set = (t, comparator_witness) Set.t [@@deriving sexp_of]
 
+(** Normalized per-node request map enforcing idempotency, exclusive later-wins on
+    [Inline]/[Footprint], and {!Utils.User_error} on [Materialize] + [Require_virtual]. *)
+module Request_map : sig
+  type node
+  type t [@@deriving sexp_of]
+
+  val empty : t
+  val is_empty : t -> bool
+  val equal : t -> t -> bool
+  val find : t -> node -> node_requests option
+  val add : t -> node -> request -> t
+  val of_list : (node * request) list -> t
+  val merge : t -> t -> t
+  val to_list : t -> (node * request) list
+  val filter : t -> f:(node -> request -> bool) -> t
+  val nodes : t -> t_set
+  val fold : t -> init:'acc -> f:(key:node -> data:node_requests -> 'acc -> 'acc) -> 'acc
+end
+with type node := t
+
 (** {2 Per-context placement resolution}
 
     The context-scoped side of the memory-mode split (docs/design/context-scoped-memory-modes.md):
@@ -593,7 +646,31 @@ module Placements : sig
 
   val start : sealed -> open_
   (** The placement the lineage's next compile starts from: every decision inherited, hence final,
-      and the constraints {!seal} left undecided still open. *)
+      the constraints {!seal} left undecided still open, and any undecided soft preferences
+      preserved. *)
+
+  val start_with :
+    sealed ->
+    ?requests:(node * request) list ->
+    ?seed_proposals:(node * seed_proposal * provenance) list ->
+    unit ->
+    (open_, refusal) Result.t
+  (** {!start} followed by {!apply_requests}. *)
+
+  val apply_requests :
+    open_ ->
+    ?requests:(node * request) list ->
+    ?seed_proposals:(node * seed_proposal * provenance) list ->
+    unit ->
+    (open_, refusal) Result.t
+  (** Applies per-compile requests and test-only scratch seed proposals onto an open placement.
+      Duplicates are idempotent; [Inline]/[Footprint] is exclusive (later wins); [Materialize] with
+      [Require_virtual] on one node raises {!Utils.User_error}. Incompatible inherited decisions or
+      [Observe] on a [Local] node return [Error refusal]. *)
+
+  val set_soft_preference : open_ -> node -> soft_preference -> open_
+  (** Records an exclusive [Inline]/[Footprint] preference on an open placement (used by the
+      [Context.decide_inline]/[decide_footprint] adapters). *)
 
   val empty : open_
   (** [start empty_sealed]: a root lineage, with nothing decided. *)
@@ -618,11 +695,15 @@ module Placements : sig
       ({!Already_sealed}) and current [Virtual] or fixed [Virtual] intent
       ({!Incompatible_constraint}). *)
 
-  val seal : open_ -> nodes:t_set -> provenance:provenance -> sealed
+  val seal : open_ -> nodes:t_set -> writers:t_set -> provenance:provenance -> sealed
   (** Pure total resolution of {!open_} into {!sealed}, preserving every inherited decision
       (including nodes outside [nodes]) and resolving every proposal in {!open_} and every node in
       [nodes] through the single internal default policy using [provenance] as the defaulting
       refinement tag. A node placed by its declaration alone gets a decision like any other.
+
+      [writers] is the set of nodes written by this compile: an [Observe] request in {!open_} is
+      published into {!sealed}'s explicit observation set only for nodes in [writers], so a
+      read-only or empty compile cannot retroactively authorize an unobserved computed node.
 
       A [Never_virtual] constraint on a node outside [nodes] with no concrete placement is not
       resolved: {!decided} answers [None] for it, and {!start} reinstates the constraint. Compiling
@@ -645,6 +726,33 @@ module Placements : sig
 
   val decided_exn : sealed -> node -> decision
   (** Raises [Invalid_argument] naming the node when [node] has no entry in {!sealed}. *)
+
+  val is_observed : sealed -> node -> bool
+  (** Whether [node] has an explicit producing-compile [Observe] grant in {!sealed} (excludes legacy
+      {!is_observable}). *)
+
+  val is_observed_lineage : open_ -> node -> bool
+  (** Whether [node] is explicitly observed in {!open_}'s inherited sealed lineage. *)
+
+  val is_observed_open : open_ -> node -> bool
+  (** Whether [node] is explicitly observed in {!open_}'s inherited lineage or current requests. *)
+
+  val is_effective_observable_open : open_ -> node -> bool
+  (** Compiler-side observability protection during migration: {!is_observed_open} or legacy
+      {!is_observable}. Independent of [strict_observation_requests]. *)
+
+  val is_effective_observable_sealed : sealed -> node -> bool
+  (** Compiler-side observability protection on {!sealed}: {!is_observed} or legacy
+      {!is_observable}. Independent of [strict_observation_requests]. *)
+
+  val is_inline_preferred : open_ -> node -> bool
+  val is_footprint_preferred : open_ -> node -> bool
+  val is_require_virtual : open_ -> node -> bool
+  val is_materialize_requested : open_ -> node -> bool
+  val is_observed_requested : open_ -> node -> bool
+  val seed_proposal_of : open_ -> node -> (seed_proposal * provenance) option
+  val seed_proposals : open_ -> (node * (seed_proposal * provenance)) list
+  val request_map : open_ -> Request_map.t
 
   val propose_alias :
     open_ ->

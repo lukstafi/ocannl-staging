@@ -626,11 +626,38 @@ let with_placements (o : _ optimized_over) placements =
   { o with optimize_ctx = { o.optimize_ctx with placements } }
 
 let store_nodes (o : _ optimized_over) = Set.of_list (module Tnode) (Map.keys o.traced_store)
+
+let written_nodes_of_code (c : t) : Tn.t_set =
+  let open Access_fold in
+  let acc = ref (Set.empty (module Tn)) in
+  let statement _ () stmt =
+    (match classify_statement stmt with
+    | Zero_write tn | Indexed_write (tn, _) | Dynamic_write tn -> acc := Set.add !acc tn
+    | Cooperative_write { d; a = _; b = _ } -> acc := Set.add !acc d
+    | Benign | Structural | Local_write | Local_decl | Guard | Scan | Sync_effect | Opaque_effect ->
+        ());
+    Continue ()
+  in
+  fold ~policy:structural ~hooks:{ (hooks ()) with statement } ~init:() c;
+  !acc
+
+let routine_written_nodes (o : _ optimized_over) : Tn.t_set =
+  let from_store =
+    Map.fold o.traced_store
+      ~init:(Set.empty (module Tn))
+      ~f:(fun ~key:tn ~data:ta acc ->
+        if ta.has_assignment || ta.zeroed_out then Set.add acc tn else acc)
+  in
+  Set.union_list
+    (module Tn)
+    [ from_store; written_nodes_of_code o.source; written_nodes_of_code o.llc ]
+
 let settled_by = Tnode.Site "1000:routine-settlement"
 
 let seal (o : optimized) : sealed_routine =
   with_placements o
-    (Tnode.Placements.seal o.optimize_ctx.placements ~nodes:(store_nodes o) ~provenance:settled_by)
+    (Tnode.Placements.seal o.optimize_ctx.placements ~nodes:(store_nodes o)
+       ~writers:(routine_written_nodes o) ~provenance:settled_by)
 
 let reopen (o : sealed_routine) : optimized =
   with_placements o (Tnode.Placements.start o.optimize_ctx.placements)
@@ -722,7 +749,22 @@ module Scheduled = struct
 
   let seal ~(lowered : optimized) (s : open_) =
     let nodes = Set.union (store_nodes lowered) (Set.of_list (module Tn) (Map.keys s.registry)) in
-    let placements = Tn.Placements.seal s.state.placements ~nodes ~provenance:settled_by in
+    let registry_writers =
+      Map.fold s.registry
+        ~init:(Set.empty (module Tn))
+        ~f:(fun ~key:tn ~data:ta acc ->
+          if ta.has_assignment || ta.zeroed_out then Set.add acc tn else acc)
+    in
+    let kernel_writers =
+      List.concat_map (kernels s) ~f:(fun k ->
+          [ written_nodes_of_code k.source; written_nodes_of_code k.llc ])
+    in
+    let writers =
+      Set.union_list
+        (module Tn)
+        (routine_written_nodes lowered :: registry_writers :: kernel_writers)
+    in
+    let placements = Tn.Placements.seal s.state.placements ~nodes ~writers ~provenance:settled_by in
     let state = { s.state with placements } in
     ( { lowered with optimize_ctx = state },
       { s with state },

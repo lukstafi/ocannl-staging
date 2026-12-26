@@ -95,7 +95,7 @@ let () =
   let sealed_staged =
     Tn.Placements.seal
       (Context.placements (fst first))
-      ~nodes:dom_staged_post ~provenance:(Tn.Site "99:test-setup")
+      ~nodes:dom_staged_post ~writers:dom_staged_post ~provenance:(Tn.Site "99:test-setup")
   in
   let discarded = Tn.Placements.start sealed_staged in
   let _ = Tn.Placements.propose discarded acc Tn.Virtual (Tn.Site "99:test-setup") in
