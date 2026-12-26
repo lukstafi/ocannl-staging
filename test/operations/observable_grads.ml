@@ -126,8 +126,52 @@ let saliency () =
     [| 24.; 30. |]
     ~tol:(fun _ -> 1e-6)
 
+let strict_grads_and_zero_first () =
+  printf "=== 5. Strict observation on virtual grads, inert param backprop, and zero-first ===\n";
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      (* 5a. Raw split grad_update: virtual gradient reads back cleanly under strict mode, and the
+         parameter's inert Noop backprop neither drops Observe nor introduces extra Noop nodes. *)
+      Tensor.unsafe_reinitialize ();
+      let ctx = Context.auto () in
+      let%op l = { sp = [ 2.; 3. ] } *. { sxin = [ 4.; 5. ] } in
+      let update = Train.grad_update l in
+      let sp = param_by_label l "sp" in
+      let ctx = Train.init_params ctx IDX.empty l in
+      let ctx, gu_routine = Context.compile ~name:"og_strict_split" ctx update IDX.empty in
+      let ctx = Context.run ctx gu_routine in
+      let g = grad_of sp in
+      Verdict.p "strict raw split: virtual param grad is Recomputable"
+        (match Context.observability ctx g with Context.Recomputable -> true | _ -> false);
+      Verdict.p_close "strict raw split: virtual param grad reads back exact sxin"
+        (Context.get_values ctx g) [| 4.; 5. |] ~tol:(fun _ -> 1e-6);
+      (* 5b. Zero-first compile order: Train.zero_params_grads compiled BEFORE Train.grad_update
+         ~accum_steps:2 succeeds without Already_sealed and authorizes strict readback of the
+         accumulated gradient. *)
+      Tensor.unsafe_reinitialize ();
+      let ctx = Context.auto () in
+      let%op lz = { zp = [ 2.; 3. ] } *. { zxin = [ 4.; 5. ] } in
+      let zp = param_by_label lz "zp" in
+      let gz = grad_of zp in
+      let zero_comp = Train.zero_params_grads lz in
+      let acc_comp = Train.grad_update ~accum_steps:2 lz in
+      let ctx = Train.init_params ctx IDX.empty lz in
+      let ctx, z_routine = Context.compile ~name:"og_zero_first" ctx zero_comp IDX.empty in
+      let ctx, a_routine = Context.compile ~name:"og_accum_second" ctx acc_comp IDX.empty in
+      let ctx = Context.run ctx z_routine in
+      let ctx = Context.run ctx a_routine in
+      Verdict.p_close "zero-first: gradient after 1 of 2 accum steps equals 0.5 * zxin"
+        (Context.get_values ctx gz) [| 2.; 2.5 |] ~tol:(fun _ -> 1e-6);
+      let ctx = Context.run ctx a_routine in
+      Verdict.p "zero-first: gradient is Stored under strict mode"
+        (match Context.observability ctx gz with Context.Stored -> true | _ -> false);
+      Verdict.p_close "zero-first: accumulated gradient after 2 steps equals zxin"
+        (Context.get_values ctx gz) [| 4.; 5. |] ~tol:(fun _ -> 1e-6))
+
 let () =
   fused ();
   split_raw ();
   split_to_routine ();
-  saliency ()
+  saliency ();
+  strict_grads_and_zero_first ()

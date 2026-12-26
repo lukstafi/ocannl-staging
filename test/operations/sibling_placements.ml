@@ -511,4 +511,105 @@ let () =
       y5_comp.Asgns.asgns
   in
   p "Y5b: lowering leaves input optimize_ctx.computations untouched and populates returned map"
-    (Map.is_empty y5_in_ctx.LL.computations && Map.mem y5_opt.LL.optimize_ctx.LL.computations y5_x)
+    (Map.is_empty y5_in_ctx.LL.computations && Map.mem y5_opt.LL.optimize_ctx.LL.computations y5_x);
+
+  (* ahrefs/ocannl#1000 Slice 9 (Y1f): comp requests, conflicts, seed proposals, source keys,
+     decide_materialized + Require_virtual control, and compute_flip_candidates exclusion. *)
+  let module SC = Ir.Schedule_cache in
+  let req_node = mk ~dims:[| n |] "y1f_req" in
+  let req_comp = Asgns.with_requests [ (req_node, Tn.Materialize) ] Asgns.empty_comp in
+  let rv_comp = Asgns.with_requests [ (req_node, Tn.Require_virtual) ] Asgns.empty_comp in
+  p "Y1f: Context.compile refuses conflicting Materialize + Require_virtual across sequenced comps"
+    (match
+       Context.compile ~name:"y1f_conflict" (Context.cpu ())
+         (Asgns.sequence [ req_comp; rv_comp ])
+         Idx.Empty
+     with
+    | _ -> false
+    | exception Utils.User_error msg ->
+        String.is_substring msg ~substring:"y1f_req"
+        && String.is_substring msg ~substring:"Materialize"
+        && String.is_substring msg ~substring:"Require_virtual");
+  let fp_ctx = Context.decide_footprint (Context.cpu ()) [ req_node ] in
+  let inl_ctx = Context.decide_inline fp_ctx [ req_node ] in
+  p "Y1f: later explicit lineage decide_inline overrides earlier decide_footprint"
+    (Tn.Placements.is_footprint_preferred (Context.placements fp_ctx) req_node
+    && Tn.Placements.is_inline_preferred (Context.placements inl_ctx) req_node
+    && not (Tn.Placements.is_footprint_preferred (Context.placements inl_ctx) req_node));
+  let open Ocannl.Operation.DSL_modules in
+  let sx = TDSL.ndarray [| 1.; 2.; 3.; 4. |] ~label:[ "y1f_sx" ] ~output_dims:[ 4 ] () in
+  let%op smid = sx + 1 in
+  let%op smid2 = sx + 2 in
+  let%op sout = (smid *. smid) + smid + (smid2 *. smid2) + smid2 in
+  let base_comp = Tensor.consume_forward_code sout in
+  let root = Context.cpu () in
+  let source_digest ~name comp =
+    let opt = Context.lowered_for_decisions ~name root comp Idx.Empty in
+    SC.canonicalize_source ~lineage:(Context.placements root) opt
+  in
+  let reqs_a =
+    [
+      (smid.Tensor.value, Tn.Observe);
+      (sout.Tensor.value, Tn.Materialize);
+      (smid.Tensor.value, Tn.Observe);
+    ]
+  in
+  let reqs_b = [ (sout.Tensor.value, Tn.Materialize); (smid.Tensor.value, Tn.Observe) ] in
+  let c_a = source_digest ~name:"y1f_dup_a" (Asgns.with_requests reqs_a base_comp) in
+  let c_b = source_digest ~name:"y1f_dup_b" (Asgns.with_requests reqs_b base_comp) in
+  p "Y1f: duplicate and reordered equivalent requests agree in canonicalize_source"
+    (SC.complete c_a && SC.complete c_b && String.equal (SC.digest c_a) (SC.digest c_b));
+  let c_no_obs =
+    source_digest ~name:"y1f_no_obs"
+      (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp)
+  in
+  p "Y1f: distinct effective observation separates canonicalize_source keys"
+    (not (String.equal (SC.digest c_a) (SC.digest c_no_obs)));
+  let seed_prov = Tn.Site "1000:test-spelling" in
+  let c_seed_local =
+    source_digest ~name:"y1f_seed_l"
+      (Asgns.For_tests.with_seed_proposals
+         [ (smid.Tensor.value, `Local, seed_prov) ]
+         (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp))
+  in
+  let c_seed_nv =
+    source_digest ~name:"y1f_seed_nv"
+      (Asgns.For_tests.with_seed_proposals
+         [ (smid.Tensor.value, `Never_virtual, seed_prov) ]
+         (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp))
+  in
+  p "Y1f: `Local and `Never_virtual seeds produce distinct canonicalize_source keys"
+    (SC.complete c_seed_local && SC.complete c_seed_nv
+    && (not (String.equal (SC.digest c_seed_local) (SC.digest c_seed_nv)))
+    && not (String.equal (SC.digest c_seed_local) (SC.digest c_no_obs)));
+  let unvisited = mk ~dims:[| n |] "y1f_unvisited_seed" in
+  let c_unvisited =
+    source_digest ~name:"y1f_seed_unvis"
+      (Asgns.For_tests.with_seed_proposals
+         [ (unvisited, `Local, seed_prov) ]
+         (Asgns.with_requests [ (sout.Tensor.value, Tn.Materialize) ] base_comp))
+  in
+  p "Y1f: an unvisited seed proposal marks canonicalize_source incomplete"
+    (not (SC.complete c_unvisited));
+  let decided_mat = Context.decide_materialized root [ smid.Tensor.value ] in
+  p "Y1f: Context.decide_materialized followed by Require_virtual request is refused at compile"
+    (match
+       Context.compile ~name:"y1f_dec_rv" decided_mat base_comp Idx.Empty
+         ~requests:[ (smid.Tensor.value, Tn.Require_virtual); (sout.Tensor.value, Tn.Materialize) ]
+     with
+    | _ -> false
+    | exception Utils.User_error _ -> true);
+  let opt_plain =
+    Context.lowered_for_decisions ~name:"y1f_flip_plain" root base_comp Idx.Empty
+      ~requests:[ (sout.Tensor.value, Tn.Materialize) ]
+  in
+  let opt_rv =
+    Context.lowered_for_decisions ~name:"y1f_flip_rv" root base_comp Idx.Empty
+      ~requests:[ (smid.Tensor.value, Tn.Require_virtual); (sout.Tensor.value, Tn.Materialize) ]
+  in
+  p_exists "Y1f: premise: smid is a flip candidate without Require_virtual"
+    opt_plain.LL.flip_candidates ~f:(fun (cand : LL.flip_candidate) ->
+      Tn.equal cand.fc_tn smid.Tensor.value);
+  p_none "Y1f: compute_flip_candidates excludes a node requested Require_virtual"
+    opt_rv.LL.flip_candidates ~f:(fun (cand : LL.flip_candidate) ->
+      Tn.equal cand.fc_tn smid.Tensor.value)

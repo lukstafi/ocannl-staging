@@ -297,4 +297,70 @@ let () =
     L.execute_with_census ~ctx:(Context.auto ()) ~name:"les_ok_empty" o ~seed:[ (x, xv) ] ~read:[]
   in
   p "an empty ~read list succeeds" (match got_empty with [] -> true | _ :: _ -> false);
+
+  (* --- Strict mode on detached Virtual buffers --- *)
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      (* Host-seeded detached Virtual buffer (seeded via Context.set_values) is authorized and
+         transfers cleanly on both same-backend and cross-backend routes. *)
+      let copy_strict dst =
+        let copied = Context.copy ~src:seeded_ctx ~dst v in
+        (Context.observability copied v, Context.get_values copied v)
+      in
+      let obs_auto, vals_auto = copy_strict (Context.auto ()) in
+      let obs_cc, vals_cc = copy_strict (Context.cpu ()) in
+      p "strict: host-seeded detached Virtual buffer transfers on active backend"
+        ((match obs_auto with Context.Stored -> true | _ -> false)
+        && Array.equal Float.equal vals_auto (L.blank n));
+      p "strict: host-seeded detached Virtual buffer transfers to cc"
+        ((match obs_cc with Context.Stored -> true | _ -> false)
+        && Array.equal Float.equal vals_cc (L.blank n)));
+  (* Unauthorized detached Virtual buffer: populate via permissive switch-off copy from an
+     unauthorized Materialize-only source into [raw_ctx] (where [v] is sealed Virtual), so the
+     source has a detached device buffer without host_authorized or is_observed_lineage. Under
+     strict mode, copying it must be refused BEFORE touching or allocating on dst! *)
+  let xu, vu, _outu, llcu = make_program ~suffix:"unauth_det" in
+  let o_u_mat =
+    with_pinned_virtualize_settings (fun () ->
+        L.optimize ~materialized:[ vu ] ~name:"les_unauth_src" llcu)
+  in
+  (* Link and run directly so [vu] is NOT prefilled via [Context.set_values] (which would
+     legitimately authorize [vu] as a host upload). *)
+  let unauth_src =
+    let ctx, r = L.link ~ctx:(Context.auto ()) ~name:"les_unauth_src" o_u_mat in
+    let ctx = Context.set_values ctx xu xv in
+    Context.run ctx r
+  in
+  let o_u_virt =
+    with_pinned_virtualize_settings (fun () -> L.optimize ~name:"les_unauth_virt" llcu)
+  in
+  let unauth_virt_ctx =
+    let ctx, r = L.link ~ctx:(Context.auto ()) ~name:"les_unauth_virt" o_u_virt in
+    let ctx = Context.set_values ctx xu xv in
+    Context.run ctx r
+  in
+  let unauth_detached = Context.copy ~src:unauth_src ~dst:unauth_virt_ctx vu in
+  p "premise: unauthorized detached Virtual buffer exists in context"
+    (Tn.Placements.known_virtual (Context.placements unauth_detached) vu
+    && Context.mem unauth_detached vu);
+  Utils.with_stated_config
+    [ ("strict_observation_requests", "true") ]
+    (fun () ->
+      let check_refused tag make_dst =
+        let dst = make_dst () in
+        let refused =
+          match Context.copy ~src:unauth_detached ~dst vu with
+          | _ -> false
+          | exception Utils.User_error msg ->
+              String.is_substring msg ~substring:"strict_observation_requests"
+        in
+        p
+          ("strict: unauthorized detached Virtual buffer copy is refused (" ^ tag
+         ^ ") before dst allocation")
+          (refused && not (Context.mem dst vu))
+      in
+      check_refused "active" Context.auto;
+      check_refused "cc" Context.cpu;
+      check_refused "multidev_cc" (fun () -> Context.cpu ~threads:2 ()));
   Stdio.eprintf "ll_test_execute_stored: backend %s (not part of the golden)\n%!" backend_name

@@ -933,7 +933,13 @@ module Request_map = struct
                    both be requested on the same node"
                   Debug_name.pp (debug_name tn)))
     in
-    { observe = a.observe || b.observe; hard; soft = Option.first_some b.soft a.soft }
+    let soft =
+      match (a.soft, b.soft) with
+      | None, s | s, None -> s
+      | Some Pref_footprint, _ | _, Some Pref_footprint -> Some Pref_footprint
+      | Some Pref_inline, Some Pref_inline -> Some Pref_inline
+    in
+    { observe = a.observe || b.observe; hard; soft }
 
   let single_of_request = function
     | Observe -> { empty_nr with observe = true }
@@ -945,6 +951,11 @@ module Request_map = struct
   let add m (tn : tn) (req : request) : t =
     let single = single_of_request req in
     Map.update m tn ~f:(function None -> single | Some prev -> merge_node tn prev single)
+
+  let set_soft m (tn : tn) (pref : soft_preference) : t =
+    Map.update m tn ~f:(function
+      | None -> { empty_nr with soft = Some pref }
+      | Some prev -> { prev with soft = Some pref })
 
   let of_list xs = List.fold xs ~init:empty ~f:(fun acc (tn, req) -> add acc tn req)
 
@@ -1151,8 +1162,7 @@ module Placements = struct
   let request_map (o : open_) = o.requests
 
   let set_soft_preference (o : open_) tn pref =
-    let req = match pref with Pref_inline -> Inline | Pref_footprint -> Footprint in
-    { o with requests = Request_map.add o.requests tn req }
+    { o with requests = Request_map.set_soft o.requests tn pref }
 
   let refuse_hypothetical ~op (o : open_) =
     if o.hypothetical then

@@ -766,6 +766,39 @@ let noop_forward_closure () =
         && (not y_dup.Tensor.shape.Shape.closed)
         && (not p_dup.Tensor.shape.Shape.closed)
         && Result.is_ok (outcome (fun () -> Tensor.rewind ck_dup)));
+      Tensor.rewind_to_last_closure ();
+      (* 10. Boundary: a discarded node appearing ONLY in placement_requests or seed_proposals is
+         refused by frontend_gate before dimension access. *)
+      let live_ok = leaf "rw_pol_live" [| 1.; 2. |] in
+      let ctx_ok = Train.forward_once ctx live_ok in
+      let ck_pol = Tensor.checkpoint ~label:"before_policy_discard" () in
+      let ghost_req = TDSL.param "rw_ghost_req" () in
+      let ghost_seed = TDSL.param "rw_ghost_seed" () in
+      Tensor.rewind ck_pol;
+      let req_comp =
+        Ir.Assignments.with_requests
+          [ (ghost_req.Tensor.value, Ir.Tnode.Observe) ]
+          (named_noop "rw_pol_req")
+      in
+      let seed_comp =
+        Ir.Assignments.For_tests.with_seed_proposals
+          [ (ghost_seed.Tensor.value, `Local, Ir.Tnode.Site "1000:test-spelling") ]
+          (named_noop "rw_pol_seed")
+      in
+      p "discarded node in placement_requests is refused by frontend_gate"
+        (refused_with
+           (fun () ->
+             ignore
+               (Context.compile ~name:"rw_pol_req_c" ctx_ok req_comp Ir.Indexing.Empty
+                 : Context.t * Context.routine))
+           ~substrings:[ discarded ]);
+      p "discarded node in seed_proposals is refused by frontend_gate"
+        (refused_with
+           (fun () ->
+             ignore
+               (Context.compile ~name:"rw_pol_seed_c" ctx_ok seed_comp Ir.Indexing.Empty
+                 : Context.t * Context.routine))
+           ~substrings:[ discarded ]);
       Tensor.rewind_to_last_closure ())
 
 let () =

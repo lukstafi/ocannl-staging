@@ -580,8 +580,9 @@ val memo_bucket : 'a Weak_table.t -> t -> create:(unit -> 'a) -> 'a
 
 type t_set = (t, comparator_witness) Set.t [@@deriving sexp_of]
 
-(** Normalized per-node request map enforcing idempotency, exclusive later-wins on
-    [Inline]/[Footprint], and {!Utils.User_error} on [Materialize] + [Require_virtual]. *)
+(** Normalized per-node request map enforcing idempotency, order-independent
+    [Footprint]-over-[Inline] resolution on simultaneous soft preferences, and {!Utils.User_error}
+    on [Materialize] + [Require_virtual]. *)
 module Request_map : sig
   type node
   type t [@@deriving sexp_of]

@@ -367,6 +367,11 @@ type t = {
           {!Ir.Backend_intf.field-release_hooks.hooks_mutex}, which {!Backends.finalize} holds while
           it drains the queue and restores a failed hook to it. *)
   initialized_nodes : Set.M(Tn).t;
+  host_authorized : Set.M(Tn).t;
+      (** Nodes authorized for host reads and non-merge [Context.copy] in this context via explicit
+          host uploads ([from_host]/[set_values]/[set_value]) or an authorized [Context.copy]
+          transfer. Preserved by [derive]; kept outside [Tnode.Placements] so uploads and copies
+          never perturb compile-time placement decisions or [same_lineage_state]. *)
   frontier : (compile_frontier[@sexp.opaque]);
   ledger : (execution_ledger[@sexp.opaque]);
 }
@@ -574,6 +579,7 @@ let create_from_backend ~ordinal backend =
     user_release_hooks = ref [];
     ordinal;
     initialized_nodes = Set.empty (module Tn);
+    host_authorized = Set.empty (module Tn);
     frontier = empty_frontier;
     ledger;
   }
@@ -2353,6 +2359,7 @@ type observability =
   | Launch_bound of Tn.t list * Idx.symbol list
   | Slice_view of Tn.t
   | Not_computed
+  | Not_observed
 
 let aliased ctx (tn : Tn.t) =
   Backends.query ctx.wrapped { q = (fun _ c -> Backends.buffer_aliased c.BI.ctx_buffers tn) }
@@ -2457,36 +2464,59 @@ let slice_alias ctx tn =
   check_node_valid tn;
   Tn.Placements.alias_of_open (placements ctx) tn
 
+let strict_observation_requests () = Utils.registered_flag ~arg_name:"strict_observation_requests"
+
+let copy_source_authorized src (tn : Tn.t) : bool =
+  let intrinsic =
+    match Tn.kind tn with
+    | Tn.Parameter | Tn.Host_data _ | Tn.Literal_constant _
+    | Tn.Minted { role = Tn.Minted_packed_constant; _ } ->
+        true
+    | Tn.Computed
+    | Tn.Minted
+        { role = Tn.Minted_virtual | Tn.Minted_local | Tn.Minted_scratch | Tn.Minted_device; _ } ->
+        false
+  in
+  intrinsic || Set.mem src.host_authorized tn
+  || Tn.Placements.is_observed_lineage (placements src) tn
+
 let observability ctx (tn : Tn.t) : observability =
   check_live ~fn:"observability" ctx;
   check_node_valid tn;
-  (* A copying slice with a buffer follows the usual storage and liveness checks. *)
-  match Tn.slice_of tn with
-  | Some (parent, _)
-    when Option.is_some (Tn.Placements.alias_of_open (placements ctx) tn) || not (mem ctx tn) ->
-      Slice_view parent
-  | Some _ | None -> (
-      let replay () =
-        match walk_virtual ctx tn with
-        | W_ok -> Recomputable
-        | W_local path -> Unobservable_local path
-        | W_aliased path -> Unobservable_aliased path
-        | W_merge path -> Unobservable_merge path
-        | W_launch (path, syms) -> Launch_bound (path, syms)
-        | W_missing leaves -> Needs_context (Set.to_list leaves)
-      in
-      match Tn.Placements.get (placements ctx) tn with
-      | Some (Tn.Local, _) -> Unobservable_local [ tn ]
-      | Some (Tn.Virtual, _) when has_authoritative_host_init tn -> Host_init
-      | Some (Tn.Virtual, _) ->
-          (* A host upload can allocate a buffer that the virtual producer never writes. *)
-          if inherits_computation ctx tn then replay () else Not_computed
-      | _ when aliased ctx tn -> Unobservable_aliased [ tn ]
-      | _ when mem ctx tn -> Stored
-      | _ when Ir.Host_inits.mem tn -> Host_init
-      | Some (Tn.Effectively_constant, _) when inherits_computation ctx tn -> replay ()
-      | Some (Tn.On_device, _) -> Needs_context [ tn ]
-      | Some ((Tn.Effectively_constant | Tn.Never_virtual), _) | None -> Not_computed)
+  let raw_observability () =
+    (* A copying slice with a buffer follows the usual storage and liveness checks. *)
+    match Tn.slice_of tn with
+    | Some (parent, _)
+      when Option.is_some (Tn.Placements.alias_of_open (placements ctx) tn) || not (mem ctx tn) ->
+        Slice_view parent
+    | Some _ | None -> (
+        let replay () =
+          match walk_virtual ctx tn with
+          | W_ok -> Recomputable
+          | W_local path -> Unobservable_local path
+          | W_aliased path -> Unobservable_aliased path
+          | W_merge path -> Unobservable_merge path
+          | W_launch (path, syms) -> Launch_bound (path, syms)
+          | W_missing leaves -> Needs_context (Set.to_list leaves)
+        in
+        match Tn.Placements.get (placements ctx) tn with
+        | Some (Tn.Local, _) -> Unobservable_local [ tn ]
+        | Some (Tn.Virtual, _) when has_authoritative_host_init tn -> Host_init
+        | Some (Tn.Virtual, _) ->
+            (* A host upload can allocate a buffer that the virtual producer never writes. *)
+            if inherits_computation ctx tn then replay () else Not_computed
+        | _ when aliased ctx tn -> Unobservable_aliased [ tn ]
+        | _ when mem ctx tn -> Stored
+        | _ when Ir.Host_inits.mem tn -> Host_init
+        | Some (Tn.Effectively_constant, _) when inherits_computation ctx tn -> replay ()
+        | Some (Tn.On_device, _) -> Needs_context [ tn ]
+        | Some ((Tn.Effectively_constant | Tn.Never_virtual), _) | None -> Not_computed)
+  in
+  match raw_observability () with
+  | (Stored | Recomputable) as obs ->
+      if strict_observation_requests () && not (copy_source_authorized ctx tn) then Not_observed
+      else obs
+  | other -> other
 
 let path_to_string path =
   String.concat ~sep:" -> "
@@ -2522,6 +2552,7 @@ let observability_tag = function
   | Slice_view parent ->
       Some (Stdlib.Format.asprintf "<slice-view: read %a>" Tn.Debug_name.pp (Tn.debug_name parent))
   | Not_computed -> Some "<not-computed>"
+  | Not_observed -> Some "<not-observed>"
 
 let explain_observability ctx (tn : Tn.t) (obs : observability) : string option =
   let name = Stdlib.Format.asprintf "%a" Tn.Debug_name.pp (Tn.debug_name tn) in
@@ -2607,6 +2638,14 @@ let explain_observability ctx (tn : Tn.t) (obs : observability) : string option 
             stored by any routine of this context's compilation lineage: compile (and run) a \
             routine computing it into this context first"
            name)
+  | Not_observed ->
+      Some
+        (Printf.sprintf
+           "node %s was not requested as observable in its producing compile \
+            (strict_observation_requests=true): attach (%s, Tnode.Observe) to the producing \
+            computation (or pass ~requests:[(%s, Tnode.Observe)] to Context.compile), or copy from \
+            an authorized source"
+           name name name)
 
 (* A deep copy of a host [Ndarray] (same precision, dims, and layout). Used so reads of shared
    initialization buffers hand the caller a private buffer it may mutate. *)
@@ -3063,7 +3102,7 @@ let to_host ctx (tn : Tn.t) : Nd.t =
            (Tn.debug_name tn)
            (Option.value_exn ~here:[%here] (explain_observability ctx tn obs)))
   | Unobservable_local _ | Unobservable_aliased _ | Unobservable_merge _ | Launch_bound _
-  | Slice_view _ ->
+  | Slice_view _ | Not_observed ->
       refuse (Option.value_exn ~here:[%here] (explain_observability ctx tn obs))
 
 (** {!to_host} over several nodes, all [Recomputable] ones through one shared throwaway routine
@@ -3206,9 +3245,12 @@ let check_copy_lasts ~src ~dst (tn : Tn.t) =
                    parameter."
                   Tn.Debug_name.pp (Tn.debug_name tn) name id reason))
 
+let grant_host_authorized ~authorized ctx (tn : Tn.t) : t =
+  if authorized then { ctx with host_authorized = Set.add ctx.host_authorized tn } else ctx
+
 (** Uploads the host buffer [nd] into [tn]'s device buffer, allocating it if needed, and returns a
     context in which [tn] is marked initialized (so a subsequent {!run} reading [tn] succeeds). *)
-let upload ?persist ctx (tn : Tn.t) (nd : Nd.t) : t =
+let upload ?persist ?(authorize = true) ctx (tn : Tn.t) (nd : Nd.t) : t =
   check_live ~fn:"from_host" ctx;
   check_node_valid tn;
   check_not_poisoned ctx;
@@ -3252,7 +3294,8 @@ let upload ?persist ctx (tn : Tn.t) (nd : Nd.t) : t =
             (c, ()));
       }
   in
-  record_external_writes ?persist (derive ctx wrapped) (Set.singleton (module Tn) tn)
+  let ctx = record_external_writes ?persist (derive ctx wrapped) (Set.singleton (module Tn) tn) in
+  grant_host_authorized ~authorized:authorize ctx tn
 
 let from_host ctx (tn : Tn.t) (nd : Nd.t) : t =
   check_live ~fn:"from_host" ctx;
@@ -3355,10 +3398,21 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
   check_node_valid tn;
   check_not_poisoned src;
   check_not_poisoned dst;
+  let authorized = copy_source_authorized src tn in
   (* gh-ocannl-2022: before [pair_contexts] and any transfer construction, which may allocate. A
      merge-buffer fill writes the transient slab, not the node. *)
   (match into_merge_buffer with
   | BI.No ->
+      if strict_observation_requests () && not authorized then
+        raise
+        @@ Utils.User_error
+             (Stdlib.Format.asprintf
+                "Context.copy: source node %a was not authorized for host or cross-context copy \
+                 (strict_observation_requests=true): attach (%a, Tnode.Observe) to its producing \
+                 compile, upload it via Context.from_host/set_values, or copy from an authorized \
+                 source (backend %s)"
+                Tn.Debug_name.pp (Tn.debug_name tn) Tn.Debug_name.pp (Tn.debug_name tn)
+                (backend_name src));
       check_copy_lasts ~src ~dst tn;
       check_slice_buffer ~fn:"copy" (placements dst) tn
   | BI.Copy -> ());
@@ -3367,7 +3421,7 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
      raises where the fallback would engage. *)
   let host_roundtrip ?(read = to_host) what =
     match into_merge_buffer with
-    | BI.No -> upload dst tn (read src tn)
+    | BI.No -> upload ~authorize:authorized dst tn (read src tn)
     | BI.Copy ->
         raise
         @@ Utils.User_error
@@ -3391,16 +3445,21 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
         Ir.Task.run r.BI.schedule;
         let dst = derive dst (rewrap r.BI.context) in
         match into_merge_buffer with
-        | BI.No -> record_external_writes dst (Set.singleton (module Tn) tn)
+        | BI.No ->
+            let dst = record_external_writes dst (Set.singleton (module Tn) tn) in
+            grant_host_authorized ~authorized dst tn
         | BI.Copy -> record_merge_transfer dst tn ~name:r.BI.name)
     | None ->
         if not (Map.mem sctx.BI.ctx_buffers tn) then
           host_roundtrip "the node is absent from the source context"
         else if not (Map.mem dctx.BI.ctx_buffers tn) then
           (* Present in [src], absent in [dst]: allocate in [dst] and schedule the copy. *)
-          record_external_writes
-            (derive dst (rewrap (Backend.init_from_device tn ~dst:dctx ~src:sctx)))
-            (Set.singleton (module Tn) tn)
+          let dst =
+            record_external_writes
+              (derive dst (rewrap (Backend.init_from_device tn ~dst:dctx ~src:sctx)))
+              (Set.singleton (module Tn) tn)
+          in
+          grant_host_authorized ~authorized dst tn
         else (
           (* The source and destination buffers are physically the same: nothing to transfer. Two
              independently rooted contexts can share it (a device-wide host literal, gh-ocannl-1654)
@@ -3424,7 +3483,8 @@ let copy ?(into_merge_buffer = BI.No) ~src ~dst tn =
                   ~f:(fun token ->
                     dst.ledger.observed_tokens <-
                       Map.set dst.ledger.observed_tokens ~key ~data:token));
-          mark_initialized dst (Set.singleton (module Tn) tn))
+          let dst = mark_initialized dst (Set.singleton (module Tn) tn) in
+          grant_host_authorized ~authorized dst tn)
   in
   match Backends.pair_contexts src.wrapped dst.wrapped with
   | Backends.Same_backend (impl, s, d) -> same impl s d

@@ -171,6 +171,7 @@ non-discard use; `unimplemented` must therefore be visible to callers as an unde
   lib/train.ml:forward_once ?max_candidates -- implemented
   lib/train.ml:forward_once ?output_cd_file -- implemented
   lib/train.ml:forward_once ?reinit_all -- implemented
+  lib/train.ml:forward_once ?requests -- implemented
   lib/train.ml:forward_once ?skip_init -- implemented
   lib/train.ml:grad_checksum ?params -- implemented
   lib/train.ml:grad_l2_norm ?grad_unscale -- implemented
@@ -182,6 +183,7 @@ non-discard use; `unimplemented` must therefore be visible to callers as an unde
   lib/train.ml:grad_update ?setup_for_parallel -- implemented
   lib/train.ml:init_params ?reinit_all -- implemented
   lib/train.ml:loss_accumulator ?label -- implemented
+  lib/train.ml:materialize_non_literals ?comp -- implemented
   lib/train.ml:printf ?here -- implemented
   lib/train.ml:printf ?style -- implemented
   lib/train.ml:printf ?with_code -- implemented
@@ -198,6 +200,7 @@ non-discard use; `unimplemented` must therefore be visible to callers as an unde
   lib/train.ml:run_once ?max_candidates -- implemented
   lib/train.ml:run_once ?output_cd_file -- implemented
   lib/train.ml:run_once ?reinit_all -- implemented
+  lib/train.ml:run_once ?requests -- implemented
   lib/train.ml:run_once ?skip_init -- implemented
   lib/train.ml:scheduled_learning_rate ?label -- implemented
   lib/train.ml:sgd_one ?grad_scale -- implemented
@@ -217,6 +220,7 @@ non-discard use; `unimplemented` must therefore be visible to callers as an unde
   lib/train.ml:to_routine ?budget_report -- implemented
   lib/train.ml:to_routine ?max_candidates -- implemented
   lib/train.ml:to_routine ?output_cd_file -- implemented
+  lib/train.ml:to_routine ?requests -- implemented
   lib/train.ml:update_once ?bindings -- implemented
   lib/train.ml:update_once ?budget -- implemented
   lib/train.ml:update_once ?budget_report -- implemented
@@ -224,6 +228,7 @@ non-discard use; `unimplemented` must therefore be visible to callers as an unde
   lib/train.ml:update_once ?max_candidates -- implemented
   lib/train.ml:update_once ?output_cd_file -- implemented
   lib/train.ml:update_once ?reinit_all -- implemented
+  lib/train.ml:update_once ?requests -- implemented
   lib/train.ml:update_once ?skip_init -- implemented
   lib/train.ml:zero_params_grads ?params -- implemented
 

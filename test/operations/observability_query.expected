@@ -23,6 +23,27 @@ e is virtual: true
 e depends on the launch index k: true
 a slice view is read through its parent: true
 a released context is refused: true
+strict: Unobservable_local (root) keeps precedence over Not_observed: true
+strict: Unobservable_local (path) keeps precedence over Not_observed: true
+strict: Launch_bound keeps precedence over Not_observed: true
+strict: Slice_view keeps precedence over Not_observed: true
+strict: Needs_context keeps precedence over Not_observed: true
+strict: Not_computed keeps precedence over Not_observed: true
+strict: Host_init remains readable under strict mode: true
+strict: unrequested Recomputable v becomes Not_observed: true
+strict: unrequested Stored m (legacy Train.set_materialized only) becomes Not_observed: true
+strict: observability_tag for Not_observed is <not-observed>: true
+strict: explain_observability names the node and producing-compile Observe remedy: true
+strict: to_host refuses Not_observed stored node: true
+strict: to_host refuses Not_observed recomputable node: true
+strict: to_host_all refuses when any node is Not_observed: true
+[4]: *._m shape 0:4  <not-observed>
+strict: Tensor.print renders <not-observed> non-throwing: true
+strict: sibling isolation in both compile orders: true
+strict: legacy Tnode.set_observable before or after compile does not authorize reads: true
+strict: read-only compile with Observe does not retroactively authorize sy: true
+strict: empty Noop compile with Observe does not retroactively authorize sy: true
+strict_observation_requests is execution-neutral for authorized programs: true
 the replay reads self's source: true
 a sibling setter's read and launch symbol are not the replay's: true
 self's own launch symbol is free: true

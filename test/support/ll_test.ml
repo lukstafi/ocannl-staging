@@ -1060,7 +1060,7 @@ let execute_then ?ctx ?program ?bindings ?launch ?fresh_zero ~name (o : LL.optim
                  Tn.Debug_name.pp (Tn.debug_name tn) routine.Context.name)
         | Context.Unobservable_local _ | Context.Unobservable_aliased _
         | Context.Unobservable_merge _ | Context.Launch_bound _ | Context.Needs_context _
-        | Context.Slice_view _ | Context.Not_computed ->
+        | Context.Slice_view _ | Context.Not_computed | Context.Not_observed ->
             (* Every remaining observability outcome is already refused by [Context.get_values] with
                its full [User_error] diagnostic (provenance, cap advice, dependency path, launch
                index). *)

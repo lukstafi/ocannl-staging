@@ -310,4 +310,22 @@ let () =
     (not
        (same
           (SC.lineage_tag octx.LL.placements octx mid)
-          (SC.lineage_tag preferring.LL.placements preferring mid)))
+          (SC.lineage_tag preferring.LL.placements preferring mid)));
+  (* --- Pure Request_map normalization and conflict checks (Slice 9) --- *)
+  let req_node = fresh_nodes () "spd_req" in
+  p "Request_map.of_list refuses Materialize + Require_virtual naming the node"
+    (match
+       Tn.Request_map.of_list [ (req_node, Tn.Materialize); (req_node, Tn.Require_virtual) ]
+     with
+    | _ -> false
+    | exception Utils.User_error msg ->
+        String.is_substring msg ~substring:"spd_req"
+        && String.is_substring msg ~substring:"Materialize"
+        && String.is_substring msg ~substring:"Require_virtual");
+  let both_soft = Tn.Request_map.of_list [ (req_node, Tn.Inline); (req_node, Tn.Footprint) ] in
+  let both_soft_rev = Tn.Request_map.of_list [ (req_node, Tn.Footprint); (req_node, Tn.Inline) ] in
+  p "simultaneous Inline + Footprint lets Footprint win regardless of order"
+    (Tn.Request_map.equal both_soft both_soft_rev
+    && Option.equal Tn.equal_soft_preference
+         (Option.bind (Tn.Request_map.find both_soft req_node) ~f:(fun r -> r.soft))
+         (Some Tn.Pref_footprint))

@@ -599,3 +599,58 @@ let () =
         | exception Utils.User_error msg ->
             eprintf "%s: %s\n%!" name msg;
             false))
+
+(* --- Strict mode + buffer_aliasing=true: Unobservable_aliased precedence over Not_observed, and
+   comp-level Observe disabling aliasing and authorizing strict readback --- *)
+let () =
+  Utils.with_stated_config
+    [ ("buffer_aliasing", "true"); ("strict_observation_requests", "true") ]
+    (fun () ->
+      let width = 8192 in
+      let make_chain ~name ~observe_early =
+        let x =
+          TDSL.ndarray
+            (Array.init width ~f:(fun i -> Float.of_int (i + 1)))
+            ~label:[ name ^ "_x" ]
+            ~output_dims:[ width ] ()
+        in
+        let%op early = x + 1 in
+        let%op mid = early + 2 in
+        let%op late = mid + 3 in
+        let%op out = late + 4 in
+        let comp = Tensor.consume_forward_code out in
+        let requests =
+          [
+            (early.value, Tn.Materialize);
+            (mid.value, Tn.Materialize);
+            (late.value, Tn.Materialize);
+            (out.value, Tn.Materialize);
+            (out.value, Tn.Observe);
+          ]
+          @ if observe_early then [ (early.value, Tn.Observe) ] else []
+        in
+        let ctx, routine = Context.compile ~name (Context.auto ()) comp IDX.empty ~requests in
+        let ctx = Context.run ctx routine in
+        (ctx, early, out)
+      in
+      let ctx_unobs, early_unobs, out_unobs =
+        make_chain ~name:"ba_strict_unobs" ~observe_early:false
+      in
+      let ctx_obs, early_obs, out_obs = make_chain ~name:"ba_strict_obs" ~observe_early:true in
+      p
+        "strict+aliasing: Materialize-only aliased early reports Unobservable_aliased, not \
+         Not_observed"
+        (match Context.observability ctx_unobs early_unobs.value with
+        | Context.Unobservable_aliased [ v ] -> Tn.equal v early_unobs.value
+        | _ -> false);
+      p "strict+aliasing: Observe on early disables aliasing and authorizes strict Stored readback"
+        ((match Context.observability ctx_obs early_obs.value with
+           | Context.Stored -> true
+           | _ -> false)
+        && Array.equal Float.equal
+             (Context.get_values ctx_obs early_obs.value)
+             (Array.init width ~f:(fun i -> Float.of_int (i + 2))));
+      p "strict+aliasing: both arms produce exact output"
+        (let want = Array.init width ~f:(fun i -> Float.of_int (i + 11)) in
+         Array.equal Float.equal (Context.get_values ctx_unobs out_unobs.value) want
+         && Array.equal Float.equal (Context.get_values ctx_obs out_obs.value) want))

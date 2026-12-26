@@ -426,6 +426,12 @@ type observability =
       (** No readable buffer or host initialization data, and no computation stored by any routine
           of this context's lineage (e.g. the context does not descend from the compile that
           computes it). *)
+  | Not_observed
+      (** Under [strict_observation_requests=true], a computed node that would otherwise be
+          {!Stored} or {!Recomputable} but lacks explicit observation authorization (neither an
+          intrinsic kind, nor a host upload / authorized copy into this context, nor a
+          {!Ir.Tnode.Observe} request on its producing compile). Evaluated strictly after all
+          structural and availability refusals. *)
 
 val slice_alias : t -> Ir.Tnode.t -> (Ir.Tnode.t * Ir.Indexing.static_symbol) option
 (** The parent and batch index of a confirmed view in this lineage. Checks node validity without

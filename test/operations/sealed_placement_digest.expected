@@ -32,3 +32,5 @@ a node outside the store is digested as the seal would place it: true
 the lineage tag tells a cap's constraint from another's: true
 the lineage tag moves with the threshold that decides an undecided node: true
 the lineage tag keeps the inline preference: true
+Request_map.of_list refuses Materialize + Require_virtual naming the node: true
+simultaneous Inline + Footprint lets Footprint win regardless of order: true

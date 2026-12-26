@@ -52,3 +52,12 @@ Y1c: (premise) a slice view and its parent are both decided On_device: true
 Y1c: the parent owns a context buffer and a view never does, decided or not: true
 Y1b: inherited scratch remains pinned in every kernel: true
 Y5b: lowering leaves input optimize_ctx.computations untouched and populates returned map: true
+Y1f: Context.compile refuses conflicting Materialize + Require_virtual across sequenced comps: true
+Y1f: later explicit lineage decide_inline overrides earlier decide_footprint: true
+Y1f: duplicate and reordered equivalent requests agree in canonicalize_source: true
+Y1f: distinct effective observation separates canonicalize_source keys: true
+Y1f: `Local and `Never_virtual seeds produce distinct canonicalize_source keys: true
+Y1f: an unvisited seed proposal marks canonicalize_source incomplete: true
+Y1f: Context.decide_materialized followed by Require_virtual request is refused at compile: true
+Y1f: premise: smid is a flip candidate without Require_virtual: true
+Y1f: compute_flip_candidates excludes a node requested Require_virtual: true
