@@ -97,7 +97,6 @@ let () =
         let dy = NTDSL.ndarray (cyc (k * no) 7 0.25) ~label:[ "rs_dy" ] ~output_dims:[ k; no ] () in
         let x = NTDSL.ndarray (cyc (k * ni) 5 0.125) ~label:[ "rs_x" ] ~output_dims:[ k; ni ] () in
         let%op dw = dy +* "ko; ki => oi" x in
-        Train.set_materialized dw.Tensor.value;
         (Printf.sprintf "rs_wgrad_b%d" nb, Train.forward dw)
     | "fp8mm" ->
         let m, n, k =
@@ -121,7 +120,6 @@ let () =
         let w = NTDSL.init ~l:"rs_wqkv" ~prec:Ir.Ops.single ~o:[ nh; ne ] ~i:[ nk ] ~f:cell () in
         let x = NTDSL.init ~l:"rs_xqkv" ~prec:Ir.Ops.single ~b:[ nb; ns ] ~o:[ nk ] ~f:cell () in
         let%op d = w * x in
-        Train.set_materialized d.Tensor.value;
         (Printf.sprintf "rs_qkv_b%d" nb, Train.forward d)
     | "outproj" ->
         let nb, ns, nj, nh, ne =
@@ -134,7 +132,6 @@ let () =
           NTDSL.init ~l:"rs_xout" ~prec:Ir.Ops.single ~b:[ nb; ns ] ~o:[ nh; ne ] ~f:cell ()
         in
         let%op d = w * x in
-        Train.set_materialized d.Tensor.value;
         (Printf.sprintf "rs_outproj_b%d" nb, Train.forward d)
     | other -> failwith ("BENCH_SITE must be wgrad, fp8mm, qkv or outproj, got " ^ other)
   in

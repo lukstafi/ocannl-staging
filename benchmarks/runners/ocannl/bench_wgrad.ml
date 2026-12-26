@@ -81,8 +81,9 @@ let () =
   let%op y = w * x in
   let%op loss = (y *. dy) ++ "... => 0" in
   let wgrad = (Option.value_exn ~here:[%here] w.Tensor.diff).Tensor.grad in
-  Train.set_materialized wgrad;
-  let comp = Train.grad_update loss in
+  let comp =
+    Ir.Assignments.with_requests [ (wgrad, Ir.Tnode.Materialize) ] (Train.grad_update loss)
+  in
   let ctx = Context.auto () in
   (* The lowered loop order of the [w.grad] accumulation nest: the point of the workload is that it
      is backprop's, contraction loops outermost. *)

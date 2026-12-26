@@ -41,14 +41,13 @@ let set_materialized (a : Tn.t) = Tn.update_memory_mode a On_device (Site "28:se
 
 let forward t =
   let fwd = Tensor.consume_forward_code t in
-  set_materialized t.Tensor.value;
   let comment = Stdlib.Format.asprintf "%a fwd" Tn.pp_label_name t.value in
-  { fwd with asgns = Asgns.Block_comment (comment, fwd.asgns) }
+  Asgns.with_requests
+    [ (t.Tensor.value, Tn.Materialize); (t.Tensor.value, Tn.Observe) ]
+    { fwd with asgns = Asgns.Block_comment (comment, fwd.asgns) }
 
 let loss_accumulator ?(label = "loss_accum") () =
-  let t = NTDSL.init ~mutable_:true ~l:label ~prec:Ir.Ops.single ~o:[ 1 ] ~f:(fun _ -> 0.) () in
-  set_materialized t.Tensor.value;
-  t
+  NTDSL.init ~mutable_:true ~l:label ~prec:Ir.Ops.single ~o:[ 1 ] ~f:(fun _ -> 0.) ()
 
 let trainable_params loss =
   match loss.Tensor.diff with
@@ -167,18 +166,17 @@ let filter_out_grad_zeroing ~grads (comp : Asgns.comp) =
 let grad_update ?(setup_for_parallel = false) ?accum_steps ?accum_loss ?loss_scale loss =
   Option.iter accum_steps ~f:(fun k ->
       if k <= 0 then invalid_arg "Train.grad_update: accum_steps must be positive");
-  set_materialized loss.Tensor.value;
-  (* Training loops read the loss from the host; declare the intent so the liveness memory planner
-     (config [buffer_aliasing], gh-ocannl-489) never aliases the loss buffer -- like param
-     gradients' observation intent declared in [Tensor.param]. *)
-  Tn.set_observable loss.Tensor.value;
-  if setup_for_parallel || Option.is_some accum_steps then
-    (* Only the leaf gradients the backprop writes ([trained_leaves]): a frozen parameter's gradient
-       is never written, so declaring it materialized would demand a buffer nothing computes
-       (gh-ocannl-673). Accumulated gradients must persist across runs, which observation intent
-       alone does not promise (it leaves [Virtual] open). *)
-    Set.iter (trained_leaves loss) ~f:(fun p ->
-        set_materialized (Option.value_exn ~here:[%here] p.diff).grad);
+  let requests =
+    let loss_reqs = [ (loss.Tensor.value, Tn.Materialize); (loss.Tensor.value, Tn.Observe) ] in
+    if setup_for_parallel || Option.is_some accum_steps then
+      (* Only the leaf gradients the backprop writes ([trained_leaves]): a frozen parameter's
+         gradient is never written, so declaring it materialized would demand a buffer nothing
+         computes (gh-ocannl-673). Accumulated gradients must persist across runs, which observation
+         intent alone does not promise (it leaves [Virtual] open). *)
+      Set.fold (trained_leaves loss) ~init:loss_reqs ~f:(fun acc p ->
+          ((Option.value_exn ~here:[%here] p.diff).grad, Tn.Materialize) :: acc)
+    else loss_reqs
+  in
   let zero_grads =
     match loss.Tensor.diff with
     | None ->
@@ -220,6 +218,7 @@ let grad_update ?(setup_for_parallel = false) ?accum_steps ?accum_loss ?loss_sca
             | None, None -> loss.grad =: 1);
             loss.backprop))]
   in
+  let comp = Asgns.with_requests requests comp in
   match accum_steps with
   | None -> comp
   | Some k ->
@@ -239,7 +238,10 @@ let zero_params_grads ?params loss =
   let one_param p =
     match p.Tensor.diff with
     | None -> raise @@ Tensor.Session_error ("Train.zero_params_grads: not differentiable", Some p)
-    | Some diff -> diff.zero_grads
+    | Some diff ->
+        (* A standalone reset routine is compiled before accumulation micro-steps; materialize the
+           leaf gradient buffers it zeroes so cleanup does not drop their [Zero_out] statements. *)
+        Asgns.with_requests [ (diff.grad, Tn.Materialize) ] diff.zero_grads
   in
   let comp =
     Set.to_list
@@ -256,7 +258,6 @@ let zero_params_grads ?params loss =
 let reduce_param_grads ~fn_name ~label ?params ~term ~finish loss =
   let params = stepped_params_for ~fn_name ?params loss in
   let acc = loss_accumulator ~label () in
-  Tn.set_observable acc.Tensor.value;
   (* Settle shape inference for the parameters first: the total-reduce einsum of [term] unifies each
      parameter's rows with the spec's row variables, and a parameter row still unsolved at
      settlement would then be refused the close-to-empty guess (row.ml's "You forgot to specify the
@@ -272,7 +273,11 @@ let reduce_param_grads ~fn_name ~label ?params ~term ~finish loss =
   in
   let comps = Set.to_list params |> List.map ~f:one_param in
   let reset = [%cd acc =: 0] in
-  let comp = Asgns.sequence ((reset :: comps) @ finish acc) in
+  let comp =
+    Asgns.with_requests
+      [ (acc.Tensor.value, Tn.Materialize); (acc.Tensor.value, Tn.Observe) ]
+      (Asgns.sequence ((reset :: comps) @ finish acc))
+  in
   (acc, { comp with asgns = Asgns.Block_comment (label, comp.asgns) })
 
 let grad_checksum ?params loss =
@@ -291,39 +296,49 @@ let sgd_one ~learning_rate ?(momentum = 0.0) ?(weight_decay = 0.0) ?(nesterov = 
      and an arm that only reads it name the same tensor. gh-ocannl-2027: the step is meant to last,
      whatever the options: [Context.run] refuses a later run of forward code recomputing [p] over
      it. *)
-  Asgns.persisting [ p.Tensor.value ]
-  @@ [%cd
-       ~~(p "param sgd step";
-          (match grad_unscale with
-          (* The binary form: a unary [p.grad =* unscale] would be a Pointwise_un, which does not
-             broadcast the scalar's closed rows against parameters with input axes. *)
-          | Some unscale -> p.grad =: p.grad * unscale ~logic:"."
-          | None -> Asgns.empty_comp);
-          (* Gradients can only be read as direct operands (not inside subexpressions), hence the
-             scaled read is its own statement. *)
-          (match grad_scale with
-          | Some scale ->
-              { sgd_delta } =: p.grad * scale ~logic:".";
-              sgd_delta =+ !.weight_decay *. p
-          | None -> sgd_delta =: p.grad + (!.weight_decay *. p));
-          if Float.(momentum > 0.0) then (
-            (* [=:] reading its own lhs makes the buffer read-before-write: the compiler keeps it on
-               the device, carrying its value from one step to the next (gh-ocannl-793). The first
-               step reads allocation's zero, which [zero_valid] declares correct
-               (gh-ocannl-1966). *)
+  let comp =
+    Asgns.persisting [ p.Tensor.value ]
+    @@ [%cd
+         ~~(p "param sgd step";
+            (match grad_unscale with
+            (* The binary form: a unary [p.grad =* unscale] would be a Pointwise_un, which does not
+               broadcast the scalar's closed rows against parameters with input axes. *)
+            | Some unscale -> p.grad =: p.grad * unscale ~logic:"."
+            | None -> Asgns.empty_comp);
+            (* Gradients can only be read as direct operands (not inside subexpressions), hence the
+               scaled read is its own statement. *)
+            (match grad_scale with
+            | Some scale ->
+                { sgd_delta } =: p.grad * scale ~logic:".";
+                sgd_delta =+ !.weight_decay *. p
+            | None -> sgd_delta =: p.grad + (!.weight_decay *. p));
+            if Float.(momentum > 0.0) then (
+              (* [=:] reading its own lhs makes the buffer read-before-write: the compiler keeps it
+                 on the device, carrying its value from one step to the next (gh-ocannl-793). The
+                 first step reads allocation's zero, which [zero_valid] declares correct
+                 (gh-ocannl-1966). *)
+              (match update_gate with
+              | None ->
+                  { sgd_momentum; zero_valid = true } =: (!.momentum *. sgd_momentum) + sgd_delta
+              | Some gate ->
+                  sgd_momentum =: where gate ((!.momentum *. sgd_momentum) + sgd_delta) sgd_momentum);
+              if nesterov then sgd_delta =+ !.momentum *. sgd_momentum
+              else sgd_delta =: sgd_momentum);
+            (* The final selection covers every path: without momentum it discards the possibly
+               non-finite delta; with momentum the buffer kept its old (finite) value above, and
+               this still zeroes the step so [p] is untouched. *)
             (match update_gate with
-            | None ->
-                { sgd_momentum; zero_valid = true } =: (!.momentum *. sgd_momentum) + sgd_delta
-            | Some gate ->
-                sgd_momentum =: where gate ((!.momentum *. sgd_momentum) + sgd_delta) sgd_momentum);
-            if nesterov then sgd_delta =+ !.momentum *. sgd_momentum else sgd_delta =: sgd_momentum);
-          (* The final selection covers every path: without momentum it discards the possibly
-             non-finite delta; with momentum the buffer kept its old (finite) value above, and this
-             still zeroes the step so [p] is untouched. *)
-          (match update_gate with
-          | Some gate -> sgd_delta =: where gate sgd_delta 0
-          | None -> Asgns.empty_comp);
-          p =- learning_rate * sgd_delta ~logic:".")]
+            | Some gate -> sgd_delta =: where gate sgd_delta 0
+            | None -> Asgns.empty_comp);
+            p =- learning_rate * sgd_delta ~logic:".")]
+  in
+  if Float.(momentum > 0.0) then
+    let momentum_reqs =
+      Set.to_list comp.Asgns.embedded_nodes
+      |> List.filter_map ~f:(fun tn -> Option.some_if (Tn.is_zero_valid tn) (tn, Tn.Observe))
+    in
+    Asgns.with_requests momentum_reqs comp
+  else comp
 
 (* gh-ocannl-1776: a stepped tensor whose value [loss]'s forward code re-establishes with a fetch on
    every run. A [Tensor.term_init] (or literal) leaf with at most [limit_constant_fill_size] values
@@ -443,8 +458,6 @@ let host_scalar ~l v =
       ~output_axes:[ (Row.bcast_if_1, 1) ]
       ()
   in
-  set_materialized t.Tensor.value;
-  Tn.set_observable t.Tensor.value;
   t
 
 let scheduled_learning_rate ?(label = "learning_rate") schedule =
@@ -583,6 +596,18 @@ let set_virtual (a : Tn.t) = Tn.update_memory_mode a Virtual (Site "29:set-virtu
 let every_non_literal_materialized =
   Tensor.iter_embedded ~f:(fun a ->
       if Tn.mode_is_unspecified a && not (Tn.known_constant a) then set_materialized a)
+
+let materialize_non_literals ?comp t =
+  let req_virt =
+    Option.value_map comp ~default:(Set.empty (module Tn)) ~f:Asgns.require_virtual_nodes
+  in
+  let reqs = ref [] in
+  Tensor.iter_embedded
+    ~f:(fun a ->
+      if Tn.mode_is_unspecified a && (not (Tn.known_constant a)) && not (Set.mem req_virt a) then
+        reqs := (a, Tn.Materialize) :: !reqs)
+    t;
+  List.rev !reqs
 
 (* Placement autotuning lives in {!Placement_tuning}; these are its public names. *)
 
@@ -748,17 +773,23 @@ let compile_within_budget ?extra_nodes ?budget ?max_candidates ?budget_report ct
       Option.iter budget_report ~f:(fun f -> Option.iter budget_plan ~f));
   (compiled, routine)
 
-let%track7_sexp to_routine (ctx : Context.t) ?(output_cd_file = false) ?budget ?max_candidates
-    ?budget_report bindings comp =
+let guess_requests comp =
+  let req_virt = Asgns.require_virtual_nodes comp in
+  Set.fold (Asgns.guess_materialized comp.Asgns.asgns) ~init:[] ~f:(fun acc tn ->
+      if Set.mem req_virt tn || Tn.known_virtual tn then acc
+      else (tn, Tn.Materialize) :: (tn, Tn.Observe) :: acc)
+
+let%track7_sexp to_routine (ctx : Context.t) ?(output_cd_file = false) ?(requests = []) ?budget
+    ?max_candidates ?budget_report bindings comp =
   let caller = "Train.to_routine" in
   let name = routine_name ~caller comp in
   if output_cd_file then dump_cd_file ~caller ~name bindings comp;
-  (* Materialize the guessed output nodes so they persist across calls and are inspectable on demand
-     via the context (gh-ocannl-333). *)
-  Set.iter (Asgns.guess_materialized comp.Asgns.asgns) ~f:set_materialized;
-  (* gh-ocannl-498: budget planning goes AFTER the output-materialization intent above (those nodes
-     must not be flip candidates) and BEFORE the compile whose placements it steers. Off by default:
-     with no budget this is the identity and the compile below is unchanged. *)
+  (* Materialize and observe the guessed output nodes via per-comp requests so they persist across
+     calls and are inspectable on demand via the context (gh-ocannl-333, ahrefs/ocannl#1000). *)
+  let comp = Asgns.with_requests (guess_requests comp @ requests) comp in
+  (* gh-ocannl-498: budget planning goes AFTER the output-materialization requests above (those
+     nodes must not be flip candidates) and BEFORE the compile whose placements it steers. Off by
+     default: with no budget this is the identity and the compile below is unchanged. *)
   compile_within_budget ?budget ?max_candidates ?budget_report ctx comp bindings
 
 let ranged_launch_param (s : Idx.static_symbol) =
@@ -795,8 +826,9 @@ let init_params ?(reinit_all = false) ctx bindings t =
           collect_host_params nodes p)
   in
   let host_params = collect_host_params (Set.empty (module Tn)) t in
-  (* Materialize the parameters being initialized so they persist and are inspectable on demand. *)
-  Set.iter (Asgns.guess_materialized comp.Asgns.asgns) ~f:set_materialized;
+  (* Materialize and observe the parameters being initialized so they persist and are inspectable on
+     demand. *)
+  let comp = Asgns.with_requests (guess_requests comp) comp in
   (* Linking initializes newly allocated literal buffers. Reinitialization must also restore
      existing host-backed parameters (gh-ocannl-641), which have no executable forward initializer.
      Upload after compilation finalizes shapes, before running computed initializers that may read
@@ -819,8 +851,8 @@ let init_params ?(reinit_all = false) ctx bindings t =
       Context.run !latest routine)
 
 let%track3_sexp run_once ?(output_cd_file = false) ?(skip_init = false) ?reinit_all
-    ?(bindings = IDX.empty) ?(launch_values = []) ?budget ?max_candidates ?budget_report ~f ctx
-    (t : Tensor.t) : Context.t =
+    ?(bindings = IDX.empty) ?(launch_values = []) ?(requests = []) ?budget ?max_candidates
+    ?budget_report ~f ctx (t : Tensor.t) : Context.t =
   (* A one-off run (gh-ocannl-1629): the caller's values, an unranged parameter at 0, and a ranged
      one the caller left out refused -- first, so a refusal leaves [t] as it was (its forward code
      not yet consumed) for a retry with values. [t]'s construction already claimed any batch-slice
@@ -832,9 +864,12 @@ let%track3_sexp run_once ?(output_cd_file = false) ?(skip_init = false) ?reinit_
          compile with Train.to_routine and iterate with Train.sequential_loop"
       launch_values (Idx.bound_symbols bindings)
   in
-  set_materialized t.Tensor.value;
   (* Compute the update early, to ensure the shape inference is done. *)
-  let update = f t in
+  let update =
+    Asgns.with_requests
+      ((t.Tensor.value, Tn.Materialize) :: (t.Tensor.value, Tn.Observe) :: requests)
+      (f t)
+  in
   let caller = "Train.run_once" in
   let name = routine_name ~caller update in
   if output_cd_file then dump_cd_file ~caller ~name bindings update;
@@ -860,14 +895,14 @@ let%track3_sexp run_once ?(output_cd_file = false) ?(skip_init = false) ?reinit_
       Context.run compiled routine)
 
 let forward_once ?output_cd_file ?(skip_init = false) ?reinit_all ?(bindings = IDX.empty)
-    ?launch_values ?budget ?max_candidates ?budget_report ctx t =
-  run_once ?output_cd_file ~skip_init ?reinit_all ~bindings ?launch_values ?budget ?max_candidates
-    ?budget_report ~f:forward ctx t
+    ?launch_values ?requests ?budget ?max_candidates ?budget_report ctx t =
+  run_once ?output_cd_file ~skip_init ?reinit_all ~bindings ?launch_values ?requests ?budget
+    ?max_candidates ?budget_report ~f:forward ctx t
 
 let update_once ?output_cd_file ?(skip_init = false) ?reinit_all ?(bindings = IDX.empty)
-    ?launch_values ?budget ?max_candidates ?budget_report ctx t =
-  run_once ?output_cd_file ~skip_init ?reinit_all ~bindings ?launch_values ?budget ?max_candidates
-    ?budget_report ~f:grad_update ctx t
+    ?launch_values ?requests ?budget ?max_candidates ?budget_report ctx t =
+  run_once ?output_cd_file ~skip_init ?reinit_all ~bindings ?launch_values ?requests ?budget
+    ?max_candidates ?budget_report ~f:grad_update ctx t
 
 let%debug7_sexp printf ?here ?(with_grad = true) ?(with_code = false) ?(with_low_level = false)
     ?(style = `Default) (ctx : Context.t) (t : Tensor.t) : unit =

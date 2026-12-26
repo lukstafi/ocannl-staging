@@ -103,10 +103,10 @@ let () =
       let mview = mk_node "svp_struct_mview" in
       let mslice = mk_slice ~parent:mparent ~view:mview ~idx in
       let mseq = Asgns.Seq (mk_write ~lhs:mparent ~rhs:src, mslice) in
-      p "guess_materialized retains a non-virtual parent on a bare slice"
-        (Set.equal (Asgns.guess_materialized mslice) (set [ mparent; mview ]));
-      p "guess_materialized retains a non-virtual parent written earlier in a Seq"
-        (Set.equal (Asgns.guess_materialized mseq) (set [ mparent; mview ])))
+      p "guess_materialized drops a non-virtual parent on a bare slice too"
+        (Set.equal (Asgns.guess_materialized mslice) (set [ mview ]));
+      p "guess_materialized subtracts a non-virtual parent written earlier in a Seq too"
+        (Set.equal (Asgns.guess_materialized mseq) (set [ mview ])))
 
 let is_slice_view_of ~parent = function Context.Slice_view p -> Tn.equal p parent | _ -> false
 let is_stored = function Context.Stored -> true | _ -> false

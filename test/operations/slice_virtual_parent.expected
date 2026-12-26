@@ -1,7 +1,7 @@
 guess_materialized drops a virtual parent on a bare slice: true
 guess_materialized subtracts a virtual parent written earlier in a Seq: true
-guess_materialized retains a non-virtual parent on a bare slice: true
-guess_materialized retains a non-virtual parent written earlier in a Seq: true
+guess_materialized drops a non-virtual parent on a bare slice too: true
+guess_materialized subtracts a non-virtual parent written earlier in a Seq too: true
 direct slice: virtual parent stays virtual in compiled context: true
 direct slice: virtual parent owns no context buffer: true
 direct slice: slice of virtual parent lowers via copy (not alias): true

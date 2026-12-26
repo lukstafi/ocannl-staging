@@ -12,7 +12,6 @@ let benchmark_overhead _backend_name n_data () =
   CDSL.disable_all_debugs ();
   Stdio.prerr_endline @@ "\n\n****** Benchmarking " ^ Context.backend_name ctx ^ " ******";
   let%op f = (3 *. ({ x; o = [ 5 ] } **. 2)) - (4 *. x) + 5 in
-  Train.set_materialized f.value;
 
   let update_f = Train.grad_update f in
   let ctx = Train.init_params ctx IDX.empty f in

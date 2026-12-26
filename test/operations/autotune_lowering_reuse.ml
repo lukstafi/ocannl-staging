@@ -296,6 +296,16 @@ let () =
                    let mode = if Ir.Tnode.equal tn flipped then Ir.Tnode.On_device else mode in
                    Ir.Tnode.Placements.update plc tn mode prov)
              in
+             let placements =
+               match
+                 Ir.Tnode.Placements.apply_requests placements
+                   ~requests:
+                     (Ir.Tnode.Request_map.to_list (Ir.Tnode.Placements.request_map ctx.placements))
+                   ()
+               with
+               | Ok plc -> plc
+               | Error _ -> placements
+             in
              { copy with LL.optimize_ctx = { ctx with placements } }));
       p "the fingerprint discriminates a dropped inline preference"
         (perturbed_opt "placement_requests" (fun copy ->

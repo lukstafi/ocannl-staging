@@ -277,8 +277,10 @@ let () =
   in
   p "same placements with different persistent computations is refused as a foreign lineage"
     (refused_as ~f:is_foreign_lineage (fun () -> Context.compile_lowered second_diff lowering));
-  (* Soft preferences live in [Placements.open_], so changing either makes [same_lineage_state]
-     refuse the lowering as foreign. *)
+  (* Soft preferences on undecided nodes live in [Placements.open_] and survive [seal]/[start] via
+     [pending_soft], so changing either makes [same_lineage_state] refuse the lowering as
+     foreign. *)
+  let pref_node = nodes "cst_pref" in
   let record_diff_inline_prefs =
     let octx = record.Ir.Low_level.optimize_ctx in
     {
@@ -286,7 +288,7 @@ let () =
       Ir.Low_level.optimize_ctx =
         {
           octx with
-          placements = Tn.Placements.set_soft_preference octx.placements x.Tensor.value Pref_inline;
+          placements = Tn.Placements.set_soft_preference octx.placements pref_node Pref_inline;
         };
     }
   in
@@ -304,8 +306,7 @@ let () =
       Ir.Low_level.optimize_ctx =
         {
           octx with
-          placements =
-            Tn.Placements.set_soft_preference octx.placements x.Tensor.value Pref_footprint;
+          placements = Tn.Placements.set_soft_preference octx.placements pref_node Pref_footprint;
         };
     }
   in

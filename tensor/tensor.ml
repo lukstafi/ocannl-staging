@@ -941,11 +941,14 @@ let%debug7_sexp rec init_params_body ?skip (t : t) : Asgns.comp =
     | None -> Fn.id
     | Some skip -> List.filter ~f:(fun p -> not (Map.mem skip p.value))
   in
+  let req_comps = ref [] in
   let fragments =
     List.map params ~f:(fun param ->
+        req_comps := param.forward :: !req_comps;
         if Set.is_empty param.params then param.forward.asgns
         else
           let comp = init_params_body ?skip param in
+          req_comps := comp :: !req_comps;
           more_embedded := Set.union !more_embedded comp.Asgns.embedded_nodes;
           Asgns.Seq (comp.Asgns.asgns, param.forward.asgns))
   in
@@ -991,7 +994,7 @@ let%debug7_sexp rec init_params_body ?skip (t : t) : Asgns.comp =
   (* Initialization owns no fragment (gh-ocannl-1724): it is re-run on purpose ([reinit_all], and
      [Train.run_once] initializing missing parameters on every call), so the parameters' forward
      fragments are not carried here. *)
-  Asgns.comp ~embedded:embedded_nodes asgns
+  Asgns.merge_requests_from (List.rev !req_comps) (Asgns.comp ~embedded:embedded_nodes asgns)
 
 (* A seed a program reads is a literal whose code may live elsewhere: absorbed by another graph,
    whether still the singleton (gh-ocannl-2023), restored by a [with_saved_random_seed] scope, or
@@ -1435,13 +1438,15 @@ let assemble_backprop ~t ~g ~ordered_ts ~is_bck_root ~terminal_backprop ~project
     in
     (* The zeroed gradients are embedded: a routine built out of this code alone (as
        {!Train.zero_params_grads} does) must be able to allocate them rather than require them of a
-       prior context. *)
+       prior context. A terminal gradient carries [Observe] on its zeroing too so a zero-first
+       compile order does not seal it [Virtual] without observation. *)
+    let own_zero_reqs = if terminal_backprop then [ (g, Tn.Observe) ] else [] in
     Asgns.sequence @@ zeros
     @ [
         Asgns.comp
           ~embedded:(Set.singleton (module Tn) g)
           ~zeroes:(Set.singleton (module Tn) g)
-          (fetch_zeros g shape);
+          ~placement_requests:own_zero_reqs (fetch_zeros g shape);
       ]
   in
   let embedded_nodes = ref @@ Set.singleton (module Tn) g in
@@ -1452,20 +1457,25 @@ let assemble_backprop ~t ~g ~ordered_ts ~is_bck_root ~terminal_backprop ~project
   let ordered_ts = List.rev ordered_ts in
   (* A backprop that would add nothing to the sequence but a [Noop]: no code, nothing embedded,
      owned, required, zeroed or accumulated. That is exactly a parameter's ([force_param_diff]'s
-     [empty_comp]); a term built by [op] embeds its own gradient, so it never is. Leaving it out
-     keeps a parameter operand from adding a [Noop] leaf to the assembled backprop
-     (gh-ocannl-1797). *)
+     backprop); a term built by [op] embeds its own gradient, so it never is. Leaving it out keeps a
+     parameter operand from adding a [Noop] leaf to the assembled backprop (gh-ocannl-1797). Policy
+     metadata ([placement_requests], [seed_proposals]) stays orthogonal to [inert] and is merged
+     separately below. *)
   let inert (c : Asgns.comp) =
     (match c.asgns with Asgns.Noop -> true | _ -> false)
     && Set.is_empty c.embedded_nodes && Set.is_empty c.owned && Set.is_empty c.requires
     && Set.is_empty c.zeroes && Set.is_empty c.accumulates && Map.is_empty c.accumulation_runs
     && Set.is_empty c.persists
   in
+  let inert_request_comps = ref [] in
   let bprop ti =
     Option.bind ti.diff ~f:(fun diff ->
         (* The gradient is embedded even when the child's backprop is terminal. *)
         embedded_nodes := Set.add (Set.union !embedded_nodes diff.backprop.embedded_nodes) diff.grad;
-        Option.some_if (not (inert diff.backprop)) diff.backprop)
+        if inert diff.backprop then (
+          inert_request_comps := diff.backprop :: !inert_request_comps;
+          None)
+        else Some diff.backprop)
   in
   (* The backprop fragments this one's gradient writes flow into without carrying them
      (gh-ocannl-1724): a differentiable non-parameter child that is no longer a backprop root had
@@ -1520,6 +1530,25 @@ let assemble_backprop ~t ~g ~ordered_ts ~is_bck_root ~terminal_backprop ~project
   let own_grad_asn = Shape.with_construction_window (fun () -> grad_asn ~t ~g ~projections) in
   let backprop = Asgns.sequence (own_grad_asn :: bcks) in
   let written = Asgns.collect_written own_grad_asn.asgns in
+  (* Preserve terminal gradient requests for non-root terminal operands whose gradient
+     [own_grad_asn] writes (e.g. a shared parameter or [Require_grad] leaf whose earlier backprop
+     root was already consumed), as well as inert root operands omitted from [bcks] above. *)
+  let non_root_terminal_comps =
+    List.filter_map ordered_ts ~f:(fun ti ->
+        if is_bck_root ti then None
+        else
+          Option.bind ti.diff ~f:(fun diff ->
+              Option.some_if
+                (Set.mem written diff.grad
+                && not (Set.mem diff.backprop.owned (diff.grad, Asgns.Bprop)))
+                diff.backprop))
+  in
+  let backprop =
+    Asgns.merge_requests_from (List.rev !inert_request_comps @ non_root_terminal_comps) backprop
+  in
+  let backprop =
+    if terminal_backprop then Asgns.with_requests [ (g, Tn.Observe) ] backprop else backprop
+  in
   let requires =
     Set.filter !requires ~f:(fun ((grad, _) : Asgns.Fragment.t) -> Set.mem written grad)
   in
@@ -1692,16 +1721,16 @@ let%track7_sexp op ~(label : Tn.Label.t) ~shape_logic ?(kind = Tn.Computed) ?(ze
     let g = mint_grad_node ?stated delayed_prec ~label ~unpadded_dims shape in
     (* A differentiable term's gradient (a [Require_grad] leaf: an optimized input, a saliency
        target) has no reader inside its routine -- no backprop code reads a terminal gradient -- so
-       its only readers are the host and later routines (an optimizer step). Declare the observation
-       intent [param] declares for parameter gradients, which keeps it out of the unobservable
-       [Local] class and the liveness planner's aliasing while leaving [Virtual] recomputation
-       available (gh-ocannl-1743). The leaf's value carries the intent too: a parameter's value is
-       [On_device] by its initialization, while a term's value is placed like any forward result and
-       could settle [Local] -- and a [Virtual] gradient recomputes from it, so a [Local] value would
-       leave the gradient unobservable after all. *)
-    if terminal_backprop then (
-      Tn.set_observable g;
-      Tn.set_observable t.value);
+       its only readers are the host and later routines (an optimizer step). Attach [Observe] to its
+       forward (for [t.value]) and to its [zero_grads]/[backprop] (for [g], inside
+       [assemble_backprop]), keeping both out of the unobservable [Local] class and the liveness
+       planner's aliasing while leaving [Virtual] recomputation available (gh-ocannl-1743,
+       ahrefs/ocannl#1000 Slice 9). *)
+    let t =
+      if terminal_backprop then
+        { t with forward = Asgns.with_requests [ (t.value, Tn.Observe) ] t.forward }
+      else t
+    in
     (* Apply delayed top-down precision updates to parameter gradient subtensors *)
     List.iter top_down_ts ~f:(fun ti ->
         Option.iter ti.diff ~f:(fun d -> update_infer_prec ti d.grad g.Tn.storage_prec));
@@ -2001,8 +2030,9 @@ let force_param_diff t =
         Asgns.comp
           ~embedded:(Set.singleton (module Tn) g)
           ~zeroes:(Set.singleton (module Tn) g)
+          ~placement_requests:[ (g, Tn.Observe) ]
           (fetch_zeros g t.shape);
-      backprop = Asgns.empty_comp;
+      backprop = Asgns.with_requests [ (g, Tn.Observe) ] Asgns.empty_comp;
     }
   in
   let t = { t with diff = Some diff } in
@@ -2092,23 +2122,23 @@ let%debug7_sexp param ?(require_grad = true) ~t (name : string) ?(more_label = [
   (* Parameters live on device and are materialized; CPU access (init, inspection) is on-demand via
      the context (gh-ocannl-333). *)
   Tn.promote_to_parameter v;
-  (* Never_virtual audit resolution (context-scoped memory modes): parameter gradients carry
-     observation intent, not a materialization requirement -- users print and inspect them, and the
-     optimizer step's read is an ordinary cross-routine use the lineage can serve (a fused
-     forward+backprop+update block may still inline them entirely). [set_observable] only forbids
-     resolving them into the [Local] unobservable class; [Virtual] stays available via
-     recomputation. A differentiable non-parameter term gets the same intent in [op]
-     (gh-ocannl-1743); this one is still needed because [force_param_diff] mints a fresh
-     gradient. *)
-  (match t.diff with
-  | Some diff -> Tn.set_observable diff.grad
-  | None -> ());
+  (* Parameter gradients carry [Observe] on their [zero_grads] and [backprop] comps (set in
+     [force_param_diff]), rather than mutating the node globally (ahrefs/ocannl#1000 Slice 9). *)
   Shape.set_terminal
     ~implicit_input:(Option.is_none input_dims && Option.is_none input_axes)
     ~param_name:(String.concat ~sep:"_" label) ~is_param:(Option.is_some t.diff) t.shape;
   mark_init_cone t;
   remove_fwd_root t;
   !param_postprocess { t with params = Set.singleton (module T) t }
+
+let with_forward_requests reqs t =
+  if List.is_empty reqs then t
+  else
+    let t' = { t with forward = Asgns.with_requests reqs t.forward } in
+    if is_fwd_root t then
+      Session.set forward_roots
+      @@ Map.set (Session.get forward_roots) ~key:t'.value.id ~data:(Weak_root.make t');
+    t'
 
 let debug_name t = Tn.debug_name t.value
 let debug_grad t = Tn.debug_name (Option.value_exn t.diff).grad

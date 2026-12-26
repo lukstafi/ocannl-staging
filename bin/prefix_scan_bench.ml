@@ -105,10 +105,14 @@ let cumsum_case ~repeats ~on n rows =
       let%op y = x +* "b i; i o => b o" tri in
       y
   in
-  Train.set_materialized y.Tensor.value;
+  let fwd =
+    Ir.Assignments.with_requests
+      [ (y.Tensor.value, Ir.Tnode.Materialize); (y.Tensor.value, Ir.Tnode.Observe) ]
+      y.Tensor.forward
+  in
   let ctx = Train.init_params (Context.auto ()) Idx.Empty y in
   let seconds, got, scans =
-    time ~repeats ~name:(Printf.sprintf "cumsum_%d_%d" n rows) ctx y.Tensor.forward y.Tensor.value
+    time ~repeats ~name:(Printf.sprintf "cumsum_%d_%d" n rows) ctx fwd y.Tensor.value
   in
   let want =
     Array.concat (List.init rows ~f:(fun b -> cumsum (Array.sub xs ~pos:(b * n) ~len:n)))
@@ -129,8 +133,11 @@ let cummax_step_case ~repeats ~on n =
   let%op y = where tri (x ++ "i=>i0") !.neg_inf @^^ "i o => o" in
   let%op loss = (y *. w) ++ "... | ... => 0" in
   let x_grad = (Option.value_exn x.Tensor.diff).Tensor.grad in
-  Train.set_materialized x_grad;
-  let update = Train.grad_update loss in
+  let update =
+    Ir.Assignments.with_requests
+      [ (x_grad, Ir.Tnode.Materialize); (x_grad, Ir.Tnode.Observe) ]
+      (Train.grad_update loss)
+  in
   let ctx = Train.init_params (Context.auto ()) Idx.Empty loss in
   let seconds, got, scans =
     time ~repeats ~name:(Printf.sprintf "cummax_step_%d" n) ctx update x_grad

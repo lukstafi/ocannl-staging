@@ -38,11 +38,15 @@ let () =
   let%op batch_loss =
     cross_entropy_loss ~spec:"...|v" ~normalize_by:!..batch_size () ~logits ~targets:batch_y
   in
-  if materialize then Train.every_non_literal_materialized batch_loss;
   let update = Train.grad_update batch_loss in
   let learning_rate = TDSL.O.( !. ) lr in
   let sgd = Train.sgd_update ~learning_rate batch_loss in
   let step_comp = Asgns.sequence [ update; sgd ] in
+  let step_comp =
+    if materialize then
+      Asgns.with_requests (Train.materialize_non_literals ~comp:step_comp batch_loss) step_comp
+    else step_comp
+  in
   let ctx = Context.auto () in
   let backend = Context.backend_name ctx in
   let ctx = Train.init_params ctx bindings batch_loss in

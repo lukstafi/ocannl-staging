@@ -845,7 +845,8 @@ let unowned_copy ?name (c : Ir.Assignments.comp) =
   let asgns =
     match name with None -> c.asgns | Some n -> Ir.Assignments.Block_comment (n, c.asgns)
   in
-  Ir.Assignments.comp ~embedded:c.embedded_nodes asgns
+  Ir.Assignments.comp ~embedded:c.embedded_nodes ~placement_requests:c.placement_requests
+    ~seed_proposals:c.seed_proposals asgns
 
 (** {2 Printing a schedule} *)
 

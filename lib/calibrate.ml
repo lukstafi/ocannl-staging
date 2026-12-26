@@ -22,7 +22,6 @@ let stream ?(elems = 1 lsl 26) ?repeats ctx =
   let a = NTDSL.term ~label:[ "stream_a" ] ~output_dims:[ elems ] () in
   let b = NTDSL.term ~label:[ "stream_b" ] ~output_dims:[ elems ] () in
   let c = NTDSL.term ~label:[ "stream_c" ] ~output_dims:[ elems ] () in
-  List.iter [ a; b; c ] ~f:(fun t -> Train.set_materialized t.Tensor.value);
   (* The fills initialize the streams on device; values are irrelevant to the timings, and this
      routine is compiled outside [tune], so it contributes no calibration rows. *)
   let init =
@@ -77,7 +76,6 @@ let contraction ~tag ~k ~m ~n =
   let dy = NTDSL.ndarray (cyc (k * m) 7 0.25) ~label:[ tag ^ "_dy" ] ~output_dims:[ k; m ] () in
   let x = NTDSL.ndarray (cyc (k * n) 5 0.125) ~label:[ tag ^ "_x" ] ~output_dims:[ k; n ] () in
   let%op dw = dy +* "ko; ki => oi" x in
-  Train.set_materialized dw.Tensor.value;
   dw
 
 (* [f] on the compiled [dw], whose context is released on every exit. *)

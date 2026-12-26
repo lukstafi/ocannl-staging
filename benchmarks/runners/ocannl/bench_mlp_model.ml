@@ -64,7 +64,11 @@ let build_graph ~mp_prec ~no_slice ~materialize ~twin_placement st =
         let z = b + (w * acc) in
         (* Explicit variant: store pre-activations for the backward pass (what the other frameworks
            do) instead of the default fully-Virtual recompute-in-backward. *)
-        if materialize then Train.set_materialized z.Tensor.value;
+        let z =
+          if materialize then
+            Tensor.with_forward_requests [ (z.Tensor.value, Ir.Tnode.Materialize) ] z
+          else z
+        in
         if last then z else relu z)
   in
   let%op batch_loss =

@@ -11,7 +11,7 @@ type twin_placement = Twin_auto | Twin_virtual | Twin_materialized
 let cast_param ?(placement = Twin_auto) ?(master_prec = Ops.single) ~prec (p : Tensor.t) =
   match p.Tensor.diff with
   | None -> p
-  | Some diff ->
+  | Some diff -> (
       (* The twin keeps its master's shape by the close-down default of gh-ocannl-544: as an
          operation result, the cast's open batch row closes down to the master's (empty) batch row
          instead of being widened by a use site. Before that default, a batched-matmul read widened
@@ -24,11 +24,12 @@ let cast_param ?(placement = Twin_auto) ?(master_prec = Ops.single) ~prec (p : T
       if Option.is_none (Tn.get_specified_prec p.Tensor.value) then
         Tn.update_prec p.Tensor.value master_prec;
       if Option.is_none (Tn.get_specified_prec diff.grad) then Tn.update_prec diff.grad master_prec;
-      (match placement with
-      | Twin_auto -> ()
-      | Twin_virtual -> Train.set_virtual twin.Tensor.value
-      | Twin_materialized -> Train.set_materialized twin.Tensor.value);
-      twin
+      match placement with
+      | Twin_auto -> twin
+      | Twin_virtual ->
+          Tensor.with_forward_requests [ (twin.Tensor.value, Tn.Require_virtual) ] twin
+      | Twin_materialized ->
+          Tensor.with_forward_requests [ (twin.Tensor.value, Tn.Materialize) ] twin)
 
 let with_master_weights ?placement ?master_prec ~prec f =
   let saved_hook = !Tensor.param_postprocess and saved_value_prec = !Tensor.param_value_prec in
@@ -166,13 +167,15 @@ module Loss_scaler = struct
 end
 
 let scaled_grad_update ?setup_for_parallel ?accum_loss (scaler : Loss_scaler.t) loss =
-  Set.iter (Train.trainable_params loss) ~f:(fun p ->
-      Train.set_materialized (Option.value_exn ~here:[%here] p.Tensor.diff).grad);
+  let grad_reqs =
+    Set.to_list (Train.trainable_params loss)
+    |> List.map ~f:(fun p -> ((Option.value_exn ~here:[%here] p.Tensor.diff).grad, Tn.Materialize))
+  in
   let update =
     Train.grad_update ?setup_for_parallel ?accum_loss ~loss_scale:scaler.Loss_scaler.scale loss
   in
   let flag, check = Train.grad_checksum loss in
-  (flag, Asgns.sequence [ update; check ])
+  (flag, Asgns.with_requests grad_reqs (Asgns.sequence [ update; check ]))
 
 let scaled_sgd_update (scaler : Loss_scaler.t) ~learning_rate ?momentum ?weight_decay ?nesterov loss
     =
@@ -192,15 +195,16 @@ let gated_scaled_update ?setup_for_parallel ?accum_loss (scaler : Loss_scaler.t)
   (* Materialized like {!scaled_grad_update}'s: overflow detection depends on gradients being STORED
      at their (reduced) precision — a virtualized gradient recomputed at the consumer could bypass
      the f16 rounding that produces the inf the gate exists to catch. *)
-  Set.iter (Train.trainable_params loss) ~f:(fun p ->
-      Train.set_materialized (Option.value_exn ~here:[%here] p.Tensor.diff).grad);
+  let grad_reqs =
+    Set.to_list (Train.trainable_params loss)
+    |> List.map ~f:(fun p -> ((Option.value_exn ~here:[%here] p.Tensor.diff).grad, Tn.Materialize))
+  in
   let update =
     Train.grad_update ?setup_for_parallel ?accum_loss ~loss_scale:scaler.Loss_scaler.scale loss
   in
   let flag, check = Train.grad_checksum loss in
   let gate = Loss_scaler.host_scalar ~l:"update_gate" 1. in
   let wflag = Train.loss_accumulator ~label:"window_checksum" () in
-  Tn.set_observable wflag.Tensor.value;
   let gate_comp =
     (* Ordered comparisons yield exact 0/1, and nan fails both, so the product is the gate. The [i
        => j] copy bridges the axis bases: [finite01] inherits the flag's default-basis axis while
@@ -215,7 +219,10 @@ let gated_scaled_update ?setup_for_parallel ?accum_loss (scaler : Loss_scaler.t)
     Train.sgd_update ~learning_rate ?momentum ?weight_decay ?nesterov
       ~grad_unscale:scaler.Loss_scaler.unscale ~update_gate:gate loss
   in
-  (wflag, Asgns.sequence [ update; check; gate_comp; sgd ])
+  ( wflag,
+    Asgns.with_requests
+      ((wflag.Tensor.value, Tn.Observe) :: grad_reqs)
+      (Asgns.sequence [ update; check; gate_comp; sgd ]) )
 
 let gated_step ~(scaler : Loss_scaler.t) ~routine ~window_checksum ~check_interval ~step ctx =
   if check_interval <= 0 then invalid_arg "Mixed_prec.gated_step: check_interval must be positive";
