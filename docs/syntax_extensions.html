@@ -901,11 +901,39 @@ needs intermediate tensors with specific projections and shapes.</p>
 </tr>
 </tbody>
 </table>
-<p>This applies to: - <strong>Inline tensor definitions</strong>:
-<code>{ cond_rhs1 }</code> declares a tensor with slot RHS1 and shape of
-<code>t1</code> - <strong>Identifier references</strong>: When
-<code>sum_rhs1</code> is used in an expression, it’s recognized as
-having slot RHS1</p>
+<p>An inline declaration such as <code>{ part_rhs1 }</code> selects RHS1
+and equates its shape with <code>t1</code>’s. The corresponding shape
+for <code>*_pspace</code> is the operation’s product-space proxy
+described below. Leave explicit dimensions off that declaration. A name
+on a tensor built elsewhere, such as <code>part_rhs1</code>, asserts its
+slot without adding a shape constraint.</p>
+<p><strong>One projection per operand.</strong> When an assignment uses
+the enclosing <code>projections</code> implicitly, each operand needs a
+single slot. For a recognised binary einsum operator, <code>%cd</code>
+compares its two operands. For ordinary calls with one or two unlabelled
+arguments (including infix operators), it checks the function and its
+arguments. All slots it finds must agree. Operators, unmarked helpers
+and scalar factors contribute no named slot, so <code>2 *. t1</code> and
+<code>t1 *. t1</code> both use RHS1. Alternatives in <code>if</code>,
+<code>match</code> and <code>function</code> must agree even when one
+alternative has an unknown slot.</p>
+<p><strong>Limit of the check.</strong> Within an operand, ordinary
+calls with labelled arguments or three or more arguments, and type
+constraints such as <code>(t2 : Tensor.t)</code>, hide the slots inside
+them. For example, <code>t1 *. (t2 : Tensor.t)</code> silently uses
+RHS1. This can give a wrong value when the two projections differ. Keep
+such computations separate or supply the projections explicitly.</p>
+<p>For example, <code>g2 =+ g * (-1 *. t1 /. (t2 **. 2))</code> asks for
+one projection for the parenthesized expression. It combines RHS1 and
+RHS2, which can index different cells under broadcasting, so
+<code>%cd</code> refuses it. Compute a part separately into a named
+intermediate such as <code>{ part_rhs1 } =: ...</code>, or keep the
+operands separate as in <code>pointdiv</code>’s
+<code>g2 =- mul3 v1 inverse_square_rhs2 g</code>. Each argument of
+<code>mul3</code> gets its own projection. You can also supply the
+assignment’s <code>~projections</code> explicitly. Assignments that
+infer their own projections (including <code>~logic</code>) do not use
+this slot check.</p>
 <p><strong>The product-space slot</strong> (<code>*_pspace</code>): the
 tensor is laid out over the operation’s full product space — the
 result’s axes followed by the reduced-over (contracted) axes — and is
@@ -949,18 +977,6 @@ mask handles the corner where <code>t</code> itself is <code>-inf</code>
 — an out-of-range read substitutes the statement’s accumulation neutral,
 which for <code>Or</code> is 0 where an in-range read contributes
 1.)</p>
-<p><strong>Important</strong>: The naming convention affects both
-projection slot assignment and shape inference. In addition to
-determining which projection from <code>~projections</code> to use when
-indexing the tensor, a shape equality constraint is generated between
-the inline-defined tensor and the corresponding operation tensor assumed
-to be in scope: <code>t</code> for <code>*_lhs</code>, <code>t1</code>
-for <code>*_rhs</code> and <code>*_rhs1</code>, <code>t2</code> for
-<code>*_rhs2</code>, etc. This means the shape from the tensor’s
-initialization is unified with the shape of the operation component. For
-<code>*_pspace</code> the unification target is the operation’s
-product-space proxy shape instead, and the declared tensor should not be
-given explicit dimensions.</p>
 <h2 id="numeric-and-n-dimensional-array-literals">Numeric and
 N-dimensional array literals</h2>
 <p>Both <code>%cd</code> and <code>%op</code> extensions use a shared
