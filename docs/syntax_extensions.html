@@ -1530,11 +1530,11 @@ directly in einsum notation. The semantics:</p>
 <li><p><strong>Input index formula</strong>:
 <code>input_index = stride * output_position + dilation * kernel_position</code></p></li>
 <li><p><strong>Padded convolution</strong> (<code>=+</code>):
-<code>input_size = stride * output_size</code> (padding compensates for
-kernel extent). The operand is zero-padded by
-<code>left = (effective_kernel_span - 1) / 2</code> cells on the left
-and <code>right = (effective_kernel_span + 1) / 2</code> on the right
-(the span is below), and a padded window reads
+<code>input_size = stride * output_size</code>, so
+<code>output_size = input_size / stride</code> exactly. The operand is
+zero-padded by <code>left = (effective_kernel_span - 1) / 2</code> cells
+on the left and <code>right = (effective_kernel_span + 1) / 2</code> on
+the right (the span is below), and a padded window reads
 <code>input[stride * output_position + offset + dilation * kernel_position - left]</code>,
 a position outside the operand reading the padding value (0 for the add
 family; a max-family window is clamped to the operand instead). The
@@ -1650,11 +1650,11 @@ transposed convolutions; their gradients read the result’s gradient
 through the same index. Each form is executed against an oracle in
 <code>test/einsum/result_side_affine_forms.ml</code>.</p></li>
 </ul>
-<p><strong>Important constraint for valid convolution</strong>: The
-formula must hold exactly, meaning
-<code>(input_size - effective_kernel_span)</code> must be divisible by
-<code>stride</code>. Otherwise, shape inference will fail with
-“incompatible stride” error.</p>
+<p><strong>Stride divisibility</strong>. For a padded window,
+<code>input_size</code> must be a multiple of <code>stride</code>. For a
+valid window, <code>(input_size - effective_kernel_span)</code> must be
+divisible by <code>stride</code>. Shape inference reports “incompatible
+stride” when the corresponding divisibility rule fails.</p>
 <p><strong>General rule (<code>use_padding = false</code>
 case)</strong>:
 <code>(input_size - effective_kernel_span) mod stride = 0</code></p>
