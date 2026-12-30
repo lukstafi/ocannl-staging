@@ -1293,12 +1293,10 @@ the right-hand side of a binding. They are never prefixed, but follow
 the rule for the rest of a <code>%op</code> body: a local function named
 like a primitive operation (<code>add</code>, <code>relu</code>) must
 accept <code>?label</code> there.</li>
-<li>Two combinations that are compile errors. Inside a nested
-<code>[%oc ...]</code>, an application written with <code>|&gt;</code>
-or <code>@@</code> (<code>[%oc a |&gt; sub b]</code>): apply the
-function directly, <code>[%oc sub b a]</code>. And a local
-<code>!%</code> under <code>let exception</code>: give it an alphabetic
-name.</li>
+<li>Two combinations that are compile errors. An application written
+with <code>@@</code>: apply the function directly, or with
+<code>|&gt;</code>. And a local <code>!%</code> under
+<code>let exception</code>: give it an alphabetic name.</li>
 </ul>
 <p>A type constraint does not stop the prefixing of a function that
 <code>TDSL.O</code> binds: <code>{ w = (uniform () : _) }</code> is
@@ -2801,7 +2799,15 @@ It catches the errors that hold for every configuration, and the configuration-d
 
 ## The syntax extension %%extend_dsls
 
-This syntax extension creates a module `DSL_modules` with the same submodules as `Operation.DSL_modules`. It removes the boilerplate associated with introducing new operators into the modules `TDSL`, `NTDSL` and their `O` submodules. The payload (i.e. content) of `%%extend_dsls` must be non-recursive let-bindings. They are parsed using a slight variant of the `%op` syntax, and are inserted into the DSL modules. The identifiers of the root operator functions of the definitions, if unqualified, are prefixed with the appropriate module, similarly to the behavior of inline definitions. Initialization expressions remain forward-only. Each generated `O` wrapper accepts `?label` and `?node_label` (immediately after `?label`, matching `Tensor.op_fun`) and forwards both to the outer `TDSL`/`NTDSL` binding; a binding inside `%%extend_dsls` that explicitly returns a `fun ?label ... () -&gt; ...` closure must therefore also take `?node_label` after `?label`.
+This syntax extension creates a module `DSL_modules` with the same submodules as `Operation.DSL_modules`. It removes the boilerplate associated with introducing new operators into the modules `TDSL`, `NTDSL` and their `O` submodules. The payload (i.e. content) of `%%extend_dsls` must be non-recursive let-bindings. They are parsed using a slight variant of the `%op` syntax, and are inserted into the DSL modules. The identifiers of the root operator functions of the definitions, if unqualified, are prefixed with the appropriate module, similarly to the behavior of inline definitions. (A name that the definition binds itself is not prefixed, see below.) Initialization expressions remain forward-only. Each generated `O` wrapper accepts `?label` and `?node_label` (immediately after `?label`, matching `Tensor.op_fun`) and forwards both to the outer `TDSL`/`NTDSL` binding; a binding inside `%%extend_dsls` that explicitly returns a `fun ?label ... () -&gt; ...` closure must therefore also take `?node_label` after `?label`.
+
+A name that the definition binds itself is not prefixed: where it heads the definition&#39;s result, it is called as written, with or without a type constraint (gh-ocannl-3212). In `let f a b = let add a b = NTDSL.sub a b in add a b` the result is the difference, and in `let g ~add a b = add a b` it is what the argument `~add` computes. The binders and the forms that the result is followed through are those of an [inline initializer](#implementation-strategy-for-the-initialization-syntax), with the definition&#39;s own parameters among the binders. A definition is not recursive, so it does not bind its own name: in `let mul a b = mul a b` the call is the DSL&#39;s `mul`.
+
+Not covered, as for an initializer:
+
+- An `open` inside the definition. The names it brings in are not visible to the syntax extension, so a function that would be prefixed without the `open` still is: write `M.add a b`. If the definition also binds `add` outside the `open`, the call is left as written and OCaml resolves it.
+- Calls that are not the definition&#39;s result, such as an operand or the right-hand side of a binding. They are never prefixed, but follow the rule for the rest of a `%op` body: a local function named like a primitive operation (`add`, `relu`) must accept `?label` there, and `**.` is always the DSL&#39;s.
+- An application written with `@@`, which is a compile error: apply the function directly. So is one with `|&gt;`, unless its function is a name that the definition binds, bare, applied (`a |&gt; sub b`) or constrained. A larger expression after the `|&gt;` (`let`, `if`, `match`, `fun`, a sequence, an `open`) is refused even where each of its results is such a name (gh-ocannl-3218): bind the function to a name first.
 
 The DSL modules expose the value `grad_spec` that can be useful for defining operators via a &quot;scheme&quot; function. See the example using the `box_muller` helper at the beginning of `lib/nn_blocks.ml`. The definitions there use the `%oc` escape extension to avoid the prefixing mentioned above.
 
