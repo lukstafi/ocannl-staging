@@ -787,8 +787,10 @@ such as <code>[a; b]</code> with <code>stack</code>, in
 <code>open</code> of the <code>O</code> module of a <code>TDSL</code> or
 <code>NTDSL</code> is the one that chooses:
 <code>NTDSL.O.(x ++ &quot;i =&gt; &quot;)</code> inside <code>%op</code> is the
-operation without a gradient. The PPX recognizes such an
-<code>open</code> by its spelling only. Under an alias
+operation without a gradient. Pointwise power follows the same rule:
+<code>x *. NTDSL.O.(x **. 2.0)</code> inside <code>%op</code> takes no
+gradient through the power. The PPX recognizes such an <code>open</code>
+by its spelling only. Under an alias
 (<code>module Frozen = NTDSL.O</code>, then
 <code>let open! Frozen in x ++ &quot;i =&gt; &quot;</code>) the operator is that
 of the enclosing DSL, so inside <code>%op</code> it has a gradient:
@@ -3011,14 +3013,15 @@ tensor operation, but it is exposed as a unary tensor operation! To
 avoid the complexities of propagating gradient into the exponent,
 <code>Operation.pointpow</code> is implemented as a function of only one
 tensor, the exponent is a number. The <code>%cd</code> syntax uses
-<code>NTDSL.O.( **. )</code>. Pointwise power in <code>%op</code> uses
-the active DSL, unless the definition <a href="#operators-that-the-definition-binds-itself">binds
-<code>**.</code> itself</a>. In <code>%extend_dsls</code>, the NTDSL
-variant therefore produces powers without gradients. An exponent is an
-OCaml float expression, and a bare integer literal is converted to a
-float. A whole-exponent escape such as
-<code>x **. [%oc Float.of_int !n]</code> also supplies an OCaml
-float.</p>
+<code>NTDSL.O.( **. )</code>, and pointwise power in <code>%op</code>
+uses the active DSL; both follow an <code>open</code> of a DSL’s
+<code>O</code>, as the einsum operators do. A <code>%op</code>
+definition can also <a href="#operators-that-the-definition-binds-itself">bind <code>**.</code>
+itself</a>. In <code>%extend_dsls</code>, the NTDSL variant therefore
+produces powers without gradients. An exponent is an OCaml float
+expression, and a bare integer literal is converted to a float. A
+whole-exponent escape such as <code>x **. [%oc Float.of_int !n]</code>
+also supplies an OCaml float.</p>
 <h3 id="intricacies-of-the-syntax-extension-cd">Intricacies of the
 syntax extension %cd</h3>
 <p>The syntax <code>%cd</code> translator needs to accomplish more than
