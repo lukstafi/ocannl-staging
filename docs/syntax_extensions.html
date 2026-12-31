@@ -922,7 +922,8 @@ will get optimized (unless configured not to).</p>
 <p><strong>Reading the lhs, and state that persists across
 runs.</strong> Only the <code>=:</code>-prefixed accumulating operators
 (<code>=:+</code>, <code>=:*</code>, <code>=:@^</code>, …) clear the lhs
-first; plain <code>=:</code> is an assignment that does not, and
+first, once, before the reduction starts, also when an operand reads the
+lhs; plain <code>=:</code> is an assignment that does not, and
 <code>=+</code>, <code>=-</code>, <code>=*</code>, … accumulate onto
 whatever the lhs holds. So an assignment whose right-hand side names its
 own lhs under <code>=:</code>, and every non-clearing accumulation,
@@ -939,6 +940,17 @@ zero</em> below), and the buffer carries the velocity from one step to
 the next. Forcing such a node virtual with
 <code>~requests:[ (tn, Require_virtual) ]</code> is refused at
 compilation.</p>
+<p>Under a clearing operator, an operand that is the lhs, or another
+<code>@|</code> view of the same row, therefore never sees the old
+contents: <code>x =:+ x * y ~logic:&quot;.&quot;</code> gives zeros. Write
+<code>x =: x * y ~logic:&quot;.&quot;</code> for a pointwise update. A position
+that the reduction has not assigned yet reads as the neutral element.
+The order in which a reduction reads and assigns positions is
+unspecified, so a read of a position that the same statement also
+assigns elsewhere, or more than once, may give the neutral element or
+what has been accumulated so far. An intermediate that an earlier
+statement computes from the lhs is a separate node, and is recomputed
+where it is read if it is inlined (see <a href="lowering_and_inlining.md#recompute-at-read-the-semantics-of-virtual-gh-617">Recompute-at-read</a>).</p>
 <p>Persistence between steps does not grant host access. To save a
 hand-written moment with <code>Checkpoint.save</code>, request
 <code>Observe</code> on its producing computation. The <a href="migration_guide.md#writing-your-own-training-functions">optimizer
