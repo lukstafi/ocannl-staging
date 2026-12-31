@@ -834,10 +834,13 @@ accumulating:</p>
 <span id="cb9-19"><a href="#cb9-19" aria-hidden="true" tabindex="-1"></a>    }</span></code></pre></div>
 <p>For example the binary case in pseudocode:
 <code>if initialize_neutral then lhs = 0; lhs = lhs accum (rhs1 op rhs2)</code>
-(assuming the neutral element of <code>accum</code> is 0). The
-representation also has a field <code>projections</code> which
-determines which loops should be run and how the tensor nodes should be
-indexed to perform the computation.</p>
+(assuming the neutral element of <code>accum</code> is 0). The value
+does not depend on how often a cell is written: <code>x =:- w</code> is
+<code>0 - w</code> also where nothing is reduced, <code>x =:/ w</code>
+is <code>1 / w</code>, and <code>x =:|| w</code> is a truth value (0 or
+1) whatever <code>w</code> holds. The representation also has a field
+<code>projections</code> which determines which loops should be run and
+how the tensor nodes should be indexed to perform the computation.</p>
 <p>The basic <code>%cd</code> syntax for assignments has the form:
 <code>&lt;lhs&gt; &lt;asgn-op&gt; &lt;primitive-op-application[rhs1, rhs2?, rhs3?]&gt;</code>.
 See <a href="#primitive-operations">Primitive operations</a> for the
