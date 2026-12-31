@@ -112,6 +112,8 @@ definition binds itself</a></li>
 <li><a href="#the-syntax-for-cd" id="toc-the-syntax-for-cd">The syntax
 for %cd</a>
 <ul>
+<li><a href="#operators-that-a-cd-definition-binds-itself" id="toc-operators-that-a-cd-definition-binds-itself">Operators that a
+<code>%cd</code> definition binds itself</a></li>
 <li><a href="#projection-slot-detection-by-naming-convention" id="toc-projection-slot-detection-by-naming-convention">Projection slot
 detection by naming convention</a></li>
 </ul></li>
@@ -955,6 +957,54 @@ constants are provided the projection directly, to make the automated
 derivation more expressive; this is supported both for literals, and
 (heuristically) for <code>!.</code> and <code>!..</code> embedding
 operators.</p>
+<h3 id="operators-that-a-cd-definition-binds-itself">Operators that a
+<code>%cd</code> definition binds itself</h3>
+<p><code>%cd</code> replaces the operators below by its own operations,
+whatever their names are bound to. If the definition binds such a name,
+<code>%cd</code> refuses the use with an error that names it
+(gh-ocannl-3227). In
+<code>let%cd f ~pow:( **. ) dst a = dst =: a **. 2.0</code>, the
+caller’s operator would otherwise be ignored without a word.</p>
+<ul>
+<li>every assignment operator: <code>=:</code>, <code>=+</code>,
+<code>=:+</code>, and the others;</li>
+<li>the <a href="#primitive-operations">primitive operation</a> that an
+assignment applies to its operands, in infix or alphabetic form:
+<code>+</code> in <code>v =: v1 + v2</code>, <code>relu</code> in
+<code>v =: relu v1</code>, and also <code>pow</code>, <code>max</code>
+or <code>id</code>;</li>
+<li>anywhere in the code that <code>%cd</code> translates,
+<code>**.</code>, <code>!.</code>, <code>!..</code> and the einsum
+operators (<code>++</code>, <code>@^^</code>, <code>+*</code>,
+<code>@^+</code>, <code>+++</code>) where their right operand reads as a
+spec;</li>
+<li><code>~~</code> in front of a <a href="#block-comments">block
+comment</a>.</li>
+</ul>
+<p><code>%op</code> calls such an operator instead (see <a href="#operators-that-the-definition-binds-itself">above</a>). In
+<code>%cd</code> most of these are not calls: they select the operation
+of an assignment, and their operands can be tensor nodes rather than
+tensors. To call your own, rename it: in
+<code>let%cd f ~power dst a = dst =: power a 2.0</code> the right-hand
+side is a tensor expression, whose result is assigned to
+<code>dst</code>. Its number is a tensor, so write
+<code>[%oc 2.0]</code> for a function that takes an OCaml float. Or
+escape the call: <code>dst =: [%oc a **. 2.0]</code>.</p>
+<p>Any other use of the name is OCaml’s to resolve, and goes to your
+own: in <code>dst =: relu (add a b)</code> the assignment applies
+<code>relu</code>, and <code>add</code> is the parameter.</p>
+<p>The binders are function parameters and the patterns of
+<code>match</code> and <code>function</code> cases, as <code>%cd</code>
+has no local <code>let</code>. After an <code>open</code> of the
+<code>O</code> module of a <code>TDSL</code> or <code>NTDSL</code>, the
+names that <code>O</code> binds are the DSL’s again:
+<code>NTDSL.O.(dst =: a **. 2.0)</code> is the DSL’s power, whatever
+<code>**.</code> is outside. <code>%cd</code> cannot see which names any
+other <code>open</code> brings in: there it still refuses the names that
+the definition binds, and takes the others for its own operators. The
+special identifiers, such as <code>v</code> and <code>t1</code>, are not
+operators: their meaning in <code>%cd</code> holds also for
+parameters.</p>
 <h3 id="projection-slot-detection-by-naming-convention">Projection slot
 detection by naming convention</h3>
 <p>In addition to the special identifiers (<code>t</code>,
