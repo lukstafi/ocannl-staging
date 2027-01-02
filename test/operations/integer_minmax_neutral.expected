@@ -77,19 +77,37 @@ single split max reads the hand-computed cells: true
 single split min reads the hand-computed cells: true
 byte min exp2, n=1 reads the hand-computed cells: true
 byte min exp2, n=2 reads the hand-computed cells: true
+byte materialized exp2 diagonal reads the hand-computed cells: true
+byte the exp2 diagonal is virtual: true
+byte the virtual exp2 diagonal matches the materialized one: true
 byte float lower and upper predecessor reads the hand-computed cells: true
 uint16 min exp2, n=1 reads the hand-computed cells: true
 uint16 min exp2, n=2 reads the hand-computed cells: true
+uint16 materialized exp2 diagonal reads the hand-computed cells: true
+uint16 the exp2 diagonal is virtual: true
+uint16 the virtual exp2 diagonal matches the materialized one: true
 uint16 float lower and upper predecessor reads the hand-computed cells: true
 int32 min exp2, n=1 reads the hand-computed cells: true
 int32 min exp2, n=2 reads the hand-computed cells: true
+int32 materialized exp2 diagonal reads the hand-computed cells: true
+int32 the exp2 diagonal is virtual: true
+int32 the virtual exp2 diagonal matches the materialized one: true
 int32 float lower and upper predecessor reads the hand-computed cells: true
 uint32 min exp2, n=1 reads the hand-computed cells: true
 uint32 min exp2, n=2 reads the hand-computed cells: true
+uint32 materialized exp2 diagonal reads the hand-computed cells: true
+uint32 the exp2 diagonal is virtual: true
+uint32 the virtual exp2 diagonal matches the materialized one: true
 uint32 float lower and upper predecessor reads the hand-computed cells: true
 int64 min exp2, n=1 reads the hand-computed cells: true
 int64 min exp2, n=2 reads the hand-computed cells: true
+int64 materialized exp2 diagonal reads the hand-computed cells: true
+int64 the exp2 diagonal is virtual: true
+int64 the virtual exp2 diagonal matches the materialized one: true
 int64 float lower and upper predecessor reads the hand-computed cells: true
 uint64 min exp2, n=1 reads the hand-computed cells: true
 uint64 min exp2, n=2 reads the hand-computed cells: true
+uint64 materialized exp2 diagonal reads the hand-computed cells: true
+uint64 the exp2 diagonal is virtual: true
+uint64 the virtual exp2 diagonal matches the materialized one: true
 uint64 float lower and upper predecessor reads the hand-computed cells: true

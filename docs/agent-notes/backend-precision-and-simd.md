@@ -606,7 +606,9 @@ files.
   The integer maximum widens to the first value outside the slot at 64 bits, and on Metal
   also at 32 bits. Casting that result back is undefined. At a store, a scope or a `Mod`
   operand, `C_syntax.narrow_integer_result` sends a float-valued `Min` or `Max` through
-  `ocannl_extremum_to_*`, which checks the exact power of two before casting. Keep the
+  `ocannl_extremum_to_*`, which checks the exact power of two before casting. A `Where`
+  selecting such a result converts its arms separately. A replay guard's other arm can
+  carry an integer accumulator that wouldn't survive a round trip through float. Keep the
   `fmin`/`fmax` call itself and fractional intermediates intact. `integer_minmax_neutral`
   checks both ends and the preceding float, reading integer cells without a float round trip.
 - **A plain conversion out of `uint4x32` is refused on every backend** (gh-ocannl-1785), with one
