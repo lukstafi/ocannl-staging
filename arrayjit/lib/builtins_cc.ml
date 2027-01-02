@@ -261,6 +261,44 @@ let integer_bfloat16_builtins ~dialect =
       [ "ocannl_uint64_to_bfloat16_bits" ] );
   ]
 
+(* gh-ocannl-3256: a floating extremum can select the rounded-up integer maximum. Compare at the
+   exact, exclusive power of two before casting. A function keeps even a volatile operand
+   single-evaluation. *)
+let integer_extremum_builtins ~dialect =
+  let prefix, real, wide, suffix =
+    match dialect with
+    | `C -> ("static inline", "double", "long long", "LL")
+    | `Cuda_like -> ("__device__ __forceinline__", "double", "long long", "LL")
+    | `Metal -> ("inline", "float", "long", "L")
+  in
+  let make name typ bits signed suffix =
+    let name = "ocannl_extremum_to_" ^ name in
+    let upper =
+      Printf.sprintf "%.0f.0%s" (Float.ldexp 1. bits) (if dialect = `Metal then "f" else "")
+    in
+    let max = Printf.sprintf "0x%Lx%s" (Int64.shift_right_logical (-1L) (64 - bits)) suffix in
+    let min = if signed then "(-" ^ max ^ " - 1)" else "0" in
+    ( name,
+      Printf.sprintf
+        {|%s %s %s(%s x) {
+  if (x >= %s) return %s;
+  if (x <= %s) return %s;
+  return (%s)x;
+}|}
+        prefix typ name real upper max
+        (if signed then "-" ^ upper else "0")
+        min typ,
+      [] )
+  in
+  [
+    make "byte" "unsigned char" 8 false "U";
+    make "uint16" "unsigned short" 16 false "U";
+    make "int32" "int" 31 true "";
+    make "uint32" "unsigned int" 32 false "U";
+    make "int64" wide 63 true suffix;
+    make "uint64" ("unsigned " ^ wide) 64 false ("U" ^ suffix);
+  ]
+
 let builtins =
   [
     (* Float16 feature detection and type definitions *)
@@ -2265,6 +2303,7 @@ ARRAYJIT_BUILTIN_LINKAGE int32_t OCANNL_CHECKED_LANE(int64_t lane, int32_t lanes
   in
   ( lane_precision_id,
     integer_bfloat16_builtins ~dialect:`C
+    @ integer_extremum_builtins ~dialect:`C
     @ integer_power_builtins ~prefix:"static inline" ~supports_double:true ~dialect:`C
     @ trig_builtins @ builtins @ [ checked_lane ] )
 

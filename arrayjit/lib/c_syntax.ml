@@ -2722,6 +2722,17 @@ module C_syntax (Raw : C_syntax_config) = struct
      backend has it; [single] on Metal. *)
   let int_math_prec = if B.supports_f64 then Ops.double else Ops.single
 
+  (* gh-ocannl-3256: fmin/fmax still compute in [int_math_prec]. Only at an integer conversion can
+     we restore a bound that rounded out of range. Narrowing an operand earlier would change
+     fractional intermediates. *)
+  let narrow_integer_result p v doc =
+    if not (Low_level.float_valued v) then doc
+    else
+      match Ll_simplify.For_low_level.strip_projections v with
+      | Binop ((Min | Max), _, _) ->
+          PPrint.(string ("ocannl_extremum_to_" ^ Ops.prec_string p) ^^ parens doc)
+      | _ -> convert_doc ~from:int_math_prec ~to_:p doc
+
   (* gh-ocannl-1785: an operator at an integer compute precision [p]. The expression is typed
      [int_math_prec] exactly when {!Low_level.float_valued} says the value is float-valued, and is
      otherwise what the integer tables render. A float-valued subexpression is computed in float --
@@ -2750,7 +2761,7 @@ module C_syntax (Raw : C_syntax_config) = struct
     in
     let narrow v =
       let d, e = sub v in
-      if fv v then (d, convert_doc ~from:f ~to_:p e) else (d, e)
+      (d, narrow_integer_result p v e)
     in
     let table () = pp_scalar_op_at ~serial_loop_kernel:false ~operand ~capture_reads p vcomp in
     match vcomp with
@@ -2842,8 +2853,7 @@ module C_syntax (Raw : C_syntax_config) = struct
       (prec : Ops.prec) (vcomp : Low_level.scalar_t) : local_def list * PPrint.document =
     if Ops.is_integer prec then
       let defs, doc = integer_op ~operand ~capture_reads prec vcomp in
-      if Low_level.float_valued vcomp then (defs, convert_doc ~from:int_math_prec ~to_:prec doc)
-      else (defs, doc)
+      (defs, narrow_integer_result prec vcomp doc)
     else pp_scalar_op_at ~serial_loop_kernel ~operand ~capture_reads prec vcomp
 
   (* The signature's coupling contract: an accumulator resides at least as wide as the arithmetic

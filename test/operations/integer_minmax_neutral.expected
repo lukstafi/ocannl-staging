@@ -75,3 +75,21 @@ single min read through a scope reads the hand-computed cells: true
 single the reduction is virtualized into its reader: true
 single split max reads the hand-computed cells: true
 single split min reads the hand-computed cells: true
+byte min exp2, n=1 reads the hand-computed cells: true
+byte min exp2, n=2 reads the hand-computed cells: true
+byte float lower and upper predecessor reads the hand-computed cells: true
+uint16 min exp2, n=1 reads the hand-computed cells: true
+uint16 min exp2, n=2 reads the hand-computed cells: true
+uint16 float lower and upper predecessor reads the hand-computed cells: true
+int32 min exp2, n=1 reads the hand-computed cells: true
+int32 min exp2, n=2 reads the hand-computed cells: true
+int32 float lower and upper predecessor reads the hand-computed cells: true
+uint32 min exp2, n=1 reads the hand-computed cells: true
+uint32 min exp2, n=2 reads the hand-computed cells: true
+uint32 float lower and upper predecessor reads the hand-computed cells: true
+int64 min exp2, n=1 reads the hand-computed cells: true
+int64 min exp2, n=2 reads the hand-computed cells: true
+int64 float lower and upper predecessor reads the hand-computed cells: true
+uint64 min exp2, n=1 reads the hand-computed cells: true
+uint64 min exp2, n=2 reads the hand-computed cells: true
+uint64 float lower and upper predecessor reads the hand-computed cells: true

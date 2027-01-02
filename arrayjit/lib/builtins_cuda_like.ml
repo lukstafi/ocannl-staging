@@ -128,7 +128,9 @@ let power_builtins =
         ~fabs:"fabs" ~int_typ:"long long" ~int_limit:"9007199254740992.0";
     ]
 
-let operator_builtins = power_builtins @ sat01_builtins @ extrema_builtins
+let operator_builtins =
+  power_builtins @ sat01_builtins @ extrema_builtins
+  @ Builtins_cc.integer_extremum_builtins ~dialect:`Cuda_like
 
 let float_vector_types =
   [

@@ -602,6 +602,13 @@ files.
   to read `2147483647.0` at, 2^63-1 and 2^64-1 have none anywhere, and `Interval` reads the bits as
   `top`, so nothing folds through them. `prefix_scan` needs none of this: its state is float only.
   `integer_minmax_neutral` reads every route off the raw buffer at each integer precision.
+- **Keep a floating extremum in float until its integer conversion** (gh-ocannl-3256).
+  The integer maximum widens to the first value outside the slot at 64 bits, and on Metal
+  also at 32 bits. Casting that result back is undefined. At a store, a scope or a `Mod`
+  operand, `C_syntax.narrow_integer_result` sends a float-valued `Min` or `Max` through
+  `ocannl_extremum_to_*`, which checks the exact power of two before casting. Keep the
+  `fmin`/`fmax` call itself and fractional intermediates intact. `integer_minmax_neutral`
+  checks both ends and the preceding float, reading integer cells without a float round trip.
 - **A plain conversion out of `uint4x32` is refused on every backend** (gh-ocannl-1785), with one
   message, `Ops.no_plain_uint4x32_conversion`, from every `convert_precision`. Metal used to read
   it as the uniform conversion and CUDA/HIP as lane 0's bits. Random bits reach a scalar through

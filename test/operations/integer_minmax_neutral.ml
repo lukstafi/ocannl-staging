@@ -156,15 +156,16 @@ let leaf ~prec ~label values =
 (* The whole value of a table entry is [Float.of_string]'s: every entry is a double exactly. *)
 let filled ~prec ~label ~n value = leaf ~prec ~label (Array.create ~len:n value)
 let%cd min1_asn ~t ~t1 ~projections = v =:@- v1
+let%cd min_exp2_asn ~t ~t1 ~projections = v =:@- exp2 v1
 let%cd min2_asn ~t ~t1 ~t2 ~projections = v =:@- v1 + v2
 let%cd max2_asn ~t ~t1 ~t2 ~projections = v =:@^ v1 + v2
 let no_grad1 ~t:_ ~g:_ ~t1:_ ~projections:_ = Asgns.empty_comp
 let no_grad2 ~t:_ ~g:_ ~t1:_ ~t2:_ ~projections:_ = Asgns.empty_comp
 
-let einmin1 spec =
+let einmin1 ?(op_asn = min1_asn) spec =
   Tensor.unop
     ~transpose_op:(Shape.Permute (Shape.einsum_spec spec, []))
-    ~op_asn:min1_asn ~grad_asn:no_grad1 ~op_label:"@-=>" ~grad_spec:Tensor.Prohibit_grad
+    ~op_asn ~grad_asn:no_grad1 ~op_label:"@-=>" ~grad_spec:Tensor.Prohibit_grad
 
 let einmax1 = NTDSL.einmax1
 
@@ -201,6 +202,46 @@ let first_loop_of_extent ~n (llc : LL.t) =
 
 (* Ranks 0-7 in a shuffled order, so that neither end of the operand is an end of the range. *)
 let shuffled values = Array.map [| 3; 1; 4; 0; 6; 2; 7; 5 |] ~f:(fun r -> values.(r))
+
+(* gh-ocannl-3256: the upper bound rounds up to 2^bits in the arithmetic of a float-valued operand
+   at 64 bits, and on Metal already at 32 bits. Exercise both the single contribution and the read
+   of an initialized accumulator. *)
+let float_extrema case =
+  let prec = case.prec in
+  let sign = match prec with Int32_prec _ | Int64_prec _ -> 1 | _ -> 0 in
+  let bits = (8 * Ops.prec_in_bytes prec) - sign in
+  List.iter [ 1; 2 ] ~f:(fun n ->
+      let w = filled ~prec ~label:"w" ~n (Int.to_string bits) in
+      let y = einmin1 ~op_asn:min_exp2_asn "i => 0" w () in
+      check case (Printf.sprintf "min exp2, n=%d" n) (run ~label:"exp2" [ y ] y) [| case.top |]);
+  (* Keep the subtraction inside the float expression. A tensor temporary would already have
+     converted the power of two to the integer slot. The predecessor of the exact maximum is
+     fractional where the arithmetic holds every integer. *)
+  let supports_f64 = (Context.codegen_capabilities (Context.auto ())).supports_f64 in
+  let digits = Ops.significand_bits (if supports_f64 then Ops.double else Ops.single) in
+  let node = Ll_test.node_factory ~prec ~first_id:(30000 + (10 * bits)) ~dims:[| 1 |] () in
+  let w = node "w" and out = node ~dims:[| 4 |] "edges" in
+  let at i = Ll_test.fixed i in
+  let un op x = LL.Unop (op, (x, prec)) and bin op x y = LL.Binop (op, (x, prec), (y, prec)) in
+  let power = un Exp2 (Ll_test.get w [| at 0 |]) in
+  let step = un Exp2 (LL.Constant (Float.of_int (Int.abs (bits - digits)))) in
+  let gap = if bits > digits then step else bin Add (LL.Constant 1.) (un Recip step) in
+  let below = un Neg (bin Add power power) in
+  let store i op x = Ll_test.set_at out (at i) (bin op (LL.neutral_scalar prec op) x) in
+  let llc =
+    List.reduce_exn ~f:Ll_test.seq
+      [ store 0 Max below; store 1 Min (bin Sub power gap); store 2 Min below; store 3 Max power ]
+  in
+  let name = "imn_edges_" ^ case.name in
+  let o = Ll_test.optimize ~name ~requests:(Ll_test.stored out) ~materialized:[ w; out ] llc in
+  let ctx = Ll_test.run ~name o ~seed:[ (w, [| Float.of_int bits |]) ] in
+  let predecessor =
+    if bits <= digits then case.high.(6)
+    else Printf.sprintf "%.0f" (Float.ldexp 1. bits -. Float.ldexp 1. (bits - digits))
+  in
+  check case "float lower and upper predecessor"
+    (cells (Context.to_host ctx out))
+    [| case.bottom; predecessor; case.bottom; case.top |]
 
 let run_case case =
   let prec = case.prec in
@@ -274,4 +315,16 @@ let run_case case =
 
 let () =
   Tensor.unsafe_reinitialize ();
-  List.iter cases ~f:run_case
+  List.iter cases ~f:run_case;
+  (* gh-ocannl-3257: observe the backend's current NaN handling without prescribing it. *)
+  List.iter [ 1; 2 ] ~f:(fun n ->
+      let probe label op =
+        let x = filled ~prec:Ops.single ~label:"nan_input" ~n "nan" in
+        let y = op x in
+        Stdio.eprintf "%s NaN n=%d: %s (not part of the golden)\n" label n (run ~label [ y ] y).(0)
+      in
+      probe "min" (fun x -> einmin1 "i => 0" x ());
+      probe "max" (fun x -> einmax1 "i => 0" x ()));
+  List.iter cases ~f:(fun case ->
+      if Ops.is_integer case.prec then
+        Verdict.case (case.name ^ " float extrema") (fun () -> float_extrema case))

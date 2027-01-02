@@ -57,6 +57,7 @@ let excluded =
     ("uint4x32_to_double_uniform_lane", no_double);
     ("double_to_uint4x32", no_double);
   ]
+  @ List.map (fun (key, _, _) -> (key, no_double)) (B.integer_extremum_builtins ~dialect:`Metal)
 
 (* The Metal functions with no C counterpart. *)
 let metal_only =

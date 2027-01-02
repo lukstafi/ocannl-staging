@@ -104,6 +104,12 @@ let excluded =
     ("ocannl_powi_f32", powers);
     ("ocannl_powi_f64", powers);
   ]
+  @ List.map
+      (fun (key, _, _) ->
+        ( key,
+          "arbitrary double draws include NaNs with no integer conversion; integer_minmax_neutral \
+           executes the range edges" ))
+      (B.integer_extremum_builtins ~dialect:`Cuda_like)
 
 (* The parameter type of [<prec>_to_uint4x32], per table: the C table passes the 16- and 8-bit
    floating formats as their storage integers, the vendors as their own types. *)

@@ -1047,6 +1047,7 @@ test/operations/hip_scratch_budget.ml [hand-built transform; run by @test/operat
 test/operations/hip_scratch_tune_survives.ml [hand-built transform; run by @test/operations/slow-hip_scratch_tune_survives]
 test/operations/integer_bf16_narrowing.ml [through Ll_test.execute; run by @test/operations/runtest-integer_bf16_narrowing]
 test/operations/integer_host_relayout.ml [through Ll_test.link; run by @test/operations/runtest-integer_host_relayout]
+test/operations/integer_minmax_neutral.ml [through Ll_test.run; run by @test/operations/runtest-integer_minmax_neutral]
 test/operations/integer_power_domain.ml [through Ll_test.execute; through Ll_test.link; run by @test/operations/runtest-integer_power_domain]
 test/operations/integer_promotion_folds.ml [through Ll_test.execute; run by @test/operations/runtest-integer_promotion_folds]
 test/operations/integer_scope_collapse.ml [through Ll_test.execute; run by @test/operations/runtest-integer_scope_collapse]
@@ -1253,6 +1254,7 @@ test/operations/zero_run_reorder.ml [as-written lowering; run by @test/operation
 @test/operations/runtest-hip_half_masked_gradient
 @test/operations/runtest-integer_bf16_narrowing
 @test/operations/runtest-integer_host_relayout
+@test/operations/runtest-integer_minmax_neutral
 @test/operations/runtest-integer_power_domain
 @test/operations/runtest-integer_promotion_folds
 @test/operations/runtest-integer_scope_collapse
