@@ -193,7 +193,11 @@ With no explicit transform, backend `compile` applies `Schedule.maybe_default_sc
   code alone (every materialized write covered by the loop's index; conservative race analysis),
   annotate one `Grid` and one `Workgroup` loop, splitting by `gpu_schedule_block_size`
   (default 256, clamped to the device's `max_threads_per_workgroup`). Reduction loops stay
-  serial. Below `gpu_schedule_min_parallel` (default 64) the nest stays serial. Dynamic
+  serial. Below `gpu_schedule_min_parallel` (default 64) the nest normally stays serial.
+  At settings up to 64, a single perfect accumulation nest with a multi-symbol affine write
+  axis and at least 65,536 estimated updates can still use its sole proved parallel loop
+  of two or more iterations. This maps the channels of batch-1 convolution input gradients
+  while keeping overlapping spatial windows serial. Dynamic
   (`Set_dynamic`/`Get_dynamic`) accesses of a materialized node no longer serialize the whole
   nest (gh-ocannl-484 task 2): the data-dependent component is masked from the affine conflict
   queries, so loops whose index pins a same-position static component of every access

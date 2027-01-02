@@ -7260,6 +7260,33 @@
   (pps ppx_here ppx_ocannl)))
 
 (test
+ (name conv_grad_batch1_launch)
+ (package neural_nets_lib)
+ (action
+  (run
+   %{test}
+   --ocannl_automatic_gpu_schedule=true
+   --ocannl_gpu_schedule_block_size=256
+   --ocannl_debug_log_from_routines=false
+   --ocannl_schedule_fission=true
+   --ocannl_model_default_schedule=false
+   --ocannl_winograd_conv=false))
+ (deps
+  ocannl_config
+  (env_var OCANNL_BACKEND))
+ (modules conv_grad_batch1_launch)
+ (libraries
+  base
+  ocannl
+  neural_nets_lib.context
+  arrayjit.utils
+  arrayjit.verdict
+  exact_sums
+  ll_test)
+ (preprocess
+  (pps ppx_ocannl)))
+
+(test
  ; gh-ocannl-1406: GPU conv seeds on aligned-merged lowerings, every seed executed.
  (name conv_merged_gpu_seeds)
  (package neural_nets_lib)

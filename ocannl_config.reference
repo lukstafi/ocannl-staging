@@ -266,8 +266,10 @@
 # left unscheduled by the default GPU schedule. The default is low (64): a kernel launches either
 # way, so any real parallelism beats the serial 1x1 fallback (a single GPU thread is 1-2 orders
 # of magnitude slower than a CPU core). Sub-simdgroup-scale kernels stay serial so that tiny
-# programs' segments coalesce back to a single kernel with unchanged placements. Raise this to
-# keep more kernels serial, e.g. to make their generated code easier to read.
+# programs' segments coalesce back to a single kernel with unchanged placements. At settings up
+# to 64, a single perfect accumulation nest with a multi-symbol affine write axis and at least
+# 65,536 estimated updates can map its sole independent loop of two or more iterations. Raise
+# this above 64 to keep the threshold strict, e.g. to make generated code easier to read.
 #gpu_schedule_min_parallel=64
 
 # The default GPU schedule maps every loop of a nest's proved parallel chain to hardware: the

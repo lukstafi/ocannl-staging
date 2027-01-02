@@ -1,0 +1,6 @@
+batch one maps one lane per input channel: true
+a raised threshold keeps the scatter serial: true
+the untuned GPU launch maps the channels: true
+all gradient partial sums fit f32: true
+all input gradients equal the host sums: true
+the same channel count with little work stays serial: true

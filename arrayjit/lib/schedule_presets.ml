@@ -593,6 +593,26 @@ let fold_mma_schedule ~(limits : Device_description.hardware_limits) (opt : Low_
               (launch_geometry_of_dims (Low_level.launch_dims folded.Low_level.llc))))
         [ op ]
 
+(* A convolution input gradient can have just the channel loop to share out, yet scatter millions of
+   contributions. Count the enclosing serial loops too. Only a single perfect nest with one proved
+   axis qualifies, so neither a companion's work nor a wider lane plan can be mistaken for this
+   case. The affine index identifies work, never ownership. *)
+let large_scatter (llc : Low_level.t) chains =
+  let min_updates = 65_536 in
+  let rec scatter = function
+    | Low_level.For_loop { body; _ } -> scatter body
+    | Set { idcs; _ } as write ->
+        Indexing.Index_vec.exists idcs ~f:(function
+          | Indexing.Affine { symbols = _ :: _ :: _; _ } -> true
+          | _ -> false)
+        && Low_level.has_accumulating_cell write
+    | _ -> false
+  in
+  match chains with
+  | [ [ axis ] ] when axis.cl_extent > 1 ->
+      scatter llc && Cost_model.fork_join_updates ~cap:min_updates llc >= min_updates
+  | _ -> false
+
 (* The presets' proved two-loop schedule, the thread count of its launch (1 when it stays serial)
    and its per-nest chains ([None] when it stays serial): the fallback of the lane plans below. *)
 let two_loop_plan ~block_size ~min_parallel (opt : Low_level.optimized) =
@@ -631,7 +651,10 @@ let two_loop_plan ~block_size ~min_parallel (opt : Low_level.optimized) =
         with Bail -> selected
     in
     crosscheck_scratch_containment opt chains;
-    if max_parallel_size chains < min_parallel then ([], 1, None)
+    if
+      max_parallel_size chains < min_parallel
+      && (min_parallel > 64 || not (large_scatter opt.llc chains))
+    then ([], 1, None)
     else
       (* Emit per-nest ops. Every annotated nest contributes exactly one Grid and one Workgroup
          loop, so hardware slots are uniform ([.x] of each kind) across nests and every materialized

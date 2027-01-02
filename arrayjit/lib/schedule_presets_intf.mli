@@ -133,7 +133,10 @@ module type S = sig
       [gpu_schedule_min_parallel] = 64: a kernel launches either way, so any real parallelism beats
       the serial 1x1 fallback — a single GPU thread is 1-2 orders of magnitude slower than a CPU
       core; the remaining small threshold keeps sub-simdgroup-scale programs fully serial so their
-      segments coalesce and placements stay unchanged). *)
+      segments coalesce and placements stay unchanged). With [min_parallel <= 64] a single perfect
+      accumulation nest with a multi-symbol affine write axis and at least 65,536 estimated updates
+      can map its sole proved parallel axis even below the threshold, provided it has at least two
+      iterations. *)
 
   val default_cpu : ?min_work:int -> Low_level.optimized -> schedule
   (** The default CPU annotator preset (gh-ocannl-1458): per top-level nest, at most one loop is

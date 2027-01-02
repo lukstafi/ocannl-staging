@@ -6,6 +6,15 @@ Part of the agent notes; the [index](../agent-notes.md) carries the scope discip
 files.
 
 ## GPU mapping and companion coverage
+- A batch-1 convolution input gradient can scatter millions of contributions with only the
+  input channel as a plain write axis (gh-ocannl-3278). `two_loop_plan` counts the whole
+  nest for the large-scatter exception, including spatial loops outside the channel loop.
+  The write at `oh + kh` can collide across windows. A padded relu's `oh + 1` is injective
+  in isolation, but `Parallel_chains.nest_chain` proposes plain iterators only. Widening
+  that filter alone can put the offset axis ahead of the channel and lose the entire
+  chain when the procedural scratch alignment rule rejects the affine prefix. It would
+  also change the CPU candidate. An extension needs to account for offsets across
+  accesses (a read at `i` can see another thread's write at `i + 1`).
 - The CUDA/HIP fission prelude prepares eligible f32 embedding scatters with `packetize_scatter`
   (gh-ocannl-2443). An integer word per row and 16-position packet records guarded selector
   matches once for all channels. Each static row/channel owner visits its hits in the original
