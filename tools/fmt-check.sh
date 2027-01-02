@@ -15,14 +15,16 @@
 # in the scope below. It requires `odoc` in the opam switch
 # (refusing with exit 2 when absent, never silently skipping), builds
 # `dune build -p arrayjit,neural_nets_lib @doc`, and runs `odoc errors` on each checked library
-# over both its compile-time `.odoc` files and its linked
+# over both its compile-time `.odoc` files (in the library's byte directory
+# before Dune 3.26, then under `_doc/_odoc/<package>/<library ID>`) and its linked
 # `${DUNE_BUILD_DIR:-_build}/default/_doc/_odocls/<package>/<lib>.odocl` file
 # (`context` is unwrapped: one such file per module) (so a warm cached build still reads every warning without `--force`).
 #
 # Odoc check boundary (fail-closed):
 # - Checked scope: all libraries built under
 #   `${DUNE_BUILD_DIR:-_build}/default/arrayjit/lib/` in the current switch
-#   and `context/`, plus libraries declared by literal
+#   (on Dune 3.26+, public `arrayjit.<local name>` or private libraries
+#   packaged under `arrayjit`), and `context/`, plus libraries declared by literal
 #   `(public_name arrayjit.<name>)` or `(public_name neural_nets_lib.<name>)`
 #   lines in `test/support/dune`, where the suffix is the Dune library name.
 #   Private support libraries, other source directories, and optional backend
@@ -125,7 +127,7 @@ check_arrayjit_odoc() {
   local odoc_started odoc_build_status odoc_errors_status ocaml_where opam_lib
   local d base lib odocl ext_pkgs pkg pkg_dir ws_pkgs opam_file build_dir
   local obj_dirs unit_odocs odoc_files support_libs package linked unit f
-  local core_odoc_found=no
+  local core_odoc_found=no dune_version odoc_dir
 
   in_switch sh -c 'command -v odoc >/dev/null 2>&1'
   if ! "${scrubbed_command[@]}"; then
@@ -146,6 +148,12 @@ check_arrayjit_odoc() {
     verdict "$odoc_build_status" "building the documentation failed (dune build -p arrayjit,neural_nets_lib @doc)"
   fi
 
+  # Both layouts can survive a switch change in the same build directory.
+  in_switch dune --version
+  if ! dune_version=$("${scrubbed_command[@]}") || ! [[ $dune_version =~ ^([0-9]+)\.([0-9]+) ]]; then
+    verdict 2 "could not determine Dune version for odoc paths"
+  fi
+  local major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
   shopt -s nullglob
   obj_dirs=("$build_dir"/default/arrayjit/lib/.*.objs)
   shopt -u nullglob
@@ -175,13 +183,28 @@ check_arrayjit_odoc() {
     base=$(basename "$d")
     lib=${base#.}
     lib=${lib%.objs}
+    package=arrayjit
+    if [ "${d%/*}" = "$build_dir/default/context" ]; then
+      package=neural_nets_lib
+    else
+      case " ${support_libs//$'\n'/ } " in
+        *" neural_nets_lib.$lib "*) package=neural_nets_lib ;;
+      esac
+    fi
+    odoc_dir="$d/byte"
+    if ((major > 3 || (major == 3 && minor >= 26))); then
+      odoc_dir="$build_dir/default/_doc/_odoc/$package/$package.$lib"
+      if [ "${d%/*}" = "$build_dir/default/arrayjit/lib" ] && [ ! -d "$odoc_dir" ]; then
+        odoc_dir="$build_dir/default/_doc/_odoc/$package/$package.__private__.$lib"
+      fi
+    fi
     shopt -s nullglob
-    unit_odocs=("$d"/byte/*.odoc)
+    unit_odocs=("$odoc_dir"/*.odoc)
     shopt -u nullglob
     if [ "${#unit_odocs[@]}" -eq 0 ]; then
       case ${d%/*} in
         "$build_dir/default/test/support" | "$build_dir/default/context")
-          verdict 2 "no .odoc artifacts found under $d/byte for public library '$lib'" ;;
+          verdict 2 "no .odoc artifacts found under $odoc_dir for public library '$lib'" ;;
       esac
       continue
     fi
@@ -189,18 +212,12 @@ check_arrayjit_odoc() {
       core_odoc_found=yes
     fi
     odoc_files+=("${unit_odocs[@]}")
-    package=arrayjit
     linked=("$lib")
     if [ "${d%/*}" = "$build_dir/default/context" ]; then
-      package=neural_nets_lib
       linked=()
       for f in "${unit_odocs[@]}"; do
         linked+=("$(basename "$f" .odoc)")
       done
-    else
-      case " ${support_libs//$'\n'/ } " in
-        *" neural_nets_lib.$lib "*) package=neural_nets_lib ;;
-      esac
     fi
     for unit in "${linked[@]}"; do
       odocl="$build_dir/default/_doc/_odocls/$package/${unit}.odocl"
@@ -215,7 +232,7 @@ check_arrayjit_odoc() {
     done
   done
   if [ "$core_odoc_found" = no ]; then
-    verdict 2 "no .odoc artifacts found under $build_dir/default/arrayjit/lib/.*.objs/byte"
+    verdict 2 "no .odoc artifacts found under $build_dir/default/arrayjit/lib/ or its package documentation directory"
   fi
 
   in_switch ocamlc -where

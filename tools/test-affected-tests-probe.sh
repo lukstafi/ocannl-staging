@@ -52,6 +52,14 @@ if harness_leg 'probe library and data'; then
   # shellcheck disable=SC2086
   expect 'an included fragment, rewritten in the probe, still reaches every directory including it' 0 \
     @t6/runtest-dyn @t6/runtest-inc @t7/runtest-g7 @t7/runtest-inc $probe_blind
+  # Like .github/actions, the parent contains no files of its own.
+  mkdir -p "$repo/p1/tree/sub" || exit 2
+  : >"$repo/p1/tree/sub/input.txt"
+  printf '(alias (name runtest-tree) (deps (source_tree tree)))\n' >>"$repo/p1/dune"
+  affected --files p1/tree/sub/input.txt
+  # shellcheck disable=SC2086
+  expect 'a source_tree with a file only in a subdirectory reaches its alias' 0 @p1/runtest-tree $probe_blind
+  probe_restore
 fi
 if harness_leg 'probe dune edits'; then
   # One new test stanza: without the probe its whole directory (and those
@@ -95,6 +103,9 @@ if harness_leg 'probe dune edits'; then
     probe_leg 'a quotation-only edit dune reads the same lists only the scan reading the file' "$p3_scan"
   probe_edit 's/\A/; a comment\n/' &&
     probe_leg 'a comment-only edit lists only the scan reading the file (the two probe roots compare equal)' "$p3_scan"
+  if grep -Eq '^affected: p3/dune: compared with .*: 0 changed rule\(s\)' "$err"; then
+    report 0 'unchanged alias witnesses contribute no changed rules'
+  else report 1 'unchanged alias witnesses contribute no changed rules' "$(cat "$err")"; fi
   probe_edit 's/\(system "mkdir -p gd3"\)/(system "mkdir -p gd3 && :")/' &&
     probe_leg 'a rule with an alias and a directory target lists its alias' "@p3/runtest-dirt3 $p3_scan"
   probe_edit 's/\(echo h\)/(echo g)/' &&

@@ -195,6 +195,7 @@ EOF
 cat >"$fake_switch/dune" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
+  --version) echo 3.25.0; exit 0 ;;
   "build @fmt --force") step=fmt status=${FAKE_FMT_EXIT:-0} ;;
   "build -p arrayjit,neural_nets_lib @doc") step=odoc status=${FAKE_ODOC_BUILD_EXIT:-0} ;;
   "describe external-lib-deps -p arrayjit,neural_nets_lib")
@@ -605,7 +606,8 @@ harness_leg_run 'after dune fmt' leg_after_dune_fmt
 
 # Real-odoc legs (gh-ocannl-2703): a minimal arrayjit package checked end to end with real
 # dune + odoc. Skipped only when the active switch has no odoc (CI's `fmt` job expects this
-# skip in tools/harness-skips-ci-toolchain.txt).
+# skip in tools/harness-skips-ci-toolchain.txt). Alternate build directories
+# are relative because Dune 3.26.0 crashes on absolute paths during @fmt.
 need_odoc() {
   need_switch || return
   if ! OPAMSWITCH=$switch opam exec -- odoc --version >/dev/null 2>&1; then
@@ -686,7 +688,7 @@ leg_odoc_targets() {
   # Alternate DUNE_BUILD_DIR with stale clean _build/ beside it: must read the alternate build
   # directory rather than passing against the stale clean _build/ artifacts.
   got=0
-  (cd "$odoc_project" && DUNE_BUILD_DIR="$fixture_dir/odoc-alt-build" OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") \
+  (cd "$odoc_project" && DUNE_BUILD_DIR=_alt OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") \
     >"$fixture_dir/odoc-alt-broken.log" 2>&1 || got=$?
   if [ "$got" -eq 1 ] && grep -Fq 'unresolvedroot(X).y' "$fixture_dir/odoc-alt-broken.log"; then
     report 0 "real odoc: DUNE_BUILD_DIR with stale clean _build rejects planted {!X.y}"
@@ -713,9 +715,9 @@ EOF
   cat >"$odoc_alt_only/arrayjit/lib/demo.ml" <<'EOF'
 let foo = 1
 EOF
-  (cd "$odoc_alt_only" && DUNE_BUILD_DIR="$fixture_dir/odoc-alt-only-build" OPAMSWITCH=$switch opam exec -- dune fmt) >/dev/null 2>&1 || true
+  (cd "$odoc_alt_only" && DUNE_BUILD_DIR=_alt OPAMSWITCH=$switch opam exec -- dune fmt) >/dev/null 2>&1 || true
   got=0
-  (cd "$odoc_alt_only" && DUNE_BUILD_DIR="$fixture_dir/odoc-alt-only-build" OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") \
+  (cd "$odoc_alt_only" && DUNE_BUILD_DIR=_alt OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") \
     >"$fixture_dir/odoc-alt-clean.log" 2>&1 || got=$?
   if [ "$got" -eq 0 ] && [ ! -e "$odoc_alt_only/_build" ]; then
     report 0 "real odoc: DUNE_BUILD_DIR without default _build passes on clean tree"
@@ -727,7 +729,7 @@ EOF
   # A broken reference in a module of context/ that is not the library's namesake fails too.
   printf 'val bar : int\n(** Broken {!Context.gone}. *)\n' >"$odoc_alt_only/context/tier.mli"
   got=0
-  (cd "$odoc_alt_only" && DUNE_BUILD_DIR="$fixture_dir/odoc-alt-only-build" OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") \
+  (cd "$odoc_alt_only" && DUNE_BUILD_DIR=_alt OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") \
     >"$fixture_dir/odoc-context.log" 2>&1 || got=$?
   if [ "$got" -eq 1 ] && grep -Fq 'File "context/tier.mli"' "$fixture_dir/odoc-context.log"; then
     report 0 "real odoc: planted broken reference in context/ fails"
@@ -776,7 +778,7 @@ EOF
   for cache in cold warm; do
     got=0
     log="$fixture_dir/odoc-public-support-$cache.log"
-    (cd "$support_project" && DUNE_BUILD_DIR="$fixture_dir/odoc-public-support-build" \
+    (cd "$support_project" && DUNE_BUILD_DIR=_alt \
       OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") >"$log" 2>&1 || got=$?
     if [ "$got" -eq 1 ] && grep -Fq 'File "test/support/support_demo.mli"' "$log" \
       && grep -Fq 'unresolvedroot(X).y' "$log"; then
@@ -881,6 +883,24 @@ EOF
   else
     report 1 "real odoc: planted malformed qualifier {!field-rec_t.bar} fails" \
       "exited $got; see $fixture_dir/odoc-malformed.log"
+  fi
+  # A packaged private core library (like link_layout) has its own
+  # parent ID in 3.26. Keep a clean public library beside it.
+  mv "$odoc_project/arrayjit/lib/demo.mli" "$odoc_project/arrayjit/lib/hidden.mli"
+  mv "$odoc_project/arrayjit/lib/demo.ml" "$odoc_project/arrayjit/lib/hidden.ml"
+  printf 'let x = 1\n' >"$odoc_project/arrayjit/lib/demo.ml"
+  cat >"$odoc_project/arrayjit/lib/dune" <<'EOF'
+(library (name demo) (public_name arrayjit.demo) (modules demo) (libraries hidden))
+(library (name hidden) (package arrayjit) (modules hidden))
+EOF
+  got=0
+  (cd "$odoc_project" && DUNE_BUILD_DIR=_alt OPAMSWITCH=$switch opam exec -- dune fmt) >/dev/null 2>&1 || true
+  (cd "$odoc_project" && DUNE_BUILD_DIR=_alt OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") >"$fixture_dir/odoc-hidden.log" 2>&1 || got=$?
+  if [ "$got" -eq 1 ] && grep -Fq "Expected 'module-'" "$fixture_dir/odoc-hidden.log" &&
+     grep -Fq 'arrayjit/lib/hidden.mli' "$fixture_dir/odoc-hidden.log"; then
+    report 0 "real odoc: malformed qualifier in a private core library fails"
+  else
+    report 1 "real odoc: malformed qualifier in a private core library fails" "exited $got; see $fixture_dir/odoc-hidden.log"
   fi
 }
 harness_leg_run 'real odoc: malformed qualifier' leg_odoc_malformed

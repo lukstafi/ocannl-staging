@@ -361,7 +361,8 @@
 #     targets matching a build glob. Queries are batched to fit the command line.
 #     `dune rules` prints a glob with its escapes dropped, so a glob also
 #     matches with its braces, brackets and commas read literally, and as its
-#     own text. A compiled artifact a rule reads
+#     own text. Empty conjunctions and disjunctions also accept Dune 3.26's
+#     (and) and (or) spellings. A compiled artifact a rule reads
 #     (a stanza's `.NAME.objs` files, an installed library's) makes that
 #     stanza one of the rule's owners, like an executable the rule runs; an
 #     alias a rule needs (`(deps (alias ...))`) is recorded as well. Only the
@@ -381,7 +382,11 @@
 #     rule. The twin's rule is what the action reads, as dune evaluates it.
 #     An alias some stanza makes depend on files (a rule with targets, an
 #     `(alias)` stanza) is also asked as `dune rules @ALIAS`, which expands
-#     dependencies, helper aliases included. On this repository the probe
+#     dependencies, helper aliases included. Dune 3.26 omits source copies.
+#     A successful file query missing a rule counts as a self-read only for
+#     a regular file in the queried tree. For dependency-only aliases a probe
+#     rule exposes the deps even when the expansion would be empty.
+#     On this repository the probe
 #     costs about 10 s a run (its build directory starts cold; the dune cache
 #     serves the compiles), and a compared dune edit about 30 s in all.
 #     OCANNL_TOOL_AFFECTED_PROBE=0 skips it, at the price of every alias
@@ -4253,7 +4258,7 @@ sub convert {   # DIR FILE FORMS TOP [OCC] -> the rewritten forms
       note("source", $dir, $n[0]);
       my @deps = grep { named($_, "deps") } @fl;
       my @lit = grep { /\.sh\z/ } literal_names($dir, \@deps);
-      unless (@lit && !grep { !is_field($_) || $_->[0] !~ /^(?:name|deps|enabled_if|package|locks)$/ } @fl) {
+      unless (@deps && !grep { !is_field($_) || $_->[0] !~ /^(?:name|deps|enabled_if|package|locks)$/ } @fl) {
         push @out, $f; next;
       }
       # An alias expansion can combine several stanzas' reads. Give this
@@ -4708,9 +4713,13 @@ for (split /\n/, slurp("$tmp/manifest")) {
   else { fail("unexpected manifest line from the probe: $_") }
 }
 # Only the declaring alias's expansion can use a witness as evidence.
-for my $d (keys %$targets) {
-  @{$targets->{$d}} = grep { !$alias_witness{in_dir($d, $_)} } @{$targets->{$d}};
+sub exclude_witnesses {
+  my ($listing, $witnesses) = @_;
+  for my $d (keys %$listing) {
+    @{$listing->{$d}} = grep { !$witnesses->{in_dir($d, $_)} } @{$listing->{$d}};
+  }
 }
+exclude_witnesses($targets, \%alias_witness);
 sub blind_reason {   # why an alias of DIR named NAME is not described, or undef
   my ($d, $name) = @_;
   return $blind{$d} if defined $blind{$d};
@@ -4764,6 +4773,9 @@ sub predicate_pair {
     return [sub { $_[0] eq $p || $_[0] =~ $re || $_[0] =~ $plain },
             sub { $_[0] eq $p && $_[0] =~ $re && $_[0] =~ $plain }];
   }
+  # A source_tree directory with only subdirectories gets a false selector
+  # so Dune can clean stale files. 3.26 prints (or) instead of (or ()).
+  $p = [$p->[0], []] if @$p == 1 && $p->[0] =~ /^(?:and|or)$/;
   my ($op, $arg) = pair($p, "a glob predicate");
   if ($op eq "not") { my ($may, $must) = @{predicate_pair($arg)}; return [sub { !$must->($_[0]) }, sub { !$may->($_[0]) }] }
   $op =~ /^(?:and|or)$/ && ref $arg or fail("a glob predicate \"$op\" is outside this helper's boundary");
@@ -4822,7 +4834,8 @@ sub dune_rules {
   return unstage(@rules);
 }
 # Dune 3.25 hands an action what `(package PKG)` needs as files of a staging
-# area, `_build/install/CTX/.packages/HASH/PATH`, whose rules `dune rules`
+# area, `_build/install/CTX/.packages/HASH/PATH` (`_private` in place of
+# `install` since 3.26), whose rules `dune rules`
 # cannot print (gh-ocannl-2216; 3.24 printed the `.PKG-files` alias instead,
 # read through `dune rules @ALIAS` below). Each is a link to the shared install
 # area's `_build/install/CTX/PATH`, itself a link to the build file it
@@ -4834,9 +4847,9 @@ sub unstage {
     for my $dep (items(field($rule, "deps"))) {
       next unless ref $dep && @$dep == 2 && !ref $dep->[0] && $dep->[0] eq "File";
       my ($where, $path) = pair($dep->[1], "a File dependency");
-      next unless $where eq "In_build_dir" && $path =~ m{^(_build/install/[^/]+)/\.packages/[^/]+/(.+)$};
-      push @ask, "$1/$2" unless $link{$path};
-      $link{$path} = "$1/$2";
+      next unless $where eq "In_build_dir" && $path =~ m{^_build/(?:install|_private)/([^/]+)/\.packages/[^/]+/(.+)$};
+      next if $link{$path};
+      push @ask, $link{$path} = "_build/install/$1/$2";
     }
   }
   return @rules unless @ask;
@@ -5181,15 +5194,20 @@ sub source_query {   # ALIAS [FORCE]: FORCE asks dune whatever the manifest says
       for my $rel (@rel) {
         my $witness = $alias_witness{$rel};
         unless ($witness) { $own{$rel} = 1; next }
-        # A glob or a helper alias can pick up a witness. Its rule is evidence
-        # only for the alias whose stanza declared those dependencies.
+        # A glob or helper alias can pick up a sibling's witness.
+        # The declaring alias alone gets its source reads. Dune's
+        # expansion still supplies the generated targets and their owners.
         my ($alias, $paths) = @$witness;
         next unless $alias eq $a->{name};
         for my $dep (items(field($rule, "deps"))) {
+          # Follow glob and helper dependencies through the ordinary reader.
+          $own{$rel} = 1 if ref $dep && $dep->[0] =~ /^(?:glob|Alias)$/;
           next unless ref $dep && $dep->[0] eq "File";
           my ($where, $path) = pair($dep->[1], "a File dependency");
           my $p = $where eq "In_build_dir" ? strip_ctx($path) : $where eq "In_source_tree" ? $path : undef;
-          $a->{named_deps}{$p} = 1 if defined $p && $paths->{$p};
+          next unless defined $p;
+          $own{$p} = 1 if -f "$rules_root/$p";
+          $a->{named_deps}{$p} = 1 if $paths->{$p};
         }
       }
       next;
@@ -5307,7 +5325,17 @@ while (@queue) {
     }
     $next{$_} = 1 for grep { !$queried{$_} } keys %v;
   }
-  for (@queue) { exists $runs{$_} or $rules_soft ? return 0 : fail("dune rules printed no rule for $_") }
+  for my $t (@queue) {
+    next if exists $runs{$t};
+    # A promoted file can also exist in the source tree. Its printed
+    # rule wins. Only fill in omitted source copies after a successful query.
+    -f "$rules_root/$t" or $rules_soft ? return 0 : fail("dune rules printed no rule for $t");
+    $runs{$t} = $direct_runs{$t} = {};
+    $reads{$t} = { $t => 1 };
+    $via{$t} = [];
+    $globs{$t} = [];
+    $adeps{$t} = {};
+  }
   @queue = sort keys %next;
 }
 return 1;
@@ -5491,7 +5519,7 @@ if (@scoped) {
   }
   my %twin_of;   # twin path -> [aliases], either side
   my %old_sources;   # DIR -> {alias some stanza of the old side made depend on files}
-  my (%old_exp, %old_near);
+  my (%old_exp, %old_near, %old_witness);
   sub old_expansion {   # DIR ALIAS: {target => 1} that `dune rules @ALIAS` gives in the old probe
     my ($d, $x) = @_;
     return $old_exp{"$d\0$x"} //= do {
@@ -5515,8 +5543,10 @@ if (@scoped) {
       my ($k, $d, $t, @a) = split /\t/;
       push @{$twin_of{in_dir($d, $t)}}, @a if $k eq "twin";
       $old_sources{$d}{$t} = 1 if $k eq "source" && $m eq "manifest-old";
+      $old_witness{in_dir($d, $t)} = 1 if $k eq "alias-witness" && $m eq "manifest-old";
     }
   }
+  exclude_witnesses($old_targets, \%old_witness) if $old_targets;
   my %forms;   # side -> file -> [form records]
   for my $side ("new", "old") {
     for (split /\n/, slurp($side eq "new" ? "$tmp/forms" : "$tmp/forms-old")) {
@@ -5860,7 +5890,7 @@ if (@scoped) {
 print STDERR "affected: $_: its whole directory, because $unscoped{$_}\n" for sort keys %unscoped;
 
 # Literal dependencies (see the header). For dependency-only aliases,
-# source_query checks the witness without adding it to the ordinary graph.
+# source_query checks the witness against the declaring alias.
 sub names_literally {   # ALIAS PATH
   my ($a, $p) = @_;
   return 0 unless $a->{described};
@@ -7244,7 +7274,9 @@ sub is_source_only_flag_file {
   return $flag_file_source_only{$inc} if exists $flag_file_source_only{$inc};
   local $rules_soft = 1;
   my @got = dune_rules($inc);
-  my $ok = 0;
+  # As in query_rules, a successful empty answer for a source file
+  # means an implicit copy. A soft failure returns (undef), not ().
+  my $ok = !@got && -f "$rules_root/$inc";
   if (@got == 1 && defined $got[0]) {
     my $r = $got[0];
     my $deps = field($r, "deps");

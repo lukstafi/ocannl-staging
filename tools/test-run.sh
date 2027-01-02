@@ -1234,11 +1234,12 @@ plan_test_cap() { # <requested, empty for the default> dune-argv
 #
 # The check refuses only on dune's own, conclusive answer, and is otherwise
 # silent and lets dune decide, as before: a listing that does not read as dune
-# 3.20-3.24's (the listing on either stream, `DIR:` headers when it names more
+# 3.20-3.26's (the listing on either stream, `DIR:` headers when it names more
 # than one directory, one alias name per line, `Error: Directory DIR does not
 # exist.`, read with any color escapes removed, since a forced color -- as
 # CLICOLOR_FORCE=1 -- wraps that `Error` tag in them), a directory whose
-# listing lacks dune's standard `default` alias, a failed or timed-out query,
+# listing lacks dune's standard `default` alias, a failed or timed-out query
+# (except exit 1 with only missing-directory diagnostics since 3.26),
 # an argv carrying any dune option not known to leave the alias set alone
 # (`--profile`, `--root`, `--workspace`, `-p`, ... -- plan_aliases holds the
 # allow-list), and an operand that is not a plain
@@ -1252,12 +1253,12 @@ alias_refusal=  # why the batch is refused, one unknown alias per line; empty fo
 alias_siblings= # the batch's unrun sibling goldens, one named test per line; empty for none
 alias_siblings_label='sibling goldens not in this batch (their own aliases; a promote here can leave them stale)'
 alias_listing_perl='
-  # <raw listing> <dir>...: the listing of these directories, as "+ DIR" (dune
+  # <status> <raw listing> <dir>...: the listing of these directories, as "+ DIR" (dune
   # knows it), "- DIR" (it does not) and "= DIR NAME", tab-separated. Exit 3
   # where the listing does not read as dune; exit 4, with only the "- DIR"
   # lines, where it names directories dune does not know and lists nothing,
   # which is how dune answers a query naming one: ask again without them.
-  my ($raw, @dirs) = @ARGV;
+  my ($status, $raw, @dirs) = @ARGV;
   my %dir = map { $_ => 1 } @dirs;
   open my $fh, "<", $raw or exit 3;
   my ($cur, %names, %absent, $listed);
@@ -1278,6 +1279,7 @@ alias_listing_perl='
     print "-\t$_\n" for grep { $absent{$_} } @dirs;
     exit 4;
   }
+  exit 3 if $status;
   for my $d (@dirs) {
     if ($absent{$d}) { print "-\t$d\n"; next }
     exit 3 unless grep { $_ eq "default" } @{ $names{$d} || [] };
@@ -1286,14 +1288,15 @@ alias_listing_perl='
   }
 '
 alias_listing() { # <listing file> dir...; 0 with the parsed listing in it, 1 inconclusive
-  local out=$1 rc d left
+  local out=$1 rc status d left
   shift
   : >"$out" || return 1
   while :; do
-    rc=0
+    status=0
     promotion_bounded "$DUNE" show aliases --trace-file="$run_dir/aliases.trace" "$@" >"$out.raw" 2>&1 ||
-      rc=1
-    [ "$rc" != 0 ] || perl -e "$alias_listing_perl" "$out.raw" "$@" >>"$out" || rc=$?
+      status=$?
+    rc=0
+    [ "$status" -le 1 ] && perl -e "$alias_listing_perl" "$status" "$out.raw" "$@" >>"$out" || rc=$?
     rm -f "$out.raw" "$run_dir/aliases.trace"
     [ "$rc" = 4 ] || break
     # Every directory the answer named is out; the others are asked again, and

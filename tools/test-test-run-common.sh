@@ -1044,7 +1044,8 @@ fi
 # lines once one is unknown, its `Error` tag colored as dune colors it under
 # CLICOLOR_FORCE=1 (gh-ocannl-1591); unset, it prints nothing, which is not
 # dune's answer, so the check leaves every alias to dune. The directories each
-# query named go to REPEAT_TEST_SHOW_CALLS when that is set.
+# query named go to REPEAT_TEST_SHOW_CALLS when that is set. REPEAT_TEST_SHOW_EXIT
+# also models 3.26's exit 1 for an unknown directory or a failed listing.
 if [ "${1:-}" = show ]; then
   [ -n "${REPEAT_TEST_ALIASES:-}" ] || exit 0
   shift 2
@@ -1059,13 +1060,13 @@ if [ "${1:-}" = show ]; then
     awk -v d="$d" '$1 == d { f = 1 } END { exit !f }' "$REPEAT_TEST_ALIASES" ||
       { echo "$show_error: Directory $d does not exist." >&2; show_missing=1; }
   done
-  [ -z "$show_missing" ] || exit 0
+  [ -z "$show_missing" ] || exit "${REPEAT_TEST_SHOW_EXIT:-0}"
   for d in ${show_dirs[@]+"${show_dirs[@]}"}; do
     [ "${#show_dirs[@]}" = 1 ] || echo "$d:" >&2
     { echo default; awk -v d="$d" '$1 == d && NF > 1 { print $2 }' "$REPEAT_TEST_ALIASES"; } | sort >&2
     [ "${#show_dirs[@]}" = 1 ] || echo >&2
   done
-  exit 0
+  exit "${REPEAT_TEST_SHOW_EXIT:-0}"
 fi
 # Repeat establishes a fresh context with `dune clean` before each measured
 # invocation. The fixture keeps setup out of the iteration count and streams.
