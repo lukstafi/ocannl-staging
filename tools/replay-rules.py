@@ -1,3 +1,6 @@
+# Replay reads the expanded Dune actions listed in SUPPORTED below. The
+# project's Dune language has no job_slots extension. Custom reservations
+# and package staging are outside replay's environment model.
 import json
 import os
 import re
@@ -340,12 +343,11 @@ STAGED = {'PATH': 'bin', 'CAML_LD_LIBRARY_PATH': 'lib/stublibs', 'OCAMLPATH': 'l
           'OCAMLTOP_INCLUDE_PATH': 'lib/toplevel', 'OCAMLFIND_IGNORE_DUPS_IN': 'lib', 'MANPATH': 'man'}
 
 
-def stages_actions_apart(dune):
-    # Whether this dune keeps the install staging area out of its actions: 3.25 and later.
+def dune_version(dune):
     q = subprocess.run(dune_cmd(dune) + ['--version'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                        stdin=subprocess.DEVNULL)
     m = re.match(r'\s*(\d+)\.(\d+)', q.stdout.decode('utf8', 'replace'))
-    return bool(m) and (int(m.group(1)), int(m.group(2))) >= (3, 25)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 def unstage(env, staging):
@@ -413,8 +415,12 @@ def run(argv):
         sys.stderr.write(q.stderr.decode('utf8', 'replace')[-2000:])
         die(126, '`dune exec --no-build` did not give the action environment (exit %d)' % q.returncode)
     base.pop('DUNE_ACTION_TRACE_DIR', None)
-    if stages_actions_apart(p['dune']):
+    version = dune_version(p['dune'])
+    if version >= (3, 25):
         unstage(base, os.path.join(p['build_dir'], 'install', 'default'))
+    if version >= (3, 26):
+        # Dune sets this for actions only, even when the extension is off.
+        base['DUNE_JOB_SLOTS'] = '1'
     # The shell that starts dune names the program it runs in `_`, and dune passes that on to
     # every action; the dune `exec` above was started from python, which sets none.
     if '_' not in base:

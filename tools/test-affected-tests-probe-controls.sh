@@ -349,10 +349,19 @@ if harness_leg 'probe controls'; then
   probe_restore
   probe_p6 '(include gen/x.inc)
 (rule (alias runtest-p6) (action (progn)))' '(rule (alias runtest-inc6) (action (progn)))' || exit 2
-  # The shipping reader exits 0 here (the 'probe fallback' leg); without the
-  # alias comparison it accepts the probe, and its listing stops the run.
+  # Up to 3.25 a failed listing exits 0. Reproduce that status on 3.26
+  # too, or the early refusal masks what the alias comparison catches.
+  mkdir -p "$TMP/listing-shim" || exit 2
+  cat >"$TMP/listing-shim/dune" <<SHIM
+#!/usr/bin/env bash
+"$REAL_DUNE" "\$@"
+rc=\$?
+case "\${1:-}:\$PWD" in show:*/probe) exit 0 ;; esac
+exit "\$rc"
+SHIM
+  chmod +x "$TMP/listing-shim/dune" || exit 2
   probe_compare_label='negative control: comparing the probe'"'"'s aliases with the worktree'"'"'s is what keeps a probe dune does not load from stopping the run'
-  if run_affected_mutant "$probe_compare_label" 'cmp -s "$tmp/worktree-aliases" "$tmp/probe-aliases"' 'true' --files p6/p6.txt; then
+  if PATH="$TMP/listing-shim:$PATH" run_affected_mutant "$probe_compare_label" 'cmp -s "$tmp/worktree-aliases" "$tmp/probe-aliases"' 'true' --files p6/p6.txt; then
     if [ "$rc" = 2 ] && grep -qF 'p6/dune' "$err" &&
       grep -qE 'unexpected line from dune show aliases:|dune show aliases failed:' "$err"; then
       report_mutant 0 "$probe_compare_label"

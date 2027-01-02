@@ -381,7 +381,11 @@
 #     rule. The twin's rule is what the action reads, as dune evaluates it.
 #     An alias some stanza makes depend on files (a rule with targets, an
 #     `(alias)` stanza) is also asked as `dune rules @ALIAS`, which expands
-#     dependencies, helper aliases included. On this repository the probe
+#     dependencies, helper aliases included. Dune 3.26 omits source copies.
+#     A successful file query missing a rule counts as a self-read only for
+#     a regular file in the queried tree. For dependency-only aliases a probe
+#     rule exposes the deps even when the expansion would be empty.
+#     On this repository the probe
 #     costs about 10 s a run (its build directory starts cold; the dune cache
 #     serves the compiles), and a compared dune edit about 30 s in all.
 #     OCANNL_TOOL_AFFECTED_PROBE=0 skips it, at the price of every alias
@@ -4253,7 +4257,7 @@ sub convert {   # DIR FILE FORMS TOP [OCC] -> the rewritten forms
       note("source", $dir, $n[0]);
       my @deps = grep { named($_, "deps") } @fl;
       my @lit = grep { /\.sh\z/ } literal_names($dir, \@deps);
-      unless (@lit && !grep { !is_field($_) || $_->[0] !~ /^(?:name|deps|enabled_if|package|locks)$/ } @fl) {
+      unless (@deps && !grep { !is_field($_) || $_->[0] !~ /^(?:name|deps|enabled_if|package|locks)$/ } @fl) {
         push @out, $f; next;
       }
       # An alias expansion can combine several stanzas' reads. Give this
@@ -4822,7 +4826,8 @@ sub dune_rules {
   return unstage(@rules);
 }
 # Dune 3.25 hands an action what `(package PKG)` needs as files of a staging
-# area, `_build/install/CTX/.packages/HASH/PATH`, whose rules `dune rules`
+# area, `_build/install/CTX/.packages/HASH/PATH` (`_private` in place of
+# `install` since 3.26), whose rules `dune rules`
 # cannot print (gh-ocannl-2216; 3.24 printed the `.PKG-files` alias instead,
 # read through `dune rules @ALIAS` below). Each is a link to the shared install
 # area's `_build/install/CTX/PATH`, itself a link to the build file it
@@ -4834,9 +4839,9 @@ sub unstage {
     for my $dep (items(field($rule, "deps"))) {
       next unless ref $dep && @$dep == 2 && !ref $dep->[0] && $dep->[0] eq "File";
       my ($where, $path) = pair($dep->[1], "a File dependency");
-      next unless $where eq "In_build_dir" && $path =~ m{^(_build/install/[^/]+)/\.packages/[^/]+/(.+)$};
-      push @ask, "$1/$2" unless $link{$path};
-      $link{$path} = "$1/$2";
+      next unless $where eq "In_build_dir" && $path =~ m{^_build/(?:install|_private)/([^/]+)/\.packages/[^/]+/(.+)$};
+      next if $link{$path};
+      push @ask, $link{$path} = "_build/install/$1/$2";
     }
   }
   return @rules unless @ask;
@@ -5181,15 +5186,20 @@ sub source_query {   # ALIAS [FORCE]: FORCE asks dune whatever the manifest says
       for my $rel (@rel) {
         my $witness = $alias_witness{$rel};
         unless ($witness) { $own{$rel} = 1; next }
-        # A glob or a helper alias can pick up a witness. Its rule is evidence
-        # only for the alias whose stanza declared those dependencies.
+        # A glob or helper alias can pick up a sibling's witness.
+        # The declaring alias alone gets its source reads. Dune's
+        # expansion still supplies the generated targets and their owners.
         my ($alias, $paths) = @$witness;
         next unless $alias eq $a->{name};
         for my $dep (items(field($rule, "deps"))) {
+          # Follow glob and helper dependencies through the ordinary reader.
+          $own{$rel} = 1 if ref $dep && $dep->[0] =~ /^(?:glob|Alias)$/;
           next unless ref $dep && $dep->[0] eq "File";
           my ($where, $path) = pair($dep->[1], "a File dependency");
           my $p = $where eq "In_build_dir" ? strip_ctx($path) : $where eq "In_source_tree" ? $path : undef;
-          $a->{named_deps}{$p} = 1 if defined $p && $paths->{$p};
+          next unless defined $p;
+          $own{$p} = 1 if -f "$rules_root/$p";
+          $a->{named_deps}{$p} = 1 if $paths->{$p};
         }
       }
       next;
@@ -5307,7 +5317,17 @@ while (@queue) {
     }
     $next{$_} = 1 for grep { !$queried{$_} } keys %v;
   }
-  for (@queue) { exists $runs{$_} or $rules_soft ? return 0 : fail("dune rules printed no rule for $_") }
+  for my $t (@queue) {
+    next if exists $runs{$t};
+    # A promoted file can also exist in the source tree. Its printed
+    # rule wins. Only fill in omitted source copies after a successful query.
+    -f "$rules_root/$t" or $rules_soft ? return 0 : fail("dune rules printed no rule for $t");
+    $runs{$t} = $direct_runs{$t} = {};
+    $reads{$t} = { $t => 1 };
+    $via{$t} = [];
+    $globs{$t} = [];
+    $adeps{$t} = {};
+  }
   @queue = sort keys %next;
 }
 return 1;
@@ -5860,7 +5880,7 @@ if (@scoped) {
 print STDERR "affected: $_: its whole directory, because $unscoped{$_}\n" for sort keys %unscoped;
 
 # Literal dependencies (see the header). For dependency-only aliases,
-# source_query checks the witness without adding it to the ordinary graph.
+# source_query checks the witness against the declaring alias.
 sub names_literally {   # ALIAS PATH
   my ($a, $p) = @_;
   return 0 unless $a->{described};
@@ -7244,7 +7264,9 @@ sub is_source_only_flag_file {
   return $flag_file_source_only{$inc} if exists $flag_file_source_only{$inc};
   local $rules_soft = 1;
   my @got = dune_rules($inc);
-  my $ok = 0;
+  # As in query_rules, a successful empty answer for a source file
+  # means an implicit copy. A soft failure returns (undef), not ().
+  my $ok = !@got && -f "$rules_root/$inc";
   if (@got == 1 && defined $got[0]) {
     my $r = $got[0];
     my $deps = field($r, "deps");
