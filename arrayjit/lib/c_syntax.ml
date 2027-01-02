@@ -2722,19 +2722,43 @@ module C_syntax (Raw : C_syntax_config) = struct
      backend has it; [single] on Metal. *)
   let int_math_prec = if B.supports_f64 then Ops.double else Ops.single
 
-  (* gh-ocannl-1785: an operator at an integer compute precision [p]. The expression is typed
-     [int_math_prec] exactly when {!Low_level.float_valued} says the value is float-valued, and is
-     otherwise what the integer tables render. A float-valued subexpression is computed in float --
-     a real-valued operator at [int_math_prec], an operator following a float-valued operand there
-     too, its integer operands converted up -- and converted to [p] once: by the caller
-     ([pp_scalar_op], at the store or scope holding it), or at a [Mod] operand, the one operator
-     whose integer spelling takes integers only. A comparison of a float-valued operand compares in
-     float and yields an integer truth; a [Where] condition keeps its own type, as in C. A select
-     short-circuits, as at any integer compute precision: the blend is decided per compute precision
-     ([blend_for]), and this one is an integer. An operator with no float-valued operand renders
-     through the integer tables as it always did, so the integer tables only ever meet integer
-     operands. *)
-  let rec integer_op ~operand ~capture_reads p (vcomp : Low_level.scalar_t) :
+  (* gh-ocannl-3256: a projection or a replay guard can pass on an extremum unchanged. Stop at
+     arithmetic, which still needs fractional intermediates. *)
+  let rec selects_float_extremum v =
+    match Ll_simplify.For_low_level.strip_projections v with
+    | Binop ((Min | Max), _, _) -> Low_level.float_valued v
+    | Ternop (Where, _, (a, _), (b, _)) -> selects_float_extremum a || selects_float_extremum b
+    | _ -> false
+
+  (* Distribute the final conversion over guards. In particular a guarded Set_local carries its old
+     integer in the other arm: widening that value would lose low bits even if a saturating cast
+     restored the maximum. *)
+  let rec narrow_integer_result ~operand ~capture_reads p v =
+    let render = integer_op ~operand ~capture_reads p in
+    match Ll_simplify.For_low_level.strip_projections v with
+    | Ternop (Where, _, _, _) as select when selects_float_extremum select ->
+        integer_op ~narrow_arms:true ~operand ~capture_reads p select
+    | _ when not (Low_level.float_valued v) -> render v
+    | Binop ((Min | Max), _, _) ->
+        let defs, doc = render v in
+        (defs, PPrint.(string ("ocannl_extremum_to_" ^ Ops.prec_string p) ^^ parens doc))
+    | _ ->
+        let defs, doc = render v in
+        (defs, convert_doc ~from:int_math_prec ~to_:p doc)
+
+  (* gh-ocannl-1785: an operator at an integer compute precision [p]. Unless a final [Where]
+     converts its arms separately, the expression is typed [int_math_prec] exactly when
+     {!Low_level.float_valued} says the value is float-valued, and is otherwise what the integer
+     tables render. A float-valued subexpression is computed in float -- a real-valued operator at
+     [int_math_prec], an operator following a float-valued operand there too, its integer operands
+     converted up -- and converted to [p] once: by the caller ([pp_scalar_op], at the store or scope
+     holding it), or at a [Mod] operand, the one operator whose integer spelling takes integers
+     only. A comparison of a float-valued operand compares in float and yields an integer truth; a
+     [Where] condition keeps its own type, as in C. A select short-circuits, as at any integer
+     compute precision: the blend is decided per compute precision ([blend_for]), and this one is an
+     integer. An operator with no float-valued operand renders through the integer tables as it
+     always did, so the integer tables only ever meet integer operands. *)
+  and integer_op ?(narrow_arms = false) ~operand ~capture_reads p (vcomp : Low_level.scalar_t) :
       local_def list * PPrint.document =
     let f = int_math_prec in
     let fv = Low_level.float_valued in
@@ -2749,8 +2773,7 @@ module C_syntax (Raw : C_syntax_config) = struct
       if fv v then (d, e) else (d, convert_doc ~from:p ~to_:f e)
     in
     let narrow v =
-      let d, e = sub v in
-      if fv v then (d, convert_doc ~from:f ~to_:p e) else (d, e)
+      if is_op v then narrow_integer_result ~operand ~capture_reads p v else operand p v
     in
     let table () = pp_scalar_op_at ~serial_loop_kernel:false ~operand ~capture_reads p vcomp in
     match vcomp with
@@ -2812,7 +2835,9 @@ module C_syntax (Raw : C_syntax_config) = struct
             in
             let unconverted = Ops.is_integer v1_prec && is_op v1 && fv v1 in
             let e1 = if unconverted then e1 else condition_doc ~cond_prec:v1_prec e1 in
-            let arms_prec, render = if fv v2 || fv v3 then (f, widen) else (p, sub) in
+            let arms_prec, render =
+              if narrow_arms then (p, narrow) else if fv v2 || fv v3 then (f, widen) else (p, sub)
+            in
             let d2, e2 = render v2 in
             let d3, e3 = render v3 in
             (* A select at an integer precision short-circuits (gh-ocannl-2145). *)
@@ -2840,10 +2865,7 @@ module C_syntax (Raw : C_syntax_config) = struct
      converting a float-valued result to the precision once, here. *)
   let pp_scalar_op ~serial_loop_kernel ?(capture_reads = fun f -> (f (), [])) ~operand
       (prec : Ops.prec) (vcomp : Low_level.scalar_t) : local_def list * PPrint.document =
-    if Ops.is_integer prec then
-      let defs, doc = integer_op ~operand ~capture_reads prec vcomp in
-      if Low_level.float_valued vcomp then (defs, convert_doc ~from:int_math_prec ~to_:prec doc)
-      else (defs, doc)
+    if Ops.is_integer prec then narrow_integer_result ~operand ~capture_reads prec vcomp
     else pp_scalar_op_at ~serial_loop_kernel ~operand ~capture_reads prec vcomp
 
   (* The signature's coupling contract: an accumulator resides at least as wide as the arithmetic
