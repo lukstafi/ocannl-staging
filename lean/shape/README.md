@@ -50,10 +50,17 @@ other ranks are unbounded.
   its own variable. `replayed_iff` proves that projecting solutions of
   the generated store, including the h, d and e pins, gives exactly the
   direct solutions. `replaySeparation` transfers both minima to replay.
+* [AttentionValueBatch](Shape/AttentionValueBatch.lean) adds one flat
+  equation requiring V to preserve its source batch. The two markers
+  may differ. On the original graph, `preservesValueBatch_iff` equates
+  this condition with weight batch rank n+1. On the extended store,
+  `valueBatchSeparation` proves [strict separation](../../docs/research/a0-coverage.md#when-does-an-interior-marker-change-satisfiability)
+  for n = k+2. The 84 constraints admit a solution, and every solution
+  needs an interior marker. The residual rank remains unrestricted.
 
-Run `lake --wfail build Shape.AttentionReplay` here for the proof and
-axiom audit. This is a theorem about the declarative graph with separate
-value source. It makes no claim about acceptance by the OCaml solver.
+Run `lake --wfail build Shape.AttentionValueBatch` here for the proofs and
+axiom audit. These results concern the declarative graph with separate
+value source. They make no claim about acceptance by the OCaml solver.
 
 ## A decision before the first template request
 

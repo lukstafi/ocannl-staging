@@ -387,3 +387,24 @@ use only default-basis atoms and top. The proof covers the full one-block
 family X, S above. The translation from OCaml into that graph remains
 manual. The raw graph and the alternative [7,3] source are outside this
 theorem. See the [proof guide](../../lean/shape/README.md#attention-weight-rank).
+
+### When does an interior marker change satisfiability?
+
+Require the value projection V to preserve its source batch S. A linear
+map applied independently at each position has this property. The
+[extended store](../../lean/shape/Shape/AttentionValueBatch.lean) adds
+one flat equation to the 83 constraints above. It equates the ordered
+axes of V and its source while leaving V's marker free.
+
+For every n ≥ 2 the extended store **has a solution with interior
+markers and none with endpoint markers alone**. V's batch starts
+with S, and its rank equals the weight batch rank. Hence preserving S
+is equivalent to attaining rank n+1. The shorter witness above attains
+it. With endpoints alone every assignment needs at least 2n+1.
+
+`valueBatchReplayed_iff` checks that replay of these 84 constraints
+means exactly replay of the original store with the extra condition.
+`valueBatchSeparation` proves the separation without constraining the
+residual rank. For X = [2,3], the witness still gives the residual
+batch [2,3,5,3]. The proof establishes satisfiability and leaves open
+which residual axes a programmer would want to pair.
