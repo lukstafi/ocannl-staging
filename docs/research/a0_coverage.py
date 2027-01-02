@@ -30,13 +30,15 @@ def vector(*axes):
     return word(*map(Atom, axes))
 
 
-def attention(batch, layers, full, source_batch=None, *, prefix_batch=False):
+def attention(batch, layers, full, source_batch=None, *, prefix_batch=False, input_marker=None):
     """Symbolic forward graph. All intermediate ports start as holes.
 
     The only declared rows are x, optional source, parameter batch and
     embedded scalar. Spec labels are fresh for every occurrence.
     Keep the all-leading experiment as the comparison baseline. For the
     production replay, prefix_batch anchors declared batch axes on the left.
+    input_marker models an explicit view of x shared by its consumers.
+    It leaves the separate value source alone.
     """
     store = []
 
@@ -109,6 +111,11 @@ def attention(batch, layers, full, source_batch=None, *, prefix_batch=False):
         return Shape(Row(left=b.flat) if prefix_batch else b, Row(), vector(8))
 
     x = literal(batch)
+    if input_marker is not None:
+        axes = x.b.flat
+        if not 0 <= input_marker <= len(axes):
+            raise ValueError("input marker outside the batch")
+        x = Shape(Row(axes[:input_marker], None, axes[input_marker:]), x.i, x.o)
     for n in range(layers):
         source = (literal(source_batch)
                   if source_batch is not None and n == 0 else x)
