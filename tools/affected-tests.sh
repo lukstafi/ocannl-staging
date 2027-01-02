@@ -361,7 +361,8 @@
 #     targets matching a build glob. Queries are batched to fit the command line.
 #     `dune rules` prints a glob with its escapes dropped, so a glob also
 #     matches with its braces, brackets and commas read literally, and as its
-#     own text. A compiled artifact a rule reads
+#     own text. Empty conjunctions and disjunctions also accept Dune 3.26's
+#     (and) and (or) spellings. A compiled artifact a rule reads
 #     (a stanza's `.NAME.objs` files, an installed library's) makes that
 #     stanza one of the rule's owners, like an executable the rule runs; an
 #     alias a rule needs (`(deps (alias ...))`) is recorded as well. Only the
@@ -4772,6 +4773,9 @@ sub predicate_pair {
     return [sub { $_[0] eq $p || $_[0] =~ $re || $_[0] =~ $plain },
             sub { $_[0] eq $p && $_[0] =~ $re && $_[0] =~ $plain }];
   }
+  # A source_tree directory with only subdirectories gets a false selector
+  # so Dune can clean stale files. 3.26 prints (or) instead of (or ()).
+  $p = [$p->[0], []] if @$p == 1 && $p->[0] =~ /^(?:and|or)$/;
   my ($op, $arg) = pair($p, "a glob predicate");
   if ($op eq "not") { my ($may, $must) = @{predicate_pair($arg)}; return [sub { !$must->($_[0]) }, sub { !$may->($_[0]) }] }
   $op =~ /^(?:and|or)$/ && ref $arg or fail("a glob predicate \"$op\" is outside this helper's boundary");

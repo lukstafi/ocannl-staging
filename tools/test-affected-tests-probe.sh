@@ -52,6 +52,14 @@ if harness_leg 'probe library and data'; then
   # shellcheck disable=SC2086
   expect 'an included fragment, rewritten in the probe, still reaches every directory including it' 0 \
     @t6/runtest-dyn @t6/runtest-inc @t7/runtest-g7 @t7/runtest-inc $probe_blind
+  # Like .github/actions, the parent contains no files of its own.
+  mkdir -p "$repo/p1/tree/sub" || exit 2
+  : >"$repo/p1/tree/sub/input.txt"
+  printf '(alias (name runtest-tree) (deps (source_tree tree)))\n' >>"$repo/p1/dune"
+  affected --files p1/tree/sub/input.txt
+  # shellcheck disable=SC2086
+  expect 'a source_tree with a file only in a subdirectory reaches its alias' 0 @p1/runtest-tree $probe_blind
+  probe_restore
 fi
 if harness_leg 'probe dune edits'; then
   # One new test stanza: without the probe its whole directory (and those
