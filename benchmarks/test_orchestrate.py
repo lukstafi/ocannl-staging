@@ -3556,6 +3556,12 @@ class FixtureDigestTest(unittest.TestCase):
         specs = [json.loads(spec.read_text()) for spec in (HERE / "workloads").glob("*.json")]
         expected = {f"{spec['name']}.safetensors" for spec in specs if spec.get("model") == "gpt"}
         resnet = {f"{spec['name']}.safetensors" for spec in specs if spec.get("arch") == "resnet"}
+        # The inference pair was generated on rog-nv and copied to discrete HIP (gh-ocannl-3279).
+        inference = {
+            f"{spec['name']}.safetensors" for spec in specs
+            if spec.get("arch") == "resnet" and spec.get("mode") == "infer"
+        }
+        resnet -= inference
         # Batch 8 is a generation fixture pending a copy record from each of the publication boxes.
         unpublished = "cifar_resnet_b8.safetensors"
         self.assertIn(unpublished, resnet)
@@ -3564,22 +3570,22 @@ class FixtureDigestTest(unittest.TestCase):
         self.assertTrue(resnet, "no published cifar_resnet workload specs found")
         lenet = {"lenet.safetensors"}
         on_tuf = {name for name, recorded in entries.items() if any(e.origin == "tuf" for e in recorded)}
-        self.assertEqual(on_tuf, expected | lenet, "TUF must record every GPT fixture copy and lenet")
+        self.assertEqual(on_tuf, expected | lenet | inference)
         on_m4_pro = {name for name, recorded in entries.items() if any(e.origin == "m4-pro" for e in recorded)}
         self.assertEqual(
             on_m4_pro,
             (expected - {"gpt2_mini_b1.safetensors"}) | resnet | lenet,
             "m4-pro must record its store's copies of m4-max fixtures",
         )
-        copied = expected | resnet | lenet
-        # Which boxes hold each family's copies: TUF's GPT copies, m4-pro's store copies (all GPT
-        # except gpt2_mini_b1, plus resnet and lenet), the resnet leg's boxes, and lenet's rows.
+        # The boxes that hold each family's copies, including the original.
         copy_boxes = {
             name: {"m4-max", "tuf"} | ({"m4-pro"} if name != "gpt2_mini_b1.safetensors" else set())
             for name in expected
         }
         copy_boxes.update({name: {"m4-max", "m4-pro", "minix", "rog-nv"} for name in resnet})
+        copy_boxes.update({name: {"rog-nv", "tuf"} for name in inference})
         copy_boxes.update({name: {"m4-max", "m4-pro", "minix", "rog-nv", "tuf"} for name in lenet})
+        copied = set(copy_boxes)
         recovered = {f"{n}.safetensors" for n in ("cifar_conv", "cifar_stride", "mlp_small", "mlp_wide")}
         recovered_boxes = {"minix", "rog-nv"}
         self.assertFalse(recovered & copied, "a recovered fixture is no m4-max copy")
@@ -3588,17 +3594,15 @@ class FixtureDigestTest(unittest.TestCase):
         for name, recorded in entries.items():
             self.assertTrue(recorded, name)
             by_origin = {e.origin: e for e in recorded}
-            # The copy rule: every content-v1 row of a GPT fixture is m4-max's bytes, whichever box
-            # recorded it (TUF's copies, and each further box's row recorded on the copy it holds),
-            # so a box that regenerated its own transformer fixture fails here. Legacy raw-v1 rows
-            # predate the copies and stay their boxes' own bytes, divergent from m4-max's.
+            # Every content-v1 copy must match the original. Legacy raw-v1 rows predate the
+            # copies and stay their boxes' own bytes.
             copies = {e.origin for e in recorded if e.kind == "content-v1"} if name in copied else set()
             if name in copied:
-                self.assertIn("m4-max", by_origin, name)
+                source = "rog-nv" if name in inference else "m4-max"
                 self.assertLessEqual(copy_boxes[name], copies, name)
                 for origin in copies:
                     self.assertEqual(
-                        by_origin[origin].sha256, by_origin["m4-max"].sha256, f"{name} on {origin}"
+                        by_origin[origin].sha256, by_origin[source].sha256, f"{name} on {origin}"
                     )
 
             if name in recovered:

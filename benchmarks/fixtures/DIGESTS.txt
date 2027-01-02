@@ -43,6 +43,10 @@ d5ed93ec3d30f0d5c00ed05f1cb4d85eb9d79b76d6c7a29be26ec3637132d131  26190952  cifa
 2bda4d0d75b8e7b58932de0f1ccbe17f7984fa837b08e6c27a9094adc74bc68a  1079312  cifar_resnet_b1.safetensors  m4-pro  content-v1
 2bda4d0d75b8e7b58932de0f1ccbe17f7984fa837b08e6c27a9094adc74bc68a  1079312  cifar_resnet_b1.safetensors  minix  content-v1
 2bda4d0d75b8e7b58932de0f1ccbe17f7984fa837b08e6c27a9094adc74bc68a  1079312  cifar_resnet_b1.safetensors  rog-nv  content-v1
+11a31cafd215c444edf251586b1977015b095e3084e06478f8d4aa73104f1718  13505944  cifar_resnet_infer.safetensors  rog-nv  content-v1
+11a31cafd215c444edf251586b1977015b095e3084e06478f8d4aa73104f1718  13505944  cifar_resnet_infer.safetensors  tuf  content-v1
+df83f20f982af00e80cba6934664bd94478dcdc235531ea13711c70565f73969  1079320  cifar_resnet_infer_b1.safetensors  rog-nv  content-v1
+df83f20f982af00e80cba6934664bd94478dcdc235531ea13711c70565f73969  1079320  cifar_resnet_infer_b1.safetensors  tuf  content-v1
 f299cf2dc2fcdd3042c8b96f3ea31d308251f08a4e6e63eedf1c0cd143d341d3  32789600  cifar_stride.safetensors  minix  content-v1
 f299cf2dc2fcdd3042c8b96f3ea31d308251f08a4e6e63eedf1c0cd143d341d3  32789600  cifar_stride.safetensors  rog-nv  content-v1
 c322a00b72df143612eafafedf7c468e9c05f3e4bc1e7eb6d77ada651ef98de8  13871384  gpt2_mini.safetensors  m4-max  content-v1

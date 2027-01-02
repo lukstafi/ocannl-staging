@@ -131,3 +131,13 @@ let build st =
   | None | Some "two_conv" -> two_conv st
   | Some "resnet" -> resnet st
   | Some arch -> failwith ("bench_conv: unknown conv arch " ^ arch)
+
+(* The two steps consume the same forward code. Only the diagnostic can request just the forward
+   part of a training fixture. *)
+let build_step ?(forward_only = false) st batch_loss =
+  if forward_only || not (H.is_training st) then Train.forward batch_loss
+  else
+    let update = Train.grad_update batch_loss in
+    let learning_rate = TDSL.O.( !. ) (Float.of_string (H.get_meta st "lr")) in
+    let sgd = Train.sgd_update ~learning_rate batch_loss in
+    Ir.Assignments.sequence [ update; sgd ]

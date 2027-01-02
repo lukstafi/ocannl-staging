@@ -123,8 +123,8 @@ let write_fixture ~meta tensors =
       Stdio.Out_channel.output_string oc (String.make !size '\000'));
   path
 
-(* bench_conv.ml's graph, up to the context: the batch slices, the model, the loss and the step's
-   update code. *)
+(* bench_conv.ml's graph, up to the context. A zero learning rate would hide training behind
+   unchanged losses, so check the inference computation itself. *)
 let build_conv st () =
   let batch_size = Bench_harness.meta_int st "batch_size" in
   let xs = TDSL.rebatch ~l:"xs" (St.to_ndarray st "x") () in
@@ -139,9 +139,13 @@ let build_conv st () =
     Nn_blocks.cross_entropy_loss ~spec:"...|v" ~normalize_by:!..batch_size () ~logits
       ~targets:batch_y
   in
-  let learning_rate = TDSL.O.( !. ) (Float.of_string (Bench_harness.get_meta st "lr")) in
-  ignore (Train.grad_update batch_loss : Ir.Assignments.comp);
-  ignore (Train.sgd_update ~learning_rate batch_loss : Ir.Assignments.comp);
+  let step = Bench_conv_model.build_step st batch_loss in
+  if String.equal (Bench_harness.meta_default st "mode" ~default:"train") "infer" then (
+    let written = Ir.Assignments.collect_written step.asgns in
+    p "conv inference writes the loss without backpropagation"
+      (Set.mem written batch_loss.value && Set.is_empty step.accumulates);
+    p_none "conv inference leaves parameters untouched" (Set.to_list batch_loss.params)
+      ~f:(fun param -> Set.mem written param.value));
   batch_loss
 
 let build_gpt st () =

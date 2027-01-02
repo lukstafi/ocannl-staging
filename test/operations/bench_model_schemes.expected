@@ -18,6 +18,24 @@ control (off): the model builds: true
 under check, scheme applications were checked: true
 cifar_resnet_b8: 182 tensors
 check and off give every tensor of the graph the same label and dims: true
+conv inference writes the loss without backpropagation: true
+conv inference leaves parameters untouched: true
+conv inference writes the loss without backpropagation: true
+conv inference leaves parameters untouched: true
+under check, the model builds without a shape error: true
+control (off): the model builds: true
+under check, scheme applications were checked: true
+cifar_resnet_infer: 182 tensors
+check and off give every tensor of the graph the same label and dims: true
+conv inference writes the loss without backpropagation: true
+conv inference leaves parameters untouched: true
+conv inference writes the loss without backpropagation: true
+conv inference leaves parameters untouched: true
+under check, the model builds without a shape error: true
+control (off): the model builds: true
+under check, scheme applications were checked: true
+cifar_resnet_infer_b1: 182 tensors
+check and off give every tensor of the graph the same label and dims: true
 under check, the model builds without a shape error: true
 control (off): the model builds: true
 under check, scheme applications were checked: true

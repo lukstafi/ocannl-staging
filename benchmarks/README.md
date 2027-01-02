@@ -74,6 +74,14 @@ nested-division rewrite; regression test `test/training/virtual_grads_parity.ml`
   conv does. The model is `Bench_conv_model.resnet` (`runners/ocannl/bench_conv_model.ml`),
   shared with `bench_conv_diag`; the site names above are debug names its kernels write, which
   is how the [cell names](#cifar_resnet-cell-names) attribute a kernel to a site.
+- **cifar_resnet_infer_b1** / **cifar_resnet_infer** (`model: conv`, `arch: resnet`,
+  `mode: infer`, gh-ocannl-3279) run the same classifier at batch 1 and 64 with fixed weights.
+  One step runs the forward pass through softmax cross-entropy for parity with PyTorch CPU.
+  It includes no backward pass or SGD update. The specs retain the training fixtures' nonzero
+  learning rate so that an accidental update would change the loss on a repeated batch.
+  The 24 parity steps revisit the first eight of 16 batches. For single-request latency use
+  `step_ms.p50` (one synchronization per step). The fixtures were generated on rog-nv and
+  copied to tuf. Use the [recorded fixture rebuild procedure](#setup) on a fresh checkout.
 - **gpt2_mini** (`model: gpt`, `mode: infer`): pre-LN GPT-2-style decoder (4 layers, d=256,
   8 heads, seq 128, vocab 1024, tanh-gelu, learned positional embeddings, tied lm_head,
   causal mask filled with `-inf` since gh-ocannl-548; the Python runners keep `-1e9`, which

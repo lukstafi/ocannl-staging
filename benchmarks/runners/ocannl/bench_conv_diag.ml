@@ -1,7 +1,7 @@
-(* Diagnostic for the conv workloads' training step's default schedule: prints the fission segment
-   census (kinds, launch geometry, per-nest loop extents and written nodes) on the configured
-   backend, then times a few individual steps. Builds bench_conv.ml's model (Bench_conv_model); not
-   part of the benchmark protocol.
+(* Diagnostic for the conv workloads' default schedule: prints the fission segment census (kinds,
+   launch geometry, per-nest loop extents and written nodes) on the configured backend, then times a
+   few individual steps. Builds bench_conv.ml's model (Bench_conv_model); not part of the benchmark
+   protocol.
 
    Two modes replace the rest of the run (gh-ocannl-1490, Bench_seed_parity): - BENCH_CENSUS_ONLY=1
    prints the autotuner's seeding census for the step -- every lowering a search seeds, the whole
@@ -35,7 +35,6 @@ let () =
   let materialize = H.env_flag "BENCH_MATERIALIZE" in
   let st = St.read fixture in
   let batch_size = H.meta_int st "batch_size" in
-  let lr = Float.of_string (H.get_meta st "lr") in
   let x_nd = St.to_ndarray st "x" in
   let y_nd = St.to_ndarray st "y" in
   let total = (Ir.Ndarray.dims x_nd).(0) in
@@ -51,12 +50,7 @@ let () =
     cross_entropy_loss ~spec:"...|v" ~normalize_by:!..batch_size () ~logits ~targets:batch_y
   in
   let step_comp =
-    if H.env_flag "BENCH_FWD" then Train.forward batch_loss
-    else
-      let update = Train.grad_update batch_loss in
-      let learning_rate = TDSL.O.( !. ) lr in
-      let sgd = Train.sgd_update ~learning_rate batch_loss in
-      Asgns.sequence [ update; sgd ]
+    Bench_conv_model.build_step ~forward_only:(H.env_flag "BENCH_FWD") st batch_loss
   in
   let step_comp =
     if materialize then

@@ -23,7 +23,6 @@ let () =
   let debug = H.env_flag "BENCH_DEBUG" in
   let st = St.read fixture in
   let batch_size = H.meta_int st "batch_size" in
-  let lr = Float.of_string (H.get_meta st "lr") in
   let x_nd = St.to_ndarray st "x" in
   let y_nd = St.to_ndarray st "y" in
   let total = (Ir.Ndarray.dims x_nd).(0) in
@@ -38,10 +37,7 @@ let () =
   let%op batch_loss =
     cross_entropy_loss ~spec:"...|v" ~normalize_by:!..batch_size () ~logits ~targets:batch_y
   in
-  let update = Train.grad_update batch_loss in
-  let learning_rate = TDSL.O.( !. ) lr in
-  let sgd = Train.sgd_update ~learning_rate batch_loss in
-  let step_comp = Asgns.sequence [ update; sgd ] in
+  let step_comp = Bench_conv_model.build_step st batch_loss in
   let step_comp =
     if materialize then
       Asgns.with_requests (Train.materialize_non_literals ~comp:step_comp batch_loss) step_comp
