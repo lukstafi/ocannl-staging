@@ -23,7 +23,8 @@
 # Odoc check boundary (fail-closed):
 # - Checked scope: all libraries built under
 #   `${DUNE_BUILD_DIR:-_build}/default/arrayjit/lib/` in the current switch
-#   and `context/`, plus libraries declared by literal
+#   (on Dune 3.26+, public `arrayjit.<local name>` or private libraries
+#   packaged under `arrayjit`), and `context/`, plus libraries declared by literal
 #   `(public_name arrayjit.<name>)` or `(public_name neural_nets_lib.<name>)`
 #   lines in `test/support/dune`, where the suffix is the Dune library name.
 #   Private support libraries, other source directories, and optional backend

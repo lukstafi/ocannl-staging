@@ -1253,7 +1253,7 @@ alias_refusal=  # why the batch is refused, one unknown alias per line; empty fo
 alias_siblings= # the batch's unrun sibling goldens, one named test per line; empty for none
 alias_siblings_label='sibling goldens not in this batch (their own aliases; a promote here can leave them stale)'
 alias_listing_perl='
-  # <raw listing> <dir>...: the listing of these directories, as "+ DIR" (dune
+  # <status> <raw listing> <dir>...: the listing of these directories, as "+ DIR" (dune
   # knows it), "- DIR" (it does not) and "= DIR NAME", tab-separated. Exit 3
   # where the listing does not read as dune; exit 4, with only the "- DIR"
   # lines, where it names directories dune does not know and lists nothing,

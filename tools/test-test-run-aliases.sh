@@ -210,6 +210,23 @@ for probe in "unread|(rule (alias odd)" "block|(rule (action (run echo #|x)))" \
   rm -rf "$repeat_root/al/odd"
 done
 if [ -z "$alias_detail" ]; then report 0 "$alias_label"; else report 1 "$alias_label" "$alias_detail"; fi
+# Since 3.26 a missing-directory diagnostic exits 1. A plausible listing
+# with the same status could be partial, so only dune can decide that case.
+REPEAT_TEST_SHOW_EXIT=1 alias_probe alias-missing run build @nowhere/x
+alias_missing_label="exit 1 naming a missing directory refuses that directory before the slot"
+if [ "$argv_rc" = 2 ] && [ -z "$argv_calls" ] && [ -z "$slot_calls" ] &&
+   grep -qF "alias refused: @nowhere/x: dune knows no directory nowhere" <<<"$argv_out"; then
+  report 0 "$alias_missing_label"
+else
+  report 1 "$alias_missing_label" "exit $argv_rc; dune: $argv_calls; slot: $slot_calls; digest: $argv_out"
+fi
+REPEAT_TEST_SHOW_EXIT=1 alias_probe alias-partial run build @al/runtest-no_such
+alias_partial_label="exit 1 with a well-formed alias listing leaves the build to dune"
+if [ "$argv_rc" = 0 ] && [ "$argv_calls" = "build --no-buffer @al/runtest-no_such" ]; then
+  report 0 "$alias_partial_label"
+else
+  report 1 "$alias_partial_label" "exit $argv_rc; dune: $argv_calls; digest: $argv_out"
+fi
 # The fixture dune with no table prints nothing for the listing: not dune's
 # answer, so the check decides nothing and dune runs the batch.
 slot_probe alias-open hold cuda cc run build @al/runtest-no_such

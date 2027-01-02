@@ -1997,8 +1997,9 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   does not know (`@test/operations/runtest-misspelt`) used to surface only after the launch had
   resolved the backends, waited for and taken the fleet slot and probed the device. `_resolve`
   now first asks `dune show aliases DIR...` (a listing that builds nothing; dune 3.24 prints it on
-  stderr and exits 0 even for an unknown directory, answering a query that names one with
-  nothing but the error), and an alias absent from its directory -- and, under `@`, from every
+  stderr and exits 0 even for an unknown directory, while 3.26 exits 1). Only a response
+  consisting entirely of missing-directory errors is conclusive on exit 1. An alias absent
+  from its directory -- and, under `@`, from every
   dune directory below it -- is `ALIAS REFUSED` (exit 2, nothing ran; `plan` says run would refuse
   it). It refuses only on an answer that reads as dune's (every known directory lists the standard
   `default`), and only for an argv whose options are all on its allow-list of ones that cannot
@@ -3231,6 +3232,10 @@ in the `tools/*.sh` scripts (gh-ocannl-1111) and in the string literals of the O
   actions: dune evaluates an alias action lazily and records no dependency for it, so what an
   alias rule reads shows in no `dune rules` query. `affected` therefore rewrites each such rule
   into a file-writing twin (the `affected` bullet under Aliases and goldens).
+  In 3.26 (gh-ocannl-3308), failed `show` listings exit 1 and `rules` omits source copies
+  (see `tools/affected-tests.sh`). Actions get `DUNE_JOB_SLOTS=1` (`tools/replay-rules.py`).
+  Compiled odoc units moved under `_doc/_odoc` (`tools/fmt-check.sh`). For `@fmt` fixtures
+  use a relative `DUNE_BUILD_DIR` because 3.26.0 crashes on absolute paths.
 - **A `(locks …)` name without a leading `/` is a lock of the stanza's own directory** — the same
   relative name in two directories is two locks. Verified 2026-10-31 on dune 3.23.1 and 3.24.2 (the
   repository's floor is 3.20; no changelog entry since 3.17, which made `(test)`/`(tests)` honour
