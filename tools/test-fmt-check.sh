@@ -884,6 +884,24 @@ EOF
     report 1 "real odoc: planted malformed qualifier {!field-rec_t.bar} fails" \
       "exited $got; see $fixture_dir/odoc-malformed.log"
   fi
+  # A packaged private core library (like link_layout) has its own
+  # parent ID in 3.26. Keep a clean public library beside it.
+  mv "$odoc_project/arrayjit/lib/demo.mli" "$odoc_project/arrayjit/lib/hidden.mli"
+  mv "$odoc_project/arrayjit/lib/demo.ml" "$odoc_project/arrayjit/lib/hidden.ml"
+  printf 'let x = 1\n' >"$odoc_project/arrayjit/lib/demo.ml"
+  cat >"$odoc_project/arrayjit/lib/dune" <<'EOF'
+(library (name demo) (public_name arrayjit.demo) (modules demo) (libraries hidden))
+(library (name hidden) (package arrayjit) (modules hidden))
+EOF
+  got=0
+  (cd "$odoc_project" && DUNE_BUILD_DIR=_alt OPAMSWITCH=$switch opam exec -- dune fmt) >/dev/null 2>&1 || true
+  (cd "$odoc_project" && DUNE_BUILD_DIR=_alt OCANNL_TOOL_FMT_CHECK_SCANS=0 "$subject") >"$fixture_dir/odoc-hidden.log" 2>&1 || got=$?
+  if [ "$got" -eq 1 ] && grep -Fq "Expected 'module-'" "$fixture_dir/odoc-hidden.log" &&
+     grep -Fq 'arrayjit/lib/hidden.mli' "$fixture_dir/odoc-hidden.log"; then
+    report 0 "real odoc: malformed qualifier in a private core library fails"
+  else
+    report 1 "real odoc: malformed qualifier in a private core library fails" "exited $got; see $fixture_dir/odoc-hidden.log"
+  fi
 }
 harness_leg_run 'real odoc: malformed qualifier' leg_odoc_malformed
 

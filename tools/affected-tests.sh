@@ -4712,9 +4712,13 @@ for (split /\n/, slurp("$tmp/manifest")) {
   else { fail("unexpected manifest line from the probe: $_") }
 }
 # Only the declaring alias's expansion can use a witness as evidence.
-for my $d (keys %$targets) {
-  @{$targets->{$d}} = grep { !$alias_witness{in_dir($d, $_)} } @{$targets->{$d}};
+sub exclude_witnesses {
+  my ($listing, $witnesses) = @_;
+  for my $d (keys %$listing) {
+    @{$listing->{$d}} = grep { !$witnesses->{in_dir($d, $_)} } @{$listing->{$d}};
+  }
 }
+exclude_witnesses($targets, \%alias_witness);
 sub blind_reason {   # why an alias of DIR named NAME is not described, or undef
   my ($d, $name) = @_;
   return $blind{$d} if defined $blind{$d};
@@ -5511,7 +5515,7 @@ if (@scoped) {
   }
   my %twin_of;   # twin path -> [aliases], either side
   my %old_sources;   # DIR -> {alias some stanza of the old side made depend on files}
-  my (%old_exp, %old_near);
+  my (%old_exp, %old_near, %old_witness);
   sub old_expansion {   # DIR ALIAS: {target => 1} that `dune rules @ALIAS` gives in the old probe
     my ($d, $x) = @_;
     return $old_exp{"$d\0$x"} //= do {
@@ -5535,8 +5539,10 @@ if (@scoped) {
       my ($k, $d, $t, @a) = split /\t/;
       push @{$twin_of{in_dir($d, $t)}}, @a if $k eq "twin";
       $old_sources{$d}{$t} = 1 if $k eq "source" && $m eq "manifest-old";
+      $old_witness{in_dir($d, $t)} = 1 if $k eq "alias-witness" && $m eq "manifest-old";
     }
   }
+  exclude_witnesses($old_targets, \%old_witness) if $old_targets;
   my %forms;   # side -> file -> [form records]
   for my $side ("new", "old") {
     for (split /\n/, slurp($side eq "new" ? "$tmp/forms" : "$tmp/forms-old")) {

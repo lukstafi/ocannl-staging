@@ -16,7 +16,7 @@
 # (refusing with exit 2 when absent, never silently skipping), builds
 # `dune build -p arrayjit,neural_nets_lib @doc`, and runs `odoc errors` on each checked library
 # over both its compile-time `.odoc` files (in the library's byte directory
-# before Dune 3.26, then under `_doc/_odoc/<package>/<public_name>`) and its linked
+# before Dune 3.26, then under `_doc/_odoc/<package>/<library ID>`) and its linked
 # `${DUNE_BUILD_DIR:-_build}/default/_doc/_odocls/<package>/<lib>.odocl` file
 # (`context` is unwrapped: one such file per module) (so a warm cached build still reads every warning without `--force`).
 #
@@ -193,6 +193,9 @@ check_arrayjit_odoc() {
     odoc_dir="$d/byte"
     if ((major > 3 || (major == 3 && minor >= 26))); then
       odoc_dir="$build_dir/default/_doc/_odoc/$package/$package.$lib"
+      if [ "${d%/*}" = "$build_dir/default/arrayjit/lib" ] && [ ! -d "$odoc_dir" ]; then
+        odoc_dir="$build_dir/default/_doc/_odoc/$package/$package.__private__.$lib"
+      fi
     fi
     shopt -s nullglob
     unit_odocs=("$odoc_dir"/*.odoc)

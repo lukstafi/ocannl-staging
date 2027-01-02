@@ -95,6 +95,9 @@ if harness_leg 'probe dune edits'; then
     probe_leg 'a quotation-only edit dune reads the same lists only the scan reading the file' "$p3_scan"
   probe_edit 's/\A/; a comment\n/' &&
     probe_leg 'a comment-only edit lists only the scan reading the file (the two probe roots compare equal)' "$p3_scan"
+  if grep -Eq '^affected: p3/dune: compared with .*: 0 changed rule\(s\)' "$err"; then
+    report 0 'unchanged alias witnesses contribute no changed rules'
+  else report 1 'unchanged alias witnesses contribute no changed rules' "$(cat "$err")"; fi
   probe_edit 's/\(system "mkdir -p gd3"\)/(system "mkdir -p gd3 && :")/' &&
     probe_leg 'a rule with an alias and a directory target lists its alias' "@p3/runtest-dirt3 $p3_scan"
   probe_edit 's/\(echo h\)/(echo g)/' &&
